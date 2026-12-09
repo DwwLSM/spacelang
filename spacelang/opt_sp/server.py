@@ -30,6 +30,7 @@ from ._locate import static_dir
 from ..llm_client import LLMError
 from .llm_proxy import (
     MODES,
+    VERIFY_MODES,
     Gate,
     LLMConfig,
     TokenBucket,
@@ -63,6 +64,9 @@ _LLM_STATUS = {
     "rate_limited": 429,
     "busy": 429,
     "not_equivalent": 422,
+    "not_verifiable_impure": 422,
+    "not_verifiable_timeout": 422,
+    "not_verifiable": 422,
     "python_unparsable": 422,
     "assembly_unparsable": 400,
     "bad_key": 502,
@@ -374,7 +378,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 "message": "The encoded program is never sent to the model.",
             })
             return
-        extra = set(payload) - {"py", "spasm", "src_kind"}
+        extra = set(payload) - {"py", "spasm", "src_kind", "verify_mode"}
         if extra:
             self._send_json(400, {
                 "ok": False,
@@ -384,6 +388,14 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             return
         py_src = payload.get("py")
         spasm_src = payload.get("spasm")
+        verify_mode = payload.get("verify_mode")
+        if verify_mode is not None and verify_mode not in VERIFY_MODES:
+            self._send_json(400, {
+                "ok": False,
+                "error": "bad_config",
+                "message": f"verify_mode must be one of: {', '.join(VERIFY_MODES)}",
+            })
+            return
         if not isinstance(py_src, str) or not isinstance(spasm_src, str):
             self._send_json(400, {"ok": False, "error": "py_and_spasm_required"})
             return
@@ -396,6 +408,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 spasm_src,
                 bucket=self.llm_bucket,
                 gate=self.llm_gate,
+                verify_mode=verify_mode,
             )
         except LLMError as error:
             body = {"ok": False, "error": error.code}
@@ -1020,6 +1033,11 @@ def _cli() -> None:
         help="Read the API key from this file (first non-empty line).",
     )
     parser.add_argument("--llm-mode", choices=MODES, help="manual, auto or off.")
+    parser.add_argument(
+        "--llm-verify-mode",
+        choices=VERIFY_MODES,
+        help="behavioral (exact first, then differential tests) or exact.",
+    )
     args = parser.parse_args()
 
     llm_overrides: dict[str, object] = {}
@@ -1029,6 +1047,8 @@ def _cli() -> None:
         llm_overrides["model"] = args.llm_model
     if args.llm_mode:
         llm_overrides["mode"] = args.llm_mode
+    if args.llm_verify_mode:
+        llm_overrides["verify_mode"] = args.llm_verify_mode
     if args.llm_api_key_file:
         try:
             contents = Path(args.llm_api_key_file).read_text(encoding="utf-8")
@@ -1060,6 +1080,8 @@ def _cli() -> None:
             llm_flags += ["--llm-model", args.llm_model]
         if args.llm_mode:
             llm_flags += ["--llm-mode", args.llm_mode]
+        if args.llm_verify_mode:
+            llm_flags += ["--llm-verify-mode", args.llm_verify_mode]
         if args.llm_api_key_file:
             llm_flags += ["--llm-api-key-file", args.llm_api_key_file]
         _start_background(args.host, args.port, not args.no_browser, llm_flags)

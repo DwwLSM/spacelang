@@ -61,3 +61,19 @@ class JumpOutOfRange(SpaceError):
 
 class EncodingError(SpaceError):
     pass
+
+
+class SandboxAbort(BaseException):
+    """Uncatchable abort raised when sandboxed execution exceeds safety limits.
+
+    Inherits from BaseException rather than Exception so TRY/END_TRY handlers
+    inside SpaceLang programs cannot catch or suppress sandbox enforcement.
+    """
+
+    def __init__(self, code: str, msg: str = ""):
+        self.code = code
+        self.msg = msg
+        super().__init__(msg or code)
+
+    def __str__(self) -> str:
+        return f"SandboxAbort(code={self.code}, msg={self.msg})"

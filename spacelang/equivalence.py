@@ -1,0 +1,1487 @@
+"""Bounded, sandboxed differential behavioral equivalence checker.
+
+Compares two SpaceLang ``Program`` instances by executing them on top-level
+code, deterministic ``input()`` feeds, and generated function arguments.
+Uses the native C++17 sandboxed kernel (``spacelang.vm_cpp``) when available,
+and falls back transparently to a pure-Python ``SafeVM`` subclass of
+``spacelang.vm_py.VM`` (for Pyodide and unbuilt checkouts).
+
+Security boundary: both engines run in-process over CPython objects, so this
+is an application-level sandbox (static capability scan, builtin overrides,
+dunder blocking, step/time/memory budgets) suitable for local developer tools,
+not an OS-level process sandbox.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+import math
+import random
+import time
+import types
+from typing import Any, Callable
+
+from .errors import SandboxAbort, SpaceError
+from .ir import Instr, OP, Program
+from .vm_py import Cell, Closure, VM as PythonVM
+
+ALLOWED_MODULES = frozenset({0, 3})  # math, re
+MODULE_NAMES = {0: "math", 1: "random", 2: "os", 3: "re", 4: "sys"}
+FORBIDDEN_BUILTINS = {
+    10: "open",
+    2000: "random.random",
+    2001: "random.randint",
+    3000: "os.system",
+    5000: "sys.exit",
+}
+DEFAULT_MAX_STEPS = 50_000
+DEFAULT_MAX_SECONDS = 0.75
+DEFAULT_MAX_OUTPUT_CHARS = 65_536
+DEFAULT_MAX_POWER_EXP = 1_000
+DEFAULT_MAX_SEQ_LEN = 100_000
+MAX_CASES_PER_FUNCTION = 24
+MAX_RECORDED_CALLS = 64
+
+STDIN_FEEDS: tuple[tuple[str, ...], ...] = (
+    ("0", "0", "0", "0"),
+    ("1", "2", "3", "4"),
+    ("5", "10", "3", "7"),
+    ("-3", "7", "0", "2"),
+    ("hello", "world", "test", "spacelang"),
+    ("", "a", "ab", "xyz"),
+)
+
+_SCALAR_INTS = (0, 1, -1, 2, 3, 5, -4, 7)
+_SCALAR_FLOATS = (0.0, 1.5, -2.5)
+_SCALAR_STRS = ("", "a", "ab", "hello")
+_SCALAR_BOOLS = (True, False)
+_SCALAR_LISTS = ([], [1], [1, 2, 3], [3, -1, 0])
+_SCALAR_DICTS = ({}, {"a": 1, "b": 2})
+
+
+@dataclass(frozen=True)
+class PurityReport:
+    ok: bool
+    reason: str | None = None
+    uses_input: bool = False
+
+
+@dataclass
+class ExecutionOutcome:
+    ok: bool
+    return_value: Any = None
+    stdout: str = ""
+    stack: list[Any] = field(default_factory=list)
+    globals_: dict[str, Any] = field(default_factory=dict)
+    error_type: str | None = None
+    error_msg: str | None = None
+    abort_code: str | None = None
+    steps: int = 0
+    recorded_calls: list[tuple[int, tuple[Any, ...]]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class TopLevelFunction:
+    func_id: int
+    arity: int
+    entry_ip: int
+    end_ip: int
+    called_from_toplevel: bool
+
+
+def check_verifiable(program: Program) -> PurityReport:
+    """Static pre-flight scan rejecting impure, non-deterministic, or unsafe ops."""
+    reverse_names = {value: key for key, value in program.names.items()}
+    uses_input = False
+
+    for instr in program.instrs:
+        op = OP(instr.op)
+        if op in (OP.CALL, OP.CALL_KW, OP.CALL_BUILTIN_EX) and instr.args:
+            func_id = int(instr.args[0])
+            if func_id in FORBIDDEN_BUILTINS:
+                return PurityReport(
+                    ok=False,
+                    reason=f"uses disallowed builtin {FORBIDDEN_BUILTINS[func_id]!r}",
+                )
+            if func_id == 1:
+                uses_input = True
+        elif op == OP.IMPORT and instr.args:
+            module_id = int(instr.args[0])
+            if module_id not in ALLOWED_MODULES:
+                mod_name = MODULE_NAMES.get(module_id, str(module_id))
+                return PurityReport(
+                    ok=False,
+                    reason=f"imports disallowed module {mod_name!r}",
+                )
+        elif op in (OP.GET_ATTR, OP.STORE_ATTR, OP.CALL_METHOD) and instr.args:
+            attr_name = reverse_names.get(int(instr.args[0]), "")
+            if attr_name.startswith("__"):
+                return PurityReport(
+                    ok=False,
+                    reason=f"accesses disallowed dunder attribute {attr_name!r}",
+                )
+
+    return PurityReport(ok=True, uses_input=uses_input)
+
+
+def _make_sandbox_builtins(
+    *,
+    stdin_lines: tuple[str, ...] = (),
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+) -> tuple[dict[int, Callable[..., Any]], list[str]]:
+    """Build per-run thread-safe builtin overrides shared by C++ and Python kernels."""
+    stdout_chunks: list[str] = []
+    stdout_len = [0]
+    stdin_pos = [0]
+
+    def safe_print(*args: Any, sep: str = " ", end: str = "\n", file: Any = None, flush: bool = False) -> None:
+        del flush
+        if file is not None:
+            raise SandboxAbort("unsafe_operation", "print(file=...) is disallowed in sandbox")
+        text = str(sep).join(str(item) for item in args) + str(end)
+        if stdout_len[0] + len(text) > max_output_chars:
+            raise SandboxAbort("output_limit", "printed output exceeded sandbox limit")
+        stdout_len[0] += len(text)
+        stdout_chunks.append(text)
+
+    def safe_input(prompt: Any = "") -> str:
+        if prompt:
+            safe_print(prompt, end="")
+        if stdin_pos[0] >= len(stdin_lines):
+            raise EOFError("EOF when reading a line")
+        line = stdin_lines[stdin_pos[0]]
+        stdin_pos[0] += 1
+        return line
+
+    def safe_range(*args: Any) -> range:
+        result = range(*args)
+        if len(result) > max_seq_len:
+            raise SandboxAbort("resource_limit", "range size exceeds sandbox limit")
+        return result
+
+    def safe_getattr(obj: Any, attr: Any, *default: Any) -> Any:
+        if isinstance(attr, str) and attr.startswith("_"):
+            raise SandboxAbort("unsafe_operation", f"getattr on {attr!r} is disallowed in sandbox")
+        return getattr(obj, attr, *default)
+
+    def safe_setattr(obj: Any, attr: Any, value: Any) -> None:
+        if isinstance(attr, str) and attr.startswith("_"):
+            raise SandboxAbort("unsafe_operation", f"setattr on {attr!r} is disallowed in sandbox")
+        setattr(obj, attr, value)
+
+    def _blocked(name: str) -> Callable[..., Any]:
+        def _deny(*args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            raise SandboxAbort("unsafe_operation", f"builtin {name!r} is disallowed in sandbox")
+
+        return _deny
+
+    overrides: dict[int, Callable[..., Any]] = {
+        0: safe_print,
+        1: safe_input,
+        8: safe_range,
+        11: safe_getattr,
+        12: safe_setattr,
+    }
+    for builtin_id, builtin_name in FORBIDDEN_BUILTINS.items():
+        overrides[builtin_id] = _blocked(builtin_name)
+    return overrides, stdout_chunks
+
+
+def _check_python_binary_op(
+    op_id: int,
+    left: Any,
+    right: Any,
+    *,
+    max_power_exp: int = DEFAULT_MAX_POWER_EXP,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+) -> None:
+    if op_id == 17:
+        is_unit = isinstance(left, (int, bool)) and -1 <= int(left) <= 1
+        if isinstance(right, (int, bool)):
+            if not is_unit and abs(int(right)) > max_power_exp:
+                raise SandboxAbort("resource_limit", "exponent exceeds sandbox limit")
+        elif isinstance(right, float):
+            if not is_unit and abs(right) > max_power_exp:
+                raise SandboxAbort("resource_limit", "exponent exceeds sandbox limit")
+        return
+    if op_id == 3:
+        if isinstance(left, (str, list, tuple, bytes)) and isinstance(right, (int, bool)):
+            if len(left) > 0 and int(right) > 0 and len(left) * int(right) > max_seq_len:
+                raise SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit")
+        elif isinstance(right, (str, list, tuple, bytes)) and isinstance(left, (int, bool)):
+            if len(right) > 0 and int(left) > 0 and len(right) * int(left) > max_seq_len:
+                raise SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit")
+
+
+def _with_terminal_halt(program: Program) -> Program:
+    if program.instrs and OP(program.instrs[-1].op) == OP.HALT:
+        return program
+    return Program(
+        instrs=[*program.instrs, Instr(OP.HALT, [], line=0)],
+        names=dict(program.names),
+        labels=dict(program.labels),
+        funcs=dict(program.funcs),
+        try_table=list(program.try_table),
+    )
+
+
+class SafeVM(PythonVM):
+    """Sandboxed subclass of the reference Python VM (fallback & Pyodide kernel)."""
+
+    def __init__(
+        self,
+        program: Program,
+        *,
+        max_steps: int = DEFAULT_MAX_STEPS,
+        builtin_overrides: dict[int, Callable[..., Any]] | None = None,
+        record_calls: bool = False,
+        max_power_exp: int = DEFAULT_MAX_POWER_EXP,
+        max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    ) -> None:
+        super().__init__(program)
+        self._steps = 0
+        self._max_steps = max_steps
+        self._builtin_overrides = builtin_overrides or {}
+        self._record_calls = record_calls
+        self._recorded_calls: list[tuple[int, tuple[Any, ...]]] = []
+        self._max_power_exp = max_power_exp
+        self._max_seq_len = max_seq_len
+
+    def _before_step(self, instr: Instr) -> None:
+        self._steps += 1
+        if self._steps > self._max_steps:
+            raise SandboxAbort(
+                "step_limit",
+                f"execution exceeded step limit of {self._max_steps}",
+            )
+        op = OP(instr.op)
+        if op == OP.IMPORT and instr.args:
+            module_id = int(instr.args[0])
+            if module_id not in ALLOWED_MODULES:
+                raise SandboxAbort(
+                    "unsafe_operation",
+                    f"module id {module_id} is disallowed in sandbox",
+                )
+        elif op in (OP.GET_ATTR, OP.STORE_ATTR, OP.CALL_METHOD) and instr.args:
+            attr_name = self.names.get(int(instr.args[0]), "")
+            if attr_name.startswith("__"):
+                raise SandboxAbort(
+                    "unsafe_operation",
+                    f"dunder attribute access is disallowed: {attr_name}",
+                )
+        elif op == OP.OP and instr.args and len(self.stack) >= 2:
+            _check_python_binary_op(
+                int(instr.args[0]),
+                self.stack[-2],
+                self.stack[-1],
+                max_power_exp=self._max_power_exp,
+                max_seq_len=self._max_seq_len,
+            )
+        elif self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
+            if op == OP.CALL and len(instr.args) >= 2:
+                func_id = int(instr.args[0])
+                nargs = int(instr.args[1])
+                if func_id >= 10000 and len(self.stack) >= nargs:
+                    call_args = tuple(self.stack[-nargs:]) if nargs > 0 else ()
+                    self._recorded_calls.append((func_id, call_args))
+            elif op == OP.CALL_OBJ and instr.args:
+                nargs = int(instr.args[0])
+                if len(self.stack) >= nargs + 1:
+                    target = self.stack[-(nargs + 1)]
+                    if isinstance(target, Closure):
+                        call_args = tuple(self.stack[-nargs:]) if nargs > 0 else ()
+                        self._recorded_calls.append((target.func_id, call_args))
+
+    def _call_builtin(
+        self,
+        func_id: int,
+        args: list[Any],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        override = self._builtin_overrides.get(func_id)
+        if override is not None:
+            return override(*args, **(kwargs or {}))
+        if func_id in FORBIDDEN_BUILTINS:
+            raise SandboxAbort(
+                "unsafe_operation",
+                f"builtin {FORBIDDEN_BUILTINS[func_id]!r} is disallowed in sandbox",
+            )
+        return super()._call_builtin(func_id, args, kwargs)
+
+
+class PySandboxBackend:
+    name = "py"
+
+    def run_toplevel(
+        self,
+        program: Program,
+        *,
+        stdin_lines: tuple[str, ...] = (),
+        max_steps: int = DEFAULT_MAX_STEPS,
+        record_calls: bool = False,
+    ) -> ExecutionOutcome:
+        overrides, stdout_chunks = _make_sandbox_builtins(stdin_lines=stdin_lines)
+        vm = SafeVM(
+            program,
+            max_steps=max_steps,
+            builtin_overrides=overrides,
+            record_calls=record_calls,
+        )
+        try:
+            result = vm.run()
+        except SandboxAbort as abort:
+            return ExecutionOutcome(
+                ok=False,
+                stdout="".join(stdout_chunks),
+                abort_code=abort.code,
+                error_msg=str(abort),
+                steps=vm._steps,
+            )
+        except Exception as exc:
+            return ExecutionOutcome(
+                ok=False,
+                stdout="".join(stdout_chunks),
+                error_type=type(exc).__name__,
+                error_msg=str(exc),
+                steps=vm._steps,
+            )
+        return ExecutionOutcome(
+            ok=True,
+            return_value=result,
+            stdout="".join(stdout_chunks),
+            stack=list(vm.stack),
+            globals_=dict(vm.globals_),
+            steps=vm._steps,
+            recorded_calls=list(vm._recorded_calls),
+        )
+
+    def call_function(
+        self,
+        program: Program,
+        func_id: int,
+        args: tuple[Any, ...],
+        *,
+        initial_globals: dict[str, Any] | None = None,
+        closure_cells: list[Cell] | None = None,
+        stdin_lines: tuple[str, ...] = (),
+        max_steps: int = DEFAULT_MAX_STEPS,
+    ) -> ExecutionOutcome:
+        ready = _with_terminal_halt(program)
+        halt_ip = len(ready.instrs) - 1
+        entry_ip, _ = ready.funcs[func_id]
+        overrides, stdout_chunks = _make_sandbox_builtins(stdin_lines=stdin_lines)
+        vm = SafeVM(ready, max_steps=max_steps, builtin_overrides=overrides)
+        if initial_globals:
+            vm.globals_.update(initial_globals)
+        vm._push_frame(func_id, list(args), halt_ip, closure_cells=closure_cells or [])
+        vm.ip = entry_ip
+        try:
+            result = vm.run()
+        except SandboxAbort as abort:
+            return ExecutionOutcome(
+                ok=False,
+                stdout="".join(stdout_chunks),
+                abort_code=abort.code,
+                error_msg=str(abort),
+                steps=vm._steps,
+            )
+        except Exception as exc:
+            return ExecutionOutcome(
+                ok=False,
+                stdout="".join(stdout_chunks),
+                error_type=type(exc).__name__,
+                error_msg=str(exc),
+                steps=vm._steps,
+            )
+        return ExecutionOutcome(
+            ok=True,
+            return_value=result,
+            stdout="".join(stdout_chunks),
+            stack=list(vm.stack),
+            globals_=dict(vm.globals_),
+            steps=vm._steps,
+        )
+
+
+class CppSandboxBackend:
+    name = "cpp"
+
+    def __init__(self) -> None:
+        from .vm_cpp import SUPPORTS_SANDBOX, VM as NativeVM
+
+        if not SUPPORTS_SANDBOX:
+            raise ImportError("installed _spacelang_cpp extension does not support sandboxed execution")
+        self._vm_cls = NativeVM
+
+    def run_toplevel(
+        self,
+        program: Program,
+        *,
+        stdin_lines: tuple[str, ...] = (),
+        max_steps: int = DEFAULT_MAX_STEPS,
+        record_calls: bool = False,
+    ) -> ExecutionOutcome:
+        overrides, stdout_chunks = _make_sandbox_builtins(stdin_lines=stdin_lines)
+        vm = self._vm_cls(program)
+        try:
+            report = vm.run_sandboxed(
+                max_steps=max_steps,
+                builtin_overrides=overrides,
+                record_calls=record_calls,
+                max_power_exp=DEFAULT_MAX_POWER_EXP,
+                max_seq_len=DEFAULT_MAX_SEQ_LEN,
+            )
+        except SandboxAbort as abort:
+            return ExecutionOutcome(
+                ok=False,
+                stdout="".join(stdout_chunks),
+                abort_code=abort.code,
+                error_msg=str(abort),
+            )
+        except Exception as exc:
+            return ExecutionOutcome(
+                ok=False,
+                stdout="".join(stdout_chunks),
+                error_type=type(exc).__name__,
+                error_msg=str(exc),
+            )
+        return ExecutionOutcome(
+            ok=True,
+            return_value=report["result"],
+            stdout="".join(stdout_chunks),
+            stack=list(vm.stack),
+            globals_=dict(vm.globals_),
+            steps=int(report["steps"]),
+            recorded_calls=[
+                (int(fid), tuple(call_args))
+                for fid, call_args in report.get("recorded_calls", [])
+            ],
+        )
+
+    def call_function(
+        self,
+        program: Program,
+        func_id: int,
+        args: tuple[Any, ...],
+        *,
+        initial_globals: dict[str, Any] | None = None,
+        closure_cells: list[Cell] | None = None,
+        stdin_lines: tuple[str, ...] = (),
+        max_steps: int = DEFAULT_MAX_STEPS,
+    ) -> ExecutionOutcome:
+        overrides, stdout_chunks = _make_sandbox_builtins(stdin_lines=stdin_lines)
+        vm = self._vm_cls(program)
+        if initial_globals:
+            vm.globals_.update(initial_globals)
+        try:
+            report = vm.call_function_sandboxed(
+                func_id,
+                args,
+                closure_cells=closure_cells,
+                max_steps=max_steps,
+                builtin_overrides=overrides,
+                max_power_exp=DEFAULT_MAX_POWER_EXP,
+                max_seq_len=DEFAULT_MAX_SEQ_LEN,
+            )
+        except SandboxAbort as abort:
+            return ExecutionOutcome(
+                ok=False,
+                stdout="".join(stdout_chunks),
+                abort_code=abort.code,
+                error_msg=str(abort),
+            )
+        except Exception as exc:
+            return ExecutionOutcome(
+                ok=False,
+                stdout="".join(stdout_chunks),
+                error_type=type(exc).__name__,
+                error_msg=str(exc),
+            )
+        return ExecutionOutcome(
+            ok=True,
+            return_value=report["result"],
+            stdout="".join(stdout_chunks),
+            stack=list(vm.stack),
+            globals_=dict(vm.globals_),
+            steps=int(report["steps"]),
+        )
+
+
+def select_backend(engine: str = "auto") -> CppSandboxBackend | PySandboxBackend:
+    """Return the requested execution backend; ``auto`` prefers the C++ kernel."""
+    if engine == "py":
+        return PySandboxBackend()
+    if engine == "cpp":
+        return CppSandboxBackend()
+    if engine != "auto":
+        raise ValueError(f"unknown verification engine {engine!r}")
+    try:
+        return CppSandboxBackend()
+    except ImportError:
+        return PySandboxBackend()
+
+
+# --- Value comparison & global filtering ------------------------------------
+
+_INTERNAL_GLOBAL_PREFIXES = ("__spacelang_temp_", "__const")
+_IGNORED_GLOBAL_NAMES = frozenset({"__file__", "__argv__"})
+
+
+def _is_public_value_global(name: str, value: Any) -> bool:
+    if name in _IGNORED_GLOBAL_NAMES or name.startswith(_INTERNAL_GLOBAL_PREFIXES):
+        return False
+    if isinstance(value, (types.ModuleType, Closure)):
+        return False
+    return True
+
+
+def _public_globals(globals_dict: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in globals_dict.items()
+        if _is_public_value_global(key, value)
+    }
+
+
+def _snapshot_globals(globals_dict: dict[str, Any]) -> dict[str, Any]:
+    """Deep-copy mutable globals while preserving modules and closures safely."""
+    snapshot: dict[str, Any] = {}
+    for key, value in globals_dict.items():
+        if isinstance(value, types.ModuleType):
+            snapshot[key] = value
+        elif isinstance(value, Closure):
+            # Clone closure cells so mutations in one test case don't leak to the next.
+            cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in value.cells]
+            snapshot[key] = Closure(
+                value.func_id,
+                cells,
+                value.arg_count if value.parameter_names is None else list(value.parameter_names),
+                _safe_deepcopy(value.defaults),
+                value.positional_count,
+                value.vararg_name,
+                value.kwarg_name,
+                value.positional_only_count,
+            )
+        else:
+            snapshot[key] = _safe_deepcopy(value)
+    return snapshot
+
+
+def _safe_deepcopy(value: Any) -> Any:
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
+
+
+def _values_equal(left: Any, right: Any, _seen: set[tuple[int, int]] | None = None) -> bool:
+    """Strict type-aware deep equality (e.g. ``1`` != ``True``, ``1`` != ``1.0``)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, float):
+        return (math.isnan(left) and math.isnan(right)) or left == right
+    if isinstance(left, (int, bool, str, bytes, type(None))):
+        return left == right
+    if isinstance(left, range):
+        return (left.start, left.stop, left.step) == (right.start, right.stop, right.step)
+    if isinstance(left, slice):
+        return (
+            _values_equal(left.start, right.start, _seen)
+            and _values_equal(left.stop, right.stop, _seen)
+            and _values_equal(left.step, right.step, _seen)
+        )
+
+    pair = (id(left), id(right))
+    if _seen is None:
+        _seen = set()
+    if pair in _seen:
+        return True
+    _seen.add(pair)
+
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _values_equal(a, b, _seen) for a, b in zip(left, right)
+        )
+    if isinstance(left, dict):
+        if len(left) != len(right):
+            return False
+        left_items = list(left.items())
+        right_items = list(right.items())
+        used = [False] * len(right_items)
+        for lk, lv in left_items:
+            matched = False
+            for idx, (rk, rv) in enumerate(right_items):
+                if not used[idx] and _values_equal(lk, rk, _seen) and _values_equal(lv, rv, _seen):
+                    used[idx] = True
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
+    if isinstance(left, set):
+        if len(left) != len(right):
+            return False
+        right_list = list(right)
+        used = [False] * len(right_list)
+        for item in left:
+            matched = False
+            for idx, candidate in enumerate(right_list):
+                if not used[idx] and _values_equal(item, candidate, _seen):
+                    used[idx] = True
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
+
+
+def _short_repr(value: Any, limit: int = 80) -> str:
+    try:
+        text = repr(value)
+    except Exception:
+        text = f"<{type(value).__name__}>"
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
+def _compare_returned_closures(
+    want_closure: Closure,
+    got_closure: Closure,
+    *,
+    backend: CppSandboxBackend | PySandboxBackend,
+    want_program: Program,
+    got_program: Program,
+    want_globals: dict[str, Any],
+    got_globals: dict[str, Any],
+    max_steps: int,
+    deadline: float,
+    depth: int = 0,
+) -> tuple[bool, str | None, str | None]:
+    """Compare two returned Closure values extensionally by probing them on inputs."""
+    w_arity = _closure_required_arity(want_closure)
+    g_arity = _closure_required_arity(got_closure)
+    if w_arity != g_arity:
+        return False, f"<closure arity={w_arity}>", f"<closure arity={g_arity}>"
+    if depth >= 2:
+        return True, None, None
+
+    probe_inputs = _generate_inputs(w_arity, [], limit=8)
+    for probe_args in probe_inputs:
+        if time.monotonic() > deadline:
+            break
+        w_bound = _bind_closure_positional(want_closure, _safe_deepcopy(probe_args))
+        g_bound = _bind_closure_positional(got_closure, _safe_deepcopy(probe_args))
+        if w_bound is None and g_bound is None:
+            continue
+        if w_bound is None or g_bound is None:
+            return False, f"<closure accepts {probe_args!r}>", f"<closure rejects {probe_args!r}>"
+        w_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in want_closure.cells]
+        g_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in got_closure.cells]
+        w_out = backend.call_function(
+            want_program,
+            want_closure.func_id,
+            tuple(w_bound),
+            initial_globals=_snapshot_globals(want_globals),
+            closure_cells=w_cells,
+            max_steps=max_steps,
+        )
+        g_out = backend.call_function(
+            got_program,
+            got_closure.func_id,
+            tuple(g_bound),
+            initial_globals=_snapshot_globals(got_globals),
+            closure_cells=g_cells,
+            max_steps=max_steps,
+        )
+        if isinstance(w_out.return_value, Closure) and isinstance(g_out.return_value, Closure) and w_out.ok and g_out.ok:
+            if w_out.stdout != g_out.stdout:
+                return False, f"stdout={_short_repr(w_out.stdout)}", f"stdout={_short_repr(g_out.stdout)}"
+            nested_ok, n_want, n_got = _compare_returned_closures(
+                w_out.return_value,
+                g_out.return_value,
+                backend=backend,
+                want_program=want_program,
+                got_program=got_program,
+                want_globals=w_out.globals_,
+                got_globals=g_out.globals_,
+                max_steps=max_steps,
+                deadline=deadline,
+                depth=depth + 1,
+            )
+            if not nested_ok:
+                return False, n_want, n_got
+            continue
+        equal, _, w_desc, g_desc = _compare_outcomes(
+            w_out,
+            g_out,
+            compare_globals=False,
+            compare_stack=False,
+        )
+        if not equal:
+            args_repr = ", ".join(_short_repr(a, 30) for a in probe_args)
+            return False, f"({args_repr}) -> {w_desc}", f"({args_repr}) -> {g_desc}"
+    return True, None, None
+
+
+def _mutated_public_globals(
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> dict[str, Any]:
+    before_pub = _public_globals(before)
+    after_pub = _public_globals(after)
+    return {
+        key: value
+        for key, value in after_pub.items()
+        if key not in before_pub or not _values_equal(before_pub[key], value)
+    }
+
+
+def _compare_outcomes(
+    want: ExecutionOutcome,
+    got: ExecutionOutcome,
+    *,
+    compare_globals: bool = True,
+    compare_stack: bool = False,
+    want_before_globals: dict[str, Any] | None = None,
+    got_before_globals: dict[str, Any] | None = None,
+) -> tuple[bool, str | None, str | None, str | None]:
+    """Compare two execution outcomes.
+
+    Returns ``(equal, kind, want_summary, got_summary)`` where ``kind`` is
+    ``"match"`` (non-erroring match), ``"both_error"`` (matching exception
+    category), ``"both_timeout"`` (both hit step/resource limits), or
+    ``"mismatch"``.
+    """
+    if want.abort_code or got.abort_code:
+        if want.abort_code == "step_limit" and got.abort_code == "step_limit":
+            return True, "both_timeout", None, None
+        want_desc = f"abort:{want.abort_code}" if want.abort_code else (
+            f"error:{want.error_type}" if not want.ok else _short_repr(want.return_value)
+        )
+        got_desc = f"abort:{got.abort_code}" if got.abort_code else (
+            f"error:{got.error_type}" if not got.ok else _short_repr(got.return_value)
+        )
+        return False, "mismatch", want_desc, got_desc
+
+    if not want.ok or not got.ok:
+        if not want.ok and not got.ok and want.error_type == got.error_type:
+            return True, "both_error", None, None
+        want_desc = f"error:{want.error_type}" if not want.ok else _short_repr(want.return_value)
+        got_desc = f"error:{got.error_type}" if not got.ok else _short_repr(got.return_value)
+        return False, "mismatch", want_desc, got_desc
+
+    if want.stdout != got.stdout:
+        return False, "mismatch", f"stdout={_short_repr(want.stdout)}", f"stdout={_short_repr(got.stdout)}"
+
+    if not _values_equal(want.return_value, got.return_value):
+        return False, "mismatch", _short_repr(want.return_value), _short_repr(got.return_value)
+
+    if compare_stack and not _values_equal(want.stack, got.stack):
+        return False, "mismatch", f"stack={_short_repr(want.stack)}", f"stack={_short_repr(got.stack)}"
+
+    if compare_globals:
+        if want_before_globals is not None and got_before_globals is not None:
+            want_pub = _mutated_public_globals(want_before_globals, want.globals_)
+            got_pub = _mutated_public_globals(got_before_globals, got.globals_)
+        else:
+            want_pub = _public_globals(want.globals_)
+            got_pub = _public_globals(got.globals_)
+        if not _values_equal(want_pub, got_pub):
+            return False, "mismatch", f"globals={_short_repr(want_pub)}", f"globals={_short_repr(got_pub)}"
+
+    return True, "match", None, None
+
+
+# --- Function discovery & pairing -------------------------------------------
+
+def _discover_toplevel_functions(program: Program) -> list[TopLevelFunction]:
+    """Find standalone (non-closure) user DEF functions and whether top-level calls them."""
+    captured_ids: set[int] = set()
+    for instr in program.instrs:
+        op = OP(instr.op)
+        if op in (
+            OP.MAKE_CLOSURE,
+            OP.MAKE_CLOSURE_SIG,
+            OP.MAKE_CLOSURE_KWONLY,
+            OP.MAKE_CLOSURE_ARGS,
+            OP.MAKE_CLOSURE_POSONLY,
+        ) and len(instr.args) >= 2:
+            if int(instr.args[1]) > 0:
+                captured_ids.add(int(instr.args[0]))
+
+    def_ranges = list(program.funcs.values())
+
+    def _in_any_func(ip: int) -> bool:
+        return any(entry <= ip < end for entry, end in def_ranges)
+
+    toplevel_called: set[int] = set()
+    for ip, instr in enumerate(program.instrs):
+        if _in_any_func(ip):
+            continue
+        op = OP(instr.op)
+        if op in (OP.CALL, OP.CALL_KW) and instr.args:
+            fid = int(instr.args[0])
+            if fid >= 10000:
+                toplevel_called.add(fid)
+        elif op in (
+            OP.MAKE_CLOSURE,
+            OP.MAKE_CLOSURE_SIG,
+            OP.MAKE_CLOSURE_KWONLY,
+            OP.MAKE_CLOSURE_ARGS,
+            OP.MAKE_CLOSURE_POSONLY,
+        ) and instr.args:
+            toplevel_called.add(int(instr.args[0]))
+
+    functions: list[TopLevelFunction] = []
+    for func_id, (entry_ip, end_ip) in sorted(program.funcs.items()):
+        if func_id in captured_ids:
+            continue
+        body = program.instrs[entry_ip:end_ip]
+        if any(OP(ins.op) == OP.LOAD_DEREF for ins in body):
+            continue
+        arity = 0
+        if entry_ip > 0 and OP(program.instrs[entry_ip - 1].op) == OP.DEF and len(program.instrs[entry_ip - 1].args) >= 2:
+            arity = int(program.instrs[entry_ip - 1].args[1])
+        functions.append(
+            TopLevelFunction(
+                func_id=func_id,
+                arity=arity,
+                entry_ip=entry_ip,
+                end_ip=end_ip,
+                called_from_toplevel=func_id in toplevel_called,
+            )
+        )
+    return functions
+
+
+def _pair_toplevel_functions(
+    want_fns: list[TopLevelFunction],
+    got_fns: list[TopLevelFunction],
+) -> tuple[list[tuple[TopLevelFunction, TopLevelFunction]], list[TopLevelFunction]]:
+    """Pair standalone functions between ``want`` and ``got``."""
+    if [(f.func_id, f.arity) for f in want_fns] == [(f.func_id, f.arity) for f in got_fns]:
+        return list(zip(want_fns, got_fns)), []
+
+    pairs: list[tuple[TopLevelFunction, TopLevelFunction]] = []
+    unmatched: list[TopLevelFunction] = []
+    used_got: set[int] = set()
+
+    # Pass 1: exact match on (called_from_toplevel, arity) when unique.
+    remaining_want: list[TopLevelFunction] = []
+    for wf in want_fns:
+        candidates = [
+            gf for gf in got_fns
+            if gf.func_id not in used_got
+            and gf.arity == wf.arity
+            and gf.called_from_toplevel == wf.called_from_toplevel
+        ]
+        if len(candidates) == 1:
+            pairs.append((wf, candidates[0]))
+            used_got.add(candidates[0].func_id)
+        else:
+            remaining_want.append(wf)
+
+    # Pass 2: match on unique arity among remaining functions.
+    for wf in remaining_want:
+        candidates = [
+            gf for gf in got_fns
+            if gf.func_id not in used_got and gf.arity == wf.arity
+        ]
+        if len(candidates) == 1:
+            pairs.append((wf, candidates[0]))
+            used_got.add(candidates[0].func_id)
+        else:
+            # An internal helper never called from top-level may legitimately have
+            # been inlined into a matched top-level entrypoint; only fail if it
+            # is an entrypoint itself or no top-level functions exist at all.
+            any_toplevel_matched = any(p[0].called_from_toplevel for p in pairs)
+            if wf.called_from_toplevel or not any_toplevel_matched:
+                unmatched.append(wf)
+
+    return pairs, unmatched
+
+
+# --- Deterministic input generator ------------------------------------------
+
+def _typed_key(value: Any) -> Any:
+    if isinstance(value, float):
+        return ("float", "nan" if math.isnan(value) else value)
+    if isinstance(value, (int, bool, str, bytes, type(None))):
+        return (type(value).__name__, value)
+    if isinstance(value, tuple):
+        return ("tuple", tuple(_typed_key(item) for item in value))
+    if isinstance(value, list):
+        return ("list", tuple(_typed_key(item) for item in value))
+    if isinstance(value, dict):
+        return ("dict", tuple((_typed_key(k), _typed_key(v)) for k, v in value.items()))
+    if isinstance(value, set):
+        return ("set", tuple(sorted((_typed_key(item) for item in value), key=repr)))
+    return (type(value).__name__, repr(value))
+
+
+def _mutate_value(value: Any) -> list[Any]:
+    if type(value) is bool:
+        return [not value]
+    if type(value) is int:
+        clamped = max(-50, min(50, value))
+        return [0, 1, -1, 2, 5, clamped - 1, clamped + 1, -clamped]
+    if type(value) is float:
+        return [0.0, 1.0, -1.5, value + 0.5, -value]
+    if type(value) is str:
+        return ["", "a", "ab", value + "!", value[::-1]]
+    if type(value) is list:
+        out: list[Any] = [[], value[:1], list(reversed(value))]
+        if value and all(type(item) is int for item in value):
+            out.append([0, 1, 2])
+            out.append([-2, 0, 4])
+        return out
+    if type(value) is tuple:
+        return [(), value[:1], tuple(reversed(value))]
+    if type(value) is dict:
+        return [{}, {"a": 1, "b": 2}]
+    return [None, 0, 1, "a"]
+
+
+def _generate_inputs(
+    arity: int,
+    observed_calls: list[tuple[Any, ...]],
+    *,
+    limit: int = MAX_CASES_PER_FUNCTION,
+) -> list[tuple[Any, ...]]:
+    """Generate a deterministic, deduplicated suite of argument tuples.
+
+    When call-site arguments were observed during top-level execution, stay
+    within the observed parameter types so valid refactors (for example,
+    ``while i < n`` -> ``for i in range(n)`` on an ``int`` parameter) are not
+    falsely rejected on out-of-domain types like ``float`` or ``dict``.
+    When no call sites were observed, probe a curated multi-type matrix.
+    """
+    if arity == 0:
+        return [()]
+
+    cases: list[tuple[Any, ...]] = []
+    seen: set[Any] = set()
+
+    def add(args: tuple[Any, ...]) -> None:
+        if len(cases) >= limit or len(args) != arity:
+            return
+        key = _typed_key(args)
+        if key not in seen:
+            seen.add(key)
+            cases.append(args)
+
+    # 1. Observed call-site arguments and targeted same-type mutations.
+    valid_observed = [args for args in observed_calls if len(args) == arity]
+    if valid_observed:
+        for obs in valid_observed:
+            add(obs)
+        for obs in valid_observed[:4]:
+            for slot in range(arity):
+                for mutated in _mutate_value(obs[slot]):
+                    candidate = list(obs)
+                    candidate[slot] = mutated
+                    add(tuple(candidate))
+
+        # Fill remaining budget within the observed slot types.
+        slot_pools: list[list[Any]] = []
+        for slot in range(arity):
+            observed_types = {type(obs[slot]) for obs in valid_observed}
+            pool: list[Any] = []
+            if int in observed_types:
+                pool.extend(_SCALAR_INTS)
+                pool.extend([4, 6, 8, -2, -5, 10])
+            if float in observed_types:
+                pool.extend(_SCALAR_FLOATS)
+                pool.extend([1.0, 2.5, -0.5])
+            if bool in observed_types:
+                pool.extend(_SCALAR_BOOLS)
+            if str in observed_types:
+                pool.extend(_SCALAR_STRS)
+                pool.extend(["x", "foo", "SpaceLang"])
+            if list in observed_types:
+                pool.extend(_SCALAR_LISTS)
+            if dict in observed_types:
+                pool.extend(_SCALAR_DICTS)
+            if not pool:
+                pool = [obs[slot] for obs in valid_observed]
+            slot_pools.append(pool)
+
+        rng = random.Random(0)
+        attempts = 0
+        while len(cases) < limit and attempts < limit * 8:
+            attempts += 1
+            candidate = tuple(_safe_deepcopy(rng.choice(pool)) for pool in slot_pools)
+            add(candidate)
+        return cases
+
+    # 2. No observed calls: curated homogeneous typed vectors across domains.
+    for val in _SCALAR_INTS:
+        add(tuple(val for _ in range(arity)))
+    if arity >= 2:
+        int_pairs = [(0, 1), (1, 0), (2, 3), (-2, 5), (5, -2), (3, 3), (7, 2)]
+        for a, b in int_pairs:
+            add(tuple(a if i % 2 == 0 else b for i in range(arity)))
+    for val in _SCALAR_FLOATS:
+        add(tuple(val for _ in range(arity)))
+    for val in _SCALAR_STRS:
+        add(tuple(val for _ in range(arity)))
+    for val in _SCALAR_BOOLS:
+        add(tuple(val for _ in range(arity)))
+    for val in _SCALAR_LISTS:
+        add(tuple(_safe_deepcopy(val) for _ in range(arity)))
+    for val in _SCALAR_DICTS:
+        add(tuple(_safe_deepcopy(val) for _ in range(arity)))
+    add(tuple(None for _ in range(arity)))
+
+    rng = random.Random(0)
+    int_pool = [-5, -1, 0, 1, 2, 3, 4, 6, 9]
+    attempts = 0
+    while len(cases) < limit and attempts < limit * 4:
+        attempts += 1
+        candidate = tuple(rng.choice(int_pool) for _ in range(arity))
+        add(candidate)
+
+    return cases
+
+
+def _bind_closure_positional(closure: Closure, positional: tuple[Any, ...]) -> list[Any] | None:
+    """Bind positional args to a Closure's local slots, or return None if incompatible."""
+    if closure.parameter_names is None:
+        if len(positional) != closure.arg_count:
+            return None
+        return list(positional)
+    if len(positional) > closure.positional_count and closure.vararg_name is None:
+        return None
+    bound = dict(zip(closure.parameter_names, positional[: closure.positional_count]))
+    args: list[Any] = []
+    for name in closure.parameter_names:
+        if name in bound:
+            args.append(bound[name])
+        elif name in closure.defaults:
+            args.append(_safe_deepcopy(closure.defaults[name]))
+        else:
+            return None
+    if closure.vararg_name is not None:
+        args.append(tuple(positional[closure.positional_count :]))
+    if closure.kwarg_name is not None:
+        args.append({})
+    return args
+
+
+def _closure_required_arity(closure: Closure) -> int:
+    if closure.parameter_names is None:
+        return closure.arg_count
+    return closure.positional_count
+
+
+# --- Public entry point -----------------------------------------------------
+
+def verify_behavioral(
+    want_program: Program,
+    got_program: Program,
+    *,
+    engine: str = "auto",
+    max_steps: int = DEFAULT_MAX_STEPS,
+    max_seconds: float = DEFAULT_MAX_SECONDS,
+) -> dict[str, Any]:
+    """Run sandboxed differential behavioral tests comparing two Programs."""
+    want_purity = check_verifiable(want_program)
+    if not want_purity.ok:
+        return {
+            "ok": False,
+            "error": "not_verifiable_impure",
+            "detail": f"target program {want_purity.reason}; exact instruction equality is required",
+            "engine": None,
+            "cases_run": 0,
+            "cases_passed": 0,
+            "io_cases": 0,
+            "functions_tested": [],
+            "counterexample": None,
+        }
+    got_purity = check_verifiable(got_program)
+    if not got_purity.ok:
+        return {
+            "ok": False,
+            "error": "not_verifiable_impure",
+            "detail": f"candidate program {got_purity.reason}; exact instruction equality is required",
+            "engine": None,
+            "cases_run": 0,
+            "cases_passed": 0,
+            "io_cases": 0,
+            "functions_tested": [],
+            "counterexample": None,
+        }
+
+    backend = select_backend(engine)
+    deadline = time.monotonic() + max_seconds
+    cases_run = 0
+    cases_passed = 0
+    io_cases = 0
+    witnesses = 0
+    timed_out_any = False
+    functions_tested: list[str] = []
+
+    def _fail(
+        error_code: str,
+        detail: str,
+        *,
+        counterexample: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": error_code,
+            "detail": detail,
+            "engine": backend.name,
+            "cases_run": cases_run,
+            "cases_passed": cases_passed,
+            "io_cases": io_cases,
+            "functions_tested": functions_tested,
+            "counterexample": counterexample,
+        }
+
+    # 1. Top-level execution (single run, or multi-feed when input() is used).
+    uses_input = want_purity.uses_input or got_purity.uses_input
+    feeds: tuple[tuple[str, ...], ...] = STDIN_FEEDS if uses_input else ((),)
+    primary_want_out: ExecutionOutcome | None = None
+    primary_got_out: ExecutionOutcome | None = None
+    observed_by_func: dict[int, list[tuple[Any, ...]]] = {}
+
+    for feed_index, feed in enumerate(feeds):
+        if time.monotonic() > deadline:
+            return _fail("not_verifiable_timeout", "behavioral verification exceeded time budget")
+        want_out = backend.run_toplevel(
+            want_program,
+            stdin_lines=feed,
+            max_steps=max_steps,
+            record_calls=(feed_index == 0),
+        )
+        got_out = backend.run_toplevel(
+            got_program,
+            stdin_lines=feed,
+            max_steps=max_steps,
+            record_calls=False,
+        )
+        if feed_index == 0:
+            primary_want_out = want_out
+            primary_got_out = got_out
+            for fid, call_args in want_out.recorded_calls:
+                observed_by_func.setdefault(fid, []).append(call_args)
+
+        if want_out.abort_code == "unsafe_operation" or got_out.abort_code == "unsafe_operation":
+            return _fail(
+                "not_verifiable_impure",
+                want_out.error_msg or got_out.error_msg or "unsafe operation disallowed in sandbox",
+            )
+        if want_out.abort_code in ("resource_limit", "output_limit"):
+            return _fail(
+                "not_verifiable_timeout",
+                want_out.error_msg or "program exceeded sandbox resource limits",
+            )
+
+        cases_run += 1
+        if uses_input:
+            io_cases += 1
+
+        silent_toplevel = (
+            want_out.stdout == ""
+            and got_out.stdout == ""
+            and want_out.return_value is None
+            and got_out.return_value is None
+            and not want_out.stack
+            and not got_out.stack
+        )
+        equal, kind, want_desc, got_desc = _compare_outcomes(
+            want_out,
+            got_out,
+            compare_globals=silent_toplevel,
+            compare_stack=True,
+        )
+        if not equal:
+            cx: dict[str, Any] = {
+                "target": "<module>",
+                "want": want_desc,
+                "got": got_desc,
+            }
+            if uses_input:
+                cx["stdin"] = list(feed)
+            return _fail(
+                "not_equivalent",
+                f"behavioral mismatch in <module>: expected {want_desc}, got {got_desc}",
+                counterexample=cx,
+            )
+        if kind == "both_timeout":
+            timed_out_any = True
+        elif kind == "match":
+            cases_passed += 1
+            witnesses += 1
+        else:
+            cases_passed += 1
+
+    # 2. Direct function-level differential probing on standalone DEF functions.
+    want_fns = _discover_toplevel_functions(want_program)
+    got_fns = _discover_toplevel_functions(got_program)
+    paired_fns, unmatched_fns = _pair_toplevel_functions(want_fns, got_fns)
+
+    if unmatched_fns and not uses_input:
+        ids = ", ".join(f"func#{f.func_id}(arity={f.arity})" for f in unmatched_fns)
+        return _fail(
+            "not_verifiable",
+            f"could not align refactored functions for differential testing: {ids}",
+        )
+
+    want_base_globals = primary_want_out.globals_ if primary_want_out and primary_want_out.ok else {}
+    got_base_globals = primary_got_out.globals_ if primary_got_out and primary_got_out.ok else {}
+
+    for want_fn, got_fn in paired_fns:
+        label = f"func#{want_fn.func_id}"
+        functions_tested.append(label)
+        inputs = _generate_inputs(
+            want_fn.arity,
+            observed_by_func.get(want_fn.func_id, []),
+        )
+        fn_witnesses = 0
+        for args in inputs:
+            if time.monotonic() > deadline:
+                break
+            want_out = backend.call_function(
+                want_program,
+                want_fn.func_id,
+                _safe_deepcopy(args),
+                initial_globals=_snapshot_globals(want_base_globals),
+                max_steps=max_steps,
+            )
+            got_out = backend.call_function(
+                got_program,
+                got_fn.func_id,
+                _safe_deepcopy(args),
+                initial_globals=_snapshot_globals(got_base_globals),
+                max_steps=max_steps,
+            )
+            if want_out.abort_code == "unsafe_operation" or got_out.abort_code == "unsafe_operation":
+                return _fail(
+                    "not_verifiable_impure",
+                    want_out.error_msg or got_out.error_msg or "unsafe operation disallowed in sandbox",
+                )
+            if want_out.abort_code in ("resource_limit", "output_limit") or got_out.abort_code in ("resource_limit", "output_limit"):
+                continue
+
+            cases_run += 1
+            if (
+                want_out.ok
+                and got_out.ok
+                and isinstance(want_out.return_value, Closure)
+                and isinstance(got_out.return_value, Closure)
+            ):
+                if want_out.stdout != got_out.stdout:
+                    equal, kind = False, "mismatch"
+                    want_desc = f"stdout={_short_repr(want_out.stdout)}"
+                    got_desc = f"stdout={_short_repr(got_out.stdout)}"
+                else:
+                    equal, want_desc, got_desc = _compare_returned_closures(
+                        want_out.return_value,
+                        got_out.return_value,
+                        backend=backend,
+                        want_program=want_program,
+                        got_program=got_program,
+                        want_globals=want_out.globals_,
+                        got_globals=got_out.globals_,
+                        max_steps=max_steps,
+                        deadline=deadline,
+                    )
+                    kind = "match" if equal else "mismatch"
+            else:
+                equal, kind, want_desc, got_desc = _compare_outcomes(
+                    want_out,
+                    got_out,
+                    compare_globals=True,
+                    compare_stack=False,
+                    want_before_globals=want_base_globals,
+                    got_before_globals=got_base_globals,
+                )
+            if not equal:
+                args_repr = ", ".join(_short_repr(a, 40) for a in args)
+                return _fail(
+                    "not_equivalent",
+                    f"behavioral mismatch in {label}({args_repr}): expected {want_desc}, got {got_desc}",
+                    counterexample={
+                        "target": label,
+                        "args": [_short_repr(a, 40) for a in args],
+                        "want": want_desc,
+                        "got": got_desc,
+                    },
+                )
+            if kind == "both_timeout":
+                timed_out_any = True
+            elif kind == "match":
+                cases_passed += 1
+                fn_witnesses += 1
+                witnesses += 1
+            else:
+                cases_passed += 1
+
+        if fn_witnesses == 0 and not want_fn.called_from_toplevel:
+            return _fail(
+                "not_verifiable_timeout" if timed_out_any else "not_verifiable",
+                f"no non-erroring test inputs completed for {label}",
+            )
+
+    # 3. Closure globals paired by name (e.g., closures returned by factories).
+    want_closures = {
+        name: value for name, value in want_base_globals.items() if isinstance(value, Closure)
+    }
+    got_closures = {
+        name: value for name, value in got_base_globals.items() if isinstance(value, Closure)
+    }
+    for name in sorted(want_closures):
+        if name not in got_closures:
+            return _fail(
+                "not_equivalent",
+                f"missing global callable {name!r} in rewritten program",
+                counterexample={"target": name, "want": "<closure>", "got": "<missing>"},
+            )
+        w_closure = want_closures[name]
+        g_closure = got_closures[name]
+        arity = _closure_required_arity(w_closure)
+        if arity != _closure_required_arity(g_closure):
+            return _fail(
+                "not_equivalent",
+                f"callable {name!r} arity changed ({arity} vs {_closure_required_arity(g_closure)})",
+                counterexample={"target": name, "want": f"arity={arity}", "got": f"arity={_closure_required_arity(g_closure)}"},
+            )
+        functions_tested.append(name)
+        inputs = _generate_inputs(arity, observed_by_func.get(w_closure.func_id, []))
+        for args in inputs:
+            if time.monotonic() > deadline:
+                break
+            w_bound = _bind_closure_positional(w_closure, _safe_deepcopy(args))
+            g_bound = _bind_closure_positional(g_closure, _safe_deepcopy(args))
+            if w_bound is None and g_bound is None:
+                continue
+            if w_bound is None or g_bound is None:
+                return _fail(
+                    "not_equivalent",
+                    f"callable {name!r} rejected arguments {args!r} inconsistently",
+                    counterexample={"target": name, "args": [_short_repr(a, 40) for a in args], "want": str(w_bound is not None), "got": str(g_bound is not None)},
+                )
+            w_snap = _snapshot_globals(want_base_globals)
+            g_snap = _snapshot_globals(got_base_globals)
+            w_cells = w_snap[name].cells
+            g_cells = g_snap[name].cells
+            want_out = backend.call_function(
+                want_program,
+                w_closure.func_id,
+                tuple(w_bound),
+                initial_globals=w_snap,
+                closure_cells=w_cells,
+                max_steps=max_steps,
+            )
+            got_out = backend.call_function(
+                got_program,
+                g_closure.func_id,
+                tuple(g_bound),
+                initial_globals=g_snap,
+                closure_cells=g_cells,
+                max_steps=max_steps,
+            )
+            if want_out.abort_code == "unsafe_operation" or got_out.abort_code == "unsafe_operation":
+                return _fail(
+                    "not_verifiable_impure",
+                    want_out.error_msg or got_out.error_msg or "unsafe operation disallowed in sandbox",
+                )
+            if want_out.abort_code in ("resource_limit", "output_limit") or got_out.abort_code in ("resource_limit", "output_limit"):
+                continue
+
+            cases_run += 1
+            if (
+                want_out.ok
+                and got_out.ok
+                and isinstance(want_out.return_value, Closure)
+                and isinstance(got_out.return_value, Closure)
+            ):
+                if want_out.stdout != got_out.stdout:
+                    equal, kind = False, "mismatch"
+                    want_desc = f"stdout={_short_repr(want_out.stdout)}"
+                    got_desc = f"stdout={_short_repr(got_out.stdout)}"
+                else:
+                    equal, want_desc, got_desc = _compare_returned_closures(
+                        want_out.return_value,
+                        got_out.return_value,
+                        backend=backend,
+                        want_program=want_program,
+                        got_program=got_program,
+                        want_globals=want_out.globals_,
+                        got_globals=got_out.globals_,
+                        max_steps=max_steps,
+                        deadline=deadline,
+                    )
+                    kind = "match" if equal else "mismatch"
+            else:
+                equal, kind, want_desc, got_desc = _compare_outcomes(
+                    want_out,
+                    got_out,
+                    compare_globals=True,
+                    compare_stack=False,
+                    want_before_globals=want_base_globals,
+                    got_before_globals=got_base_globals,
+                )
+            if not equal:
+                args_repr = ", ".join(_short_repr(a, 40) for a in args)
+                return _fail(
+                    "not_equivalent",
+                    f"behavioral mismatch in {name}({args_repr}): expected {want_desc}, got {got_desc}",
+                    counterexample={
+                        "target": name,
+                        "args": [_short_repr(a, 40) for a in args],
+                        "want": want_desc,
+                        "got": got_desc,
+                    },
+                )
+            if kind == "both_timeout":
+                timed_out_any = True
+            elif kind == "match":
+                cases_passed += 1
+                witnesses += 1
+            else:
+                cases_passed += 1
+
+    if witnesses == 0:
+        return _fail(
+            "not_verifiable_timeout" if timed_out_any else "not_verifiable",
+            "no execution completed normally within sandbox limits"
+            if timed_out_any
+            else "no non-erroring execution witness was observed",
+        )
+
+    return {
+        "ok": True,
+        "error": None,
+        "detail": None,
+        "engine": backend.name,
+        "cases_run": cases_run,
+        "cases_passed": cases_passed,
+        "io_cases": io_cases,
+        "functions_tested": functions_tested,
+        "counterexample": None,
+    }
+
+
+__all__ = [
+    "ALLOWED_MODULES",
+    "FORBIDDEN_BUILTINS",
+    "CppSandboxBackend",
+    "ExecutionOutcome",
+    "PurityReport",
+    "PySandboxBackend",
+    "SafeVM",
+    "check_verifiable",
+    "select_backend",
+    "verify_behavioral",
+]

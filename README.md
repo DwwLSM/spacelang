@@ -161,8 +161,9 @@ Because `.sp` and `spasm` are compiler output, the Python mirror cannot be
 derived by rule; it is marked `stale` after such an edit and must be rewritten
 by a model. That is the only AI-assisted step in the tool: it is opt-in, it runs
 against an OpenAI-compatible endpoint you configure, and its answer is only
-accepted when `compile_py(answer)` reproduces the assembly instruction for
-instruction. See the [Studio guide](docs/studio/README.md), [design plan](docs/studio/PLAN.md),
+accepted when `compile_py(answer)` either reproduces the assembly instruction
+for instruction or passes sandboxed differential behavioral tests against it
+(exact-only mode is selectable in LLM settings). See the [Studio guide](docs/studio/README.md), [design plan](docs/studio/PLAN.md),
 and [implementation prompt](docs/studio/PROMPT.md).
 
 ```bash

@@ -8,9 +8,16 @@
 
 const KEY = "opt-sp-llm";
 const MODES = ["manual", "auto", "off"];
+const VERIFY_MODES = ["behavioral", "exact"];
 
 export function loadLLMSettings() {
-  const fallback = { base_url: "", model: "", key: "", mode: "manual" };
+  const fallback = {
+    base_url: "",
+    model: "",
+    key: "",
+    mode: "manual",
+    verify_mode: "behavioral",
+  };
   try {
     const raw = localStorage.getItem(KEY);
     if (!raw) return fallback;
@@ -20,6 +27,9 @@ export function loadLLMSettings() {
       model: typeof value?.model === "string" ? value.model : "",
       key: typeof value?.key === "string" ? value.key : "",
       mode: MODES.includes(value?.mode) ? value.mode : "manual",
+      verify_mode: VERIFY_MODES.includes(value?.verify_mode)
+        ? value.verify_mode
+        : "behavioral",
     };
   } catch {
     return fallback;
@@ -48,6 +58,7 @@ export function llmHeaders(settings = loadLLMSettings()) {
   if (settings.model) headers["X-LLM-Model"] = settings.model;
   if (settings.key) headers["X-LLM-Key"] = settings.key;
   if (settings.mode) headers["X-LLM-Mode"] = settings.mode;
+  if (settings.verify_mode) headers["X-LLM-Verify-Mode"] = settings.verify_mode;
   return headers;
 }
 
@@ -75,16 +86,22 @@ export function initLLMSettings({ dialog, openers = [] }) {
     for (const radio of dialog.querySelectorAll("input[name='llm-mode']")) {
       radio.checked = radio.value === settings.mode;
     }
+    for (const radio of dialog.querySelectorAll("input[name='llm-verify-mode']")) {
+      radio.checked = radio.value === settings.verify_mode;
+    }
   };
 
   const read = () => {
     const mode = [...dialog.querySelectorAll("input[name='llm-mode']")]
       .find((radio) => radio.checked)?.value ?? "manual";
+    const verifyMode = [...dialog.querySelectorAll("input[name='llm-verify-mode']")]
+      .find((radio) => radio.checked)?.value ?? "behavioral";
     return {
       base_url: baseUrl.value.trim(),
       model: model.value.trim(),
       key: key.value.trim(),
       mode: MODES.includes(mode) ? mode : "manual",
+      verify_mode: VERIFY_MODES.includes(verifyMode) ? verifyMode : "behavioral",
     };
   };
 

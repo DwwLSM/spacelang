@@ -80,7 +80,27 @@ print(double(21))
 """
     result = verify_py(reformatted, asm)
     assert result["ok"] is True, result
+    assert result["verification"] == "exact"
     assert result["error"] is None
+
+
+def test_verify_py_accepts_behavioral_refactor_and_respects_exact_mode():
+    asm = _asm()
+    refactored = """\
+def double(value):
+    return value + value
+
+
+print(double(21))
+"""
+    behavioral = verify_py(refactored, asm, mode="behavioral")
+    assert behavioral["ok"] is True, behavioral
+    assert behavioral["verification"] == "behavioral"
+    assert behavioral["behavioral"]["cases_passed"] >= 1
+
+    exact = verify_py(refactored, asm, mode="exact")
+    assert exact["ok"] is False
+    assert exact["error"] == "not_equivalent"
 
 
 def test_verify_py_rejects_semantic_change():
@@ -89,6 +109,7 @@ def test_verify_py_rejects_semantic_change():
     result = verify_py(changed, asm)
     assert result["ok"] is False
     assert result["error"] == "not_equivalent"
+    assert result["counterexample"] is not None
 
 
 def test_verify_py_reports_unparsable_python():

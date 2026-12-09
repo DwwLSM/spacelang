@@ -221,6 +221,102 @@ def test_refine_py_bad_key(stub_llm):
     assert body["error"] == "bad_key"
 
 
+def test_refine_py_accepts_behavioral_refactor_by_default(stub_llm):
+    refactored = PY_SOURCE.replace("value * 2", "value + value")
+    stub_llm.payload = {
+        "model": "Socrates",
+        "choices": [{"finish_reason": "stop", "message": {"content": refactored}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+    }
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _post(url, {"py": PY_SOURCE, "spasm": _asm()})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 200
+    assert body["ok"] is True
+    assert body["verified"] is True
+    assert body["verification"] == "behavioral"
+    assert body["behavioral"]["cases_passed"] >= 1
+
+
+def test_refine_py_exact_mode_rejects_instruction_changing_refactor(stub_llm):
+    refactored = PY_SOURCE.replace("value * 2", "value + value")
+    stub_llm.payload = {
+        "model": "Socrates",
+        "choices": [{"finish_reason": "stop", "message": {"content": refactored}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+    }
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _expect_error(
+            url,
+            {"py": PY_SOURCE, "spasm": _asm()},
+            headers={"X-LLM-Verify-Mode": "exact"},
+        )
+        body_status, body_err = _expect_error(
+            url,
+            {"py": PY_SOURCE, "spasm": _asm(), "verify_mode": "exact"},
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 422
+    assert body["error"] == "not_equivalent"
+    assert body["verify_mode"] == "exact"
+    assert body_status == 422
+    assert body_err["error"] == "not_equivalent"
+
+
+def test_refine_py_rejects_hardcoded_cheat_with_counterexample(stub_llm):
+    cheated = PY_SOURCE.replace("value * 2", "42")
+    stub_llm.payload = {
+        "model": "Socrates",
+        "choices": [{"finish_reason": "stop", "message": {"content": cheated}}],
+        "usage": {},
+    }
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _expect_error(url, {"py": PY_SOURCE, "spasm": _asm()})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 422
+    assert body["error"] == "not_equivalent"
+    assert body["counterexample"]["target"] == "func#10000"
+
+
+def test_refine_py_rejects_impure_candidate(stub_llm):
+    stub_llm.payload = {
+        "model": "Socrates",
+        "choices": [{"finish_reason": "stop", "message": {"content": "import os\nprint(42)\n"}}],
+        "usage": {},
+    }
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _expect_error(url, {"py": PY_SOURCE, "spasm": _asm()})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 422
+    assert body["error"] == "not_verifiable_impure"
+
+
+def test_refine_py_rejects_bad_verify_mode_field(stub_llm):
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _expect_error(
+            url,
+            {"py": PY_SOURCE, "spasm": _asm(), "verify_mode": "loose"},
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 400
+    assert body["error"] == "bad_config"
+
+
 def test_refine_py_not_equivalent_is_rejected(stub_llm):
     stub_llm.payload = {
         "choices": [{
@@ -665,6 +761,23 @@ def test_chat_verifies_an_equivalent_python_answer(stub_llm):
     assert "same instructions" in body["reply"]["content"]
 
 
+def test_chat_verifies_behavioral_python_refactor(stub_llm):
+    listing = _asm()
+    refactored = PY_SOURCE.replace("value * 2", "value + value")
+    _stub_reply(stub_llm, f"```python\n{refactored}```")
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _post_chat(url, {
+            "messages": [{"role": "user", "content": _convert_question(listing)}],
+        })
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 200
+    assert "Checked by the compiler" in body["reply"]["content"]
+    assert "behaviorally equivalent" in body["reply"]["content"]
+
+
 def test_chat_flags_a_python_answer_that_does_not_match(stub_llm):
     listing = "PUSH_INT 2\nPUSH_INT 3\nOP 1\nHALT"
     _stub_reply(stub_llm, "```python\nresult = 2 + 3\n```")
@@ -738,6 +851,35 @@ def test_resolve_config_precedence(monkeypatch):
     header_config = resolve_config({"model": "cli-model"}, {"X-LLM-Model": "header-model"})
     assert header_config.model == "header-model"
     assert resolve_config({"api_key": "cli-key"}).api_key == "cli-key"
+
+
+def test_resolve_config_does_not_leak_server_key_to_foreign_base_url():
+    server_cli = {"base_url": "https://trusted.example/v1", "api_key": "server-secret"}
+    foreign = resolve_config(server_cli, {"X-LLM-Base-URL": "https://other.example/v1"})
+    assert foreign.base_url == "https://other.example/v1"
+    assert foreign.api_key is None
+
+    # Supplying an explicit caller key for the foreign origin is allowed.
+    explicit = resolve_config(
+        server_cli,
+        {"X-LLM-Base-URL": "https://other.example/v1", "X-LLM-Key": "caller-key"},
+    )
+    assert explicit.api_key == "caller-key"
+
+    # Same-origin path tweaks keep the server key.
+    same_origin = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/v2"})
+    assert same_origin.api_key == "server-secret"
+
+
+def test_resolve_config_verify_mode_precedence(monkeypatch):
+    monkeypatch.setenv("LITELLM_VERIFY_MODE", "exact")
+    assert resolve_config().verify_mode == "exact"
+    assert resolve_config({"verify_mode": "behavioral"}).verify_mode == "behavioral"
+    header = resolve_config(
+        {"verify_mode": "behavioral"},
+        {"X-LLM-Verify-Mode": "exact"},
+    )
+    assert header.verify_mode == "exact"
 
 
 def test_resolve_config_rejects_a_bad_base_url():

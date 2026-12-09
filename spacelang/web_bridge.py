@@ -16,11 +16,13 @@ from .asm import assemble
 from .decoder import decode
 from .disasm import disassemble
 from .encoder import encode
+from .equivalence import verify_behavioral
 from .ir import OP
 from .pyfront import compile_py
 from .vm_trace import TracedVM
 
 _SOURCE_KINDS = ("py", "spasm", "sp")
+VERIFY_MODES = ("behavioral", "exact")
 
 
 def trace_program(
@@ -114,36 +116,110 @@ def _first_difference(want, got) -> dict | None:
     return None
 
 
-def verify_py(py_src: str, spasm_src: str) -> dict[str, Any]:
-    """Check that a proposed Python mirror compiles to the same program.
+def verify_py(
+    py_src: str,
+    spasm_src: str,
+    *,
+    mode: str = "behavioral",
+    engine: str = "auto",
+) -> dict[str, Any]:
+    """Check that a proposed Python mirror matches the target assembly.
 
-    Verification uses the assembly, never ``.sp``: the assembly is already part
-    of the request and re-encoding it locally would only re-derive the same
-    instructions.
+    Always runs fast-path canonical instruction equality first. When
+    ``mode == "exact"``, any instruction difference is rejected. When
+    ``mode == "behavioral"`` (default), differing instructions are checked
+    with sandboxed differential execution across top-level runs, scripted
+    ``input()`` feeds, and generated function arguments.
     """
+    if mode not in VERIFY_MODES:
+        return {
+            "ok": False,
+            "verification": None,
+            "error": "bad_config",
+            "detail": f"unsupported verify mode {mode!r}",
+            "behavioral": None,
+            "counterexample": None,
+        }
     try:
-        want = canon(assemble(spasm_src))
+        want_program = assemble(spasm_src)
+        want = canon(want_program)
     except Exception:
         return {
             "ok": False,
+            "verification": None,
             "error": "assembly_unparsable",
             "detail": traceback.format_exc(),
+            "behavioral": None,
+            "counterexample": None,
         }
     try:
-        got = canon(compile_py(py_src))
+        got_program = compile_py(py_src)
+        got = canon(got_program)
     except Exception:
         return {
             "ok": False,
+            "verification": None,
             "error": "python_unparsable",
             "detail": traceback.format_exc(),
+            "behavioral": None,
+            "counterexample": None,
+        }
+
+    if want == got:
+        return {
+            "ok": True,
+            "verification": "exact",
+            "want_len": len(want),
+            "got_len": len(got),
+            "first": None,
+            "error": None,
+            "behavioral": None,
+            "counterexample": None,
+        }
+
+    first = _first_difference(want, got)
+    if mode == "exact":
+        return {
+            "ok": False,
+            "verification": None,
+            "want_len": len(want),
+            "got_len": len(got),
+            "first": first,
+            "error": "not_equivalent",
+            "behavioral": None,
+            "counterexample": None,
+        }
+
+    report = verify_behavioral(want_program, got_program, engine=engine)
+    summary = {
+        "engine": report.get("engine"),
+        "cases_run": report.get("cases_run", 0),
+        "cases_passed": report.get("cases_passed", 0),
+        "io_cases": report.get("io_cases", 0),
+        "functions_tested": report.get("functions_tested", []),
+    }
+    if report.get("ok"):
+        return {
+            "ok": True,
+            "verification": "behavioral",
+            "want_len": len(want),
+            "got_len": len(got),
+            "first": first,
+            "error": None,
+            "behavioral": summary,
+            "counterexample": None,
         }
     return {
-        "ok": want == got,
+        "ok": False,
+        "verification": None,
         "want_len": len(want),
         "got_len": len(got),
-        "first": None if want == got else _first_difference(want, got),
-        "error": None if want == got else "not_equivalent",
+        "first": first,
+        "error": report.get("error") or "not_equivalent",
+        "detail": report.get("detail"),
+        "behavioral": summary,
+        "counterexample": report.get("counterexample"),
     }
 
 
-__all__ = ["trace_program", "convert", "annotate", "verify_py", "canon"]
+__all__ = ["VERIFY_MODES", "trace_program", "convert", "annotate", "verify_py", "canon"]

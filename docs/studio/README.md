@@ -158,16 +158,37 @@ program is never sent: the server derives the previous assembly by compiling the
 stale mirror, diffs it against the current one, and asks the model to apply that
 change.
 
-Every answer is checked before you see it: the returned Python must compile to
-exactly the same instruction stream as the assembly, ignoring line numbers and
-symbol tables. If it does not, the editor keeps your text and the status line
-names the first differing instruction, for example:
+Every answer is checked locally before you see it through a two-tier verification
+gate (configurable under **LLM settings → Verification gate** or `--llm-verify-mode`):
+
+1. **Exact instruction equality (always runs first):** `compile_py(answer)` is
+   compared instruction for instruction against `assemble(spasm)`, ignoring line
+   numbers and symbol tables. When they match, the mirror is accepted immediately
+   as **synced** (`verification: "exact"`).
+2. **Differential behavioral testing (`behavioral`, default):** When instructions
+   differ (for example, a `while` loop refactored to `for`, commutative operand
+   reordering, or helper extraction), both programs run inside a sandboxed VM
+   (the native C++17 `csrc` kernel when built, with an automatic pure-Python
+   `SafeVM` fallback) across top-level execution, scripted `input()` feeds, and
+   generated function arguments. If every observable result agrees with at least
+   one non-erroring witness, the mirror is accepted with an **equivalent** badge
+   (`verification: "behavioral"`).
+
+Programs that use impure or non-deterministic operations (`open`, `os`, `sys`,
+`random`, or dunder attributes) are never executed by the behavioral tier and
+require exact instruction equality (`not_verifiable_impure`). If a rewrite fails
+verification, the editor keeps your text and reports either the concrete
+behavioral counterexample or the first differing instruction:
 
 ```
-Mirror rejected at instruction 7: the program needs "OP 2" but the answer compiles to "OP 3".
+Mirror rejected: func#10000(0) returned 42 instead of 0 (instruction 4: "OP 3" vs "PUSH_INT 42").
 ```
 
-There is no "accept anyway" — a gate you can bypass is not a gate.
+Switch **Verification gate** to **Exact instructions only** (`--llm-verify-mode exact`)
+when you require a strict 1:1 instruction mirror. Bounded differential testing is
+strong empirical evidence for pure, terminating programs, not a decidable proof of
+total equivalence. There is still no "accept anyway" — a gate you can bypass is
+not a gate.
 
 ### Known limit: wholesale rewrites
 

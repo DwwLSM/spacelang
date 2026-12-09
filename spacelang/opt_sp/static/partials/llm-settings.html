@@ -19,6 +19,12 @@
     <label><input type="radio" name="llm-mode" value="off"> Off</label>
     <p class="llm-hint">Auto syncs the Python mirror about 1.5&nbsp;s after you stop editing. It shares a 40 requests/min quota with everyone using the same key.</p>
   </fieldset>
+  <fieldset class="llm-modes">
+    <legend>Verification gate</legend>
+    <label><input type="radio" name="llm-verify-mode" value="behavioral"> Exact + Behavioral tests (default)</label>
+    <label><input type="radio" name="llm-verify-mode" value="exact"> Exact instructions only</label>
+    <p class="llm-hint">Exact equality runs first. Behavioral mode also accepts refactors that pass sandboxed differential runs on generated inputs (pure, bounded programs only).</p>
+  </fieldset>
   <p class="llm-hint">A key stored here is readable by any script on this page. Use it only for local work; never expose the studio on a network.</p>
   <form method="dialog" class="llm-actions">
     <button id="llm-clear" type="button">Clear</button>
