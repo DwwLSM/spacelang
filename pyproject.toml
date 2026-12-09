@@ -7,11 +7,38 @@ name = "spacelanguage"
 version = "0.2.5"
 description = "SpaceLang core package"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
+keywords = ["spacelang", "compiler", "virtual-machine", "whitespace", "bytecode", "esolang", "pyodide"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Education",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Education",
+  "Topic :: Software Development :: Assemblers",
+  "Topic :: Software Development :: Compilers",
+  "Topic :: Software Development :: Debuggers",
+  "Topic :: Software Development :: Interpreters",
+]
 
 [project.urls]
 Homepage = "https://github.com/DwwLSM/spacelang"
+Repository = "https://github.com/DwwLSM/spacelang"
+Documentation = "https://github.com/DwwLSM/spacelang/blob/main/documentation.md"
+Issues = "https://github.com/DwwLSM/spacelang/issues"
 
 [project.scripts]
 spacelang = "spacelang.main:main"
@@ -30,6 +57,7 @@ testpaths = ["tests"]
 wheel.packages = ["spacelang"]
 cmake.build-type = "Release"
 sdist.include = [
+  "LICENSE",
   "csrc/**",
   "CMakeLists.txt",
   "spacelang/opt_sp/static/**",

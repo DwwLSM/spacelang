@@ -231,6 +231,15 @@ npm run render:tour
 See [the Remotion project guide](remotion/README.md) for requirements, subtitle
 files, and rendering details.
 
+## Related work
+
+Encoding programs or data using whitespace characters is an established idea; SpaceLang builds on that lineage rather than claiming to invent whitespace-only encoding:
+
+- **Whitespace (Edwin Brady & Chris Morris, 2003):** An esoteric stack-based programming language whose only meaningful characters are `space`, `tab`, and `linefeed` (non-whitespace characters are ignored as comments), using prefix-coded instructions and binary space/tab numbers.
+- **SNOW (Matthew Kwan, 1996):** A whitespace steganography tool (*Steganographic Nature Of Whitespace*) that conceals data in trailing spaces and tabs appended to lines of plain text.
+
+SpaceLang differs in both encoding and engineering focus: `.sp` uses only spaces and newlines (no tabs), encodes integer tokens in unary (`N` spaces followed by a newline, rejecting non-whitespace characters), and focuses on building a full compiler/runtime toolchain around the format—including a Python-subset frontend, bidirectional assembly tools (`.spasm`), differentially tested Python and C++17 VMs, a standalone Python-free C++ VM, runtime and three-stage fixed-point compiler self-hosting, and the Pyodide-based `OPT_SP` browser debugger and Studio. For a detailed comparison, see [Related work in `documentation.md`](documentation.md#related-work).
+
 ## Scope and safety
 
 SpaceLang is a learning and experimentation project. The optional `.py` frontend has bounded syntax and is not full Python; consult [documentation.md](documentation.md) for the implemented frontend surface.
@@ -270,3 +279,7 @@ The VMs expose capabilities such as file access and selected operating-system fu
 
 A real repository example is [`bootstrap/demos/hello.sp`](bootstrap/demos/hello.sp).
 The VM/runtime executes this `.sp` artifact after the compiler/toolchain produces or supplies it.
+
+## License
+
+SpaceLang is released under the [MIT License](LICENSE).

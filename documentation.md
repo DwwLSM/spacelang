@@ -20,23 +20,24 @@ Supporting `.py` input does not make SpaceLang Python.
 
 1. [Project at a glance](#project-at-a-glance)
 2. [Learning goals and design](#learning-goals-and-design)
-3. [Quick start](#quick-start)
-4. [Compiler and execution pipeline](#compiler-and-execution-pipeline)
-5. [Python-subset reference](#python-subset-reference)
-6. [Assembly language](#assembly-language)
-7. [Internal compiler representation](#internal-compiler-representation)
-8. [Instruction set reference](#instruction-set-reference)
-9. [SpaceLang file format](#spacelang-file-format)
-10. [Optimization](#optimization)
-11. [Virtual machines](#virtual-machines)
-12. [Builtins, imports, and safety](#builtins-imports-and-safety)
-13. [Command-line reference](#command-line-reference)
-14. [Python API reference](#python-api-reference)
-15. [OPT_SP visual debugger](#opt_sp-visual-debugger)
-16. [Benchmark and animation](#benchmark-and-animation)
-17. [Tests, CI, and packaging](#tests-ci-and-packaging)
-18. [Known limitations and extension ideas](#known-limitations-and-extension-ideas)
-19. [Glossary](#glossary)
+3. [Related work](#related-work)
+4. [Quick start](#quick-start)
+5. [Compiler and execution pipeline](#compiler-and-execution-pipeline)
+6. [Python-subset reference](#python-subset-reference)
+7. [Assembly language](#assembly-language)
+8. [Internal compiler representation](#internal-compiler-representation)
+9. [Instruction set reference](#instruction-set-reference)
+10. [SpaceLang file format](#spacelang-file-format)
+11. [Optimization](#optimization)
+12. [Virtual machines](#virtual-machines)
+13. [Builtins, imports, and safety](#builtins-imports-and-safety)
+14. [Command-line reference](#command-line-reference)
+15. [Python API reference](#python-api-reference)
+16. [OPT_SP visual debugger](#opt_sp-visual-debugger)
+17. [Benchmark and animation](#benchmark-and-animation)
+18. [Tests, CI, and packaging](#tests-ci-and-packaging)
+19. [Known limitations and extension ideas](#known-limitations-and-extension-ideas)
+20. [Glossary](#glossary)
 
 ---
 
@@ -100,6 +101,43 @@ multiple layers that are often taught separately:
 - **The `.py` frontend is optional sugar.** It lowers supported syntax to `.sp` and does not define the language identity.
 - **The Python VM is a readable reference implementation.** It is not the compiler or the language core.
 - **Assembly is a human-readable view.** It is not the `.sp` source language.
+
+## Related work
+
+Representing programs or hidden payloads exclusively with whitespace characters predates SpaceLang. Two key prior projects define the space this project sits in:
+
+### Whitespace (Edwin Brady & Chris Morris, 2003)
+
+**Whitespace**, created by Edwin Brady and Chris Morris (Durham University, 2003), is the canonical whitespace-only programming language. It defines a stack-and-heap virtual machine whose syntax uses only `space`, `tab`, and `linefeed`:
+
+- Instructions are prefix-coded using an Instruction Modification Parameter (IMP) followed by command sequences of spaces, tabs, and linefeeds.
+- Numbers and labels are encoded in binary (`space` = `0`, `tab` = `1`, `linefeed` = terminator), so integer size grows logarithmically with value.
+- All non-whitespace characters are ignored as comments, allowing polyglot programs embedded inside visible source code.
+
+### SNOW (Matthew Kwan, 1996)
+
+**SNOW** (*Steganographic Nature Of Whitespace*, Matthew Kwan, 1996) encodes arbitrary binary messages in trailing spaces and tabs appended to lines of plain-text cover documents, using tab-delimited runs of 0–7 spaces (3 bits per group) with optional compression and encryption. SNOW is a steganographic data carrier rather than an executable programming language.
+
+### How SpaceLang compares
+
+| Dimension | Whitespace (2003) | SNOW (1996) | SpaceLang |
+| --- | --- | --- | --- |
+| **Primary goal** | Esoteric stack-based programming language | Whitespace steganography in cover text | End-to-end compiler, VM, bootstrap, and debugger toolkit |
+| **Alphabet** | `space`, `tab`, `LF` (other chars ignored as comments) | Trailing `space` and `tab` appended to text lines | `space` and `LF`/`CRLF` only (non-whitespace rejected) |
+| **Number / token encoding** | Binary (`space`/`tab`), logarithmic length | 3-bit space runs separated by tabs | Unary (`N` spaces per integer token; capped at `MAX_LINE = 65535`) |
+| **High-level frontend** | None built in (third-party assemblers/compilers exist) | N/A (data encoder/decoder) | Built-in Python-subset compiler (`pyfront.py`), bidirectional `.spasm` assembler/disassembler, peephole optimizer |
+| **Execution engines** | Reference Haskell interpreter (and community VMs) | N/A | Python reference VM, differentially tested `pybind11` C++17 VM, and standalone zero-Python C++17 VM (`native/spvm.cpp`) |
+| **Self-hosting** | Not part of the original distribution | N/A | Depth-2 self-hosted VM (`bootstrap/sp_vm.sp`) and three-stage byte-identical compiler fixed point (`native/spc.py` / `compiler.exe`) |
+| **Interactive tooling** | External / community tools | CLI only | Pyodide browser debugger (`OPT_SP`) and three-pane `/studio` with compiler-verified AI mirror sync |
+
+### What SpaceLang adds beyond Whitespace
+
+SpaceLang does not claim novelty for encoding instructions in whitespace; in fact, its unary space-count encoding is deliberately simpler and significantly larger per token than Whitespace's binary `{space, tab}` encoding (for instance, integer literals above `32767` and Unicode characters above `U+FFFF` exceed `MAX_LINE = 65535` unless transformed or avoided). SpaceLang's contribution is the **full systems and developer-tooling pipeline** built around the format:
+
+1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, and `*args`/`**kwargs` into a 53-opcode stack-machine IR, paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
+2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++17 engine (`csrc/`), alongside a standalone Python-free C++17 runner (`native/spvm.cpp`).
+3. **Verified runtime and compiler bootstrapping:** Both a self-hosted interpreter (`bootstrap/sp_vm.sp`, demonstrated to depth 2) and a standalone self-hosting compiler (`native/spc.py` embedded in `compiler.exe`) that reproduces itself to a byte-identical fixed point (`stage2 == stage3`).
+4. **Browser-based visual debugging and verified sync:** The `OPT_SP` web debugger and `/studio` workspace run the reference toolchain in-browser via Pyodide, visualizing stacks, frames, and heap objects step by step and gating optional LLM-assisted Python mirror rewrites behind exact instruction-stream verification.
 
 ## Quick start
 
