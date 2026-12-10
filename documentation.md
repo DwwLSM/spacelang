@@ -1052,8 +1052,8 @@ Every answer is verified locally before it is shown through a two-tier gate
    `math.fsum`, `math.sumprod`), dunder attributes, attribute/subscript
    traversal in `.format()` / `.format_map()` (such as `{0.__self__}`), and
    nested dynamic format specs (`{:{width}}`) — require `--llm-verify-mode
-   exact`. Runs enforce step budgets, in-loop wall-clock timeouts (`2.0 s`
-   total / `0.5 s` per run), and sequence/allocator/bignum ceilings (`100,000`
+   exact`. Runs enforce step budgets, in-loop wall-clock timeouts (`2.7 s`
+   total / `1.0 s` per run), and sequence/allocator/bignum ceilings (`100,000`
    elements, `16,384`-bit integers); as an in-process CPython sandbox, it is an
    application-level developer guard rather than an OS-isolated process sandbox
    (individual synchronous C calls cannot be preempted mid-call).

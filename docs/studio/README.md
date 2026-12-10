@@ -192,7 +192,7 @@ are never executed by the behavioral tier and require exact instruction equality
   `"{name:.2f}".format_map(...)` is validated at runtime and allowed.
 
 Each sandboxed run also enforces step limits (`50,000` steps), an in-loop
-wall-clock budget (`2.0 s` total / `0.5 s` per run), output caps (`65,536`
+wall-clock budget (`2.7 s` total / `1.0 s` per run), output caps (`65,536`
 chars), and sequence/bignum/allocator ceilings (`100,000` elements/chars,
 `16,384`-bit integers). Because verification runs in-process over CPython
 objects, this is an application-level guard for local developer tooling rather
