@@ -9,6 +9,7 @@ against the assembly.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import traceback
 from typing import Any
 
@@ -23,6 +24,34 @@ from .vm_trace import TracedVM
 
 _SOURCE_KINDS = ("py", "spasm", "sp")
 VERIFY_MODES = ("behavioral", "exact")
+
+
+@dataclass(slots=True)
+class VerifyReport:
+    """Structured result returned (as a dict) by ``verify_py``."""
+
+    ok: bool
+    verification: str | None = None
+    error: str | None = None
+    detail: str | None = None
+    want_len: int | None = None
+    got_len: int | None = None
+    first: dict[str, Any] | None = None
+    behavioral: dict[str, Any] | None = None
+    counterexample: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "verification": self.verification,
+            "error": self.error,
+            "detail": self.detail,
+            "want_len": self.want_len,
+            "got_len": self.got_len,
+            "first": self.first,
+            "behavioral": self.behavioral,
+            "counterexample": self.counterexample,
+        }
 
 
 def trace_program(
@@ -132,63 +161,47 @@ def verify_py(
     ``input()`` feeds, and generated function arguments.
     """
     if mode not in VERIFY_MODES:
-        return {
-            "ok": False,
-            "verification": None,
-            "error": "bad_config",
-            "detail": f"unsupported verify mode {mode!r}",
-            "behavioral": None,
-            "counterexample": None,
-        }
+        return VerifyReport(
+            ok=False,
+            error="bad_config",
+            detail=f"unsupported verify mode {mode!r}",
+        ).to_dict()
     try:
         want_program = assemble(spasm_src)
         want = canon(want_program)
     except Exception:
-        return {
-            "ok": False,
-            "verification": None,
-            "error": "assembly_unparsable",
-            "detail": traceback.format_exc(),
-            "behavioral": None,
-            "counterexample": None,
-        }
+        return VerifyReport(
+            ok=False,
+            error="assembly_unparsable",
+            detail=traceback.format_exc(),
+        ).to_dict()
     try:
         got_program = compile_py(py_src)
         got = canon(got_program)
     except Exception:
-        return {
-            "ok": False,
-            "verification": None,
-            "error": "python_unparsable",
-            "detail": traceback.format_exc(),
-            "behavioral": None,
-            "counterexample": None,
-        }
+        return VerifyReport(
+            ok=False,
+            error="python_unparsable",
+            detail=traceback.format_exc(),
+        ).to_dict()
 
     if want == got:
-        return {
-            "ok": True,
-            "verification": "exact",
-            "want_len": len(want),
-            "got_len": len(got),
-            "first": None,
-            "error": None,
-            "behavioral": None,
-            "counterexample": None,
-        }
+        return VerifyReport(
+            ok=True,
+            verification="exact",
+            want_len=len(want),
+            got_len=len(got),
+        ).to_dict()
 
     first = _first_difference(want, got)
     if mode == "exact":
-        return {
-            "ok": False,
-            "verification": None,
-            "want_len": len(want),
-            "got_len": len(got),
-            "first": first,
-            "error": "not_equivalent",
-            "behavioral": None,
-            "counterexample": None,
-        }
+        return VerifyReport(
+            ok=False,
+            want_len=len(want),
+            got_len=len(got),
+            first=first,
+            error="not_equivalent",
+        ).to_dict()
 
     report = verify_behavioral(want_program, got_program, engine=engine)
     summary = {
@@ -199,27 +212,32 @@ def verify_py(
         "functions_tested": report.get("functions_tested", []),
     }
     if report.get("ok"):
-        return {
-            "ok": True,
-            "verification": "behavioral",
-            "want_len": len(want),
-            "got_len": len(got),
-            "first": first,
-            "error": None,
-            "behavioral": summary,
-            "counterexample": None,
-        }
-    return {
-        "ok": False,
-        "verification": None,
-        "want_len": len(want),
-        "got_len": len(got),
-        "first": first,
-        "error": report.get("error") or "not_equivalent",
-        "detail": report.get("detail"),
-        "behavioral": summary,
-        "counterexample": report.get("counterexample"),
-    }
+        return VerifyReport(
+            ok=True,
+            verification="behavioral",
+            want_len=len(want),
+            got_len=len(got),
+            first=first,
+            behavioral=summary,
+        ).to_dict()
+    return VerifyReport(
+        ok=False,
+        want_len=len(want),
+        got_len=len(got),
+        first=first,
+        error=report.get("error") or "not_equivalent",
+        detail=report.get("detail"),
+        behavioral=summary,
+        counterexample=report.get("counterexample"),
+    ).to_dict()
 
 
-__all__ = ["VERIFY_MODES", "trace_program", "convert", "annotate", "verify_py", "canon"]
+__all__ = [
+    "VERIFY_MODES",
+    "VerifyReport",
+    "trace_program",
+    "convert",
+    "annotate",
+    "verify_py",
+    "canon",
+]

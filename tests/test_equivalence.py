@@ -7,7 +7,13 @@ import time
 import pytest
 
 from spacelang.asm import assemble
-from spacelang.equivalence import _values_equal, check_verifiable, select_backend, verify_behavioral
+from spacelang.equivalence import (
+    SandboxConfig,
+    _values_equal,
+    check_verifiable,
+    select_backend,
+    verify_behavioral,
+)
 from spacelang.pyfront import compile_py
 from spacelang.web_bridge import convert, verify_py
 
@@ -606,3 +612,59 @@ def test_uses_input_rejects_unmatched_uncalled_function_but_allows_called_helper
     )
     res_called = verify_py(got_called, _asm(want_called), mode="behavioral", engine=engine)
     assert res_called["ok"] is True, res_called
+
+
+def test_values_equal_large_dicts_and_sets_are_linear_time() -> None:
+    n = 20_000
+    d1 = {f"k{i}": i for i in range(n)}
+    d2 = {f"k{i}": i for i in range(n)}
+    d3 = {f"k{i}": i for i in range(n)}
+    d3[f"k{n - 1}"] = -1
+
+    s1 = set(range(n))
+    s2 = set(range(n))
+    s3 = set(range(n))
+    s3.remove(n - 1)
+    s3.add(-1)
+
+    t0 = time.monotonic()
+    assert _values_equal(d1, d2) is True
+    assert _values_equal(d1, d3) is False
+    assert _values_equal(s1, s2) is True
+    assert _values_equal(s1, s3) is False
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"expected linear-time dict/set comparison, took {elapsed:.2f}s"
+
+
+def test_values_equal_bucketed_nan_and_strict_types() -> None:
+    nan1 = float("nan")
+    nan2 = float("nan")
+    assert _values_equal({nan1: 1}, {nan2: 1}) is True
+    assert _values_equal({nan1: 1}, {nan2: 2}) is False
+    assert _values_equal({(1, nan1)}, {(1, nan2)}) is True
+    assert _values_equal({(1, nan1)}, {(True, nan2)}) is False
+    assert _values_equal({frozenset({1, nan1}): "ok"}, {frozenset({nan2, 1}): "ok"}) is True
+    assert _values_equal(frozenset({1}), frozenset({True})) is False
+
+    assert _values_equal({1: "a"}, {True: "a"}) is False
+    assert _values_equal({1: "a"}, {1.0: "a"}) is False
+    assert _values_equal({(1,): "a"}, {(True,): "a"}) is False
+    assert _values_equal({1}, {True}) is False
+    assert _values_equal({1}, {1.0}) is False
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_config_propagates_custom_limits(engine: str) -> None:
+    backend = select_backend(engine)
+    small_seq_cfg = SandboxConfig(max_seq_len=20)
+    out_seq = backend.run_toplevel(compile_py("s = 'a' * 25\n"), config=small_seq_cfg)
+    assert out_seq.ok is False
+    assert out_seq.abort_code == "resource_limit"
+
+    out_ok = backend.run_toplevel(compile_py("s = 'a' * 20\n"), config=small_seq_cfg)
+    assert out_ok.ok is True
+
+    tiny_step_cfg = SandboxConfig(max_steps=5)
+    out_steps = backend.run_toplevel(compile_py("x = 0\nfor i in range(10):\n    x = x + i\n"), config=tiny_step_cfg)
+    assert out_steps.ok is False
+    assert out_steps.abort_code == "step_limit"

@@ -15,7 +15,7 @@ not an OS-level process sandbox.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import random
 import re
@@ -25,18 +25,24 @@ import types
 from typing import Any, Callable
 
 from .errors import SandboxAbort, SpaceError
-from .ir import Instr, OP, Program
+from .ir import BinOp, BuiltinID, Instr, ModuleID, OP, Program, USER_FUNC_ID_BASE
 from .vm_py import Cell, Closure, VM as PythonVM
 
-ALLOWED_MODULES = frozenset({0})  # math only (re removed to prevent ReDoS)
-MODULE_NAMES = {0: "math", 1: "random", 2: "os", 3: "re", 4: "sys"}
+ALLOWED_MODULES = frozenset({ModuleID.MATH})  # math only (re removed to prevent ReDoS)
+MODULE_NAMES = {
+    ModuleID.MATH: "math",
+    ModuleID.RANDOM: "random",
+    ModuleID.OS: "os",
+    ModuleID.RE: "re",
+    ModuleID.SYS: "sys",
+}
 FORBIDDEN_BUILTINS = {
-    10: "open",
-    2000: "random.random",
-    2001: "random.randint",
-    3000: "os.system",
-    4000: "re.compile",
-    5000: "sys.exit",
+    BuiltinID.OPEN: "open",
+    BuiltinID.RANDOM_RANDOM: "random.random",
+    BuiltinID.RANDOM_RANDINT: "random.randint",
+    BuiltinID.OS_SYSTEM: "os.system",
+    BuiltinID.RE_COMPILE: "re.compile",
+    BuiltinID.SYS_EXIT: "sys.exit",
 }
 DEFAULT_MAX_STEPS = 50_000
 DEFAULT_MAX_SECONDS = 2.0
@@ -47,6 +53,100 @@ DEFAULT_MAX_SEQ_LEN = 100_000
 DEFAULT_MAX_INT_BITS = 16_384
 MAX_CASES_PER_FUNCTION = 24
 MAX_RECORDED_CALLS = 64
+
+_CLOSURE_OPS = frozenset(
+    {
+        OP.MAKE_CLOSURE,
+        OP.MAKE_CLOSURE_SIG,
+        OP.MAKE_CLOSURE_KWONLY,
+        OP.MAKE_CLOSURE_ARGS,
+        OP.MAKE_CLOSURE_POSONLY,
+    }
+)
+_POST_CHECK_OPS = frozenset(
+    {
+        OP.OP,
+        OP.CALL,
+        OP.CALL_KW,
+        OP.CALL_OBJ,
+        OP.CALL_OBJ_KW,
+        OP.CALL_OBJ_EX,
+        OP.CALL_BUILTIN_EX,
+        OP.CALL_METHOD,
+        OP.CONCAT,
+        OP.LIST_EXTEND,
+        OP.DICT_MERGE,
+        OP.DICT_UPDATE,
+        OP.BUILD_LIST,
+        OP.BUILD_TUPLE,
+        OP.BUILD_DICT,
+        OP.BUILD_SET,
+    }
+)
+
+
+@dataclass(frozen=True)
+class SandboxConfig:
+    """Numeric resource ceilings for a single sandboxed VM execution."""
+
+    max_steps: int = DEFAULT_MAX_STEPS
+    max_seconds: float = DEFAULT_PER_RUN_SECONDS
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
+    max_power_exp: int = DEFAULT_MAX_POWER_EXP
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN
+    max_int_bits: int = DEFAULT_MAX_INT_BITS
+
+
+@dataclass
+class SandboxEnv:
+    """Per-run isolated hooks and output capture shared by Python and C++ VMs."""
+
+    builtin_overrides: dict[int, Callable[..., Any]]
+    import_override: Callable[[int, dict[str, Any]], Any]
+    format_validator: Callable[[str], None]
+    stdout_chunks: list[str]
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        stdin_lines: tuple[str, ...] = (),
+        config: SandboxConfig | None = None,
+    ) -> SandboxEnv:
+        cfg = config or SandboxConfig()
+        fmt_validator = _make_format_validator(cfg.max_seq_len)
+        import_override = _make_sandbox_import()
+        overrides, stdout_chunks = _make_sandbox_builtins(
+            stdin_lines=stdin_lines,
+            max_output_chars=cfg.max_output_chars,
+            max_seq_len=cfg.max_seq_len,
+            max_int_bits=cfg.max_int_bits,
+            format_validator=fmt_validator,
+        )
+        return cls(
+            builtin_overrides=overrides,
+            import_override=import_override,
+            format_validator=fmt_validator,
+            stdout_chunks=stdout_chunks,
+        )
+
+    def stdout(self) -> str:
+        return "".join(self.stdout_chunks)
+
+
+def _resolve_config(
+    config: SandboxConfig | None,
+    *,
+    max_steps: int | None = None,
+    max_seconds: float | None = None,
+) -> SandboxConfig:
+    cfg = config if config is not None else SandboxConfig()
+    updates: dict[str, Any] = {}
+    if max_steps is not None:
+        updates["max_steps"] = max_steps
+    if max_seconds is not None:
+        updates["max_seconds"] = max_seconds
+    return replace(cfg, **updates) if updates else cfg
 
 _SAFE_MATH_ATTRS: tuple[str, ...] = (
     "pi",
@@ -164,7 +264,7 @@ def check_verifiable(program: Program) -> PurityReport:
                     ok=False,
                     reason=f"uses disallowed builtin {FORBIDDEN_BUILTINS[func_id]!r}",
                 )
-            if func_id == 1:
+            if func_id == BuiltinID.INPUT:
                 uses_input = True
         elif op == OP.IMPORT and instr.args:
             module_id = int(instr.args[0])
@@ -271,26 +371,28 @@ def _make_sandbox_builtins(
 ) -> tuple[dict[int, Callable[..., Any]], list[str]]:
     """Build per-run thread-safe builtin overrides shared by C++ and Python kernels."""
     stdout_chunks: list[str] = []
-    stdout_len = [0]
-    stdin_pos = [0]
+    stdout_len = 0
+    stdin_pos = 0
 
     def safe_print(*args: Any, sep: str = " ", end: str = "\n", file: Any = None, flush: bool = False) -> None:
+        nonlocal stdout_len
         del flush
         if file is not None:
             raise SandboxAbort("unsafe_operation", "print(file=...) is disallowed in sandbox")
         text = str(sep).join(str(item) for item in args) + str(end)
-        if stdout_len[0] + len(text) > max_output_chars:
+        if stdout_len + len(text) > max_output_chars:
             raise SandboxAbort("output_limit", "printed output exceeded sandbox limit")
-        stdout_len[0] += len(text)
+        stdout_len += len(text)
         stdout_chunks.append(text)
 
     def safe_input(prompt: Any = "") -> str:
+        nonlocal stdin_pos
         if prompt:
             safe_print(prompt, end="")
-        if stdin_pos[0] >= len(stdin_lines):
+        if stdin_pos >= len(stdin_lines):
             raise EOFError("EOF when reading a line")
-        line = stdin_lines[stdin_pos[0]]
-        stdin_pos[0] += 1
+        line = stdin_lines[stdin_pos]
+        stdin_pos += 1
         return line
 
     def safe_int(*args: Any, **kwargs: Any) -> int:
@@ -354,15 +456,15 @@ def _make_sandbox_builtins(
         return _deny
 
     overrides: dict[int, Callable[..., Any]] = {
-        0: safe_print,
-        1: safe_input,
-        3: safe_int,
-        5: safe_str,
-        8: safe_range,
-        11: safe_getattr,
-        12: safe_setattr,
-        14: safe_repr,
-        16: safe_set,
+        BuiltinID.PRINT: safe_print,
+        BuiltinID.INPUT: safe_input,
+        BuiltinID.INT: safe_int,
+        BuiltinID.STR: safe_str,
+        BuiltinID.RANGE: safe_range,
+        BuiltinID.GETATTR: safe_getattr,
+        BuiltinID.SETATTR: safe_setattr,
+        BuiltinID.REPR: safe_repr,
+        BuiltinID.SET: safe_set,
     }
     for builtin_id, builtin_name in FORBIDDEN_BUILTINS.items():
         overrides[builtin_id] = _blocked(builtin_name)
@@ -446,7 +548,7 @@ def _check_python_binary_op(
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     max_int_bits: int = DEFAULT_MAX_INT_BITS,
 ) -> None:
-    if op_id == 17:
+    if op_id == BinOp.POW:
         is_unit = isinstance(left, (int, bool)) and -1 <= int(left) <= 1
         if is_unit:
             return
@@ -462,7 +564,7 @@ def _check_python_binary_op(
             if abs(right) > max_power_exp:
                 raise SandboxAbort("resource_limit", "exponent exceeds sandbox limit")
         return
-    if op_id == 3:
+    if op_id == BinOp.MUL:
         if isinstance(left, (str, list, tuple, bytes, bytearray)) and isinstance(right, (int, bool)):
             if len(left) > 0 and int(right) > 0 and len(left) * int(right) > max_seq_len:
                 raise SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit")
@@ -477,14 +579,14 @@ def _check_python_binary_op(
             if left_bits > 0 and right_bits > 0 and left_bits + right_bits > max_int_bits:
                 raise SandboxAbort("resource_limit", "integer multiplication exceeds bit-length limit")
         return
-    if op_id == 1:
+    if op_id == BinOp.ADD:
         if isinstance(left, (str, list, tuple, bytes, bytearray)) and isinstance(
             right, (str, list, tuple, bytes, bytearray)
         ):
             if len(left) + len(right) > max_seq_len:
                 raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit")
         return
-    if op_id == 5:
+    if op_id == BinOp.MOD:
         if isinstance(left, (str, bytes)):
             _check_percent_format(left, right, max_seq_len)
 
@@ -596,26 +698,31 @@ class SafeVM(PythonVM):
         self,
         program: Program,
         *,
-        max_steps: int = DEFAULT_MAX_STEPS,
+        config: SandboxConfig | None = None,
+        max_steps: int | None = None,
         builtin_overrides: dict[int, Callable[..., Any]] | None = None,
         record_calls: bool = False,
-        max_power_exp: int = DEFAULT_MAX_POWER_EXP,
-        max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
-        max_seconds: float = 0.0,
-        max_int_bits: int = DEFAULT_MAX_INT_BITS,
+        max_power_exp: int | None = None,
+        max_seq_len: int | None = None,
+        max_seconds: float | None = None,
+        max_int_bits: int | None = None,
         import_override: Callable[[int, dict[str, Any]], Any] | None = None,
         format_validator: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(program)
+        base = config if config is not None else SandboxConfig(max_seconds=0.0)
+        self._max_steps = base.max_steps if max_steps is None else max_steps
+        self._max_power_exp = base.max_power_exp if max_power_exp is None else max_power_exp
+        self._max_seq_len = base.max_seq_len if max_seq_len is None else max_seq_len
+        self._max_int_bits = base.max_int_bits if max_int_bits is None else max_int_bits
+        effective_seconds = base.max_seconds if max_seconds is None else max_seconds
         self._steps = 0
-        self._max_steps = max_steps
         self._builtin_overrides = builtin_overrides or {}
         self._record_calls = record_calls
         self._recorded_calls: list[tuple[int, tuple[Any, ...]]] = []
-        self._max_power_exp = max_power_exp
-        self._max_seq_len = max_seq_len
-        self._max_int_bits = max_int_bits
-        self._deadline: float | None = (time.monotonic() + max_seconds) if max_seconds > 0.0 else None
+        self._deadline: float | None = (
+            (time.monotonic() + effective_seconds) if effective_seconds > 0.0 else None
+        )
         self._import_override = import_override
         self._format_validator = format_validator
         self._pending_mutated_receiver: Any = None
@@ -662,6 +769,174 @@ class SafeVM(PythonVM):
                     format_validator=self._format_validator,
                 )
 
+    def _guard_dunder(self, instr: Instr) -> str:
+        attr_name = self.names.get(int(instr.args[0]), "")
+        if attr_name.startswith("__"):
+            raise SandboxAbort(
+                "unsafe_operation",
+                f"dunder attribute access is disallowed: {attr_name}",
+            )
+        return attr_name
+
+    def _guard_import(self, instr: Instr) -> None:
+        if instr.args:
+            module_id = int(instr.args[0])
+            if module_id not in ALLOWED_MODULES:
+                raise SandboxAbort(
+                    "unsafe_operation",
+                    f"module id {module_id} is disallowed in sandbox",
+                )
+
+    def _guard_get_attr(self, instr: Instr) -> None:
+        if not instr.args:
+            return
+        attr_name = self._guard_dunder(instr)
+        if attr_name in ("format", "format_map") and self.stack:
+            obj = self.stack[-1]
+            if not isinstance(obj, str):
+                raise SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox")
+            if self._format_validator is not None:
+                self._format_validator(obj)
+            else:
+                raise SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox")
+
+    def _guard_store_attr(self, instr: Instr) -> None:
+        if not instr.args:
+            return
+        self._guard_dunder(instr)
+        if self.stack and isinstance(self.stack[-1], types.ModuleType):
+            raise SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox")
+
+    def _guard_call_method(self, instr: Instr) -> None:
+        if not instr.args:
+            return
+        attr_name = self._guard_dunder(instr)
+        if len(instr.args) >= 2:
+            nargs = int(instr.args[1])
+            if len(self.stack) >= nargs + 1:
+                receiver = self.stack[-(nargs + 1)]
+                positional = self.stack[-nargs:] if nargs > 0 else []
+                _check_method_call(
+                    attr_name,
+                    receiver,
+                    positional,
+                    {},
+                    max_seq_len=self._max_seq_len,
+                    format_validator=self._format_validator,
+                )
+                self._pending_mutated_receiver = receiver
+
+    def _guard_binary_op(self, instr: Instr) -> None:
+        if instr.args and len(self.stack) >= 2:
+            _check_python_binary_op(
+                int(instr.args[0]),
+                self.stack[-2],
+                self.stack[-1],
+                max_power_exp=self._max_power_exp,
+                max_seq_len=self._max_seq_len,
+                max_int_bits=self._max_int_bits,
+            )
+
+    def _guard_concat(self, instr: Instr) -> None:
+        if not instr.args:
+            return
+        count = int(instr.args[0])
+        if count > 0 and len(self.stack) >= count:
+            total = 0
+            for part in self.stack[-count:]:
+                if isinstance(part, (str, bytes, bytearray, list, tuple)):
+                    total += len(part)
+                    if total > self._max_seq_len:
+                        raise SandboxAbort("resource_limit", "concat result exceeds sandbox limit")
+
+    def _guard_list_extend(self, _instr: Instr) -> None:
+        if len(self.stack) >= 2:
+            target, iterable = self.stack[-2], self.stack[-1]
+            if isinstance(target, list) and isinstance(
+                iterable, (list, tuple, str, bytes, bytearray, dict, set, frozenset, range)
+            ):
+                if len(target) + len(iterable) > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "list extend exceeds sandbox limit")
+
+    def _guard_dict_extend(self, _instr: Instr) -> None:
+        if len(self.stack) >= 2:
+            target, mapping = self.stack[-2], self.stack[-1]
+            if isinstance(target, dict) and isinstance(mapping, dict):
+                if len(target) + len(mapping) > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "dict merge exceeds sandbox limit")
+
+    def _guard_build_container(self, instr: Instr) -> None:
+        if instr.args and int(instr.args[0]) > self._max_seq_len:
+            raise SandboxAbort("resource_limit", "container literal exceeds sandbox limit")
+
+    def _guard_call(self, instr: Instr) -> None:
+        if len(instr.args) >= 2 and self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
+            func_id = int(instr.args[0])
+            nargs = int(instr.args[1])
+            if func_id >= USER_FUNC_ID_BASE and len(self.stack) >= nargs:
+                call_args = tuple(self.stack[-nargs:]) if nargs > 0 else ()
+                self._recorded_calls.append((func_id, call_args))
+
+    def _guard_call_obj(self, instr: Instr) -> None:
+        if not instr.args:
+            return
+        nargs = int(instr.args[0])
+        if len(self.stack) >= nargs + 1:
+            target = self.stack[-(nargs + 1)]
+            positional = self.stack[-nargs:] if nargs > 0 else []
+            if isinstance(target, Closure):
+                if self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
+                    self._recorded_calls.append((target.func_id, tuple(positional)))
+            else:
+                self._check_callable_obj(target, positional, {})
+
+    def _guard_call_obj_kw(self, instr: Instr) -> None:
+        if len(instr.args) < 2:
+            return
+        nargs = int(instr.args[0])
+        nkw = int(instr.args[1])
+        needed = nargs + 2 * nkw + 1
+        if len(self.stack) >= needed:
+            kw_start = len(self.stack) - 2 * nkw
+            pos_start = kw_start - nargs
+            target = self.stack[pos_start - 1]
+            if not isinstance(target, Closure):
+                positional = self.stack[pos_start:kw_start]
+                keywords: dict[str, Any] = {}
+                for idx in range(kw_start, len(self.stack), 2):
+                    raw_name = self.stack[idx]
+                    if isinstance(raw_name, int):
+                        kname = self.names.get(raw_name, "")
+                        if kname:
+                            keywords[kname] = self.stack[idx + 1]
+                self._check_callable_obj(target, positional, keywords)
+
+    def _guard_call_obj_ex(self, _instr: Instr) -> None:
+        if len(self.stack) >= 3:
+            target, positional_obj, keywords_obj = self.stack[-3], self.stack[-2], self.stack[-1]
+            if not isinstance(target, Closure) and isinstance(positional_obj, list) and isinstance(keywords_obj, dict):
+                self._check_callable_obj(target, positional_obj, keywords_obj)
+
+    _PRE_STEP_HANDLERS: dict[OP, Callable[[SafeVM, Instr], None]] = {
+        OP.IMPORT: _guard_import,
+        OP.GET_ATTR: _guard_get_attr,
+        OP.STORE_ATTR: _guard_store_attr,
+        OP.CALL_METHOD: _guard_call_method,
+        OP.OP: _guard_binary_op,
+        OP.CONCAT: _guard_concat,
+        OP.LIST_EXTEND: _guard_list_extend,
+        OP.DICT_MERGE: _guard_dict_extend,
+        OP.DICT_UPDATE: _guard_dict_extend,
+        OP.BUILD_LIST: _guard_build_container,
+        OP.BUILD_TUPLE: _guard_build_container,
+        OP.BUILD_DICT: _guard_build_container,
+        OP.BUILD_SET: _guard_build_container,
+        OP.CALL: _guard_call,
+        OP.CALL_OBJ: _guard_call_obj,
+        OP.CALL_OBJ_KW: _guard_call_obj_kw,
+        OP.CALL_OBJ_EX: _guard_call_obj_ex,
+    }
+
     def _before_step(self, instr: Instr) -> None:
         self._pending_mutated_receiver = None
         self._steps += 1
@@ -673,136 +948,9 @@ class SafeVM(PythonVM):
         if self._deadline is not None and (self._steps & 255) == 0 and time.monotonic() > self._deadline:
             raise SandboxAbort("time_limit", "execution exceeded wall-clock limit")
 
-        op = OP(instr.op)
-        if op == OP.IMPORT and instr.args:
-            module_id = int(instr.args[0])
-            if module_id not in ALLOWED_MODULES:
-                raise SandboxAbort(
-                    "unsafe_operation",
-                    f"module id {module_id} is disallowed in sandbox",
-                )
-        elif op == OP.GET_ATTR and instr.args:
-            attr_name = self.names.get(int(instr.args[0]), "")
-            if attr_name.startswith("__"):
-                raise SandboxAbort(
-                    "unsafe_operation",
-                    f"dunder attribute access is disallowed: {attr_name}",
-                )
-            if attr_name in ("format", "format_map") and self.stack:
-                obj = self.stack[-1]
-                if not isinstance(obj, str):
-                    raise SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox")
-                if self._format_validator is not None:
-                    self._format_validator(obj)
-                else:
-                    raise SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox")
-        elif op == OP.STORE_ATTR and instr.args:
-            attr_name = self.names.get(int(instr.args[0]), "")
-            if attr_name.startswith("__"):
-                raise SandboxAbort(
-                    "unsafe_operation",
-                    f"dunder attribute access is disallowed: {attr_name}",
-                )
-            if self.stack and isinstance(self.stack[-1], types.ModuleType):
-                raise SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox")
-        elif op == OP.CALL_METHOD and instr.args:
-            attr_name = self.names.get(int(instr.args[0]), "")
-            if attr_name.startswith("__"):
-                raise SandboxAbort(
-                    "unsafe_operation",
-                    f"dunder attribute access is disallowed: {attr_name}",
-                )
-            if len(instr.args) >= 2:
-                nargs = int(instr.args[1])
-                if len(self.stack) >= nargs + 1:
-                    receiver = self.stack[-(nargs + 1)]
-                    positional = self.stack[-nargs:] if nargs > 0 else []
-                    _check_method_call(
-                        attr_name,
-                        receiver,
-                        positional,
-                        {},
-                        max_seq_len=self._max_seq_len,
-                        format_validator=self._format_validator,
-                    )
-                    self._pending_mutated_receiver = receiver
-        elif op == OP.OP and instr.args and len(self.stack) >= 2:
-            _check_python_binary_op(
-                int(instr.args[0]),
-                self.stack[-2],
-                self.stack[-1],
-                max_power_exp=self._max_power_exp,
-                max_seq_len=self._max_seq_len,
-                max_int_bits=self._max_int_bits,
-            )
-        elif op == OP.CONCAT and instr.args:
-            count = int(instr.args[0])
-            if count > 0 and len(self.stack) >= count:
-                parts = self.stack[-count:]
-                total = 0
-                for part in parts:
-                    if isinstance(part, (str, bytes, bytearray, list, tuple)):
-                        total += len(part)
-                        if total > self._max_seq_len:
-                            raise SandboxAbort("resource_limit", "concat result exceeds sandbox limit")
-        elif op == OP.LIST_EXTEND and len(self.stack) >= 2:
-            target = self.stack[-2]
-            iterable = self.stack[-1]
-            if isinstance(target, list) and isinstance(
-                iterable, (list, tuple, str, bytes, bytearray, dict, set, frozenset, range)
-            ):
-                if len(target) + len(iterable) > self._max_seq_len:
-                    raise SandboxAbort("resource_limit", "list extend exceeds sandbox limit")
-        elif op in (OP.DICT_MERGE, OP.DICT_UPDATE) and len(self.stack) >= 2:
-            target = self.stack[-2]
-            mapping = self.stack[-1]
-            if isinstance(target, dict) and isinstance(mapping, dict):
-                if len(target) + len(mapping) > self._max_seq_len:
-                    raise SandboxAbort("resource_limit", "dict merge exceeds sandbox limit")
-        elif op in (OP.BUILD_LIST, OP.BUILD_TUPLE, OP.BUILD_DICT, OP.BUILD_SET) and instr.args:
-            if int(instr.args[0]) > self._max_seq_len:
-                raise SandboxAbort("resource_limit", "container literal exceeds sandbox limit")
-        elif op == OP.CALL and len(instr.args) >= 2:
-            if self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
-                func_id = int(instr.args[0])
-                nargs = int(instr.args[1])
-                if func_id >= 10000 and len(self.stack) >= nargs:
-                    call_args = tuple(self.stack[-nargs:]) if nargs > 0 else ()
-                    self._recorded_calls.append((func_id, call_args))
-        elif op == OP.CALL_OBJ and instr.args:
-            nargs = int(instr.args[0])
-            if len(self.stack) >= nargs + 1:
-                target = self.stack[-(nargs + 1)]
-                positional = self.stack[-nargs:] if nargs > 0 else []
-                if isinstance(target, Closure):
-                    if self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
-                        self._recorded_calls.append((target.func_id, tuple(positional)))
-                else:
-                    self._check_callable_obj(target, positional, {})
-        elif op == OP.CALL_OBJ_KW and len(instr.args) >= 2:
-            nargs = int(instr.args[0])
-            nkw = int(instr.args[1])
-            needed = nargs + 2 * nkw + 1
-            if len(self.stack) >= needed:
-                kw_start = len(self.stack) - 2 * nkw
-                pos_start = kw_start - nargs
-                target = self.stack[pos_start - 1]
-                if not isinstance(target, Closure):
-                    positional = self.stack[pos_start:kw_start]
-                    keywords: dict[str, Any] = {}
-                    for idx in range(kw_start, len(self.stack), 2):
-                        raw_name = self.stack[idx]
-                        if isinstance(raw_name, int):
-                            kname = self.names.get(raw_name, "")
-                            if kname:
-                                keywords[kname] = self.stack[idx + 1]
-                    self._check_callable_obj(target, positional, keywords)
-        elif op == OP.CALL_OBJ_EX and len(self.stack) >= 3:
-            target = self.stack[-3]
-            positional_obj = self.stack[-2]
-            keywords_obj = self.stack[-1]
-            if not isinstance(target, Closure) and isinstance(positional_obj, list) and isinstance(keywords_obj, dict):
-                self._check_callable_obj(target, positional_obj, keywords_obj)
+        handler = self._PRE_STEP_HANDLERS.get(OP(instr.op))
+        if handler is not None:
+            handler(self, instr)
 
     def _after_step(self, instr: Instr, error: Exception | None = None) -> None:
         receiver = self._pending_mutated_receiver
@@ -828,24 +976,7 @@ class SafeVM(PythonVM):
                     max_seq_len=self._max_seq_len,
                     max_int_bits=self._max_int_bits,
                 )
-        elif self.stack and op in (
-            OP.OP,
-            OP.CALL,
-            OP.CALL_KW,
-            OP.CALL_OBJ,
-            OP.CALL_OBJ_KW,
-            OP.CALL_OBJ_EX,
-            OP.CALL_BUILTIN_EX,
-            OP.CALL_METHOD,
-            OP.CONCAT,
-            OP.LIST_EXTEND,
-            OP.DICT_MERGE,
-            OP.DICT_UPDATE,
-            OP.BUILD_LIST,
-            OP.BUILD_TUPLE,
-            OP.BUILD_DICT,
-            OP.BUILD_SET,
-        ):
+        elif self.stack and op in _POST_CHECK_OPS:
             _check_value_size(
                 self.stack[-1],
                 max_seq_len=self._max_seq_len,
@@ -869,7 +1000,53 @@ class SafeVM(PythonVM):
         return super()._call_builtin(func_id, args, kwargs)
 
 
-class PySandboxBackend:
+class SandboxBackend:
+    """Shared execution guard wrapping Python and C++ sandboxed VMs."""
+
+    name: str = ""
+
+    def _run_guarded(
+        self,
+        invoke: Callable[
+            [SandboxEnv],
+            tuple[Any, list[Any], dict[str, Any], int, list[tuple[int, tuple[Any, ...]]]],
+        ],
+        *,
+        stdin_lines: tuple[str, ...],
+        config: SandboxConfig,
+        get_steps: Callable[[], int],
+    ) -> ExecutionOutcome:
+        env = SandboxEnv.create(stdin_lines=stdin_lines, config=config)
+        try:
+            result, stack, globals_, steps, calls = invoke(env)
+        except SandboxAbort as abort:
+            return ExecutionOutcome(
+                ok=False,
+                stdout=env.stdout(),
+                abort_code=abort.code,
+                error_msg=str(abort),
+                steps=get_steps(),
+            )
+        except Exception as exc:
+            return ExecutionOutcome(
+                ok=False,
+                stdout=env.stdout(),
+                error_type=type(exc).__name__,
+                error_msg=str(exc),
+                steps=get_steps(),
+            )
+        return ExecutionOutcome(
+            ok=True,
+            return_value=result,
+            stdout=env.stdout(),
+            stack=stack,
+            globals_=globals_,
+            steps=steps,
+            recorded_calls=calls,
+        )
+
+
+class PySandboxBackend(SandboxBackend):
     name = "py"
 
     def run_toplevel(
@@ -877,56 +1054,32 @@ class PySandboxBackend:
         program: Program,
         *,
         stdin_lines: tuple[str, ...] = (),
-        max_steps: int = DEFAULT_MAX_STEPS,
-        max_seconds: float = DEFAULT_PER_RUN_SECONDS,
+        max_steps: int | None = None,
+        max_seconds: float | None = None,
         record_calls: bool = False,
+        config: SandboxConfig | None = None,
     ) -> ExecutionOutcome:
-        fmt_validator = _make_format_validator(DEFAULT_MAX_SEQ_LEN)
-        import_override = _make_sandbox_import()
-        overrides, stdout_chunks = _make_sandbox_builtins(
-            stdin_lines=stdin_lines,
-            max_seq_len=DEFAULT_MAX_SEQ_LEN,
-            max_int_bits=DEFAULT_MAX_INT_BITS,
-            format_validator=fmt_validator,
-        )
-        vm = SafeVM(
-            program,
-            max_steps=max_steps,
-            builtin_overrides=overrides,
-            record_calls=record_calls,
-            max_power_exp=DEFAULT_MAX_POWER_EXP,
-            max_seq_len=DEFAULT_MAX_SEQ_LEN,
-            max_seconds=max_seconds,
-            max_int_bits=DEFAULT_MAX_INT_BITS,
-            import_override=import_override,
-            format_validator=fmt_validator,
-        )
-        try:
+        cfg = _resolve_config(config, max_steps=max_steps, max_seconds=max_seconds)
+        vm: SafeVM | None = None
+
+        def _invoke(env: SandboxEnv):
+            nonlocal vm
+            vm = SafeVM(
+                program,
+                config=cfg,
+                builtin_overrides=env.builtin_overrides,
+                record_calls=record_calls,
+                import_override=env.import_override,
+                format_validator=env.format_validator,
+            )
             result = vm.run()
-        except SandboxAbort as abort:
-            return ExecutionOutcome(
-                ok=False,
-                stdout="".join(stdout_chunks),
-                abort_code=abort.code,
-                error_msg=str(abort),
-                steps=vm._steps,
-            )
-        except Exception as exc:
-            return ExecutionOutcome(
-                ok=False,
-                stdout="".join(stdout_chunks),
-                error_type=type(exc).__name__,
-                error_msg=str(exc),
-                steps=vm._steps,
-            )
-        return ExecutionOutcome(
-            ok=True,
-            return_value=result,
-            stdout="".join(stdout_chunks),
-            stack=list(vm.stack),
-            globals_=dict(vm.globals_),
-            steps=vm._steps,
-            recorded_calls=list(vm._recorded_calls),
+            return result, list(vm.stack), dict(vm.globals_), vm._steps, list(vm._recorded_calls)
+
+        return self._run_guarded(
+            _invoke,
+            stdin_lines=stdin_lines,
+            config=cfg,
+            get_steps=lambda: vm._steps if vm is not None else 0,
         )
 
     def call_function(
@@ -938,64 +1091,41 @@ class PySandboxBackend:
         initial_globals: dict[str, Any] | None = None,
         closure_cells: list[Cell] | None = None,
         stdin_lines: tuple[str, ...] = (),
-        max_steps: int = DEFAULT_MAX_STEPS,
-        max_seconds: float = DEFAULT_PER_RUN_SECONDS,
+        max_steps: int | None = None,
+        max_seconds: float | None = None,
+        config: SandboxConfig | None = None,
     ) -> ExecutionOutcome:
         ready = _with_terminal_halt(program)
         halt_ip = len(ready.instrs) - 1
         entry_ip, _ = ready.funcs[func_id]
-        fmt_validator = _make_format_validator(DEFAULT_MAX_SEQ_LEN)
-        import_override = _make_sandbox_import()
-        overrides, stdout_chunks = _make_sandbox_builtins(
-            stdin_lines=stdin_lines,
-            max_seq_len=DEFAULT_MAX_SEQ_LEN,
-            max_int_bits=DEFAULT_MAX_INT_BITS,
-            format_validator=fmt_validator,
-        )
-        vm = SafeVM(
-            ready,
-            max_steps=max_steps,
-            builtin_overrides=overrides,
-            max_power_exp=DEFAULT_MAX_POWER_EXP,
-            max_seq_len=DEFAULT_MAX_SEQ_LEN,
-            max_seconds=max_seconds,
-            max_int_bits=DEFAULT_MAX_INT_BITS,
-            import_override=import_override,
-            format_validator=fmt_validator,
-        )
-        if initial_globals:
-            vm.globals_.update(initial_globals)
-        vm._push_frame(func_id, list(args), halt_ip, closure_cells=closure_cells or [])
-        vm.ip = entry_ip
-        try:
+        cfg = _resolve_config(config, max_steps=max_steps, max_seconds=max_seconds)
+        vm: SafeVM | None = None
+
+        def _invoke(env: SandboxEnv):
+            nonlocal vm
+            vm = SafeVM(
+                ready,
+                config=cfg,
+                builtin_overrides=env.builtin_overrides,
+                import_override=env.import_override,
+                format_validator=env.format_validator,
+            )
+            if initial_globals:
+                vm.globals_.update(initial_globals)
+            vm._push_frame(func_id, list(args), halt_ip, closure_cells=closure_cells or [])
+            vm.ip = entry_ip
             result = vm.run()
-        except SandboxAbort as abort:
-            return ExecutionOutcome(
-                ok=False,
-                stdout="".join(stdout_chunks),
-                abort_code=abort.code,
-                error_msg=str(abort),
-                steps=vm._steps,
-            )
-        except Exception as exc:
-            return ExecutionOutcome(
-                ok=False,
-                stdout="".join(stdout_chunks),
-                error_type=type(exc).__name__,
-                error_msg=str(exc),
-                steps=vm._steps,
-            )
-        return ExecutionOutcome(
-            ok=True,
-            return_value=result,
-            stdout="".join(stdout_chunks),
-            stack=list(vm.stack),
-            globals_=dict(vm.globals_),
-            steps=vm._steps,
+            return result, list(vm.stack), dict(vm.globals_), vm._steps, []
+
+        return self._run_guarded(
+            _invoke,
+            stdin_lines=stdin_lines,
+            config=cfg,
+            get_steps=lambda: vm._steps if vm is not None else 0,
         )
 
 
-class CppSandboxBackend:
+class CppSandboxBackend(SandboxBackend):
     name = "cpp"
 
     def __init__(self) -> None:
@@ -1005,63 +1135,45 @@ class CppSandboxBackend:
             raise ImportError("installed _spacelang_cpp extension does not support sandboxed execution")
         self._vm_cls = NativeVM
 
+    @staticmethod
+    def _cpp_kwargs(cfg: SandboxConfig, env: SandboxEnv) -> dict[str, Any]:
+        return {
+            "max_steps": cfg.max_steps,
+            "builtin_overrides": env.builtin_overrides,
+            "max_power_exp": cfg.max_power_exp,
+            "max_seq_len": cfg.max_seq_len,
+            "max_seconds": cfg.max_seconds,
+            "max_int_bits": cfg.max_int_bits,
+            "import_override": env.import_override,
+            "format_validator": env.format_validator,
+        }
+
     def run_toplevel(
         self,
         program: Program,
         *,
         stdin_lines: tuple[str, ...] = (),
-        max_steps: int = DEFAULT_MAX_STEPS,
-        max_seconds: float = DEFAULT_PER_RUN_SECONDS,
+        max_steps: int | None = None,
+        max_seconds: float | None = None,
         record_calls: bool = False,
+        config: SandboxConfig | None = None,
     ) -> ExecutionOutcome:
-        fmt_validator = _make_format_validator(DEFAULT_MAX_SEQ_LEN)
-        import_override = _make_sandbox_import()
-        overrides, stdout_chunks = _make_sandbox_builtins(
-            stdin_lines=stdin_lines,
-            max_seq_len=DEFAULT_MAX_SEQ_LEN,
-            max_int_bits=DEFAULT_MAX_INT_BITS,
-            format_validator=fmt_validator,
-        )
+        cfg = _resolve_config(config, max_steps=max_steps, max_seconds=max_seconds)
         vm = self._vm_cls(program)
-        try:
-            report = vm.run_sandboxed(
-                max_steps=max_steps,
-                builtin_overrides=overrides,
-                record_calls=record_calls,
-                max_power_exp=DEFAULT_MAX_POWER_EXP,
-                max_seq_len=DEFAULT_MAX_SEQ_LEN,
-                max_seconds=max_seconds,
-                max_int_bits=DEFAULT_MAX_INT_BITS,
-                import_override=import_override,
-                format_validator=fmt_validator,
-            )
-        except SandboxAbort as abort:
-            return ExecutionOutcome(
-                ok=False,
-                stdout="".join(stdout_chunks),
-                abort_code=abort.code,
-                error_msg=str(abort),
-                steps=vm.last_steps,
-            )
-        except Exception as exc:
-            return ExecutionOutcome(
-                ok=False,
-                stdout="".join(stdout_chunks),
-                error_type=type(exc).__name__,
-                error_msg=str(exc),
-                steps=vm.last_steps,
-            )
-        return ExecutionOutcome(
-            ok=True,
-            return_value=report["result"],
-            stdout="".join(stdout_chunks),
-            stack=list(vm.stack),
-            globals_=dict(vm.globals_),
-            steps=int(report["steps"]),
-            recorded_calls=[
+
+        def _invoke(env: SandboxEnv):
+            report = vm.run_sandboxed(record_calls=record_calls, **self._cpp_kwargs(cfg, env))
+            calls = [
                 (int(fid), tuple(call_args))
                 for fid, call_args in report.get("recorded_calls", [])
-            ],
+            ]
+            return report["result"], list(vm.stack), dict(vm.globals_), int(report["steps"]), calls
+
+        return self._run_guarded(
+            _invoke,
+            stdin_lines=stdin_lines,
+            config=cfg,
+            get_steps=lambda: vm.last_steps,
         )
 
     def call_function(
@@ -1073,57 +1185,29 @@ class CppSandboxBackend:
         initial_globals: dict[str, Any] | None = None,
         closure_cells: list[Cell] | None = None,
         stdin_lines: tuple[str, ...] = (),
-        max_steps: int = DEFAULT_MAX_STEPS,
-        max_seconds: float = DEFAULT_PER_RUN_SECONDS,
+        max_steps: int | None = None,
+        max_seconds: float | None = None,
+        config: SandboxConfig | None = None,
     ) -> ExecutionOutcome:
-        fmt_validator = _make_format_validator(DEFAULT_MAX_SEQ_LEN)
-        import_override = _make_sandbox_import()
-        overrides, stdout_chunks = _make_sandbox_builtins(
-            stdin_lines=stdin_lines,
-            max_seq_len=DEFAULT_MAX_SEQ_LEN,
-            max_int_bits=DEFAULT_MAX_INT_BITS,
-            format_validator=fmt_validator,
-        )
+        cfg = _resolve_config(config, max_steps=max_steps, max_seconds=max_seconds)
         vm = self._vm_cls(program)
         if initial_globals:
             vm.globals_.update(initial_globals)
-        try:
+
+        def _invoke(env: SandboxEnv):
             report = vm.call_function_sandboxed(
                 func_id,
                 args,
                 closure_cells=closure_cells,
-                max_steps=max_steps,
-                builtin_overrides=overrides,
-                max_power_exp=DEFAULT_MAX_POWER_EXP,
-                max_seq_len=DEFAULT_MAX_SEQ_LEN,
-                max_seconds=max_seconds,
-                max_int_bits=DEFAULT_MAX_INT_BITS,
-                import_override=import_override,
-                format_validator=fmt_validator,
+                **self._cpp_kwargs(cfg, env),
             )
-        except SandboxAbort as abort:
-            return ExecutionOutcome(
-                ok=False,
-                stdout="".join(stdout_chunks),
-                abort_code=abort.code,
-                error_msg=str(abort),
-                steps=vm.last_steps,
-            )
-        except Exception as exc:
-            return ExecutionOutcome(
-                ok=False,
-                stdout="".join(stdout_chunks),
-                error_type=type(exc).__name__,
-                error_msg=str(exc),
-                steps=vm.last_steps,
-            )
-        return ExecutionOutcome(
-            ok=True,
-            return_value=report["result"],
-            stdout="".join(stdout_chunks),
-            stack=list(vm.stack),
-            globals_=dict(vm.globals_),
-            steps=int(report["steps"]),
+            return report["result"], list(vm.stack), dict(vm.globals_), int(report["steps"]), []
+
+        return self._run_guarded(
+            _invoke,
+            stdin_lines=stdin_lines,
+            config=cfg,
+            get_steps=lambda: vm.last_steps,
         )
 
 
@@ -1194,6 +1278,28 @@ def _safe_deepcopy(value: Any) -> Any:
         return value
 
 
+def _bucket_key(value: Any) -> Any:
+    """Hash-bucket key for dict/set equality that normalizes NaN and preserves strict types."""
+    if isinstance(value, float):
+        return ("float", "nan") if math.isnan(value) else (float, hash(value))
+    if isinstance(value, (int, bool, str, bytes, type(None), range)):
+        return (type(value), hash(value))
+    if isinstance(value, tuple):
+        try:
+            return (tuple, tuple(_bucket_key(item) for item in value))
+        except RecursionError:
+            return None
+    if isinstance(value, frozenset):
+        try:
+            return (frozenset, len(value), sum(hash(_bucket_key(item)) for item in value))
+        except (TypeError, RecursionError):
+            return None
+    try:
+        return (type(value), hash(value))
+    except (TypeError, RecursionError):
+        return None
+
+
 def _values_equal(
     left: Any,
     right: Any,
@@ -1241,16 +1347,24 @@ def _values_equal(
             )
         elif isinstance(left, dict):
             if len(left) == len(right):
-                left_items = list(left.items())
                 right_items = list(right.items())
+                buckets: dict[Any, list[int]] = {}
+                for idx, (rk, _rv) in enumerate(right_items):
+                    buckets.setdefault(_bucket_key(rk), []).append(idx)
                 used = [False] * len(right_items)
                 result = True
-                for lk, lv in left_items:
+                for lk, lv in left.items():
+                    candidates = buckets.get(_bucket_key(lk))
+                    if not candidates:
+                        result = False
+                        break
                     matched = False
-                    for idx, (rk, rv) in enumerate(right_items):
+                    for idx in candidates:
+                        if used[idx]:
+                            continue
+                        rk, rv = right_items[idx]
                         if (
-                            not used[idx]
-                            and _values_equal(lk, rk, _active, _known_equal, _cycle_hit)
+                            _values_equal(lk, rk, _active, _known_equal, _cycle_hit)
                             and _values_equal(lv, rv, _active, _known_equal, _cycle_hit)
                         ):
                             used[idx] = True
@@ -1259,15 +1373,22 @@ def _values_equal(
                     if not matched:
                         result = False
                         break
-        elif isinstance(left, set):
+        elif isinstance(left, (set, frozenset)):
             if len(left) == len(right):
                 right_list = list(right)
+                buckets = {}
+                for idx, candidate in enumerate(right_list):
+                    buckets.setdefault(_bucket_key(candidate), []).append(idx)
                 used = [False] * len(right_list)
                 result = True
                 for item in left:
+                    candidates = buckets.get(_bucket_key(item))
+                    if not candidates:
+                        result = False
+                        break
                     matched = False
-                    for idx, candidate in enumerate(right_list):
-                        if not used[idx] and _values_equal(item, candidate, _active, _known_equal, _cycle_hit):
+                    for idx in candidates:
+                        if not used[idx] and _values_equal(item, right_list[idx], _active, _known_equal, _cycle_hit):
                             used[idx] = True
                             matched = True
                             break
@@ -1495,13 +1616,7 @@ def _discover_toplevel_functions(program: Program) -> list[TopLevelFunction]:
     captured_ids: set[int] = set()
     for instr in program.instrs:
         op = OP(instr.op)
-        if op in (
-            OP.MAKE_CLOSURE,
-            OP.MAKE_CLOSURE_SIG,
-            OP.MAKE_CLOSURE_KWONLY,
-            OP.MAKE_CLOSURE_ARGS,
-            OP.MAKE_CLOSURE_POSONLY,
-        ) and len(instr.args) >= 2:
+        if op in _CLOSURE_OPS and len(instr.args) >= 2:
             if int(instr.args[1]) > 0:
                 captured_ids.add(int(instr.args[0]))
 
@@ -1517,15 +1632,9 @@ def _discover_toplevel_functions(program: Program) -> list[TopLevelFunction]:
         op = OP(instr.op)
         if op in (OP.CALL, OP.CALL_KW) and instr.args:
             fid = int(instr.args[0])
-            if fid >= 10000:
+            if fid >= USER_FUNC_ID_BASE:
                 toplevel_called.add(fid)
-        elif op in (
-            OP.MAKE_CLOSURE,
-            OP.MAKE_CLOSURE_SIG,
-            OP.MAKE_CLOSURE_KWONLY,
-            OP.MAKE_CLOSURE_ARGS,
-            OP.MAKE_CLOSURE_POSONLY,
-        ) and instr.args:
+        elif op in _CLOSURE_OPS and instr.args:
             toplevel_called.add(int(instr.args[0]))
 
     functions: list[TopLevelFunction] = []
@@ -2197,7 +2306,10 @@ __all__ = [
     "PurityReport",
     "PySandboxBackend",
     "SafeVM",
+    "SandboxBackend",
+    "SandboxConfig",
     "check_verifiable",
     "select_backend",
+    "validate_format_string",
     "verify_behavioral",
 ]

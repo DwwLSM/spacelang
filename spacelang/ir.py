@@ -62,6 +62,71 @@ class OP(IntEnum):
     BUILD_SLICE = 52
 
 
+USER_FUNC_ID_BASE = 10_000
+
+
+class BinOp(IntEnum):
+    ADD = 1
+    SUB = 2
+    MUL = 3
+    TRUEDIV = 4
+    MOD = 5
+    EQ = 6
+    LT = 7
+    GT = 8
+    NE = 9
+    LE = 10
+    GE = 11
+    IN = 12
+    NOT_IN = 13
+    IS = 14
+    IS_NOT = 15
+    FLOORDIV = 16
+    POW = 17
+
+
+class BuiltinID(IntEnum):
+    PRINT = 0
+    INPUT = 1
+    LEN = 2
+    INT = 3
+    FLOAT = 4
+    STR = 5
+    BOOL = 6
+    ABS = 7
+    RANGE = 8
+    TYPE = 9
+    OPEN = 10
+    GETATTR = 11
+    SETATTR = 12
+    CALLABLE = 13
+    REPR = 14
+    ISINSTANCE = 15
+    SET = 16
+    MATH_SQRT = 1000
+    MATH_SIN = 1001
+    MATH_COS = 1002
+    MATH_TAN = 1003
+    MATH_FLOOR = 1004
+    MATH_CEIL = 1005
+    MATH_FABS = 1006
+    MATH_EXP = 1007
+    MATH_LOG = 1008
+    RANDOM_RANDOM = 2000
+    RANDOM_RANDINT = 2001
+    OS_SYSTEM = 3000
+    RE_COMPILE = 4000
+    SYS_EXIT = 5000
+
+
+class ModuleID(IntEnum):
+    MATH = 0
+    RANDOM = 1
+    OS = 2
+    RE = 3
+    SYS = 4
+
+
 @dataclass(slots=True)
 class Instr:
     op: OP | int
@@ -78,4 +143,12 @@ class Program:
     try_table: list[tuple[int, int, int, int]] = field(default_factory=list)
 
 
-__all__ = ["OP", "Instr", "Program"]
+__all__ = [
+    "USER_FUNC_ID_BASE",
+    "OP",
+    "BinOp",
+    "BuiltinID",
+    "ModuleID",
+    "Instr",
+    "Program",
+]
