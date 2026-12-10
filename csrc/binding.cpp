@@ -41,5 +41,6 @@ PYBIND11_MODULE(_spacelang_cpp, module) {
             pybind11::arg("max_seq_len") = 100000
         )
         .def_property_readonly("stack", &spacelang::VM::stack)
-        .def_property_readonly("globals", &spacelang::VM::globals);
+        .def_property_readonly("globals", &spacelang::VM::globals)
+        .def_property_readonly("last_steps", &spacelang::VM::last_steps);
 }

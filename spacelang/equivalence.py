@@ -440,6 +440,7 @@ class CppSandboxBackend:
                 stdout="".join(stdout_chunks),
                 abort_code=abort.code,
                 error_msg=str(abort),
+                steps=vm.last_steps,
             )
         except Exception as exc:
             return ExecutionOutcome(
@@ -447,6 +448,7 @@ class CppSandboxBackend:
                 stdout="".join(stdout_chunks),
                 error_type=type(exc).__name__,
                 error_msg=str(exc),
+                steps=vm.last_steps,
             )
         return ExecutionOutcome(
             ok=True,
@@ -492,6 +494,7 @@ class CppSandboxBackend:
                 stdout="".join(stdout_chunks),
                 abort_code=abort.code,
                 error_msg=str(abort),
+                steps=vm.last_steps,
             )
         except Exception as exc:
             return ExecutionOutcome(
@@ -499,6 +502,7 @@ class CppSandboxBackend:
                 stdout="".join(stdout_chunks),
                 error_type=type(exc).__name__,
                 error_msg=str(exc),
+                steps=vm.last_steps,
             )
         return ExecutionOutcome(
             ok=True,
@@ -652,6 +656,10 @@ def _short_repr(value: Any, limit: int = 80) -> str:
     return text
 
 
+_LIMIT_ABORT_CODES = frozenset({"step_limit", "time_limit", "resource_limit", "output_limit"})
+_RESOURCE_ABORT_CODES = frozenset({"time_limit", "resource_limit", "output_limit"})
+
+
 def _compare_returned_closures(
     want_closure: Closure,
     got_closure: Closure,
@@ -664,25 +672,31 @@ def _compare_returned_closures(
     max_steps: int,
     deadline: float,
     depth: int = 0,
-) -> tuple[bool, str | None, str | None]:
-    """Compare two returned Closure values extensionally by probing them on inputs."""
+) -> tuple[str, str | None, str | None]:
+    """Compare two returned Closure values extensionally by probing them on inputs.
+
+    Returns ``(status, want_desc, got_desc)`` where ``status`` is one of
+    ``"match"``, ``"mismatch"``, ``"impure"``, ``"limited"``, or ``"both_limited"``.
+    """
     w_arity = _closure_required_arity(want_closure)
     g_arity = _closure_required_arity(got_closure)
     if w_arity != g_arity:
-        return False, f"<closure arity={w_arity}>", f"<closure arity={g_arity}>"
+        return "mismatch", f"<closure arity={w_arity}>", f"<closure arity={g_arity}>"
     if depth >= 2:
-        return True, None, None
+        return "match", None, None
 
     probe_inputs = _generate_inputs(w_arity, [], limit=8)
+    saw_match = False
+    saw_limited = False
     for probe_args in probe_inputs:
         if time.monotonic() > deadline:
-            break
+            return "limited", "time_limit", "behavioral verification exceeded time budget"
         w_bound = _bind_closure_positional(want_closure, _safe_deepcopy(probe_args))
         g_bound = _bind_closure_positional(got_closure, _safe_deepcopy(probe_args))
         if w_bound is None and g_bound is None:
             continue
         if w_bound is None or g_bound is None:
-            return False, f"<closure accepts {probe_args!r}>", f"<closure rejects {probe_args!r}>"
+            return "mismatch", f"<closure accepts {probe_args!r}>", f"<closure rejects {probe_args!r}>"
         w_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in want_closure.cells]
         g_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in got_closure.cells]
         w_out = backend.call_function(
@@ -701,10 +715,25 @@ def _compare_returned_closures(
             closure_cells=g_cells,
             max_steps=max_steps,
         )
+        if w_out.abort_code == "unsafe_operation" or g_out.abort_code == "unsafe_operation":
+            return (
+                "impure",
+                None,
+                w_out.error_msg or g_out.error_msg or "unsafe operation disallowed in sandbox",
+            )
+        if w_out.abort_code in _RESOURCE_ABORT_CODES or g_out.abort_code in _RESOURCE_ABORT_CODES:
+            if w_out.abort_code == g_out.abort_code and w_out.abort_code != "time_limit":
+                saw_limited = True
+                continue
+            return (
+                "limited",
+                None,
+                w_out.error_msg or g_out.error_msg or "program exceeded sandbox resource limits",
+            )
         if isinstance(w_out.return_value, Closure) and isinstance(g_out.return_value, Closure) and w_out.ok and g_out.ok:
             if w_out.stdout != g_out.stdout:
-                return False, f"stdout={_short_repr(w_out.stdout)}", f"stdout={_short_repr(g_out.stdout)}"
-            nested_ok, n_want, n_got = _compare_returned_closures(
+                return "mismatch", f"stdout={_short_repr(w_out.stdout)}", f"stdout={_short_repr(g_out.stdout)}"
+            nested_status, n_want, n_got = _compare_returned_closures(
                 w_out.return_value,
                 g_out.return_value,
                 backend=backend,
@@ -716,10 +745,14 @@ def _compare_returned_closures(
                 deadline=deadline,
                 depth=depth + 1,
             )
-            if not nested_ok:
-                return False, n_want, n_got
+            if nested_status == "both_limited":
+                saw_limited = True
+                continue
+            if nested_status != "match":
+                return nested_status, n_want, n_got
+            saw_match = True
             continue
-        equal, _, w_desc, g_desc = _compare_outcomes(
+        equal, kind, w_desc, g_desc = _compare_outcomes(
             w_out,
             g_out,
             compare_globals=False,
@@ -727,8 +760,14 @@ def _compare_returned_closures(
         )
         if not equal:
             args_repr = ", ".join(_short_repr(a, 30) for a in probe_args)
-            return False, f"({args_repr}) -> {w_desc}", f"({args_repr}) -> {g_desc}"
-    return True, None, None
+            return "mismatch", f"({args_repr}) -> {w_desc}", f"({args_repr}) -> {g_desc}"
+        if kind == "both_limited":
+            saw_limited = True
+        elif kind == "match":
+            saw_match = True
+    if not saw_match and saw_limited:
+        return "both_limited", None, None
+    return "match", None, None
 
 
 def _mutated_public_globals(
@@ -757,12 +796,12 @@ def _compare_outcomes(
 
     Returns ``(equal, kind, want_summary, got_summary)`` where ``kind`` is
     ``"match"`` (non-erroring match), ``"both_error"`` (matching exception
-    category), ``"both_timeout"`` (both hit step/resource limits), or
+    category), ``"both_limited"`` (both hit the same sandbox limit), or
     ``"mismatch"``.
     """
     if want.abort_code or got.abort_code:
-        if want.abort_code == "step_limit" and got.abort_code == "step_limit":
-            return True, "both_timeout", None, None
+        if want.abort_code in _LIMIT_ABORT_CODES and want.abort_code == got.abort_code:
+            return True, "both_limited", None, None
         want_desc = f"abort:{want.abort_code}" if want.abort_code else (
             f"error:{want.error_type}" if not want.ok else _short_repr(want.return_value)
         )
@@ -1180,10 +1219,10 @@ def verify_behavioral(
                 "not_verifiable_impure",
                 want_out.error_msg or got_out.error_msg or "unsafe operation disallowed in sandbox",
             )
-        if want_out.abort_code in ("resource_limit", "output_limit"):
+        if want_out.abort_code in _RESOURCE_ABORT_CODES or got_out.abort_code in _RESOURCE_ABORT_CODES:
             return _fail(
                 "not_verifiable_timeout",
-                want_out.error_msg or "program exceeded sandbox resource limits",
+                want_out.error_msg or got_out.error_msg or "program exceeded sandbox resource limits",
             )
 
         cases_run += 1
@@ -1217,7 +1256,7 @@ def verify_behavioral(
                 f"behavioral mismatch in <module>: expected {want_desc}, got {got_desc}",
                 counterexample=cx,
             )
-        if kind == "both_timeout":
+        if kind == "both_limited":
             timed_out_any = True
         elif kind == "match":
             cases_passed += 1
@@ -1270,8 +1309,14 @@ def verify_behavioral(
                     "not_verifiable_impure",
                     want_out.error_msg or got_out.error_msg or "unsafe operation disallowed in sandbox",
                 )
-            if want_out.abort_code in ("resource_limit", "output_limit") or got_out.abort_code in ("resource_limit", "output_limit"):
-                continue
+            if want_out.abort_code in _RESOURCE_ABORT_CODES or got_out.abort_code in _RESOURCE_ABORT_CODES:
+                if want_out.abort_code == got_out.abort_code and want_out.abort_code != "time_limit":
+                    timed_out_any = True
+                    continue
+                return _fail(
+                    "not_verifiable_timeout",
+                    want_out.error_msg or got_out.error_msg or "program exceeded sandbox resource limits",
+                )
 
             cases_run += 1
             if (
@@ -1285,7 +1330,7 @@ def verify_behavioral(
                     want_desc = f"stdout={_short_repr(want_out.stdout)}"
                     got_desc = f"stdout={_short_repr(got_out.stdout)}"
                 else:
-                    equal, want_desc, got_desc = _compare_returned_closures(
+                    closure_status, want_desc, got_desc = _compare_returned_closures(
                         want_out.return_value,
                         got_out.return_value,
                         backend=backend,
@@ -1296,7 +1341,12 @@ def verify_behavioral(
                         max_steps=max_steps,
                         deadline=deadline,
                     )
-                    kind = "match" if equal else "mismatch"
+                    if closure_status == "impure":
+                        return _fail("not_verifiable_impure", got_desc or "unsafe operation disallowed in sandbox")
+                    if closure_status == "limited":
+                        return _fail("not_verifiable_timeout", got_desc or "program exceeded sandbox resource limits")
+                    equal = closure_status in ("match", "both_limited")
+                    kind = closure_status
             else:
                 equal, kind, want_desc, got_desc = _compare_outcomes(
                     want_out,
@@ -1318,7 +1368,7 @@ def verify_behavioral(
                         "got": got_desc,
                     },
                 )
-            if kind == "both_timeout":
+            if kind == "both_limited":
                 timed_out_any = True
             elif kind == "match":
                 cases_passed += 1
@@ -1396,8 +1446,14 @@ def verify_behavioral(
                     "not_verifiable_impure",
                     want_out.error_msg or got_out.error_msg or "unsafe operation disallowed in sandbox",
                 )
-            if want_out.abort_code in ("resource_limit", "output_limit") or got_out.abort_code in ("resource_limit", "output_limit"):
-                continue
+            if want_out.abort_code in _RESOURCE_ABORT_CODES or got_out.abort_code in _RESOURCE_ABORT_CODES:
+                if want_out.abort_code == got_out.abort_code and want_out.abort_code != "time_limit":
+                    timed_out_any = True
+                    continue
+                return _fail(
+                    "not_verifiable_timeout",
+                    want_out.error_msg or got_out.error_msg or "program exceeded sandbox resource limits",
+                )
 
             cases_run += 1
             if (
@@ -1411,7 +1467,7 @@ def verify_behavioral(
                     want_desc = f"stdout={_short_repr(want_out.stdout)}"
                     got_desc = f"stdout={_short_repr(got_out.stdout)}"
                 else:
-                    equal, want_desc, got_desc = _compare_returned_closures(
+                    closure_status, want_desc, got_desc = _compare_returned_closures(
                         want_out.return_value,
                         got_out.return_value,
                         backend=backend,
@@ -1422,7 +1478,12 @@ def verify_behavioral(
                         max_steps=max_steps,
                         deadline=deadline,
                     )
-                    kind = "match" if equal else "mismatch"
+                    if closure_status == "impure":
+                        return _fail("not_verifiable_impure", got_desc or "unsafe operation disallowed in sandbox")
+                    if closure_status == "limited":
+                        return _fail("not_verifiable_timeout", got_desc or "program exceeded sandbox resource limits")
+                    equal = closure_status in ("match", "both_limited")
+                    kind = closure_status
             else:
                 equal, kind, want_desc, got_desc = _compare_outcomes(
                     want_out,
@@ -1444,7 +1505,7 @@ def verify_behavioral(
                         "got": got_desc,
                     },
                 )
-            if kind == "both_timeout":
+            if kind == "both_limited":
                 timed_out_any = True
             elif kind == "match":
                 cases_passed += 1

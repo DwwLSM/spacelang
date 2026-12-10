@@ -292,6 +292,46 @@ bool extract_int_abs(const Value& value, std::uint64_t& out_abs, bool& overflowe
     return false;
 }
 
+bool extract_positive_int(const Value& value, std::uint64_t& out_pos, bool& overflowed_pos) {
+    overflowed_pos = false;
+    if (value.tag == Value::Tag::INT) {
+        if (value.data.i <= 0) {
+            return false;
+        }
+        out_pos = static_cast<std::uint64_t>(value.data.i);
+        return true;
+    }
+    if (value.tag == Value::Tag::BOOL) {
+        if (!value.data.b) {
+            return false;
+        }
+        out_pos = 1ULL;
+        return true;
+    }
+    if (value.tag == Value::Tag::PYOBJ && PyLong_Check(value.data.obj)) {
+        int overflow = 0;
+        const long long raw = PyLong_AsLongLongAndOverflow(value.data.obj, &overflow);
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            return false;
+        }
+        if (overflow < 0) {
+            return false;
+        }
+        if (overflow > 0) {
+            overflowed_pos = true;
+            out_pos = std::numeric_limits<std::uint64_t>::max();
+            return true;
+        }
+        if (raw <= 0) {
+            return false;
+        }
+        out_pos = static_cast<std::uint64_t>(raw);
+        return true;
+    }
+    return false;
+}
+
 bool is_unit_int(const Value& value) {
     if (value.tag == Value::Tag::INT) {
         return value.data.i >= -1 && value.data.i <= 1;
@@ -327,34 +367,41 @@ void check_sandbox_binary_op(
     std::size_t max_seq_len
 ) {
     if (op == 17) {
+        if (is_unit_int(left)) {
+            return;
+        }
         std::uint64_t exp_abs = 0;
         bool overflowed = false;
         if (extract_int_abs(right, exp_abs, overflowed)) {
-            if (overflowed || (!is_unit_int(left) && exp_abs > max_power_exp)) {
+            if (overflowed || exp_abs > max_power_exp) {
                 throw SandboxAbort("resource_limit", "exponent exceeds sandbox limit");
             }
         } else if (right.tag == Value::Tag::FLOAT && std::abs(right.data.f) > static_cast<double>(max_power_exp)) {
-            if (!is_unit_int(left)) {
-                throw SandboxAbort("resource_limit", "exponent exceeds sandbox limit");
-            }
+            throw SandboxAbort("resource_limit", "exponent exceeds sandbox limit");
         }
         return;
     }
     if (op == 3) {
         Py_ssize_t seq_len = 0;
         std::uint64_t repeat = 0;
-        bool overflowed = false;
-        if (sequence_length(left, seq_len) && extract_int_abs(right, repeat, overflowed)) {
-            if (seq_len > 0 && (overflowed || (repeat > 0 && static_cast<std::uint64_t>(seq_len) > max_seq_len / repeat))) {
+        bool overflowed_pos = false;
+        if (sequence_length(left, seq_len) && extract_positive_int(right, repeat, overflowed_pos)) {
+            if (seq_len > 0 && (overflowed_pos || static_cast<std::uint64_t>(seq_len) > max_seq_len / repeat)) {
                 throw SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit");
             }
-        } else if (sequence_length(right, seq_len) && extract_int_abs(left, repeat, overflowed)) {
-            if (seq_len > 0 && (overflowed || (repeat > 0 && static_cast<std::uint64_t>(seq_len) > max_seq_len / repeat))) {
+        } else if (sequence_length(right, seq_len) && extract_positive_int(left, repeat, overflowed_pos)) {
+            if (seq_len > 0 && (overflowed_pos || static_cast<std::uint64_t>(seq_len) > max_seq_len / repeat)) {
                 throw SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit");
             }
         }
     }
 }
+
+struct StepsGuard {
+    std::uint64_t& dst;
+    const std::uint64_t& src;
+    ~StepsGuard() { dst = src; }
+};
 
 }  // namespace
 
@@ -687,7 +734,7 @@ void VM::populate_sandbox_overrides(pybind11::object builtin_overrides, SandboxC
     const auto mapping = builtin_overrides.cast<pybind11::dict>();
     for (const auto item : mapping) {
         const auto id = pybind11::cast<std::int64_t>(item.first);
-        sandbox.builtin_overrides[id] = item.second.ptr();
+        sandbox.builtin_overrides[id] = pybind11::reinterpret_borrow<pybind11::object>(item.second);
     }
 }
 
@@ -696,7 +743,7 @@ pybind11::object VM::resolve_builtin(std::int64_t func_id, SandboxContext* sandb
     if constexpr (Sandboxed) {
         const auto found = sandbox->builtin_overrides.find(func_id);
         if (found != sandbox->builtin_overrides.end()) {
-            return pybind11::reinterpret_borrow<pybind11::object>(found->second);
+            return found->second;
         }
         if (func_id == 10 || func_id == 2000 || func_id == 2001 || func_id == 3000 || func_id == 5000) {
             throw SandboxAbort("unsafe_operation", "builtin " + std::to_string(func_id) + " is disallowed in sandbox");
@@ -716,12 +763,20 @@ pybind11::dict VM::run_sandboxed(
     std::uint64_t max_power_exp,
     std::size_t max_seq_len
 ) {
+    stack_.clear();
+    call_stack_.clear();
+    try_stack_.clear();
+    with_stack_.clear();
+    current_ip_ = 0;
+    last_steps_ = 0;
+
     SandboxContext sandbox;
     sandbox.max_steps = max_steps;
     sandbox.max_power_exp = max_power_exp;
     sandbox.max_seq_len = max_seq_len;
     sandbox.record_calls = record_calls;
     populate_sandbox_overrides(builtin_overrides, sandbox);
+    StepsGuard steps_guard{last_steps_, sandbox.steps};
     pybind11::object result = run_impl<true>(0, &sandbox);
     pybind11::dict report;
     report["result"] = std::move(result);
@@ -754,6 +809,8 @@ pybind11::dict VM::call_function_sandboxed(
     call_stack_.clear();
     try_stack_.clear();
     with_stack_.clear();
+    current_ip_ = found->second.first;
+    last_steps_ = 0;
 
     const std::size_t arg_count = static_cast<std::size_t>(args.size());
     pybind11::object cells_obj = closure_cells.is_none() ? pybind11::object() : closure_cells;
@@ -768,6 +825,7 @@ pybind11::dict VM::call_function_sandboxed(
     sandbox.max_power_exp = max_power_exp;
     sandbox.max_seq_len = max_seq_len;
     populate_sandbox_overrides(builtin_overrides, sandbox);
+    StepsGuard steps_guard{last_steps_, sandbox.steps};
     pybind11::object result = run_impl<true>(found->second.first, &sandbox);
     pybind11::dict report;
     report["result"] = std::move(result);
@@ -1088,7 +1146,8 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                                 frame.locals[index] = Value::from_python(positional_values[index]);
                             }
                             if constexpr (Sandboxed) {
-                                if (sandbox->record_calls
+                                if (instr.op == CALL_OBJ
+                                    && sandbox->record_calls
                                     && sandbox->recorded_calls.size() < sandbox->max_recorded_calls) {
                                     sandbox->recorded_calls.append(pybind11::make_tuple(func_id_value, positional));
                                 }
@@ -1203,7 +1262,8 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                                 Value::from_python(extra_keywords);
                         }
                         if constexpr (Sandboxed) {
-                            if (sandbox->record_calls
+                            if (instr.op == CALL_OBJ
+                                && sandbox->record_calls
                                 && sandbox->recorded_calls.size() < sandbox->max_recorded_calls) {
                                 sandbox->recorded_calls.append(pybind11::make_tuple(func_id_value, positional));
                             }

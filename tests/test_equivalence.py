@@ -203,11 +203,68 @@ def test_sandbox_guards_huge_exponent_and_sequence_repeat(engine: str) -> None:
     good_asm = _asm("x = 4\n")
     big_pow = verify_py("x = 2 ** 1000000\n", good_asm, mode="behavioral", engine=engine)
     assert big_pow["ok"] is False
-    assert big_pow["error"] in ("not_equivalent", "not_verifiable_timeout")
+    assert big_pow["error"] == "not_verifiable_timeout"
 
     big_seq = verify_py("x = 'a' * 1000000\n", good_asm, mode="behavioral", engine=engine)
     assert big_seq["ok"] is False
-    assert big_seq["error"] in ("not_equivalent", "not_verifiable_timeout")
+    assert big_seq["error"] == "not_verifiable_timeout"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        ("x = 1 ** (10 ** 30)\n", "x = 1 ** (10 ** 30) + 0\n"),
+        ("x = 0 ** (10 ** 30)\n", "x = 0 * 1\n"),
+        ("s = 'abc' * (-5 * 10000)\n", "s = ''\n"),
+        ("s = 'abc' * (-2 * 30000)\n", "s = '' + ''\n"),
+    ],
+)
+def test_unit_power_and_negative_repeat_match_across_engines(
+    engine: str,
+    original: str,
+    refactored: str,
+) -> None:
+    result = verify_py(refactored, _asm(original), mode="behavioral", engine=engine)
+    assert result["ok"] is True, result
+    assert result["verification"] == "behavioral"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_huge_negative_repeat_raises_runtime_error_not_resource_limit(engine: str) -> None:
+    # CPython rejects multipliers outside Py_ssize_t with OverflowError (RuntimeError);
+    # both backends must agree on RuntimeError rather than C++ aborting with resource_limit.
+    prog = compile_py("s = 'abc' * (-(10 ** 30))\n")
+    out = select_backend(engine).run_toplevel(prog)
+    assert out.ok is False
+    assert out.abort_code is None
+    assert out.error_type == "RuntimeError"
+
+
+@pytest.mark.skipif(not _cpp_sandbox_available(), reason="native _spacelang_cpp sandbox kernel is not built")
+def test_cpp_run_sandboxed_resets_state_and_reports_abort_steps() -> None:
+    from spacelang.vm_cpp import VM as NativeVM
+
+    loop_prog = compile_py("x = 1\nwhile True:\n    x = x + 1\n")
+    py_out = select_backend("py").run_toplevel(loop_prog, max_steps=100)
+    cpp_out = select_backend("cpp").run_toplevel(loop_prog, max_steps=100)
+    assert py_out.abort_code == "step_limit"
+    assert cpp_out.abort_code == "step_limit"
+    assert cpp_out.steps == py_out.steps
+    assert cpp_out.steps > 0
+
+    # Reusing a single NativeVM instance after an abort clears stale stack/frames.
+    simple = compile_py("x = 2 + 3\nprint(x)\n")
+    vm = NativeVM(simple)
+    with pytest.raises(BaseException) as exc:
+        vm.run_sandboxed(max_steps=2)
+    assert getattr(exc.value, "code", None) == "step_limit"
+    assert vm.last_steps > 0
+    printed: list[str] = []
+    res = vm.run_sandboxed(max_steps=100, builtin_overrides={0: lambda *a: printed.append(" ".join(map(str, a)))})
+    assert printed == ["5"]
+    assert vm.stack == []
+    assert res["steps"] == vm.last_steps
 
 
 def test_static_check_detects_dunder_and_input() -> None:
@@ -230,6 +287,18 @@ def test_cpp_and_python_sandbox_backends_agree() -> None:
             "def double(v):\n    return 42\nprint(double(21))\n",
         ),
         (
+            "x = 1 ** (10 ** 30)\n",
+            "x = 1 ** (10 ** 30) + 0\n",
+        ),
+        (
+            "s = 'abc' * (-5 * 10000)\n",
+            "s = ''\n",
+        ),
+        (
+            "x = 4\n",
+            "x = 2 ** 1000000\n",
+        ),
+        (
             "print(1)\n",
             "import os\nprint(1)\n",
         ),
@@ -237,12 +306,18 @@ def test_cpp_and_python_sandbox_backends_agree() -> None:
             "x = 1\n",
             "while True:\n    x = 1\n",
         ),
+        (
+            "def make_adder(base):\n    def inner(x):\n        return base + x\n    return inner\nfn = make_adder(5)\nprint(fn(3))\n",
+            "def make_adder(base):\n    def inner(x):\n        return x + base\n    return inner\nfn = make_adder(5)\nprint(fn(3))\n",
+        ),
     ]
     for original, candidate in pairs:
         asm = _asm(original)
         py_res = verify_py(candidate, asm, mode="behavioral", engine="py")
         cpp_res = verify_py(candidate, asm, mode="behavioral", engine="cpp")
-        assert py_res["ok"] == cpp_res["ok"]
-        assert py_res["error"] == cpp_res["error"]
-        assert py_res["verification"] == cpp_res["verification"]
-        assert py_res["counterexample"] == cpp_res["counterexample"]
+        auto_res = verify_py(candidate, asm, mode="behavioral", engine="auto")
+        for other in (cpp_res, auto_res):
+            assert py_res["ok"] == other["ok"], (original, candidate, py_res, other)
+            assert py_res["error"] == other["error"], (original, candidate, py_res, other)
+            assert py_res["verification"] == other["verification"]
+            assert py_res["counterexample"] == other["counterexample"]

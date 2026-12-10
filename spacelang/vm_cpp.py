@@ -20,6 +20,10 @@ class VM:
     def globals_(self):
         return self._vm.globals
 
+    @property
+    def last_steps(self) -> int:
+        return int(getattr(self._vm, "last_steps", 0))
+
     def run(self):
         return self._vm.run()
 

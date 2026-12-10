@@ -55,6 +55,7 @@ public:
     );
     pybind11::list stack() const;
     pybind11::dict globals() const;
+    std::uint64_t last_steps() const { return last_steps_; }
 
 private:
     struct Frame {
@@ -89,6 +90,7 @@ private:
     std::vector<Value> with_stack_;
     pybind11::dict globals_;
     std::int64_t current_ip_ = 0;
+    std::uint64_t last_steps_ = 0;
 
     // Python objects the instruction handlers need. Resolved once in the
     // constructor and held as strong references: importing a module inside the
@@ -136,7 +138,7 @@ private:
         std::uint64_t max_steps = 50000;
         std::uint64_t max_power_exp = 1000;
         std::size_t max_seq_len = 100000;
-        std::unordered_map<std::int64_t, PyObject*> builtin_overrides;
+        std::unordered_map<std::int64_t, pybind11::object> builtin_overrides;
         bool record_calls = false;
         std::size_t max_recorded_calls = 64;
         pybind11::list recorded_calls;
