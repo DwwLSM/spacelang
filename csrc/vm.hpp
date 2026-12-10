@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -42,7 +43,11 @@ public:
         pybind11::object builtin_overrides = pybind11::none(),
         bool record_calls = false,
         std::uint64_t max_power_exp = 1000,
-        std::size_t max_seq_len = 100000
+        std::size_t max_seq_len = 100000,
+        double max_seconds = 0.0,
+        std::uint64_t max_int_bits = 16384,
+        pybind11::object import_override = pybind11::none(),
+        pybind11::object format_validator = pybind11::none()
     );
     pybind11::dict call_function_sandboxed(
         std::int64_t func_id,
@@ -51,7 +56,11 @@ public:
         std::uint64_t max_steps = 50000,
         pybind11::object builtin_overrides = pybind11::none(),
         std::uint64_t max_power_exp = 1000,
-        std::size_t max_seq_len = 100000
+        std::size_t max_seq_len = 100000,
+        double max_seconds = 0.0,
+        std::uint64_t max_int_bits = 16384,
+        pybind11::object import_override = pybind11::none(),
+        pybind11::object format_validator = pybind11::none()
     );
     pybind11::list stack() const;
     pybind11::dict globals() const;
@@ -110,6 +119,7 @@ private:
     std::unordered_map<std::int64_t, PyObject*> name_objects_;
     PyObject* cell_value_name_ = nullptr;
     PyObject* cell_initialized_name_ = nullptr;
+    PyObject* bit_length_name_ = nullptr;
 
     // A Closure's attributes never change after construction, so the names are
     // interned once and read through the C-API instead of PyObject_GetAttrString
@@ -138,7 +148,12 @@ private:
         std::uint64_t max_steps = 50000;
         std::uint64_t max_power_exp = 1000;
         std::size_t max_seq_len = 100000;
+        std::uint64_t max_int_bits = 16384;
+        bool has_deadline = false;
+        std::chrono::steady_clock::time_point deadline;
         std::unordered_map<std::int64_t, pybind11::object> builtin_overrides;
+        pybind11::object import_override;
+        pybind11::object format_validator;
         bool record_calls = false;
         std::size_t max_recorded_calls = 64;
         pybind11::list recorded_calls;

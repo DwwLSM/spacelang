@@ -35,6 +35,10 @@ class VM:
         record_calls: bool = False,
         max_power_exp: int = 1000,
         max_seq_len: int = 100000,
+        max_seconds: float = 0.0,
+        max_int_bits: int = 16384,
+        import_override: Any = None,
+        format_validator: Any = None,
     ) -> dict[str, Any]:
         return self._vm.run_sandboxed(
             max_steps=max_steps,
@@ -42,6 +46,10 @@ class VM:
             record_calls=record_calls,
             max_power_exp=max_power_exp,
             max_seq_len=max_seq_len,
+            max_seconds=max_seconds,
+            max_int_bits=max_int_bits,
+            import_override=import_override,
+            format_validator=format_validator,
         )
 
     def call_function_sandboxed(
@@ -54,6 +62,10 @@ class VM:
         builtin_overrides: dict[int, Any] | None = None,
         max_power_exp: int = 1000,
         max_seq_len: int = 100000,
+        max_seconds: float = 0.0,
+        max_int_bits: int = 16384,
+        import_override: Any = None,
+        format_validator: Any = None,
     ) -> dict[str, Any]:
         return self._vm.call_function_sandboxed(
             func_id,
@@ -63,6 +75,10 @@ class VM:
             builtin_overrides=builtin_overrides,
             max_power_exp=max_power_exp,
             max_seq_len=max_seq_len,
+            max_seconds=max_seconds,
+            max_int_bits=max_int_bits,
+            import_override=import_override,
+            format_validator=format_validator,
         )
 
 

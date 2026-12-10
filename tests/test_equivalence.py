@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from spacelang.asm import assemble
@@ -321,3 +323,201 @@ def test_cpp_and_python_sandbox_backends_agree() -> None:
             assert py_res["error"] == other["error"], (original, candidate, py_res, other)
             assert py_res["verification"] == other["verification"]
             assert py_res["counterexample"] == other["counterexample"]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_blocks_re_module_and_re_compile_builtin(engine: str) -> None:
+    good_asm = _asm("print(1)\n")
+    res = verify_py("import re\nprint(1)\n", good_asm, mode="behavioral", engine=engine)
+    assert res["ok"] is False
+    assert res["error"] == "not_verifiable_impure"
+
+    raw_re_call = assemble('PUSH_STR "a+"\nCALL 4000 1\nHALT\n')
+    assert check_verifiable(raw_re_call).ok is False
+    out = select_backend(engine).run_toplevel(raw_re_call)
+    assert out.ok is False
+    assert out.abort_code == "unsafe_operation"
+
+
+@pytest.mark.skipif(not _cpp_sandbox_available(), reason="native _spacelang_cpp sandbox kernel is not built")
+def test_cpp_standalone_sandbox_blocks_re_import_and_builtin_without_overrides() -> None:
+    from spacelang.errors import SandboxAbort
+    from spacelang.vm_cpp import VM as NativeVM
+
+    raw_re_call = assemble('PUSH_STR "a+"\nCALL 4000 1\nHALT\n')
+    with pytest.raises(SandboxAbort) as exc1:
+        NativeVM(raw_re_call).run_sandboxed(max_steps=100)
+    assert exc1.value.code == "unsafe_operation"
+
+    raw_re_import = assemble("IMPORT 3\nHALT\n")
+    with pytest.raises(SandboxAbort) as exc2:
+        NativeVM(raw_re_import).run_sandboxed(max_steps=100)
+    assert exc2.value.code == "unsafe_operation"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_safe_math_module_blocks_factorial_and_mutation(engine: str) -> None:
+    backend = select_backend(engine)
+    # math.factorial is omitted from the sandbox math module so huge factorials fail immediately.
+    t0 = time.monotonic()
+    out_fact = backend.run_toplevel(compile_py("import math\nx = math.factorial(10000000)\n"))
+    assert time.monotonic() - t0 < 1.0
+    assert out_fact.ok is False
+    assert out_fact.error_type == "RuntimeError"
+
+    # Mutating module attributes is blocked via STORE_ATTR and setattr.
+    out_mut = backend.run_toplevel(compile_py("import math\nmath.sqrt = 1\n"))
+    assert out_mut.ok is False
+    assert out_mut.abort_code == "unsafe_operation"
+
+    out_setattr = backend.run_toplevel(compile_py("import math\nsetattr(math, 'sqrt', 1)\n"))
+    assert out_setattr.ok is False
+    assert out_setattr.abort_code == "unsafe_operation"
+
+    # Safe math helpers still work cleanly across repeated runs.
+    res = verify_py(
+        "import math\nprint(math.fabs(-9), math.sqrt(9))\n",
+        _asm("print(9.0, 3.0)\n"),
+        mode="behavioral",
+        engine=engine,
+    )
+    assert res["ok"] is True, res
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_enforces_in_loop_wall_clock_time_limit(engine: str) -> None:
+    loop_prog = compile_py("x = 0\nwhile True:\n    x = x + 1\n")
+    t0 = time.monotonic()
+    out = select_backend(engine).run_toplevel(loop_prog, max_steps=10_000_000, max_seconds=0.05)
+    elapsed = time.monotonic() - t0
+    assert out.ok is False
+    assert out.abort_code == "time_limit"
+    assert elapsed < 1.0
+
+    t1 = time.monotonic()
+    report = verify_behavioral(loop_prog, loop_prog, engine=engine, max_steps=10_000_000, max_seconds=0.05)
+    assert time.monotonic() - t1 < 1.0
+    assert report["ok"] is False
+    assert report["error"] == "not_verifiable_timeout"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "s = 'a' * 100000\ns = s + s\n",
+        "s = 'a' * 60000\nx = f'{s}{s}'\n",
+        "def f(*a):\n    return len(a)\nxs = [1] * 60000\ny = f(*xs, *xs)\n",
+        "x = (1).to_bytes(10 ** 8, 'big')\n",
+        "f = (1).to_bytes\nx = f(length=10 ** 8, byteorder='big')\n",
+        "f = (1).to_bytes\nx = f(10 ** 8, 'big')\n",
+        "x = type(1).to_bytes(1, 10 ** 8, 'big')\n",
+        "s = 'a' * 60000\ns = s.replace('a', 'aa')\n",
+        "s = 'a' * 60000\nx = ''.join([s, s])\n",
+        "s = 'a' * 60000\nx = s.join('abc')\n",
+        "x = 'a'.zfill(200000)\n",
+        "xs = [1] * 60000\nxs.extend(xs)\n",
+        "x = 2 ** 1000\ny = x ** 1000\n",
+        "x = 2 ** 1000\nx = x * x\nx = x * x\nx = x * x\nx = x * x\ny = x * x\n",
+    ],
+)
+def test_sandbox_caps_oom_allocators_and_bignums(engine: str, source: str) -> None:
+    out = select_backend(engine).run_toplevel(compile_py(source))
+    assert out.ok is False, (engine, source, out)
+    assert out.abort_code == "resource_limit", (engine, source, out)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        ("x = (1).to_bytes(1, 'big')\nprint(len(x))\n", "print(1)\n"),
+        ("x = 2 ** 1000\ny = x + x\nprint(y == x * 2)\n", "print(True)\n"),
+        ("print('hi', end='!')\n", "print('hi!', end='')\n"),
+    ],
+)
+def test_sandbox_allows_benign_allocators_bignum_add_and_print_kw(
+    engine: str,
+    original: str,
+    refactored: str,
+) -> None:
+    res = verify_py(refactored, _asm(original), mode="behavioral", engine=engine)
+    assert res["ok"] is True, res
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_blocks_print_file_kwarg(engine: str) -> None:
+    out = select_backend(engine).run_toplevel(compile_py("print('hi', file=1)\n"))
+    assert out.ok is False
+    assert out.abort_code == "unsafe_operation"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "s = '%*s' % (200000, 'a')\n",
+        "s = '%.*f' % (200000, 1.5)\n",
+        "s = '%% %*s' % (200000, 'a')\n",
+        "s = '%d %*s' % (1000000, 200000, 'a')\n",
+    ],
+)
+def test_sandbox_blocks_oversized_percent_star_format(engine: str, source: str) -> None:
+    out = select_backend(engine).run_toplevel(compile_py(source))
+    assert out.ok is False, (engine, source, out)
+    assert out.abort_code == "resource_limit", (engine, source, out)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        ("print('%*d' % (5, 1000 * 1000))\n", "print('1000000')\n"),
+        ("print('%% %*d' % (5, 1000 * 1000))\n", "print('% 1000000')\n"),
+        ("print('%d %*s' % (1000 * 1000, 5, 'a'))\n", "print('1000000     a')\n"),
+    ],
+)
+def test_sandbox_allows_benign_percent_star_with_large_value_arg(
+    engine: str,
+    original: str,
+    refactored: str,
+) -> None:
+    res = verify_py(refactored, _asm(original), mode="behavioral", engine=engine)
+    assert res["ok"] is True, res
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        ("print('{} + {} = {}'.format(1, 2, 3))\n", "print('1 + 2 = 3')\n"),
+        ("f = '{name:.2f}'.format\nprint(f(name=1.5))\n", "print('1.50')\n"),
+        ("print('{name:.2f}'.format_map({'name': 1.5}))\n", "print('1.50')\n"),
+    ],
+)
+def test_sandbox_allows_safe_str_format(engine: str, original: str, refactored: str) -> None:
+    res = verify_py(refactored, _asm(original), mode="behavioral", engine=engine)
+    assert res["ok"] is True, res
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("source", "expected_code"),
+    [
+        ("import math\nx = '{0.__self__}'.format(math.sqrt)\n", "unsafe_operation"),
+        ("import math\nfmt = '{' + '0.__self__' + '}'\nx = fmt.format(math.sqrt)\n", "unsafe_operation"),
+        ("import math\nf = '{0.__self__}'.format\nx = f(math.sqrt)\n", "unsafe_operation"),
+        ("import math\nf = getattr('{0.__self__}', 'format')\nx = f(math.sqrt)\n", "unsafe_operation"),
+        ("x = type('').format('{0}', 1)\n", "unsafe_operation"),
+        ("x = '{0:{1}}'.format('a', 10)\n", "unsafe_operation"),
+        ("x = '{0:200000}'.format('a')\n", "resource_limit"),
+    ],
+)
+def test_sandbox_blocks_unsafe_or_oversized_str_format(
+    engine: str,
+    source: str,
+    expected_code: str,
+) -> None:
+    out = select_backend(engine).run_toplevel(compile_py(source))
+    assert out.ok is False, (engine, source, out)
+    assert out.abort_code == expected_code, (engine, source, out)

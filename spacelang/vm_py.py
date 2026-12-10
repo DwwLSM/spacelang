@@ -138,6 +138,9 @@ class VM:
             return func(*args, **kwargs)
         return func(*args)
 
+    def _do_import(self, module_id: int) -> Any:
+        return do_import(module_id, self.globals_)
+
     def _collect_args(self, nargs: int) -> list[Any]:
         args = []
         for _ in range(nargs):
@@ -987,10 +990,7 @@ class VM:
                     kwargs[self._name(int(name))] = value
                 if func_id >= 10000:
                     raise TypeError(line=0, ip=self.ip, msg="CALL_KW is not supported for user functions")
-                func = ALL_BUILTINS.get(func_id)
-                if func is None:
-                    raise UndefinedFunc(line=0, ip=self.ip, msg=f"undefined callable {func_id}")
-                self._push(func(*positional, **kwargs))
+                self._push(self._call_builtin(func_id, positional, kwargs))
                 self.ip += 1
                 continue
 
@@ -1000,10 +1000,7 @@ class VM:
                 if not isinstance(keywords, dict) or not isinstance(positional, list):
                     raise TypeError(line=instr.line, ip=self.ip, msg="invalid expanded call arguments")
                 func_id = int(args[0])
-                func = ALL_BUILTINS.get(func_id)
-                if func is None:
-                    raise UndefinedFunc(line=instr.line, ip=self.ip, msg=f"undefined callable {func_id}")
-                self._push(func(*positional, **keywords))
+                self._push(self._call_builtin(func_id, positional, keywords))
                 self.ip += 1
                 continue
 
@@ -1022,7 +1019,7 @@ class VM:
 
             if op == OP.IMPORT:
                 module_id = int(args[0])
-                self._push(do_import(module_id, self.globals_))
+                self._push(self._do_import(module_id))
                 self.ip += 1
                 continue
 
