@@ -174,11 +174,33 @@ gate (configurable under **LLM settings → Verification gate** or `--llm-verify
    one non-erroring witness, the mirror is accepted with an **equivalent** badge
    (`verification: "behavioral"`).
 
-Programs that use impure or non-deterministic operations (`open`, `os`, `sys`,
-`random`, or dunder attributes) are never executed by the behavioral tier and
-require exact instruction equality (`not_verifiable_impure`). If a rewrite fails
-verification, the editor keeps your text and reports either the concrete
-behavioral counterexample or the first differing instruction:
+Programs that use impure, non-deterministic, or sandbox-restricted operations
+are never executed by the behavioral tier and require exact instruction equality
+(`--llm-verify-mode exact`, reported as `not_verifiable_impure`):
+
+- Disallowed builtins and modules: `open`, `os`, `sys`, `random`, and `re`
+  (removed to prevent catastrophic regex backtracking / ReDoS).
+- Unrestricted `math` helpers: `math` is exposed via an isolated, read-only
+  per-run module containing O(1) numeric functions and constants; super-linear
+  allocators (`math.factorial`, `math.comb`, `math.perm`, `math.prod`,
+  `math.fsum`, `math.sumprod`) are omitted and require exact mode.
+- Dunder attributes (`__...__`) and unsafe `.format()` / `.format_map()`
+  templates: attribute or subscript traversal (e.g. `{0.__self__}`,
+  `{0[__globals__]}`), nested dynamic format specifications (e.g.
+  `{:{width}}`), and unbound `str.format` calls require exact mode. Plain
+  formatting such as `"{} + {} = {}".format(1, 2, 3)` and
+  `"{name:.2f}".format_map(...)` is validated at runtime and allowed.
+
+Each sandboxed run also enforces step limits (`50,000` steps), an in-loop
+wall-clock budget (`2.0 s` total / `0.5 s` per run), output caps (`65,536`
+chars), and sequence/bignum/allocator ceilings (`100,000` elements/chars,
+`16,384`-bit integers). Because verification runs in-process over CPython
+objects, this is an application-level guard for local developer tooling rather
+than an OS-level process sandbox (a single synchronous C call cannot be
+interrupted mid-call).
+
+If a rewrite fails verification, the editor keeps your text and reports either
+the concrete behavioral counterexample or the first differing instruction:
 
 ```
 Mirror rejected: func#10000(0) returned 42 instead of 0 (instruction 4: "OP 3" vs "PUSH_INT 42").

@@ -1194,7 +1194,13 @@ def _safe_deepcopy(value: Any) -> Any:
         return value
 
 
-def _values_equal(left: Any, right: Any, _seen: set[tuple[int, int]] | None = None) -> bool:
+def _values_equal(
+    left: Any,
+    right: Any,
+    _active: set[tuple[int, int]] | None = None,
+    _known_equal: set[tuple[int, int]] | None = None,
+    _cycle_hit: list[bool] | None = None,
+) -> bool:
     """Strict type-aware deep equality (e.g. ``1`` != ``True``, ``1`` != ``1.0``)."""
     if type(left) is not type(right):
         return False
@@ -1206,57 +1212,81 @@ def _values_equal(left: Any, right: Any, _seen: set[tuple[int, int]] | None = No
         return (left.start, left.stop, left.step) == (right.start, right.stop, right.step)
     if isinstance(left, slice):
         return (
-            _values_equal(left.start, right.start, _seen)
-            and _values_equal(left.stop, right.stop, _seen)
-            and _values_equal(left.step, right.step, _seen)
+            _values_equal(left.start, right.start, _active, _known_equal, _cycle_hit)
+            and _values_equal(left.stop, right.stop, _active, _known_equal, _cycle_hit)
+            and _values_equal(left.step, right.step, _active, _known_equal, _cycle_hit)
         )
 
     pair = (id(left), id(right))
-    if _seen is None:
-        _seen = set()
-    if pair in _seen:
+    if _active is None:
+        _active = set()
+    if _known_equal is None:
+        _known_equal = set()
+    if _cycle_hit is None:
+        _cycle_hit = [False]
+    if pair in _known_equal:
         return True
-    _seen.add(pair)
+    if pair in _active:
+        _cycle_hit[0] = True
+        return True
 
-    if isinstance(left, (list, tuple)):
-        return len(left) == len(right) and all(
-            _values_equal(a, b, _seen) for a, b in zip(left, right)
-        )
-    if isinstance(left, dict):
-        if len(left) != len(right):
-            return False
-        left_items = list(left.items())
-        right_items = list(right.items())
-        used = [False] * len(right_items)
-        for lk, lv in left_items:
-            matched = False
-            for idx, (rk, rv) in enumerate(right_items):
-                if not used[idx] and _values_equal(lk, rk, _seen) and _values_equal(lv, rv, _seen):
-                    used[idx] = True
-                    matched = True
-                    break
-            if not matched:
-                return False
-        return True
-    if isinstance(left, set):
-        if len(left) != len(right):
-            return False
-        right_list = list(right)
-        used = [False] * len(right_list)
-        for item in left:
-            matched = False
-            for idx, candidate in enumerate(right_list):
-                if not used[idx] and _values_equal(item, candidate, _seen):
-                    used[idx] = True
-                    matched = True
-                    break
-            if not matched:
-                return False
-        return True
+    _active.add(pair)
+    prev_cycle_hit = _cycle_hit[0]
+    _cycle_hit[0] = False
+    result = False
     try:
-        return bool(left == right)
-    except Exception:
-        return False
+        if isinstance(left, (list, tuple)):
+            result = len(left) == len(right) and all(
+                _values_equal(a, b, _active, _known_equal, _cycle_hit) for a, b in zip(left, right)
+            )
+        elif isinstance(left, dict):
+            if len(left) == len(right):
+                left_items = list(left.items())
+                right_items = list(right.items())
+                used = [False] * len(right_items)
+                result = True
+                for lk, lv in left_items:
+                    matched = False
+                    for idx, (rk, rv) in enumerate(right_items):
+                        if (
+                            not used[idx]
+                            and _values_equal(lk, rk, _active, _known_equal, _cycle_hit)
+                            and _values_equal(lv, rv, _active, _known_equal, _cycle_hit)
+                        ):
+                            used[idx] = True
+                            matched = True
+                            break
+                    if not matched:
+                        result = False
+                        break
+        elif isinstance(left, set):
+            if len(left) == len(right):
+                right_list = list(right)
+                used = [False] * len(right_list)
+                result = True
+                for item in left:
+                    matched = False
+                    for idx, candidate in enumerate(right_list):
+                        if not used[idx] and _values_equal(item, candidate, _active, _known_equal, _cycle_hit):
+                            used[idx] = True
+                            matched = True
+                            break
+                    if not matched:
+                        result = False
+                        break
+        else:
+            try:
+                result = bool(left == right)
+            except Exception:
+                result = False
+    finally:
+        _active.discard(pair)
+        sub_cycle_hit = _cycle_hit[0]
+        _cycle_hit[0] = prev_cycle_hit or sub_cycle_hit
+
+    if result and (not sub_cycle_hit or not _active):
+        _known_equal.add(pair)
+    return result
 
 
 def _short_repr(value: Any, limit: int = 80) -> str:
@@ -1820,7 +1850,7 @@ def verify_behavioral(
             stdin_lines=feed,
             max_steps=max_steps,
             max_seconds=_per_run_seconds(deadline),
-            record_calls=(feed_index == 0),
+            record_calls=True,
         )
         got_out = backend.run_toplevel(
             got_program,
@@ -1832,8 +1862,10 @@ def verify_behavioral(
         if feed_index == 0:
             primary_want_out = want_out
             primary_got_out = got_out
-            for fid, call_args in want_out.recorded_calls:
-                observed_by_func.setdefault(fid, []).append(call_args)
+        for fid, call_args in want_out.recorded_calls:
+            bucket = observed_by_func.setdefault(fid, [])
+            if len(bucket) < MAX_RECORDED_CALLS:
+                bucket.append(call_args)
 
         if want_out.abort_code == "unsafe_operation" or got_out.abort_code == "unsafe_operation":
             return _fail(
@@ -1850,18 +1882,11 @@ def verify_behavioral(
         if uses_input:
             io_cases += 1
 
-        silent_toplevel = (
-            want_out.stdout == ""
-            and got_out.stdout == ""
-            and want_out.return_value is None
-            and got_out.return_value is None
-            and not want_out.stack
-            and not got_out.stack
-        )
+        compare_globals = want_out.stdout == "" and got_out.stdout == ""
         equal, kind, want_desc, got_desc = _compare_outcomes(
             want_out,
             got_out,
-            compare_globals=silent_toplevel,
+            compare_globals=compare_globals,
             compare_stack=True,
         )
         if not equal:
@@ -1890,8 +1915,11 @@ def verify_behavioral(
     got_fns = _discover_toplevel_functions(got_program)
     paired_fns, unmatched_fns = _pair_toplevel_functions(want_fns, got_fns)
 
-    if unmatched_fns and not uses_input:
-        ids = ", ".join(f"func#{f.func_id}(arity={f.arity})" for f in unmatched_fns)
+    unmatched_uncalled = [
+        f for f in unmatched_fns if not (uses_input and f.func_id in observed_by_func)
+    ]
+    if unmatched_uncalled:
+        ids = ", ".join(f"func#{f.func_id}(arity={f.arity})" for f in unmatched_uncalled)
         return _fail(
             "not_verifiable",
             f"could not align refactored functions for differential testing: {ids}",

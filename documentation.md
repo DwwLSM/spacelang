@@ -1046,9 +1046,17 @@ Every answer is verified locally before it is shown through a two-tier gate
    instructions differ, executing both programs on top-level code, scripted
    `input()` feeds, and generated function arguments using the native C++17
    `csrc` sandboxed kernel (with an automatic pure-Python `SafeVM` fallback).
-   Impure or non-deterministic programs (`open`, `os`, `sys`, `random`, dunder
-   access) are refused by the behavioral tier and require exact instruction
-   equality.
+   Impure, non-deterministic, or sandbox-restricted programs — including `open`,
+   `os`, `sys`, `random`, `re` (omitted to prevent ReDoS), super-linear `math`
+   helpers (`math.factorial`, `math.comb`, `math.perm`, `math.prod`,
+   `math.fsum`, `math.sumprod`), dunder attributes, attribute/subscript
+   traversal in `.format()` / `.format_map()` (such as `{0.__self__}`), and
+   nested dynamic format specs (`{:{width}}`) — require `--llm-verify-mode
+   exact`. Runs enforce step budgets, in-loop wall-clock timeouts (`2.0 s`
+   total / `0.5 s` per run), and sequence/allocator/bignum ceilings (`100,000`
+   elements, `16,384`-bit integers); as an in-process CPython sandbox, it is an
+   application-level developer guard rather than an OS-isolated process sandbox
+   (individual synchronous C calls cannot be preempted mid-call).
 
 A mismatch is reported as `not_equivalent` with the first differing instruction
 and any behavioral counterexample, and the editor keeps its text. There is no

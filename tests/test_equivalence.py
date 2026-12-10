@@ -7,7 +7,7 @@ import time
 import pytest
 
 from spacelang.asm import assemble
-from spacelang.equivalence import check_verifiable, select_backend, verify_behavioral
+from spacelang.equivalence import _values_equal, check_verifiable, select_backend, verify_behavioral
 from spacelang.pyfront import compile_py
 from spacelang.web_bridge import convert, verify_py
 
@@ -521,3 +521,88 @@ def test_sandbox_blocks_unsafe_or_oversized_str_format(
     out = select_backend(engine).run_toplevel(compile_py(source))
     assert out.ok is False, (engine, source, out)
     assert out.abort_code == expected_code, (engine, source, out)
+
+
+def test_values_equal_does_not_poison_memo_on_backtracking() -> None:
+    # A speculative mismatch inside a dict/set comparison must not poison later
+    # comparisons of the same object-id pair.
+    shared_a = [1]
+    shared_b = [2]
+    dict_left = {"first": shared_a, "second": shared_a}
+    dict_right = {"other": shared_b, "second": shared_b}
+    assert _values_equal(dict_left, dict_right) is False
+
+    # Genuine backtracking where key "x" fails against "y" then succeeds against "x",
+    # followed by a distinct pair that must NOT be falsely treated as equal.
+    box_l = [10]
+    box_r = [20]
+    left = {"k1": box_l, "k2": [10]}
+    right = {"k1": box_r, "k2": box_r}
+    assert _values_equal(left, right) is False
+
+    # Cyclic structures: equal cycles match, unequal cycles (even with wrappers) do not.
+    cyc_a: list = [1]
+    cyc_a.append(cyc_a)
+    cyc_b: list = [1]
+    cyc_b.append(cyc_b)
+    cyc_c: list = [2]
+    cyc_c.append(cyc_c)
+    assert _values_equal(cyc_a, cyc_b) is True
+    assert _values_equal(cyc_a, cyc_c) is False
+
+    wrap_a: list = [None, 1]
+    wrap_a[0] = [wrap_a]
+    wrap_b: list = [None, 2]
+    wrap_b[0] = [wrap_b]
+    assert _values_equal({"w": wrap_a, "inner": wrap_a[0]}, {"w": wrap_b, "inner": wrap_b[0]}) is False
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_compares_globals_when_assembly_leaves_stack_value(engine: str) -> None:
+    want = assemble(
+        ".name x=0\n"
+        "PUSH_INT 1\n"
+        "STORE_GLOBAL x\n"
+        "PUSH_INT 2\n"
+        "HALT\n"
+    )
+    got = assemble(
+        ".name x=0\n"
+        "PUSH_INT 99\n"
+        "STORE_GLOBAL x\n"
+        "PUSH_INT 2\n"
+        "HALT\n"
+    )
+    report = verify_behavioral(want, got, engine=engine)
+    assert report["ok"] is False
+    assert report["error"] == "not_equivalent"
+    assert report["counterexample"] is not None
+    assert "globals=" in report["counterexample"]["want"]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_uses_input_rejects_unmatched_uncalled_function_but_allows_called_helper_refactor(engine: str) -> None:
+    # An uncalled function in an input() program that disappears/changes arity cannot be verified.
+    want_uncalled = (
+        "def unused_api(a, b):\n    return a + b\n"
+        "s = input()\nprint(s)\n"
+    )
+    got_uncalled = (
+        "def unused_api(a):\n    return a\n"
+        "s = input()\nprint(s)\n"
+    )
+    res_uncalled = verify_py(got_uncalled, _asm(want_uncalled), mode="behavioral", engine=engine)
+    assert res_uncalled["ok"] is False
+    assert res_uncalled["error"] == "not_verifiable"
+
+    # A helper that IS exercised during stdin runs can still be refactored/inlined cleanly.
+    want_called = (
+        "def fmt(a, b):\n    return a + '-' + b\n"
+        "x = input()\ny = input()\nprint(fmt(x, y))\n"
+    )
+    got_called = (
+        "def join_pair(a, b, sep):\n    return a + sep + b\n"
+        "x = input()\ny = input()\nprint(join_pair(x, y, '-'))\n"
+    )
+    res_called = verify_py(got_called, _asm(want_called), mode="behavioral", engine=engine)
+    assert res_called["ok"] is True, res_called
