@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -15,6 +17,14 @@
 
 namespace spacelang {
 
+class SandboxAbort : public std::runtime_error {
+public:
+    std::string code;
+
+    SandboxAbort(std::string code_value, std::string message)
+        : std::runtime_error(std::move(message)), code(std::move(code_value)) {}
+};
+
 class VM {
 public:
     explicit VM(pybind11::object program);
@@ -28,8 +38,33 @@ public:
     VM& operator=(VM&&) = delete;
 
     pybind11::object run();
+    pybind11::dict run_sandboxed(
+        std::uint64_t max_steps = 50000,
+        pybind11::object builtin_overrides = pybind11::none(),
+        bool record_calls = false,
+        std::uint64_t max_power_exp = 1000,
+        std::size_t max_seq_len = 100000,
+        double max_seconds = 0.0,
+        std::uint64_t max_int_bits = 16384,
+        pybind11::object import_override = pybind11::none(),
+        pybind11::object format_validator = pybind11::none()
+    );
+    pybind11::dict call_function_sandboxed(
+        std::int64_t func_id,
+        pybind11::sequence args,
+        pybind11::object closure_cells = pybind11::none(),
+        std::uint64_t max_steps = 50000,
+        pybind11::object builtin_overrides = pybind11::none(),
+        std::uint64_t max_power_exp = 1000,
+        std::size_t max_seq_len = 100000,
+        double max_seconds = 0.0,
+        std::uint64_t max_int_bits = 16384,
+        pybind11::object import_override = pybind11::none(),
+        pybind11::object format_validator = pybind11::none()
+    );
     pybind11::list stack() const;
     pybind11::dict globals() const;
+    std::uint64_t last_steps() const { return last_steps_; }
 
 private:
     struct Frame {
@@ -64,6 +99,7 @@ private:
     std::vector<Value> with_stack_;
     pybind11::dict globals_;
     std::int64_t current_ip_ = 0;
+    std::uint64_t last_steps_ = 0;
 
     // Python objects the instruction handlers need. Resolved once in the
     // constructor and held as strong references: importing a module inside the
@@ -83,6 +119,7 @@ private:
     std::unordered_map<std::int64_t, PyObject*> name_objects_;
     PyObject* cell_value_name_ = nullptr;
     PyObject* cell_initialized_name_ = nullptr;
+    PyObject* bit_length_name_ = nullptr;
 
     // A Closure's attributes never change after construction, so the names are
     // interned once and read through the C-API instead of PyObject_GetAttrString
@@ -106,6 +143,30 @@ private:
     std::vector<std::vector<Value>> locals_pool_;
     std::vector<std::vector<bool>> initialized_pool_;
 
+    struct SandboxContext {
+        std::uint64_t steps = 0;
+        std::uint64_t max_steps = 50000;
+        std::uint64_t max_power_exp = 1000;
+        std::size_t max_seq_len = 100000;
+        std::uint64_t max_int_bits = 16384;
+        bool has_deadline = false;
+        std::chrono::steady_clock::time_point deadline;
+        std::unordered_map<std::int64_t, pybind11::object> builtin_overrides;
+        pybind11::object import_override;
+        pybind11::object format_validator;
+        bool record_calls = false;
+        std::size_t max_recorded_calls = 64;
+        pybind11::list recorded_calls;
+    };
+
+    template <bool Sandboxed>
+    pybind11::object run_impl(std::int64_t start_ip, SandboxContext* sandbox);
+    template <bool Sandboxed>
+    pybind11::object resolve_builtin(std::int64_t func_id, SandboxContext* sandbox);
+    static void populate_sandbox_overrides(
+        pybind11::object builtin_overrides,
+        SandboxContext& sandbox
+    );
     void cache_python_objects();
     bool is_cell(const Value& value) const;
     PyObject* name_object(std::int64_t name_id) const;

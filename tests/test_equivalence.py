@@ -1,0 +1,670 @@
+"""Tests for two-tier (exact + sandboxed differential behavioral) equivalence."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from spacelang.asm import assemble
+from spacelang.equivalence import (
+    SandboxConfig,
+    _values_equal,
+    check_verifiable,
+    select_backend,
+    verify_behavioral,
+)
+from spacelang.pyfront import compile_py
+from spacelang.web_bridge import convert, verify_py
+
+
+def _cpp_sandbox_available() -> bool:
+    try:
+        from spacelang.vm_cpp import SUPPORTS_SANDBOX
+    except ImportError:
+        return False
+    return bool(SUPPORTS_SANDBOX)
+
+
+ENGINES = [
+    "py",
+    pytest.param(
+        "cpp",
+        marks=pytest.mark.skipif(
+            not _cpp_sandbox_available(),
+            reason="native _spacelang_cpp sandbox kernel is not built",
+        ),
+    ),
+]
+
+
+def _asm(py_source: str) -> str:
+    res = convert(py_source, "py")
+    assert res["ok"] is True, res
+    return res["texts"]["spasm"]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        (
+            "def add(a, b):\n    return a + b\nprint(add(3, 4))\n",
+            "def add(a, b):\n    return b + a\nprint(add(3, 4))\n",
+        ),
+        (
+            "def double(value):\n    return value * 2\nprint(double(21))\n",
+            "def double(value):\n    return value + value\nprint(double(21))\n",
+        ),
+        (
+            "def sum_to(n):\n    total = 0\n    i = 0\n    while i < n:\n        total = total + i\n        i = i + 1\n    return total\nprint(sum_to(5))\n",
+            "def sum_to(n):\n    total = 0\n    for i in range(n):\n        total = total + i\n    return total\nprint(sum_to(5))\n",
+        ),
+        (
+            "def quad(x):\n    return x * x + 1\nprint(quad(4))\n",
+            "def quad(x):\n    sq = x * x\n    out = sq + 1\n    return out\nprint(quad(4))\n",
+        ),
+        (
+            "def double(value):\n    return value * 2\nprint(double(21))\n",
+            "def add(a, b):\n    return a + b\ndef double(value):\n    return add(value, value)\nprint(double(21))\n",
+        ),
+        (
+            "def inc(x):\n    return x + 1\ndef main(x):\n    return inc(x) * 2\nprint(main(3))\n",
+            "def main(x):\n    return (x + 1) * 2\nprint(main(3))\n",
+        ),
+        (
+            "def make_adder(base):\n    def inner(x):\n        return base + x\n    return inner\nfn = make_adder(5)\nprint(fn(3))\n",
+            "def make_adder(base):\n    def inner(x):\n        return x + base\n    return inner\nfn = make_adder(5)\nprint(fn(3))\n",
+        ),
+        (
+            "a = input()\nb = input()\nprint(a + '-' + b)\n",
+            "first = input()\nsecond = input()\njoined = first + '-'\nprint(joined + second)\n",
+        ),
+        (
+            "import math\ndef mag(x):\n    return math.fabs(x)\nprint(mag(-9))\n",
+            "def mag(x):\n    return float(abs(x))\nprint(mag(-9))\n",
+        ),
+    ],
+)
+def test_behavioral_accepts_refactors_that_exact_rejects(engine: str, original: str, refactored: str) -> None:
+    asm = _asm(original)
+    exact = verify_py(refactored, asm, mode="exact", engine=engine)
+    assert exact["ok"] is False
+    assert exact["error"] == "not_equivalent"
+
+    behavioral = verify_py(refactored, asm, mode="behavioral", engine=engine)
+    assert behavioral["ok"] is True, behavioral
+    assert behavioral["verification"] == "behavioral"
+    assert behavioral["behavioral"]["engine"] == engine
+    assert behavioral["behavioral"]["cases_passed"] >= 1
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_exact_fast_path_succeeds_without_running_vm(engine: str) -> None:
+    source = "def double(value):\n    return value * 2\nprint(double(21))\n"
+    result = verify_py(source, _asm(source), mode="behavioral", engine=engine)
+    assert result["ok"] is True
+    assert result["verification"] == "exact"
+    assert result["behavioral"] is None
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_catches_hardcoded_constant_cheat(engine: str) -> None:
+    original = "def double(value):\n    return value * 2\nprint(double(21))\n"
+    cheated = "def double(value):\n    return 42\nprint(double(21))\n"
+    result = verify_py(cheated, _asm(original), mode="behavioral", engine=engine)
+    assert result["ok"] is False
+    assert result["error"] == "not_equivalent"
+    assert result["counterexample"] is not None
+    assert result["counterexample"]["target"] == "func#10000"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_catches_off_by_one_loop_bug(engine: str) -> None:
+    original = (
+        "def sum_to(n):\n    total = 0\n    for i in range(n):\n        total = total + i\n    return total\n"
+        "print(sum_to(0))\n"
+    )
+    buggy = (
+        "def sum_to(n):\n    total = 0\n    i = 0\n    while i <= n:\n        total = total + i\n        i = i + 1\n    return total\n"
+        "print(sum_to(0))\n"
+    )
+    result = verify_py(buggy, _asm(original), mode="behavioral", engine=engine)
+    assert result["ok"] is False
+    assert result["error"] == "not_equivalent"
+    assert result["counterexample"] is not None
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "candidate"),
+    [
+        ("def f(x):\n    return 1\nprint(f(0))\n", "def f(x):\n    return True\nprint(f(0))\n"),
+        ("def f(x):\n    return 1\nprint(f(0))\n", "def f(x):\n    return 1.0\nprint(f(0))\n"),
+        ("def div(x):\n    return 10 // x\nprint(div(2))\n", "def div(x):\n    return 10 // (x + 1)\nprint(div(2))\n"),
+        ("import math\ndef root(x):\n    return math.sqrt(x)\nprint(root(9))\n", "def root(x):\n    return x ** 0.5\nprint(root(9))\n"),
+    ],
+)
+def test_behavioral_catches_type_and_exception_divergences(engine: str, original: str, candidate: str) -> None:
+    result = verify_py(candidate, _asm(original), mode="behavioral", engine=engine)
+    assert result["ok"] is False
+    assert result["error"] == "not_equivalent"
+    assert result["counterexample"] is not None
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_rejects_stack_vs_global_mismatch(engine: str) -> None:
+    listing = "PUSH_INT 2\nPUSH_INT 3\nOP 1\nHALT"
+    result = verify_py("result = 2 + 3\n", listing, mode="behavioral", engine=engine)
+    assert result["ok"] is False
+    assert result["error"] == "not_equivalent"
+    assert result["counterexample"] is not None
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "impure_source",
+    [
+        "f = open('should_not_exist.txt', 'w')\n",
+        "import os\nprint(1)\n",
+        "import random\nprint(1)\n",
+        "x = 1\nprint(getattr(x, '__class__'))\n",
+    ],
+)
+def test_sandbox_rejects_impure_programs(engine: str, impure_source: str, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    original = "print(1)\n"
+    result = verify_py(impure_source, _asm(original), mode="behavioral", engine=engine)
+    assert result["ok"] is False
+    assert result["error"] == "not_verifiable_impure"
+    assert not (tmp_path / "should_not_exist.txt").exists()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_aborts_infinite_loop_even_inside_try(engine: str) -> None:
+    # Assemble a TRY block that tries to catch errors around an infinite loop.
+    loop_asm = (
+        "TRY 4 0\n"
+        "JMP 1\n"
+        "END_TRY\n"
+        "HALT\n"
+        "PUSH_INT 99\n"
+        "END_TRY\n"
+        "HALT\n"
+    )
+    want_prog = assemble(loop_asm)
+    got_prog = compile_py("while True:\n    x = 1\n")
+    report = verify_behavioral(want_prog, got_prog, engine=engine, max_steps=500)
+    assert report["ok"] is False
+    assert report["error"] == "not_verifiable_timeout"
+
+    # When only the candidate loops forever, it is caught as not_equivalent.
+    good_asm = _asm("x = 1\n")
+    mismatch = verify_py("while True:\n    x = 1\n", good_asm, mode="behavioral", engine=engine)
+    assert mismatch["ok"] is False
+    assert mismatch["error"] == "not_equivalent"
+    assert mismatch["counterexample"]["got"] == "abort:step_limit"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_guards_huge_exponent_and_sequence_repeat(engine: str) -> None:
+    good_asm = _asm("x = 4\n")
+    big_pow = verify_py("x = 2 ** 1000000\n", good_asm, mode="behavioral", engine=engine)
+    assert big_pow["ok"] is False
+    assert big_pow["error"] == "not_verifiable_timeout"
+
+    big_seq = verify_py("x = 'a' * 1000000\n", good_asm, mode="behavioral", engine=engine)
+    assert big_seq["ok"] is False
+    assert big_seq["error"] == "not_verifiable_timeout"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        ("x = 1 ** (10 ** 30)\n", "x = 1 ** (10 ** 30) + 0\n"),
+        ("x = 0 ** (10 ** 30)\n", "x = 0 * 1\n"),
+        ("s = 'abc' * (-5 * 10000)\n", "s = ''\n"),
+        ("s = 'abc' * (-2 * 30000)\n", "s = '' + ''\n"),
+    ],
+)
+def test_unit_power_and_negative_repeat_match_across_engines(
+    engine: str,
+    original: str,
+    refactored: str,
+) -> None:
+    result = verify_py(refactored, _asm(original), mode="behavioral", engine=engine)
+    assert result["ok"] is True, result
+    assert result["verification"] == "behavioral"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_huge_negative_repeat_raises_runtime_error_not_resource_limit(engine: str) -> None:
+    # CPython rejects multipliers outside Py_ssize_t with OverflowError (RuntimeError);
+    # both backends must agree on RuntimeError rather than C++ aborting with resource_limit.
+    prog = compile_py("s = 'abc' * (-(10 ** 30))\n")
+    out = select_backend(engine).run_toplevel(prog)
+    assert out.ok is False
+    assert out.abort_code is None
+    assert out.error_type == "RuntimeError"
+
+
+@pytest.mark.skipif(not _cpp_sandbox_available(), reason="native _spacelang_cpp sandbox kernel is not built")
+def test_cpp_run_sandboxed_resets_state_and_reports_abort_steps() -> None:
+    from spacelang.vm_cpp import VM as NativeVM
+
+    loop_prog = compile_py("x = 1\nwhile True:\n    x = x + 1\n")
+    py_out = select_backend("py").run_toplevel(loop_prog, max_steps=100)
+    cpp_out = select_backend("cpp").run_toplevel(loop_prog, max_steps=100)
+    assert py_out.abort_code == "step_limit"
+    assert cpp_out.abort_code == "step_limit"
+    assert cpp_out.steps == py_out.steps
+    assert cpp_out.steps > 0
+
+    # Reusing a single NativeVM instance after an abort clears stale stack/frames.
+    simple = compile_py("x = 2 + 3\nprint(x)\n")
+    vm = NativeVM(simple)
+    with pytest.raises(BaseException) as exc:
+        vm.run_sandboxed(max_steps=2)
+    assert getattr(exc.value, "code", None) == "step_limit"
+    assert vm.last_steps > 0
+    printed: list[str] = []
+    res = vm.run_sandboxed(max_steps=100, builtin_overrides={0: lambda *a: printed.append(" ".join(map(str, a)))})
+    assert printed == ["5"]
+    assert vm.stack == []
+    assert res["steps"] == vm.last_steps
+
+
+def test_static_check_detects_dunder_and_input() -> None:
+    assert check_verifiable(compile_py("x = input()\nprint(x)\n")).uses_input is True
+    assert check_verifiable(compile_py("x = open('a', 'r')\n")).ok is False
+    dunder_prog = assemble(".name __class__=0\nPUSH_INT 1\nGET_ATTR __class__\nHALT\n")
+    assert check_verifiable(dunder_prog).ok is False
+
+
+@pytest.mark.skipif(not _cpp_sandbox_available(), reason="native _spacelang_cpp sandbox kernel is not built")
+def test_cpp_and_python_sandbox_backends_agree() -> None:
+    assert select_backend("auto").name == "cpp"
+    pairs = [
+        (
+            "def double(v):\n    return v * 2\nprint(double(21))\n",
+            "def double(v):\n    return v + v\nprint(double(21))\n",
+        ),
+        (
+            "def double(v):\n    return v * 2\nprint(double(21))\n",
+            "def double(v):\n    return 42\nprint(double(21))\n",
+        ),
+        (
+            "x = 1 ** (10 ** 30)\n",
+            "x = 1 ** (10 ** 30) + 0\n",
+        ),
+        (
+            "s = 'abc' * (-5 * 10000)\n",
+            "s = ''\n",
+        ),
+        (
+            "x = 4\n",
+            "x = 2 ** 1000000\n",
+        ),
+        (
+            "print(1)\n",
+            "import os\nprint(1)\n",
+        ),
+        (
+            "x = 1\n",
+            "while True:\n    x = 1\n",
+        ),
+        (
+            "def make_adder(base):\n    def inner(x):\n        return base + x\n    return inner\nfn = make_adder(5)\nprint(fn(3))\n",
+            "def make_adder(base):\n    def inner(x):\n        return x + base\n    return inner\nfn = make_adder(5)\nprint(fn(3))\n",
+        ),
+    ]
+    for original, candidate in pairs:
+        asm = _asm(original)
+        py_res = verify_py(candidate, asm, mode="behavioral", engine="py")
+        cpp_res = verify_py(candidate, asm, mode="behavioral", engine="cpp")
+        auto_res = verify_py(candidate, asm, mode="behavioral", engine="auto")
+        for other in (cpp_res, auto_res):
+            assert py_res["ok"] == other["ok"], (original, candidate, py_res, other)
+            assert py_res["error"] == other["error"], (original, candidate, py_res, other)
+            assert py_res["verification"] == other["verification"]
+            assert py_res["counterexample"] == other["counterexample"]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_blocks_re_module_and_re_compile_builtin(engine: str) -> None:
+    good_asm = _asm("print(1)\n")
+    res = verify_py("import re\nprint(1)\n", good_asm, mode="behavioral", engine=engine)
+    assert res["ok"] is False
+    assert res["error"] == "not_verifiable_impure"
+
+    raw_re_call = assemble('PUSH_STR "a+"\nCALL 4000 1\nHALT\n')
+    assert check_verifiable(raw_re_call).ok is False
+    out = select_backend(engine).run_toplevel(raw_re_call)
+    assert out.ok is False
+    assert out.abort_code == "unsafe_operation"
+
+
+@pytest.mark.skipif(not _cpp_sandbox_available(), reason="native _spacelang_cpp sandbox kernel is not built")
+def test_cpp_standalone_sandbox_blocks_re_import_and_builtin_without_overrides() -> None:
+    from spacelang.errors import SandboxAbort
+    from spacelang.vm_cpp import VM as NativeVM
+
+    raw_re_call = assemble('PUSH_STR "a+"\nCALL 4000 1\nHALT\n')
+    with pytest.raises(SandboxAbort) as exc1:
+        NativeVM(raw_re_call).run_sandboxed(max_steps=100)
+    assert exc1.value.code == "unsafe_operation"
+
+    raw_re_import = assemble("IMPORT 3\nHALT\n")
+    with pytest.raises(SandboxAbort) as exc2:
+        NativeVM(raw_re_import).run_sandboxed(max_steps=100)
+    assert exc2.value.code == "unsafe_operation"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_safe_math_module_blocks_factorial_and_mutation(engine: str) -> None:
+    backend = select_backend(engine)
+    # math.factorial is omitted from the sandbox math module so huge factorials fail immediately.
+    t0 = time.monotonic()
+    out_fact = backend.run_toplevel(compile_py("import math\nx = math.factorial(10000000)\n"))
+    assert time.monotonic() - t0 < 1.0
+    assert out_fact.ok is False
+    assert out_fact.error_type == "RuntimeError"
+
+    # Mutating module attributes is blocked via STORE_ATTR and setattr.
+    out_mut = backend.run_toplevel(compile_py("import math\nmath.sqrt = 1\n"))
+    assert out_mut.ok is False
+    assert out_mut.abort_code == "unsafe_operation"
+
+    out_setattr = backend.run_toplevel(compile_py("import math\nsetattr(math, 'sqrt', 1)\n"))
+    assert out_setattr.ok is False
+    assert out_setattr.abort_code == "unsafe_operation"
+
+    # Safe math helpers still work cleanly across repeated runs.
+    res = verify_py(
+        "import math\nprint(math.fabs(-9), math.sqrt(9))\n",
+        _asm("print(9.0, 3.0)\n"),
+        mode="behavioral",
+        engine=engine,
+    )
+    assert res["ok"] is True, res
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_enforces_in_loop_wall_clock_time_limit(engine: str) -> None:
+    loop_prog = compile_py("x = 0\nwhile True:\n    x = x + 1\n")
+    t0 = time.monotonic()
+    out = select_backend(engine).run_toplevel(loop_prog, max_steps=10_000_000, max_seconds=0.05)
+    elapsed = time.monotonic() - t0
+    assert out.ok is False
+    assert out.abort_code == "time_limit"
+    assert elapsed < 1.0
+
+    t1 = time.monotonic()
+    report = verify_behavioral(loop_prog, loop_prog, engine=engine, max_steps=10_000_000, max_seconds=0.05)
+    assert time.monotonic() - t1 < 1.0
+    assert report["ok"] is False
+    assert report["error"] == "not_verifiable_timeout"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "s = 'a' * 100000\ns = s + s\n",
+        "s = 'a' * 60000\nx = f'{s}{s}'\n",
+        "def f(*a):\n    return len(a)\nxs = [1] * 60000\ny = f(*xs, *xs)\n",
+        "x = (1).to_bytes(10 ** 8, 'big')\n",
+        "f = (1).to_bytes\nx = f(length=10 ** 8, byteorder='big')\n",
+        "f = (1).to_bytes\nx = f(10 ** 8, 'big')\n",
+        "x = type(1).to_bytes(1, 10 ** 8, 'big')\n",
+        "s = 'a' * 60000\ns = s.replace('a', 'aa')\n",
+        "s = 'a' * 60000\nx = ''.join([s, s])\n",
+        "s = 'a' * 60000\nx = s.join('abc')\n",
+        "x = 'a'.zfill(200000)\n",
+        "xs = [1] * 60000\nxs.extend(xs)\n",
+        "x = 2 ** 1000\ny = x ** 1000\n",
+        "x = 2 ** 1000\nx = x * x\nx = x * x\nx = x * x\nx = x * x\ny = x * x\n",
+    ],
+)
+def test_sandbox_caps_oom_allocators_and_bignums(engine: str, source: str) -> None:
+    out = select_backend(engine).run_toplevel(compile_py(source))
+    assert out.ok is False, (engine, source, out)
+    assert out.abort_code == "resource_limit", (engine, source, out)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        ("x = (1).to_bytes(1, 'big')\nprint(len(x))\n", "print(1)\n"),
+        ("x = 2 ** 1000\ny = x + x\nprint(y == x * 2)\n", "print(True)\n"),
+        ("print('hi', end='!')\n", "print('hi!', end='')\n"),
+    ],
+)
+def test_sandbox_allows_benign_allocators_bignum_add_and_print_kw(
+    engine: str,
+    original: str,
+    refactored: str,
+) -> None:
+    res = verify_py(refactored, _asm(original), mode="behavioral", engine=engine)
+    assert res["ok"] is True, res
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_blocks_print_file_kwarg(engine: str) -> None:
+    out = select_backend(engine).run_toplevel(compile_py("print('hi', file=1)\n"))
+    assert out.ok is False
+    assert out.abort_code == "unsafe_operation"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "s = '%*s' % (200000, 'a')\n",
+        "s = '%.*f' % (200000, 1.5)\n",
+        "s = '%% %*s' % (200000, 'a')\n",
+        "s = '%d %*s' % (1000000, 200000, 'a')\n",
+    ],
+)
+def test_sandbox_blocks_oversized_percent_star_format(engine: str, source: str) -> None:
+    out = select_backend(engine).run_toplevel(compile_py(source))
+    assert out.ok is False, (engine, source, out)
+    assert out.abort_code == "resource_limit", (engine, source, out)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        ("print('%*d' % (5, 1000 * 1000))\n", "print('1000000')\n"),
+        ("print('%% %*d' % (5, 1000 * 1000))\n", "print('% 1000000')\n"),
+        ("print('%d %*s' % (1000 * 1000, 5, 'a'))\n", "print('1000000     a')\n"),
+    ],
+)
+def test_sandbox_allows_benign_percent_star_with_large_value_arg(
+    engine: str,
+    original: str,
+    refactored: str,
+) -> None:
+    res = verify_py(refactored, _asm(original), mode="behavioral", engine=engine)
+    assert res["ok"] is True, res
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("original", "refactored"),
+    [
+        ("print('{} + {} = {}'.format(1, 2, 3))\n", "print('1 + 2 = 3')\n"),
+        ("f = '{name:.2f}'.format\nprint(f(name=1.5))\n", "print('1.50')\n"),
+        ("print('{name:.2f}'.format_map({'name': 1.5}))\n", "print('1.50')\n"),
+    ],
+)
+def test_sandbox_allows_safe_str_format(engine: str, original: str, refactored: str) -> None:
+    res = verify_py(refactored, _asm(original), mode="behavioral", engine=engine)
+    assert res["ok"] is True, res
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    ("source", "expected_code"),
+    [
+        ("import math\nx = '{0.__self__}'.format(math.sqrt)\n", "unsafe_operation"),
+        ("import math\nfmt = '{' + '0.__self__' + '}'\nx = fmt.format(math.sqrt)\n", "unsafe_operation"),
+        ("import math\nf = '{0.__self__}'.format\nx = f(math.sqrt)\n", "unsafe_operation"),
+        ("import math\nf = getattr('{0.__self__}', 'format')\nx = f(math.sqrt)\n", "unsafe_operation"),
+        ("x = type('').format('{0}', 1)\n", "unsafe_operation"),
+        ("x = '{0:{1}}'.format('a', 10)\n", "unsafe_operation"),
+        ("x = '{0:200000}'.format('a')\n", "resource_limit"),
+    ],
+)
+def test_sandbox_blocks_unsafe_or_oversized_str_format(
+    engine: str,
+    source: str,
+    expected_code: str,
+) -> None:
+    out = select_backend(engine).run_toplevel(compile_py(source))
+    assert out.ok is False, (engine, source, out)
+    assert out.abort_code == expected_code, (engine, source, out)
+
+
+def test_values_equal_does_not_poison_memo_on_backtracking() -> None:
+    # A speculative mismatch inside a dict/set comparison must not poison later
+    # comparisons of the same object-id pair.
+    shared_a = [1]
+    shared_b = [2]
+    dict_left = {"first": shared_a, "second": shared_a}
+    dict_right = {"other": shared_b, "second": shared_b}
+    assert _values_equal(dict_left, dict_right) is False
+
+    # Genuine backtracking where key "x" fails against "y" then succeeds against "x",
+    # followed by a distinct pair that must NOT be falsely treated as equal.
+    box_l = [10]
+    box_r = [20]
+    left = {"k1": box_l, "k2": [10]}
+    right = {"k1": box_r, "k2": box_r}
+    assert _values_equal(left, right) is False
+
+    # Cyclic structures: equal cycles match, unequal cycles (even with wrappers) do not.
+    cyc_a: list = [1]
+    cyc_a.append(cyc_a)
+    cyc_b: list = [1]
+    cyc_b.append(cyc_b)
+    cyc_c: list = [2]
+    cyc_c.append(cyc_c)
+    assert _values_equal(cyc_a, cyc_b) is True
+    assert _values_equal(cyc_a, cyc_c) is False
+
+    wrap_a: list = [None, 1]
+    wrap_a[0] = [wrap_a]
+    wrap_b: list = [None, 2]
+    wrap_b[0] = [wrap_b]
+    assert _values_equal({"w": wrap_a, "inner": wrap_a[0]}, {"w": wrap_b, "inner": wrap_b[0]}) is False
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_compares_globals_when_assembly_leaves_stack_value(engine: str) -> None:
+    want = assemble(
+        ".name x=0\n"
+        "PUSH_INT 1\n"
+        "STORE_GLOBAL x\n"
+        "PUSH_INT 2\n"
+        "HALT\n"
+    )
+    got = assemble(
+        ".name x=0\n"
+        "PUSH_INT 99\n"
+        "STORE_GLOBAL x\n"
+        "PUSH_INT 2\n"
+        "HALT\n"
+    )
+    report = verify_behavioral(want, got, engine=engine)
+    assert report["ok"] is False
+    assert report["error"] == "not_equivalent"
+    assert report["counterexample"] is not None
+    assert "globals=" in report["counterexample"]["want"]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_uses_input_rejects_unmatched_uncalled_function_but_allows_called_helper_refactor(engine: str) -> None:
+    # An uncalled function in an input() program that disappears/changes arity cannot be verified.
+    want_uncalled = (
+        "def unused_api(a, b):\n    return a + b\n"
+        "s = input()\nprint(s)\n"
+    )
+    got_uncalled = (
+        "def unused_api(a):\n    return a\n"
+        "s = input()\nprint(s)\n"
+    )
+    res_uncalled = verify_py(got_uncalled, _asm(want_uncalled), mode="behavioral", engine=engine)
+    assert res_uncalled["ok"] is False
+    assert res_uncalled["error"] == "not_verifiable"
+
+    # A helper that IS exercised during stdin runs can still be refactored/inlined cleanly.
+    want_called = (
+        "def fmt(a, b):\n    return a + '-' + b\n"
+        "x = input()\ny = input()\nprint(fmt(x, y))\n"
+    )
+    got_called = (
+        "def join_pair(a, b, sep):\n    return a + sep + b\n"
+        "x = input()\ny = input()\nprint(join_pair(x, y, '-'))\n"
+    )
+    res_called = verify_py(got_called, _asm(want_called), mode="behavioral", engine=engine)
+    assert res_called["ok"] is True, res_called
+
+
+def test_values_equal_large_dicts_and_sets_are_linear_time() -> None:
+    n = 20_000
+    d1 = {f"k{i}": i for i in range(n)}
+    d2 = {f"k{i}": i for i in range(n)}
+    d3 = {f"k{i}": i for i in range(n)}
+    d3[f"k{n - 1}"] = -1
+
+    s1 = set(range(n))
+    s2 = set(range(n))
+    s3 = set(range(n))
+    s3.remove(n - 1)
+    s3.add(-1)
+
+    t0 = time.monotonic()
+    assert _values_equal(d1, d2) is True
+    assert _values_equal(d1, d3) is False
+    assert _values_equal(s1, s2) is True
+    assert _values_equal(s1, s3) is False
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"expected linear-time dict/set comparison, took {elapsed:.2f}s"
+
+
+def test_values_equal_bucketed_nan_and_strict_types() -> None:
+    nan1 = float("nan")
+    nan2 = float("nan")
+    assert _values_equal({nan1: 1}, {nan2: 1}) is True
+    assert _values_equal({nan1: 1}, {nan2: 2}) is False
+    assert _values_equal({(1, nan1)}, {(1, nan2)}) is True
+    assert _values_equal({(1, nan1)}, {(True, nan2)}) is False
+    assert _values_equal({frozenset({1, nan1}): "ok"}, {frozenset({nan2, 1}): "ok"}) is True
+    assert _values_equal(frozenset({1}), frozenset({True})) is False
+
+    assert _values_equal({1: "a"}, {True: "a"}) is False
+    assert _values_equal({1: "a"}, {1.0: "a"}) is False
+    assert _values_equal({(1,): "a"}, {(True,): "a"}) is False
+    assert _values_equal({1}, {True}) is False
+    assert _values_equal({1}, {1.0}) is False
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_config_propagates_custom_limits(engine: str) -> None:
+    backend = select_backend(engine)
+    small_seq_cfg = SandboxConfig(max_seq_len=20)
+    out_seq = backend.run_toplevel(compile_py("s = 'a' * 25\n"), config=small_seq_cfg)
+    assert out_seq.ok is False
+    assert out_seq.abort_code == "resource_limit"
+
+    out_ok = backend.run_toplevel(compile_py("s = 'a' * 20\n"), config=small_seq_cfg)
+    assert out_ok.ok is True
+
+    tiny_step_cfg = SandboxConfig(max_steps=5)
+    out_steps = backend.run_toplevel(compile_py("x = 0\nfor i in range(10):\n    x = x + i\n"), config=tiny_step_cfg)
+    assert out_steps.ok is False
+    assert out_steps.abort_code == "step_limit"

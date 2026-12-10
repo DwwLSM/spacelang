@@ -155,6 +155,7 @@
   border-radius: 999px;
 }
 .pane-badge[data-state="synced"] { color: #7ee787; border-color: #2ea04366; }
+.pane-badge[data-state="equivalent"] { color: #79c0ff; border-color: #388bfd66; }
 .pane-badge[data-state="stale"] { color: var(--highlight); border-color: #d2992266; }
 .pane-badge[data-state="error"] { color: #ff7b72; border-color: #f8514966; }
 .pane-badge[data-state="editing"] { color: var(--accent); border-color: var(--accent-border); }

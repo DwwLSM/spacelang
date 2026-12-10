@@ -9,6 +9,7 @@ against the assembly.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import traceback
 from typing import Any
 
@@ -16,11 +17,41 @@ from .asm import assemble
 from .decoder import decode
 from .disasm import disassemble
 from .encoder import encode
+from .equivalence import verify_behavioral
 from .ir import OP
 from .pyfront import compile_py
 from .vm_trace import TracedVM
 
 _SOURCE_KINDS = ("py", "spasm", "sp")
+VERIFY_MODES = ("behavioral", "exact")
+
+
+@dataclass(slots=True)
+class VerifyReport:
+    """Structured result returned (as a dict) by ``verify_py``."""
+
+    ok: bool
+    verification: str | None = None
+    error: str | None = None
+    detail: str | None = None
+    want_len: int | None = None
+    got_len: int | None = None
+    first: dict[str, Any] | None = None
+    behavioral: dict[str, Any] | None = None
+    counterexample: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "verification": self.verification,
+            "error": self.error,
+            "detail": self.detail,
+            "want_len": self.want_len,
+            "got_len": self.got_len,
+            "first": self.first,
+            "behavioral": self.behavioral,
+            "counterexample": self.counterexample,
+        }
 
 
 def trace_program(
@@ -114,36 +145,99 @@ def _first_difference(want, got) -> dict | None:
     return None
 
 
-def verify_py(py_src: str, spasm_src: str) -> dict[str, Any]:
-    """Check that a proposed Python mirror compiles to the same program.
+def verify_py(
+    py_src: str,
+    spasm_src: str,
+    *,
+    mode: str = "behavioral",
+    engine: str = "auto",
+) -> dict[str, Any]:
+    """Check that a proposed Python mirror matches the target assembly.
 
-    Verification uses the assembly, never ``.sp``: the assembly is already part
-    of the request and re-encoding it locally would only re-derive the same
-    instructions.
+    Always runs fast-path canonical instruction equality first. When
+    ``mode == "exact"``, any instruction difference is rejected. When
+    ``mode == "behavioral"`` (default), differing instructions are checked
+    with sandboxed differential execution across top-level runs, scripted
+    ``input()`` feeds, and generated function arguments.
     """
+    if mode not in VERIFY_MODES:
+        return VerifyReport(
+            ok=False,
+            error="bad_config",
+            detail=f"unsupported verify mode {mode!r}",
+        ).to_dict()
     try:
-        want = canon(assemble(spasm_src))
+        want_program = assemble(spasm_src)
+        want = canon(want_program)
     except Exception:
-        return {
-            "ok": False,
-            "error": "assembly_unparsable",
-            "detail": traceback.format_exc(),
-        }
+        return VerifyReport(
+            ok=False,
+            error="assembly_unparsable",
+            detail=traceback.format_exc(),
+        ).to_dict()
     try:
-        got = canon(compile_py(py_src))
+        got_program = compile_py(py_src)
+        got = canon(got_program)
     except Exception:
-        return {
-            "ok": False,
-            "error": "python_unparsable",
-            "detail": traceback.format_exc(),
-        }
-    return {
-        "ok": want == got,
-        "want_len": len(want),
-        "got_len": len(got),
-        "first": None if want == got else _first_difference(want, got),
-        "error": None if want == got else "not_equivalent",
+        return VerifyReport(
+            ok=False,
+            error="python_unparsable",
+            detail=traceback.format_exc(),
+        ).to_dict()
+
+    if want == got:
+        return VerifyReport(
+            ok=True,
+            verification="exact",
+            want_len=len(want),
+            got_len=len(got),
+        ).to_dict()
+
+    first = _first_difference(want, got)
+    if mode == "exact":
+        return VerifyReport(
+            ok=False,
+            want_len=len(want),
+            got_len=len(got),
+            first=first,
+            error="not_equivalent",
+        ).to_dict()
+
+    report = verify_behavioral(want_program, got_program, engine=engine)
+    summary = {
+        "engine": report.get("engine"),
+        "cases_run": report.get("cases_run", 0),
+        "cases_passed": report.get("cases_passed", 0),
+        "io_cases": report.get("io_cases", 0),
+        "functions_tested": report.get("functions_tested", []),
     }
+    if report.get("ok"):
+        return VerifyReport(
+            ok=True,
+            verification="behavioral",
+            want_len=len(want),
+            got_len=len(got),
+            first=first,
+            behavioral=summary,
+        ).to_dict()
+    return VerifyReport(
+        ok=False,
+        want_len=len(want),
+        got_len=len(got),
+        first=first,
+        error=report.get("error") or "not_equivalent",
+        detail=report.get("detail"),
+        behavioral=summary,
+        counterexample=report.get("counterexample"),
+    ).to_dict()
 
 
-__all__ = ["trace_program", "convert", "annotate", "verify_py", "canon"]
+__all__ = [
+    "VERIFY_MODES",
+    "VerifyReport",
+    "trace_program",
+    "convert",
+    "annotate",
+    "verify_py",
+    "canon",
+]

@@ -1061,9 +1061,18 @@ if (page === "editor") {
         return;
       }
       engine.write("py", result.py);
-      engine.setState("py", "synced");
+      const isBehavioral = result.verification === "behavioral";
+      engine.setState("py", isBehavioral ? "equivalent" : "synced");
       const tokens = result.usage?.completion_tokens;
-      setSyncStatus(tokens ? `mirror verified \u00b7 ${tokens} output tokens` : "mirror verified");
+      const tokenPart = tokens ? ` \u00b7 ${tokens} output tokens` : "";
+      if (isBehavioral) {
+        const b = result.behavioral ?? {};
+        const cases = b.cases_run ? `${b.cases_passed ?? 0}/${b.cases_run} cases` : "behavioral";
+        const eng = b.engine ? ` \u00b7 ${b.engine}` : "";
+        setSyncStatus(`mirror verified (behavioral \u00b7 ${cases}${eng})${tokenPart}`);
+      } else {
+        setSyncStatus(`mirror verified (exact)${tokenPart}`);
+      }
     } finally {
       syncing = false;
       lastSyncAt = Date.now();

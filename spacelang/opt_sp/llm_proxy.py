@@ -17,9 +17,10 @@ import time
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from ..llm_client import LLMError, chat
-from ..web_bridge import convert, verify_py
+from ..web_bridge import VERIFY_MODES, convert, verify_py
 
 DEFAULT_BASE_URL = "https://socratic.cs.cityu.edu.hk/litellm/v1"
 DEFAULT_MODEL = "Socrates"
@@ -31,6 +32,7 @@ HEADER_BASE_URL = "X-LLM-Base-URL"
 HEADER_MODEL = "X-LLM-Model"
 HEADER_KEY = "X-LLM-Key"
 HEADER_MODE = "X-LLM-Mode"
+HEADER_VERIFY_MODE = "X-LLM-Verify-Mode"
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class LLMConfig:
     model: str = DEFAULT_MODEL
     api_key: str | None = None
     mode: str = "manual"
+    verify_mode: str = "behavioral"
     max_output_tokens: int = 4096
     temperature: float = 0.2
     timeout: float = 90.0
@@ -69,12 +72,14 @@ class LLMConfig:
 
     def normalised(self) -> "LLMConfig":
         mode = self.mode if self.mode in MODES else "manual"
+        verify_mode = self.verify_mode if self.verify_mode in VERIFY_MODES else "behavioral"
         base_url = (self.base_url or "").strip()
         if base_url and not base_url.split("://", 1)[0] in ("http", "https"):
             raise LLMError("bad_config", "base URL must be http:// or https://")
         return replace(
             self,
             mode=mode,
+            verify_mode=verify_mode,
             base_url=base_url.rstrip("/"),
             model=(self.model or DEFAULT_MODEL).strip(),
             api_key=(self.api_key or None),
@@ -109,6 +114,19 @@ def _env(name: str, dotenv: Mapping[str, str], default: str | None = None) -> st
     return os.environ.get(name) or dotenv.get(name) or default
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    return (scheme, host, port)
+
+
 def resolve_config(
     cli: "LLMConfig | Mapping[str, Any] | None" = None,
     headers: Mapping[str, str] | None = None,
@@ -120,16 +138,30 @@ def resolve_config(
         model=_env("LITELLM_MODEL", dotenv, DEFAULT_MODEL) or DEFAULT_MODEL,
         api_key=_env("LITELLM_API_KEY", dotenv),
         mode=_env("LITELLM_MODE", dotenv, "manual") or "manual",
+        verify_mode=_env("LITELLM_VERIFY_MODE", dotenv, "behavioral") or "behavioral",
     ).normalised()
     config = config.merged(cli).normalised()
     if headers:
+        server_origin = _origin(config.base_url)
+        header_base_url = headers.get(HEADER_BASE_URL)
+        header_key = headers.get(HEADER_KEY)
         overrides = {
-            "base_url": headers.get(HEADER_BASE_URL),
+            "base_url": header_base_url,
             "model": headers.get(HEADER_MODEL),
-            "api_key": headers.get(HEADER_KEY),
+            "api_key": header_key,
             "mode": headers.get(HEADER_MODE),
+            "verify_mode": headers.get(HEADER_VERIFY_MODE),
         }
         config = config.merged(overrides).normalised()
+        # Never forward the server's configured API key to a caller-supplied
+        # origin when the request did not also provide its own X-LLM-Key.
+        if (
+            header_base_url
+            and header_base_url.strip()
+            and not (header_key and header_key.strip())
+            and _origin(config.base_url) != server_origin
+        ):
+            config = replace(config, api_key=None)
     return config
 
 
@@ -359,10 +391,12 @@ def refine_py(
     *,
     bucket: TokenBucket,
     gate: Gate,
+    verify_mode: str | None = None,
 ) -> dict[str, Any]:
     """Ask the model for a new mirror and verify it before returning anything."""
     if not config.api_key:
         raise LLMError("no_key", "no API key is configured")
+    effective_mode = verify_mode if verify_mode in VERIFY_MODES else config.verify_mode
     messages = build_messages(py_src, spasm_src)
 
     wait = bucket.take()
@@ -386,7 +420,7 @@ def refine_py(
         )
 
     content = _unwrap_fences(answer["content"])
-    report = verify_py(content, spasm_src)
+    report = verify_py(content, spasm_src, mode=effective_mode)
     if not report["ok"]:
         # Report the real reason: an answer that does not compile is a different
         # failure from one that compiles to another program.
@@ -403,6 +437,9 @@ def refine_py(
                 "want_len": report.get("want_len"),
                 "got_len": report.get("got_len"),
                 "first": report.get("first"),
+                "verify_mode": effective_mode,
+                "behavioral": report.get("behavioral"),
+                "counterexample": report.get("counterexample"),
                 "large_change": bool(diff and _diff_is_large(diff, spasm_src)),
             },
         )
@@ -411,6 +448,9 @@ def refine_py(
         "ok": True,
         "py": content,
         "verified": True,
+        "verification": report.get("verification") or "exact",
+        "verify_mode": effective_mode,
+        "behavioral": report.get("behavioral"),
         "model": answer["model"],
         "usage": answer["usage"],
     }
@@ -481,9 +521,10 @@ CHAT_SYSTEM_PROMPTS = {
         "encoded .sp are shown for the same program. " + _CHAT_COMMON +
         " The Python pane is a mirror: editing the assembly or the encoded form marks "
         "it stale, and nothing in the toolchain turns a program back into Python. The "
-        "mirror is rewritten by a model and accepted only when the rewritten Python "
-        "compiles to the same instructions as the assembly, so help the user judge "
-        "whether a mirror is right rather than promising a rewrite."
+        "mirror is rewritten by a model and accepted only when it compiles to the same "
+        "instructions or passes sandboxed differential behavioral tests against the "
+        "assembly, so help the user judge whether a mirror is right rather than promising "
+        "a rewrite."
     ),
     "visualize": (
         "You are the SpaceLang assistant on the visualizer page, which replays a "
@@ -592,7 +633,7 @@ def chat_prompt_with_documents(page: str) -> str:
 
 _CHAT_FENCE = re.compile(r"```([A-Za-z0-9_+.-]*)[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL)
 _SP_BLOCK = re.compile(r"\n*```sp[ \t]*\r?\n.*?\r?\n?```", re.DOTALL)
-_MNEMONIC = re.compile(r"^[A-Z][A-Z_0-9]*(?:\s|$)")
+_MNEMONIC = re.compile(r"^(?:[A-Z][A-Z_0-9]*|\.(?:name|label))(?:\s|$)")
 
 # A fence the model forgot to label still counts as assembly when its first line
 # starts with a mnemonic; anything else (python, diff, output) is left alone.
@@ -612,13 +653,32 @@ def _compile_listing(listing: str) -> str | None:
     return (result.get("texts") or {}).get("sp")
 
 
-def _python_answer_verdict(history: list[dict[str, str]], content: str) -> str | None:
+def _format_counterexample(counterexample: dict[str, Any]) -> str:
+    target = counterexample.get("target") or "<module>"
+    args = counterexample.get("args")
+    stdin = counterexample.get("stdin")
+    if args is not None:
+        call = f"{target}({', '.join(str(a) for a in args)})"
+    elif stdin is not None:
+        call = f"{target} with stdin={stdin!r}"
+    else:
+        call = str(target)
+    return f"{call}: expected {counterexample.get('want')}, got {counterexample.get('got')}"
+
+
+def _python_answer_verdict(
+    history: list[dict[str, str]],
+    content: str,
+    *,
+    verify_mode: str = "behavioral",
+) -> str | None:
     """Check a spasm-to-Python answer with the same gate the Studio uses.
 
     The chat can suggest a mirror but cannot compile it, and the one I sampled
     for `1 + 1` was not equivalent: `result = 2 + 3` also stores the value. When
     the user pasted assembly and the answer offers Python, the server compiles
-    both and says which it is.
+    both and says whether instructions match exactly, match behaviorally, or
+    diverge with a concrete counterexample.
     """
     listing = None
     for message in reversed(history):
@@ -644,17 +704,30 @@ def _python_answer_verdict(history: list[dict[str, str]], content: str) -> str |
         return None
 
     try:
-        report = verify_py(python_code, listing)
+        report = verify_py(python_code, listing, mode=verify_mode)
     except Exception:  # noqa: BLE001 - a verdict is a bonus, never a blocker
         return None
     if report.get("ok"):
+        if report.get("verification") == "behavioral":
+            behavioral = report.get("behavioral") or {}
+            passed = behavioral.get("cases_passed", 0)
+            total = behavioral.get("cases_run", 0)
+            engine = behavioral.get("engine") or "py"
+            return (
+                "> **Checked by the compiler:** different instructions, but behaviorally "
+                f"equivalent across {passed}/{total} differential test cases ({engine} engine)."
+            )
         return (
             "> **Checked by the compiler:** this Python produces exactly the same "
             "instructions as that listing."
         )
     reason = report.get("error") or "not_equivalent"
-    detail = [line for line in (report.get("detail") or "").splitlines() if line.strip()]
-    tail = f" — {detail[-1].strip()}" if detail else ""
+    counterexample = report.get("counterexample")
+    if isinstance(counterexample, dict):
+        tail = f" — {_format_counterexample(counterexample)}"
+    else:
+        detail = [line for line in (report.get("detail") or "").splitlines() if line.strip()]
+        tail = f" — {detail[-1].strip()}" if detail else ""
     return (
         f"> **Checked by the compiler:** not equivalent — `{reason}`{tail}. "
         "It is a sketch, not a mirror; the Studio's sync would reject it."
@@ -756,7 +829,7 @@ def chat_reply(
         )
 
     content = with_compiled_sp(answer["content"].strip())
-    verdict = _python_answer_verdict(history, content)
+    verdict = _python_answer_verdict(history, content, verify_mode=config.verify_mode)
     if verdict:
         content = content + "\n\n" + verdict
 
@@ -770,10 +843,12 @@ def chat_reply(
     }
 
 
-def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None) -> dict[str, Any]:    return {
+def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None) -> dict[str, Any]:
+    return {
         "base_url": config.base_url,
         "model": config.model,
         "mode": config.mode,
+        "verify_mode": config.verify_mode,
         "key_present": bool(config.api_key),
         "key_source": key_source(config, cli),
         "limits": {
@@ -786,6 +861,8 @@ def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None
 __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_MODEL",
+    "HEADER_VERIFY_MODE",
+    "VERIFY_MODES",
     "LLMConfig",
     "Gate",
     "TokenBucket",

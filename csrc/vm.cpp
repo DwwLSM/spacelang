@@ -256,6 +256,636 @@ Value numeric_binary(std::int64_t op, const Value& left, const Value& right) {
     return Value::from_python(owned_result);
 }
 
+bool is_dunder_name(const std::string& attr_name) {
+    return attr_name.size() >= 2 && attr_name[0] == '_' && attr_name[1] == '_';
+}
+
+bool extract_int_abs(const Value& value, std::uint64_t& out_abs, bool& overflowed) {
+    overflowed = false;
+    if (value.tag == Value::Tag::INT) {
+        if (value.data.i == std::numeric_limits<std::int64_t>::min()) {
+            out_abs = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL;
+        } else {
+            out_abs = static_cast<std::uint64_t>(value.data.i < 0 ? -value.data.i : value.data.i);
+        }
+        return true;
+    }
+    if (value.tag == Value::Tag::BOOL) {
+        out_abs = value.data.b ? 1ULL : 0ULL;
+        return true;
+    }
+    if (value.tag == Value::Tag::PYOBJ && PyLong_Check(value.data.obj)) {
+        const long long raw = PyLong_AsLongLong(value.data.obj);
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            overflowed = true;
+            out_abs = std::numeric_limits<std::uint64_t>::max();
+            return true;
+        }
+        if (raw == std::numeric_limits<long long>::min()) {
+            out_abs = static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) + 1ULL;
+        } else {
+            out_abs = static_cast<std::uint64_t>(raw < 0 ? -raw : raw);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool extract_positive_int(const Value& value, std::uint64_t& out_pos, bool& overflowed_pos) {
+    overflowed_pos = false;
+    if (value.tag == Value::Tag::INT) {
+        if (value.data.i <= 0) {
+            return false;
+        }
+        out_pos = static_cast<std::uint64_t>(value.data.i);
+        return true;
+    }
+    if (value.tag == Value::Tag::BOOL) {
+        if (!value.data.b) {
+            return false;
+        }
+        out_pos = 1ULL;
+        return true;
+    }
+    if (value.tag == Value::Tag::PYOBJ && PyLong_Check(value.data.obj)) {
+        int overflow = 0;
+        const long long raw = PyLong_AsLongLongAndOverflow(value.data.obj, &overflow);
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            return false;
+        }
+        if (overflow < 0) {
+            return false;
+        }
+        if (overflow > 0) {
+            overflowed_pos = true;
+            out_pos = std::numeric_limits<std::uint64_t>::max();
+            return true;
+        }
+        if (raw <= 0) {
+            return false;
+        }
+        out_pos = static_cast<std::uint64_t>(raw);
+        return true;
+    }
+    return false;
+}
+
+bool is_unit_int(const Value& value) {
+    if (value.tag == Value::Tag::INT) {
+        return value.data.i >= -1 && value.data.i <= 1;
+    }
+    if (value.tag == Value::Tag::BOOL) {
+        return true;
+    }
+    return false;
+}
+
+bool sequence_length(const Value& value, Py_ssize_t& out_len) {
+    if (value.tag != Value::Tag::PYOBJ) {
+        return false;
+    }
+    PyObject* obj = value.data.obj;
+    if (!PyUnicode_Check(obj) && !PyList_Check(obj) && !PyTuple_Check(obj) && !PyBytes_Check(obj)
+        && !PyByteArray_Check(obj)) {
+        return false;
+    }
+    const Py_ssize_t size = PyObject_Size(obj);
+    if (size < 0) {
+        PyErr_Clear();
+        return false;
+    }
+    out_len = size;
+    return true;
+}
+
+bool int_bit_length(const Value& value, PyObject* bit_length_name, std::uint64_t& out_bits) {
+    if (value.tag == Value::Tag::INT) {
+        std::uint64_t mag = 0;
+        if (value.data.i == std::numeric_limits<std::int64_t>::min()) {
+            mag = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL;
+        } else {
+            mag = static_cast<std::uint64_t>(value.data.i < 0 ? -value.data.i : value.data.i);
+        }
+        std::uint64_t bits = 0;
+        while (mag > 0) {
+            ++bits;
+            mag >>= 1U;
+        }
+        out_bits = bits;
+        return true;
+    }
+    if (value.tag == Value::Tag::BOOL) {
+        out_bits = value.data.b ? 1ULL : 0ULL;
+        return true;
+    }
+    if (value.tag == Value::Tag::PYOBJ && PyLong_Check(value.data.obj)) {
+        PyObject* length_obj = PyObject_CallMethodNoArgs(value.data.obj, bit_length_name);
+        if (length_obj == nullptr) {
+            throw pybind11::error_already_set();
+        }
+        const unsigned long long bits = PyLong_AsUnsignedLongLong(length_obj);
+        Py_DECREF(length_obj);
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            out_bits = std::numeric_limits<std::uint64_t>::max();
+            return true;
+        }
+        out_bits = static_cast<std::uint64_t>(bits);
+        return true;
+    }
+    return false;
+}
+
+void check_sandbox_pyobj_size(
+    PyObject* obj,
+    PyObject* bit_length_name,
+    std::size_t max_seq_len,
+    std::uint64_t max_int_bits
+) {
+    if (obj == nullptr) {
+        return;
+    }
+    if (PyLong_Check(obj) && !PyBool_Check(obj)) {
+        int overflow = 0;
+        PyLong_AsLongLongAndOverflow(obj, &overflow);
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+        if (overflow != 0) {
+            PyObject* length_obj = PyObject_CallMethodNoArgs(obj, bit_length_name);
+            if (length_obj == nullptr) {
+                throw pybind11::error_already_set();
+            }
+            const unsigned long long bits = PyLong_AsUnsignedLongLong(length_obj);
+            Py_DECREF(length_obj);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+                throw SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit");
+            }
+            if (bits > max_int_bits) {
+                throw SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit");
+            }
+        }
+        return;
+    }
+    if (PyUnicode_Check(obj) || PyBytes_Check(obj) || PyByteArray_Check(obj)
+        || PyList_Check(obj) || PyTuple_Check(obj) || PyDict_Check(obj) || PyAnySet_Check(obj)) {
+        const Py_ssize_t size = PyObject_Size(obj);
+        if (size < 0) {
+            PyErr_Clear();
+            return;
+        }
+        if (static_cast<std::size_t>(size) > max_seq_len) {
+            throw SandboxAbort("resource_limit", "container length exceeds sandbox limit");
+        }
+    }
+}
+
+void check_sandbox_value_size(
+    const Value& value,
+    PyObject* bit_length_name,
+    std::size_t max_seq_len,
+    std::uint64_t max_int_bits
+) {
+    if (value.tag != Value::Tag::PYOBJ) {
+        return;
+    }
+    check_sandbox_pyobj_size(value.data.obj, bit_length_name, max_seq_len, max_int_bits);
+}
+
+bool extract_pyobj_int_abs(PyObject* obj, std::uint64_t& out_abs, bool& overflowed) {
+    overflowed = false;
+    if (!PyLong_Check(obj)) {
+        return false;
+    }
+    int overflow = 0;
+    const long long raw = PyLong_AsLongLongAndOverflow(obj, &overflow);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    if (overflow != 0) {
+        overflowed = true;
+        out_abs = std::numeric_limits<std::uint64_t>::max();
+        return true;
+    }
+    if (raw == std::numeric_limits<long long>::min()) {
+        out_abs = static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) + 1ULL;
+    } else {
+        out_abs = static_cast<std::uint64_t>(raw < 0 ? -raw : raw);
+    }
+    return true;
+}
+
+bool extract_pyobj_positive_int(PyObject* obj, std::uint64_t& out_pos, bool& overflowed_pos) {
+    overflowed_pos = false;
+    if (!PyLong_Check(obj)) {
+        return false;
+    }
+    int overflow = 0;
+    const long long raw = PyLong_AsLongLongAndOverflow(obj, &overflow);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    if (overflow < 0) {
+        return false;
+    }
+    if (overflow > 0) {
+        overflowed_pos = true;
+        out_pos = std::numeric_limits<std::uint64_t>::max();
+        return true;
+    }
+    if (raw <= 0) {
+        return false;
+    }
+    out_pos = static_cast<std::uint64_t>(raw);
+    return true;
+}
+
+void check_sandbox_percent_format(PyObject* fmt_obj, const Value& right, std::size_t max_seq_len) {
+    const char* data = nullptr;
+    Py_ssize_t len = 0;
+    if (PyUnicode_Check(fmt_obj)) {
+        data = PyUnicode_AsUTF8AndSize(fmt_obj, &len);
+        if (data == nullptr) {
+            PyErr_Clear();
+            return;
+        }
+    } else if (PyBytes_Check(fmt_obj)) {
+        if (PyBytes_AsStringAndSize(fmt_obj, const_cast<char**>(&data), &len) < 0) {
+            PyErr_Clear();
+            return;
+        }
+    } else {
+        return;
+    }
+
+    const bool right_is_tuple = (right.tag == Value::Tag::PYOBJ && PyTuple_Check(right.data.obj));
+    const Py_ssize_t tuple_len = right_is_tuple ? PyTuple_GET_SIZE(right.data.obj) : 1;
+
+    const auto check_star_arg = [&](Py_ssize_t idx, const char* what) {
+        if (idx >= tuple_len) {
+            return;
+        }
+        std::uint64_t mag = 0;
+        bool overflowed = false;
+        bool is_int = false;
+        if (right_is_tuple) {
+            PyObject* item = PyTuple_GET_ITEM(right.data.obj, idx);
+            is_int = extract_pyobj_int_abs(item, mag, overflowed);
+        } else {
+            is_int = extract_int_abs(right, mag, overflowed);
+        }
+        if (is_int && (overflowed || mag > max_seq_len)) {
+            throw SandboxAbort("resource_limit", std::string("printf ") + what + " exceeds sandbox limit");
+        }
+    };
+
+    Py_ssize_t i = 0;
+    Py_ssize_t arg_idx = 0;
+    while (i < len) {
+        if (data[i] != '%') {
+            ++i;
+            continue;
+        }
+        if (i + 1 < len && data[i + 1] == '%') {
+            i += 2;
+            continue;
+        }
+        ++i;
+        bool has_mapping = false;
+        if (i < len && data[i] == '(') {
+            has_mapping = true;
+            ++i;
+            int depth = 1;
+            while (i < len && depth > 0) {
+                if (data[i] == '(') {
+                    ++depth;
+                } else if (data[i] == ')') {
+                    --depth;
+                }
+                ++i;
+            }
+        }
+        while (i < len && (data[i] == '#' || data[i] == '0' || data[i] == '-' || data[i] == ' ' || data[i] == '+')) {
+            ++i;
+        }
+        if (i < len && data[i] == '*') {
+            ++i;
+            check_star_arg(arg_idx, "width");
+            ++arg_idx;
+        } else {
+            std::uint64_t width = 0;
+            while (i < len && data[i] >= '0' && data[i] <= '9') {
+                width = width * 10ULL + static_cast<std::uint64_t>(data[i] - '0');
+                if (width > max_seq_len) {
+                    throw SandboxAbort("resource_limit", "printf width exceeds sandbox limit");
+                }
+                ++i;
+            }
+        }
+        if (i < len && data[i] == '.') {
+            ++i;
+            if (i < len && data[i] == '*') {
+                ++i;
+                check_star_arg(arg_idx, "precision");
+                ++arg_idx;
+            } else {
+                std::uint64_t prec = 0;
+                while (i < len && data[i] >= '0' && data[i] <= '9') {
+                    prec = prec * 10ULL + static_cast<std::uint64_t>(data[i] - '0');
+                    if (prec > max_seq_len) {
+                        throw SandboxAbort("resource_limit", "printf precision exceeds sandbox limit");
+                    }
+                    ++i;
+                }
+            }
+        }
+        while (i < len && (data[i] == 'h' || data[i] == 'l' || data[i] == 'L')) {
+            ++i;
+        }
+        if (i < len) {
+            ++i;
+            if (!has_mapping) {
+                ++arg_idx;
+            }
+        }
+    }
+}
+
+void check_sandbox_binary_op(
+    std::int64_t op,
+    const Value& left,
+    const Value& right,
+    PyObject* bit_length_name,
+    std::uint64_t max_power_exp,
+    std::size_t max_seq_len,
+    std::uint64_t max_int_bits
+) {
+    if (op == 17) {
+        if (is_unit_int(left)) {
+            return;
+        }
+        std::uint64_t exp_abs = 0;
+        bool overflowed = false;
+        if (extract_int_abs(right, exp_abs, overflowed)) {
+            if (overflowed || exp_abs > max_power_exp) {
+                throw SandboxAbort("resource_limit", "exponent exceeds sandbox limit");
+            }
+            std::uint64_t exp_pos = 0;
+            bool overflowed_pos = false;
+            std::uint64_t left_bits = 0;
+            if (extract_positive_int(right, exp_pos, overflowed_pos)
+                && int_bit_length(left, bit_length_name, left_bits)) {
+                if (left_bits > 0 && (overflowed_pos || left_bits > max_int_bits / exp_pos)) {
+                    throw SandboxAbort("resource_limit", "integer power exceeds bit-length limit");
+                }
+            }
+        } else if (right.tag == Value::Tag::FLOAT && std::abs(right.data.f) > static_cast<double>(max_power_exp)) {
+            throw SandboxAbort("resource_limit", "exponent exceeds sandbox limit");
+        }
+        return;
+    }
+    if (op == 3) {
+        Py_ssize_t seq_len = 0;
+        std::uint64_t repeat = 0;
+        bool overflowed_pos = false;
+        if (sequence_length(left, seq_len) && extract_positive_int(right, repeat, overflowed_pos)) {
+            if (seq_len > 0 && (overflowed_pos || static_cast<std::uint64_t>(seq_len) > max_seq_len / repeat)) {
+                throw SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit");
+            }
+            return;
+        }
+        if (sequence_length(right, seq_len) && extract_positive_int(left, repeat, overflowed_pos)) {
+            if (seq_len > 0 && (overflowed_pos || static_cast<std::uint64_t>(seq_len) > max_seq_len / repeat)) {
+                throw SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit");
+            }
+            return;
+        }
+        if (left.tag == Value::Tag::PYOBJ || right.tag == Value::Tag::PYOBJ) {
+            std::uint64_t left_bits = 0;
+            std::uint64_t right_bits = 0;
+            if (int_bit_length(left, bit_length_name, left_bits)
+                && int_bit_length(right, bit_length_name, right_bits)) {
+                if (left_bits > 0 && right_bits > 0 && left_bits + right_bits > max_int_bits) {
+                    throw SandboxAbort("resource_limit", "integer multiplication exceeds bit-length limit");
+                }
+            }
+        }
+        return;
+    }
+    if (op == 1) {
+        Py_ssize_t left_len = 0;
+        Py_ssize_t right_len = 0;
+        if (sequence_length(left, left_len) && sequence_length(right, right_len)) {
+            if (static_cast<std::size_t>(left_len) + static_cast<std::size_t>(right_len) > max_seq_len) {
+                throw SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit");
+            }
+        }
+        return;
+    }
+    if (op == 5) {
+        if (left.tag == Value::Tag::PYOBJ
+            && (PyUnicode_Check(left.data.obj) || PyBytes_Check(left.data.obj))) {
+            check_sandbox_percent_format(left.data.obj, right, max_seq_len);
+        }
+    }
+}
+
+void check_sandbox_method_call(
+    const std::string& method_name,
+    const pybind11::object& receiver,
+    const std::vector<pybind11::object>& positional,
+    const pybind11::dict& keywords,
+    std::size_t max_seq_len,
+    const pybind11::object& format_validator
+) {
+    PyObject* recv = receiver.ptr();
+    if (method_name == "format" || method_name == "format_map") {
+        if (!PyUnicode_Check(recv)) {
+            throw SandboxAbort("unsafe_operation", "unbound format call is disallowed in sandbox");
+        }
+        if (format_validator && !format_validator.is_none()) {
+            format_validator(receiver);
+            return;
+        }
+        throw SandboxAbort("unsafe_operation", "format method requires validator in sandbox");
+    }
+
+    if (PyType_Check(recv) && !positional.empty()) {
+        std::vector<pybind11::object> shifted(positional.begin() + 1, positional.end());
+        check_sandbox_method_call(
+            method_name,
+            positional[0],
+            shifted,
+            keywords,
+            max_seq_len,
+            format_validator
+        );
+        return;
+    }
+
+    const auto check_width_arg = [&](const char* kw_name, const char* what) {
+        PyObject* arg_obj = nullptr;
+        if (!positional.empty()) {
+            arg_obj = positional[0].ptr();
+        } else if (keywords.contains(kw_name)) {
+            arg_obj = keywords[kw_name].ptr();
+        }
+        if (arg_obj != nullptr) {
+            std::uint64_t val = 0;
+            bool overflowed = false;
+            if (extract_pyobj_positive_int(arg_obj, val, overflowed) && (overflowed || val > max_seq_len)) {
+                throw SandboxAbort("resource_limit", std::string(what) + " exceeds sandbox limit");
+            }
+        }
+    };
+
+    if (method_name == "to_bytes" && PyLong_Check(recv)) {
+        check_width_arg("length", "to_bytes length");
+        return;
+    }
+    if ((method_name == "zfill" || method_name == "ljust" || method_name == "rjust" || method_name == "center")
+        && (PyUnicode_Check(recv) || PyBytes_Check(recv) || PyByteArray_Check(recv))) {
+        check_width_arg("width", "padding width");
+        return;
+    }
+    if (method_name == "expandtabs"
+        && (PyUnicode_Check(recv) || PyBytes_Check(recv) || PyByteArray_Check(recv))) {
+        std::uint64_t tabsize = 8;
+        bool overflowed = false;
+        PyObject* arg_obj = nullptr;
+        if (!positional.empty()) {
+            arg_obj = positional[0].ptr();
+        } else if (keywords.contains("tabsize")) {
+            arg_obj = keywords["tabsize"].ptr();
+        }
+        if (arg_obj != nullptr) {
+            if (!extract_pyobj_positive_int(arg_obj, tabsize, overflowed)) {
+                tabsize = 0;
+            }
+        }
+        const Py_ssize_t recv_len = PyObject_Size(recv);
+        if (recv_len < 0) {
+            PyErr_Clear();
+        } else if (recv_len > 0 && tabsize > 0
+            && (overflowed || static_cast<std::uint64_t>(recv_len) > max_seq_len / tabsize)) {
+            throw SandboxAbort("resource_limit", "expandtabs size exceeds sandbox limit");
+        }
+        return;
+    }
+    if (method_name == "join"
+        && (PyUnicode_Check(recv) || PyBytes_Check(recv) || PyByteArray_Check(recv))
+        && !positional.empty()) {
+        PyObject* iterable = positional[0].ptr();
+        const Py_ssize_t sep_len = PyObject_Size(recv);
+        if (sep_len < 0) {
+            PyErr_Clear();
+            return;
+        }
+        if (PyUnicode_Check(iterable)) {
+            const Py_ssize_t count = PyUnicode_GET_LENGTH(iterable);
+            if (count > 0) {
+                const std::size_t ucount = static_cast<std::size_t>(count);
+                const std::size_t usep = static_cast<std::size_t>(sep_len);
+                if (usep > 0 && ucount - 1 > max_seq_len / usep) {
+                    throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
+                }
+                const std::size_t total = ucount + (ucount - 1) * usep;
+                if (total > max_seq_len) {
+                    throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
+                }
+            }
+            return;
+        }
+        if (PyList_Check(iterable) || PyTuple_Check(iterable)
+            || PyAnySet_Check(iterable) || PyDict_Check(iterable)) {
+            const Py_ssize_t count = PyObject_Size(iterable);
+            if (count < 0) {
+                PyErr_Clear();
+            } else if (count > 0) {
+                const std::size_t ucount = static_cast<std::size_t>(count);
+                const std::size_t usep = static_cast<std::size_t>(sep_len);
+                if (usep > 0 && ucount - 1 > max_seq_len / usep) {
+                    throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
+                }
+                std::size_t total = (ucount - 1) * usep;
+                if (total > max_seq_len) {
+                    throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
+                }
+                if (PyList_Check(iterable) || PyTuple_Check(iterable)) {
+                    for (Py_ssize_t idx = 0; idx < count; ++idx) {
+                        PyObject* item = PySequence_Fast_GET_ITEM(iterable, idx);
+                        const Py_ssize_t item_len = PyObject_Size(item);
+                        if (item_len < 0) {
+                            PyErr_Clear();
+                            continue;
+                        }
+                        total += static_cast<std::size_t>(item_len);
+                        if (total > max_seq_len) {
+                            throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
+                        }
+                    }
+                } else {
+                    for (const auto& item : pybind11::reinterpret_borrow<pybind11::iterable>(iterable)) {
+                        const Py_ssize_t item_len = PyObject_Size(item.ptr());
+                        if (item_len < 0) {
+                            PyErr_Clear();
+                            continue;
+                        }
+                        total += static_cast<std::size_t>(item_len);
+                        if (total > max_seq_len) {
+                            throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if ((method_name == "extend" && (PyList_Check(recv) || PyByteArray_Check(recv)))
+        || (method_name == "update" && (PyDict_Check(recv) || PyAnySet_Check(recv)))) {
+        const Py_ssize_t recv_len = PyObject_Size(recv);
+        if (recv_len < 0) {
+            PyErr_Clear();
+        } else if (!positional.empty()) {
+            const Py_ssize_t other_len = PyObject_Size(positional[0].ptr());
+            if (other_len < 0) {
+                PyErr_Clear();
+            } else if (static_cast<std::size_t>(recv_len) + static_cast<std::size_t>(other_len) > max_seq_len) {
+                throw SandboxAbort("resource_limit", "container growth exceeds sandbox limit");
+            }
+        }
+        return;
+    }
+    if ((method_name == "append" || method_name == "insert") && (PyList_Check(recv) || PyByteArray_Check(recv))) {
+        const Py_ssize_t recv_len = PyObject_Size(recv);
+        if (recv_len < 0) {
+            PyErr_Clear();
+        } else if (static_cast<std::size_t>(recv_len) >= max_seq_len) {
+            throw SandboxAbort("resource_limit", "container length exceeds sandbox limit");
+        }
+        return;
+    }
+    if (method_name == "add" && PyAnySet_Check(recv)) {
+        const Py_ssize_t recv_len = PyObject_Size(recv);
+        if (recv_len < 0) {
+            PyErr_Clear();
+        } else if (static_cast<std::size_t>(recv_len) >= max_seq_len) {
+            throw SandboxAbort("resource_limit", "set length exceeds sandbox limit");
+        }
+    }
+}
+
+struct StepsGuard {
+    std::uint64_t& dst;
+    const std::uint64_t& src;
+    ~StepsGuard() { dst = src; }
+};
+
 }  // namespace
 
 VM::VM(pybind11::object program) {
@@ -369,7 +999,8 @@ void VM::cache_python_objects() {
     }
     cell_value_name_ = PyUnicode_InternFromString("value");
     cell_initialized_name_ = PyUnicode_InternFromString("initialized");
-    if (cell_value_name_ == nullptr || cell_initialized_name_ == nullptr) {
+    bit_length_name_ = PyUnicode_InternFromString("bit_length");
+    if (cell_value_name_ == nullptr || cell_initialized_name_ == nullptr || bit_length_name_ == nullptr) {
         throw pybind11::error_already_set();
     }
 
@@ -409,6 +1040,7 @@ VM::~VM() {
     }
     Py_XDECREF(cell_value_name_);
     Py_XDECREF(cell_initialized_name_);
+    Py_XDECREF(bit_length_name_);
     for (PyObject* field : closure_fields_) {
         Py_XDECREF(field);
     }
@@ -580,9 +1212,161 @@ void VM::raise_exception(const pybind11::object& exception) {
     throw pybind11::error_already_set();
 }
 
+void VM::populate_sandbox_overrides(pybind11::object builtin_overrides, SandboxContext& sandbox) {
+    if (builtin_overrides.is_none()) {
+        return;
+    }
+    const auto mapping = builtin_overrides.cast<pybind11::dict>();
+    for (const auto item : mapping) {
+        const auto id = pybind11::cast<std::int64_t>(item.first);
+        sandbox.builtin_overrides[id] = pybind11::reinterpret_borrow<pybind11::object>(item.second);
+    }
+}
+
+template <bool Sandboxed>
+pybind11::object VM::resolve_builtin(std::int64_t func_id, SandboxContext* sandbox) {
+    if constexpr (Sandboxed) {
+        const auto found = sandbox->builtin_overrides.find(func_id);
+        if (found != sandbox->builtin_overrides.end()) {
+            return found->second;
+        }
+        if (func_id == 10 || func_id == 2000 || func_id == 2001
+            || func_id == 3000 || func_id == 4000 || func_id == 5000) {
+            throw SandboxAbort("unsafe_operation", "builtin " + std::to_string(func_id) + " is disallowed in sandbox");
+        }
+    }
+    return builtin(func_id);
+}
+
 pybind11::object VM::run() {
-    std::int64_t ip = 0;
+    return run_impl<false>(0, nullptr);
+}
+
+pybind11::dict VM::run_sandboxed(
+    std::uint64_t max_steps,
+    pybind11::object builtin_overrides,
+    bool record_calls,
+    std::uint64_t max_power_exp,
+    std::size_t max_seq_len,
+    double max_seconds,
+    std::uint64_t max_int_bits,
+    pybind11::object import_override,
+    pybind11::object format_validator
+) {
+    stack_.clear();
+    call_stack_.clear();
+    try_stack_.clear();
+    with_stack_.clear();
+    current_ip_ = 0;
+    last_steps_ = 0;
+
+    SandboxContext sandbox;
+    sandbox.max_steps = max_steps;
+    sandbox.max_power_exp = max_power_exp;
+    sandbox.max_seq_len = max_seq_len;
+    sandbox.max_int_bits = max_int_bits;
+    sandbox.record_calls = record_calls;
+    sandbox.import_override = std::move(import_override);
+    sandbox.format_validator = std::move(format_validator);
+    if (max_seconds > 0.0) {
+        sandbox.has_deadline = true;
+        sandbox.deadline = std::chrono::steady_clock::now()
+            + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(max_seconds)
+            );
+    }
+    populate_sandbox_overrides(builtin_overrides, sandbox);
+    StepsGuard steps_guard{last_steps_, sandbox.steps};
+    pybind11::object result = run_impl<true>(0, &sandbox);
+    check_sandbox_pyobj_size(result.ptr(), bit_length_name_, sandbox.max_seq_len, sandbox.max_int_bits);
+    pybind11::dict report;
+    report["result"] = std::move(result);
+    report["steps"] = sandbox.steps;
+    report["recorded_calls"] = sandbox.recorded_calls;
+    return report;
+}
+
+pybind11::dict VM::call_function_sandboxed(
+    std::int64_t func_id,
+    pybind11::sequence args,
+    pybind11::object closure_cells,
+    std::uint64_t max_steps,
+    pybind11::object builtin_overrides,
+    std::uint64_t max_power_exp,
+    std::size_t max_seq_len,
+    double max_seconds,
+    std::uint64_t max_int_bits,
+    pybind11::object import_override,
+    pybind11::object format_validator
+) {
+    const auto found = funcs_.find(func_id);
+    if (found == funcs_.end()) {
+        raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id));
+    }
+    if (instrs_.empty() || instrs_.back().op != HALT) {
+        Instr halt_instr;
+        halt_instr.op = HALT;
+        halt_instr.line = 0;
+        instrs_.push_back(std::move(halt_instr));
+    }
+    const auto halt_ip = static_cast<std::int64_t>(instrs_.size()) - 1;
+    stack_.clear();
+    call_stack_.clear();
+    try_stack_.clear();
+    with_stack_.clear();
+    current_ip_ = found->second.first;
+    last_steps_ = 0;
+
+    const std::size_t arg_count = static_cast<std::size_t>(args.size());
+    pybind11::object cells_obj = closure_cells.is_none() ? pybind11::object() : closure_cells;
+    Frame frame = make_frame(func_id, halt_ip, arg_count, std::move(cells_obj));
+    for (std::size_t idx = 0; idx < arg_count; ++idx) {
+        frame.locals[idx] = Value::from_python(args[static_cast<pybind11::ssize_t>(idx)]);
+    }
+    call_stack_.push_back(std::move(frame));
+
+    SandboxContext sandbox;
+    sandbox.max_steps = max_steps;
+    sandbox.max_power_exp = max_power_exp;
+    sandbox.max_seq_len = max_seq_len;
+    sandbox.max_int_bits = max_int_bits;
+    sandbox.import_override = std::move(import_override);
+    sandbox.format_validator = std::move(format_validator);
+    if (max_seconds > 0.0) {
+        sandbox.has_deadline = true;
+        sandbox.deadline = std::chrono::steady_clock::now()
+            + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(max_seconds)
+            );
+    }
+    populate_sandbox_overrides(builtin_overrides, sandbox);
+    StepsGuard steps_guard{last_steps_, sandbox.steps};
+    pybind11::object result = run_impl<true>(found->second.first, &sandbox);
+    check_sandbox_pyobj_size(result.ptr(), bit_length_name_, sandbox.max_seq_len, sandbox.max_int_bits);
+    pybind11::dict report;
+    report["result"] = std::move(result);
+    report["steps"] = sandbox.steps;
+    report["recorded_calls"] = sandbox.recorded_calls;
+    return report;
+}
+
+template <bool Sandboxed>
+pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
+    std::int64_t ip = start_ip;
     while (ip >= 0 && ip < static_cast<std::int64_t>(instrs_.size())) {
+        if constexpr (Sandboxed) {
+            if (++sandbox->steps > sandbox->max_steps) {
+                throw SandboxAbort(
+                    "step_limit",
+                    "execution exceeded step limit of " + std::to_string(sandbox->max_steps)
+                );
+            }
+            if (sandbox->has_deadline
+                && (sandbox->steps & 255ULL) == 0ULL
+                && std::chrono::steady_clock::now() > sandbox->deadline) {
+                throw SandboxAbort("time_limit", "execution exceeded wall-clock limit");
+            }
+        }
         current_ip_ = ip;
         const auto& instr = instrs_[static_cast<std::size_t>(ip)];
         const auto dispatch_exception = [&](const pybind11::object& original) {
@@ -691,7 +1475,26 @@ pybind11::object VM::run() {
 #if defined(__GNUC__) || defined(__clang__)
             op_get_attr:
 #endif
+                if constexpr (Sandboxed) {
+                    const std::string& attr_name = name(instr.args[0]);
+                    if (is_dunder_name(attr_name)) {
+                        throw SandboxAbort("unsafe_operation", "dunder attribute access is disallowed: " + attr_name);
+                    }
+                }
                 const auto object = pop("object").to_python();
+                if constexpr (Sandboxed) {
+                    const std::string& attr_name = name(instr.args[0]);
+                    if (attr_name == "format" || attr_name == "format_map") {
+                        if (!PyUnicode_Check(object.ptr())) {
+                            throw SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox");
+                        }
+                        if (sandbox->format_validator && !sandbox->format_validator.is_none()) {
+                            sandbox->format_validator(object);
+                        } else {
+                            throw SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox");
+                        }
+                    }
+                }
                 PyObject* attribute = PyObject_GetAttr(object.ptr(), name_object(instr.args[0]));
                 if (attribute == nullptr) {
                     throw pybind11::error_already_set();
@@ -761,13 +1564,29 @@ pybind11::object VM::run() {
                         for (std::int64_t index = positional_count - 1; index >= 0; --index) {
                             frame.locals[static_cast<std::size_t>(index)] = pop("function argument");
                         }
+                        if constexpr (Sandboxed) {
+                            if (sandbox->record_calls
+                                && sandbox->recorded_calls.size() < sandbox->max_recorded_calls) {
+                                pybind11::tuple call_args(static_cast<std::size_t>(positional_count));
+                                for (std::int64_t index = 0; index < positional_count; ++index) {
+                                    auto arg_obj = frame.locals[static_cast<std::size_t>(index)].to_python();
+                                    Py_INCREF(arg_obj.ptr());
+                                    PyTuple_SET_ITEM(
+                                        call_args.ptr(),
+                                        static_cast<Py_ssize_t>(index),
+                                        arg_obj.ptr()
+                                    );
+                                }
+                                sandbox->recorded_calls.append(pybind11::make_tuple(func_id, call_args));
+                            }
+                        }
                         call_stack_.push_back(std::move(frame));
                         ip = function->second.first;
                         break;
                     }
-                    callable = builtin(func_id);
+                    callable = resolve_builtin<Sandboxed>(func_id, sandbox);
                 } else if (instr.op == CALL_BUILTIN_EX) {
-                    callable = builtin(func_id);
+                    callable = resolve_builtin<Sandboxed>(func_id, sandbox);
                 }
 
                 pybind11::dict keywords;
@@ -859,6 +1678,13 @@ pybind11::object VM::run() {
                             );
                             for (std::size_t index = 0; index < positional_values.size(); ++index) {
                                 frame.locals[index] = Value::from_python(positional_values[index]);
+                            }
+                            if constexpr (Sandboxed) {
+                                if (instr.op == CALL_OBJ
+                                    && sandbox->record_calls
+                                    && sandbox->recorded_calls.size() < sandbox->max_recorded_calls) {
+                                    sandbox->recorded_calls.append(pybind11::make_tuple(func_id_value, positional));
+                                }
                             }
                             call_stack_.push_back(std::move(frame));
                             ip = function->second.first;
@@ -969,19 +1795,91 @@ pybind11::object VM::run() {
                             frame.locals[bound.size() + (has_varargs ? 1 : 0)] =
                                 Value::from_python(extra_keywords);
                         }
+                        if constexpr (Sandboxed) {
+                            if (instr.op == CALL_OBJ
+                                && sandbox->record_calls
+                                && sandbox->recorded_calls.size() < sandbox->max_recorded_calls) {
+                                sandbox->recorded_calls.append(pybind11::make_tuple(func_id_value, positional));
+                            }
+                        }
                         call_stack_.push_back(std::move(frame));
                         ip = function->second.first;
                         break;
                     }
                 } else if (instr.op == CALL_METHOD) {
+                    if constexpr (Sandboxed) {
+                        const std::string& method_name = name(instr.args[0]);
+                        if (is_dunder_name(method_name)) {
+                            throw SandboxAbort("unsafe_operation", "dunder method call is disallowed: " + method_name);
+                        }
+                    }
                     const auto receiver = pop("method object").to_python();
+                    if constexpr (Sandboxed) {
+                        check_sandbox_method_call(
+                            name(instr.args[0]),
+                            receiver,
+                            positional_values,
+                            keywords,
+                            sandbox->max_seq_len,
+                            sandbox->format_validator
+                        );
+                    }
                     PyObject* attribute = PyObject_GetAttr(receiver.ptr(), name_object(instr.args[0]));
                     if (attribute == nullptr) {
                         throw pybind11::error_already_set();
                     }
                     callable = pybind11::reinterpret_steal<pybind11::object>(attribute);
+                    auto result = callable(*positional, **keywords);
+                    if constexpr (Sandboxed) {
+                        check_sandbox_pyobj_size(result.ptr(), bit_length_name_, sandbox->max_seq_len, sandbox->max_int_bits);
+                        check_sandbox_pyobj_size(receiver.ptr(), bit_length_name_, sandbox->max_seq_len, sandbox->max_int_bits);
+                    }
+                    stack_.push_back(Value::from_python(result));
+                    ++ip;
+                    break;
+                }
+                pybind11::object bound_self;
+                if constexpr (Sandboxed) {
+                    if (instr.op == CALL_OBJ || instr.op == CALL_OBJ_KW || instr.op == CALL_OBJ_EX) {
+                        if (PyCFunction_Check(callable.ptr())) {
+                            PyObject* raw_self = PyCFunction_GetSelf(callable.ptr());
+                            if (raw_self != nullptr && !PyModule_Check(raw_self)) {
+                                bound_self = pybind11::reinterpret_borrow<pybind11::object>(raw_self);
+                                const auto mname = pybind11::getattr(callable, "__name__", pybind11::none());
+                                if (PyUnicode_Check(mname.ptr())) {
+                                    check_sandbox_method_call(
+                                        mname.cast<std::string>(),
+                                        bound_self,
+                                        positional_values,
+                                        keywords,
+                                        sandbox->max_seq_len,
+                                        sandbox->format_validator
+                                    );
+                                }
+                            }
+                        } else if (PyObject_HasAttrString(callable.ptr(), "__objclass__")) {
+                            const auto objclass = pybind11::getattr(callable, "__objclass__", pybind11::none());
+                            const auto mname = pybind11::getattr(callable, "__name__", pybind11::none());
+                            if (PyType_Check(objclass.ptr()) && PyUnicode_Check(mname.ptr())) {
+                                check_sandbox_method_call(
+                                    mname.cast<std::string>(),
+                                    objclass,
+                                    positional_values,
+                                    keywords,
+                                    sandbox->max_seq_len,
+                                    sandbox->format_validator
+                                );
+                            }
+                        }
+                    }
                 }
                 auto result = callable(*positional, **keywords);
+                if constexpr (Sandboxed) {
+                    check_sandbox_pyobj_size(result.ptr(), bit_length_name_, sandbox->max_seq_len, sandbox->max_int_bits);
+                    if (bound_self) {
+                        check_sandbox_pyobj_size(bound_self.ptr(), bit_length_name_, sandbox->max_seq_len, sandbox->max_int_bits);
+                    }
+                }
                 stack_.push_back(Value::from_python(result));
                 ++ip;
                 break;
@@ -990,6 +1888,21 @@ pybind11::object VM::run() {
 #if defined(__GNUC__) || defined(__clang__)
             op_import:
 #endif
+                if constexpr (Sandboxed) {
+                    if (sandbox->import_override && !sandbox->import_override.is_none()) {
+                        const auto result = sandbox->import_override(instr.args[0], globals_);
+                        stack_.push_back(Value::from_python(result));
+                        ++ip;
+                        break;
+                    }
+                    const std::int64_t module_id = instr.args[0];
+                    if (module_id != 0) {
+                        throw SandboxAbort(
+                            "unsafe_operation",
+                            "module id " + std::to_string(module_id) + " is disallowed in sandbox"
+                        );
+                    }
+                }
                 const auto result = pybind11::reinterpret_borrow<pybind11::object>(do_import_)(
                     instr.args[0],
                     globals_
@@ -1033,8 +1946,19 @@ pybind11::object VM::run() {
 #if defined(__GNUC__) || defined(__clang__)
             op_store_attr:
 #endif
+                if constexpr (Sandboxed) {
+                    const std::string& attr_name = name(instr.args[0]);
+                    if (is_dunder_name(attr_name)) {
+                        throw SandboxAbort("unsafe_operation", "dunder attribute mutation is disallowed: " + attr_name);
+                    }
+                }
                 const auto object = pop("attribute object").to_python();
                 const auto value = pop("attribute value").to_python();
+                if constexpr (Sandboxed) {
+                    if (PyModule_Check(object.ptr())) {
+                        throw SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox");
+                    }
+                }
                 if (PyObject_SetAttr(object.ptr(), name_object(instr.args[0]), value.ptr()) < 0) {
                     throw pybind11::error_already_set();
                 }
@@ -1147,6 +2071,11 @@ pybind11::object VM::run() {
             op_build_list:
             op_build_tuple:
 #endif
+                if constexpr (Sandboxed) {
+                    if (instr.args[0] > 0 && static_cast<std::size_t>(instr.args[0]) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "container literal exceeds sandbox limit");
+                    }
+                }
                 std::vector<pybind11::object> values;
                 for (std::int64_t index = 0; index < instr.args[0]; ++index) {
                     values.push_back(pop("container element").to_python());
@@ -1174,6 +2103,11 @@ pybind11::object VM::run() {
 #if defined(__GNUC__) || defined(__clang__)
             op_build_dict:
 #endif
+                if constexpr (Sandboxed) {
+                    if (instr.args[0] > 0 && static_cast<std::size_t>(instr.args[0]) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "dict literal exceeds sandbox limit");
+                    }
+                }
                 std::vector<std::pair<pybind11::object, pybind11::object>> items;
                 for (std::int64_t index = 0; index < instr.args[0]; ++index) {
                     auto value = pop("dict value").to_python();
@@ -1193,6 +2127,11 @@ pybind11::object VM::run() {
 #if defined(__GNUC__) || defined(__clang__)
             op_build_set:
 #endif
+                if constexpr (Sandboxed) {
+                    if (instr.args[0] > 0 && static_cast<std::size_t>(instr.args[0]) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "set literal exceeds sandbox limit");
+                    }
+                }
                 std::vector<pybind11::object> values;
                 for (std::int64_t index = 0; index < instr.args[0]; ++index) {
                     values.push_back(pop("set element").to_python());
@@ -1221,11 +2160,26 @@ pybind11::object VM::run() {
                 if (!PyList_Check(target.ptr())) {
                     raise_space_error("TypeError", "LIST_EXTEND target must be a list", instr.line);
                 }
+                if constexpr (Sandboxed) {
+                    const Py_ssize_t target_len = PyList_GET_SIZE(target.ptr());
+                    const Py_ssize_t iter_len = PyObject_Size(iterable.ptr());
+                    if (iter_len < 0) {
+                        PyErr_Clear();
+                    } else if (static_cast<std::size_t>(target_len) + static_cast<std::size_t>(iter_len)
+                               > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "list extension exceeds sandbox limit");
+                    }
+                }
                 PyObject* extend_result = PyObject_CallMethod(target.ptr(), "extend", "O", iterable.ptr());
                 if (extend_result == nullptr) {
                     throw pybind11::error_already_set();
                 }
                 Py_DECREF(extend_result);
+                if constexpr (Sandboxed) {
+                    if (static_cast<std::size_t>(PyList_GET_SIZE(target.ptr())) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "list extension exceeds sandbox limit");
+                    }
+                }
                 stack_.push_back(Value::from_python(target));
                 ++ip;
                 break;
@@ -1266,6 +2220,11 @@ pybind11::object VM::run() {
                     }
                     target[key] = mapping[key];
                 }
+                if constexpr (Sandboxed) {
+                    if (static_cast<std::size_t>(PyDict_Size(target.ptr())) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "dict size exceeds sandbox limit");
+                    }
+                }
                 stack_.push_back(Value::from_python(target));
                 ++ip;
                 break;
@@ -1299,6 +2258,11 @@ pybind11::object VM::run() {
                 for (const auto& key_handle : keys) {
                     const auto key = pybind11::reinterpret_borrow<pybind11::object>(key_handle);
                     target[key] = mapping[key];
+                }
+                if constexpr (Sandboxed) {
+                    if (static_cast<std::size_t>(PyDict_Size(target.ptr())) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "dict size exceeds sandbox limit");
+                    }
                 }
                 stack_.push_back(Value::from_python(target));
                 ++ip;
@@ -1336,6 +2300,20 @@ pybind11::object VM::run() {
                         return category(value.ptr()) != kind;
                     })) {
                         raise_space_error("TypeError", "Concat requires homogeneous types");
+                    }
+                    if constexpr (Sandboxed) {
+                        std::size_t total_len = 0;
+                        for (const auto& value : values) {
+                            const Py_ssize_t part_len = PyObject_Size(value.ptr());
+                            if (part_len < 0) {
+                                PyErr_Clear();
+                                continue;
+                            }
+                            total_len += static_cast<std::size_t>(part_len);
+                            if (total_len > sandbox->max_seq_len) {
+                                throw SandboxAbort("resource_limit", "concat result exceeds sandbox limit");
+                            }
+                        }
                     }
 
                     if (kind == 1 || kind == 2) {
@@ -1723,7 +2701,22 @@ pybind11::object VM::run() {
                 if (instr.args[0] < 1 || instr.args[0] > 17) {
                     raise_space_error("ParseError", "unsupported op_id " + std::to_string(instr.args[0]));
                 }
-                stack_.push_back(numeric_binary(instr.args[0], left, right));
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(
+                        instr.args[0],
+                        left,
+                        right,
+                        bit_length_name_,
+                        sandbox->max_power_exp,
+                        sandbox->max_seq_len,
+                        sandbox->max_int_bits
+                    );
+                }
+                auto computed = numeric_binary(instr.args[0], left, right);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
                 ++ip;
                 break;
             }
@@ -1910,6 +2903,11 @@ pybind11::object VM::run() {
                 throw pybind11::value_error("opcode is not implemented by the native VM yet");
         }
         } catch (pybind11::error_already_set& exception) {
+            if constexpr (Sandboxed) {
+                if (!PyErr_GivenExceptionMatches(exception.type().ptr(), PyExc_Exception)) {
+                    throw;
+                }
+            }
             const auto value = pybind11::reinterpret_borrow<pybind11::object>(exception.value());
             dispatch_exception(value);
         } catch (const pybind11::builtin_exception& exception) {

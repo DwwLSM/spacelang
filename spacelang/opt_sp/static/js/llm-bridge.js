@@ -19,7 +19,22 @@ const ERRORS = {
   cancelled: "Sync cancelled.",
   python_unparsable: "The model's answer was not valid Python, so it was rejected.",
   assembly_unparsable: "The assembly could not be assembled, so nothing was sent.",
+  not_verifiable_impure: "Mirror rejected: program uses file, OS, or random operations, so exact instruction equality is required.",
+  not_verifiable_timeout: "Mirror rejected: behavioral testing exceeded the sandbox step or resource budget.",
+  not_verifiable: "Mirror rejected: could not verify behavioral equivalence within sandbox rules.",
 };
+
+function formatCounterexample(cx) {
+  if (!cx || typeof cx !== "object") return "";
+  const target = cx.target || "<module>";
+  let call = target;
+  if (Array.isArray(cx.args)) {
+    call = `${target}(${cx.args.join(", ")})`;
+  } else if (Array.isArray(cx.stdin)) {
+    call = `${target} [stdin=${JSON.stringify(cx.stdin)}]`;
+  }
+  return `${call} returned ${cx.got} instead of ${cx.want}`;
+}
 
 export function describeError(result) {
   const base = ERRORS[result.error] || `Sync failed (${result.error || "unknown"}).`;
@@ -31,6 +46,13 @@ export function describeError(result) {
     const hint = result.large_change
       ? " This change rewrites most of the program; smaller edits sync more reliably."
       : "";
+    if (result.counterexample) {
+      const cxText = formatCounterexample(result.counterexample);
+      const instrHint = first
+        ? ` (instruction ${Number(first.index) + 1}: "${first.want}" vs "${first.got}")`
+        : "";
+      return `Mirror rejected: ${cxText}${instrHint}.${hint}`;
+    }
     if (first) {
       return `Mirror rejected at instruction ${Number(first.index) + 1}: `
         + `the program needs "${first.want}" but the answer compiles to "${first.got}".${hint}`;
@@ -40,16 +62,33 @@ export function describeError(result) {
     }
     return `Mirror rejected: the answer compiles to a different program.${hint}`;
   }
+  if (
+    (result.error === "not_verifiable_impure"
+      || result.error === "not_verifiable_timeout"
+      || result.error === "not_verifiable")
+    && result.message
+  ) {
+    return `Mirror rejected: ${result.message}`;
+  }
   return base;
 }
 
-export async function refinePy({ py, spasm, srcKind = "spasm", headers = {}, signal } = {}) {
+export async function refinePy({
+  py,
+  spasm,
+  srcKind = "spasm",
+  verifyMode,
+  headers = {},
+  signal,
+} = {}) {
+  const payload = { py, spasm, src_kind: srcKind };
+  if (verifyMode) payload.verify_mode = verifyMode;
   let response;
   try {
     response = await fetch("api/refine-py", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
-      body: JSON.stringify({ py, spasm, src_kind: srcKind }),
+      body: JSON.stringify(payload),
       signal,
     });
   } catch (error) {
@@ -73,6 +112,10 @@ export async function refinePy({ py, spasm, srcKind = "spasm", headers = {}, sig
     want_len: body.want_len,
     got_len: body.got_len,
     first: body.first,
+    counterexample: body.counterexample,
+    behavioral: body.behavioral,
+    verify_mode: body.verify_mode,
+    large_change: body.large_change,
   };
 }
 

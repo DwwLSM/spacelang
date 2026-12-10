@@ -137,7 +137,7 @@ SpaceLang does not claim novelty for encoding instructions in whitespace; in fac
 1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, and `*args`/`**kwargs` into a 53-opcode stack-machine IR, paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
 2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++17 engine (`csrc/`), alongside a standalone Python-free C++17 runner (`native/spvm.cpp`).
 3. **Verified runtime and compiler bootstrapping:** Both a self-hosted interpreter (`bootstrap/sp_vm.sp`, demonstrated to depth 2) and a standalone self-hosting compiler (`native/spc.py` embedded in `compiler.exe`) that reproduces itself to a byte-identical fixed point (`stage2 == stage3`).
-4. **Browser-based visual debugging and verified sync:** The `OPT_SP` web debugger and `/studio` workspace run the reference toolchain in-browser via Pyodide, visualizing stacks, frames, and heap objects step by step and gating optional LLM-assisted Python mirror rewrites behind exact instruction-stream verification.
+4. **Browser-based visual debugging and verified sync:** The `OPT_SP` web debugger and `/studio` workspace run the reference toolchain in-browser via Pyodide, visualizing stacks, frames, and heap objects step by step and gating optional LLM-assisted Python mirror rewrites behind a two-tier verifier (exact instruction equality first, followed by sandboxed differential behavioral testing on generated inputs).
 
 ## Quick start
 
@@ -919,11 +919,12 @@ encoded form is visible at all.
 
 The reverse direction is checked rather than trusted. When the question contains
 an assembly listing and the answer offers Python, the server compiles both and
-appends the verdict: either the two compile to the same instructions, or the
-answer is called a sketch with the reason. Suggested mirrors are often wrong —
-`result = 2 + 3` adds `STORE_GLOBAL`, and a bare `2 + 3` adds `STACK 3` — so a
-listing with no value-consuming instruction has no Python source at all, and the
-Studio's sync would reject every candidate.
+appends the verdict: either the two compile to the same instructions, pass
+sandboxed differential behavioral testing across generated inputs, or the answer
+is called a sketch with the mismatch reason or counterexample. Suggested mirrors
+are often wrong — `result = 2 + 3` adds `STORE_GLOBAL`, and a bare `2 + 3` adds
+`STACK 3` — so a listing with no value-consuming instruction has no equivalent
+Python source, and the Studio's sync rejects every candidate.
 
 Requests share the mirror sync's key, token bucket and single-flight gate, and
 switch the model's hidden reasoning off; an answer cut off by the token limit is
@@ -1035,11 +1036,31 @@ after an edit stops, with a cooldown) and `off`. Requests are capped by a shared
 token bucket, 40 per minute by default, and `busy`/`rate_limited` answers carry a
 `retry_after`.
 
-Every answer is verified locally before it is shown: `compile_py(answer)` must
-produce the same instruction stream as `assemble(spasm)`, ignoring line numbers
-and symbol tables. A mismatch is reported as `not_equivalent` with the first
-differing instruction, and the editor keeps its text. There is no way to accept
-an unverified answer.
+Every answer is verified locally before it is shown through a two-tier gate
+(`--llm-verify-mode behavioral|exact`, defaulting to `behavioral`):
+
+1. **Exact instruction equality** runs first: `compile_py(answer)` is compared
+   instruction for instruction against `assemble(spasm)`, ignoring line numbers
+   and symbol tables.
+2. **Sandboxed differential behavioral testing** (`behavioral` mode) runs when
+   instructions differ, executing both programs on top-level code, scripted
+   `input()` feeds, and generated function arguments using the native C++17
+   `csrc` sandboxed kernel (with an automatic pure-Python `SafeVM` fallback).
+   Impure, non-deterministic, or sandbox-restricted programs — including `open`,
+   `os`, `sys`, `random`, `re` (omitted to prevent ReDoS), super-linear `math`
+   helpers (`math.factorial`, `math.comb`, `math.perm`, `math.prod`,
+   `math.fsum`, `math.sumprod`), dunder attributes, attribute/subscript
+   traversal in `.format()` / `.format_map()` (such as `{0.__self__}`), and
+   nested dynamic format specs (`{:{width}}`) — require `--llm-verify-mode
+   exact`. Runs enforce step budgets, in-loop wall-clock timeouts (`2.7 s`
+   total / `1.0 s` per run), and sequence/allocator/bignum ceilings (`100,000`
+   elements, `16,384`-bit integers); as an in-process CPython sandbox, it is an
+   application-level developer guard rather than an OS-isolated process sandbox
+   (individual synchronous C calls cannot be preempted mid-call).
+
+A mismatch is reported as `not_equivalent` with the first differing instruction
+and any behavioral counterexample, and the editor keeps its text. There is no
+way to accept an unverified answer.
 
 The encoded `.sp` program is never sent to the model: the request carries the
 Python mirror and the assembly only, and the server derives the previous

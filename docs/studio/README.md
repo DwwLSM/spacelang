@@ -158,16 +158,59 @@ program is never sent: the server derives the previous assembly by compiling the
 stale mirror, diffs it against the current one, and asks the model to apply that
 change.
 
-Every answer is checked before you see it: the returned Python must compile to
-exactly the same instruction stream as the assembly, ignoring line numbers and
-symbol tables. If it does not, the editor keeps your text and the status line
-names the first differing instruction, for example:
+Every answer is checked locally before you see it through a two-tier verification
+gate (configurable under **LLM settings → Verification gate** or `--llm-verify-mode`):
+
+1. **Exact instruction equality (always runs first):** `compile_py(answer)` is
+   compared instruction for instruction against `assemble(spasm)`, ignoring line
+   numbers and symbol tables. When they match, the mirror is accepted immediately
+   as **synced** (`verification: "exact"`).
+2. **Differential behavioral testing (`behavioral`, default):** When instructions
+   differ (for example, a `while` loop refactored to `for`, commutative operand
+   reordering, or helper extraction), both programs run inside a sandboxed VM
+   (the native C++17 `csrc` kernel when built, with an automatic pure-Python
+   `SafeVM` fallback) across top-level execution, scripted `input()` feeds, and
+   generated function arguments. If every observable result agrees with at least
+   one non-erroring witness, the mirror is accepted with an **equivalent** badge
+   (`verification: "behavioral"`).
+
+Programs that use impure, non-deterministic, or sandbox-restricted operations
+are never executed by the behavioral tier and require exact instruction equality
+(`--llm-verify-mode exact`, reported as `not_verifiable_impure`):
+
+- Disallowed builtins and modules: `open`, `os`, `sys`, `random`, and `re`
+  (removed to prevent catastrophic regex backtracking / ReDoS).
+- Unrestricted `math` helpers: `math` is exposed via an isolated, read-only
+  per-run module containing O(1) numeric functions and constants; super-linear
+  allocators (`math.factorial`, `math.comb`, `math.perm`, `math.prod`,
+  `math.fsum`, `math.sumprod`) are omitted and require exact mode.
+- Dunder attributes (`__...__`) and unsafe `.format()` / `.format_map()`
+  templates: attribute or subscript traversal (e.g. `{0.__self__}`,
+  `{0[__globals__]}`), nested dynamic format specifications (e.g.
+  `{:{width}}`), and unbound `str.format` calls require exact mode. Plain
+  formatting such as `"{} + {} = {}".format(1, 2, 3)` and
+  `"{name:.2f}".format_map(...)` is validated at runtime and allowed.
+
+Each sandboxed run also enforces step limits (`50,000` steps), an in-loop
+wall-clock budget (`2.7 s` total / `1.0 s` per run), output caps (`65,536`
+chars), and sequence/bignum/allocator ceilings (`100,000` elements/chars,
+`16,384`-bit integers). Because verification runs in-process over CPython
+objects, this is an application-level guard for local developer tooling rather
+than an OS-level process sandbox (a single synchronous C call cannot be
+interrupted mid-call).
+
+If a rewrite fails verification, the editor keeps your text and reports either
+the concrete behavioral counterexample or the first differing instruction:
 
 ```
-Mirror rejected at instruction 7: the program needs "OP 2" but the answer compiles to "OP 3".
+Mirror rejected: func#10000(0) returned 42 instead of 0 (instruction 4: "OP 3" vs "PUSH_INT 42").
 ```
 
-There is no "accept anyway" — a gate you can bypass is not a gate.
+Switch **Verification gate** to **Exact instructions only** (`--llm-verify-mode exact`)
+when you require a strict 1:1 instruction mirror. Bounded differential testing is
+strong empirical evidence for pure, terminating programs, not a decidable proof of
+total equivalence. There is still no "accept anyway" — a gate you can bypass is
+not a gate.
 
 ### Known limit: wholesale rewrites
 
