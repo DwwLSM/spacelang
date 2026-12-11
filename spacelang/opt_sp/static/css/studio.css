@@ -187,6 +187,25 @@
   border-top: 1px solid var(--border);
 }
 .pane-status.error { color: #ffb3b3; }
+.pane-rejected {
+  padding: .3rem .7rem;
+  font-size: .7rem;
+  color: var(--muted);
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+.pane-rejected summary { cursor: pointer; }
+.pane-rejected pre {
+  margin: .35rem 0 0;
+  padding: .45rem .55rem;
+  max-height: 9rem;
+  overflow: auto;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: .74rem;
+  color: var(--text);
+}
 
 .llm-field {
   display: grid;

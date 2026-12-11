@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import builtins as pybuiltins
 from dataclasses import dataclass, field
+import math
+import operator
 from typing import Any
 
 from .builtins_py import ALL_BUILTINS
@@ -13,20 +14,42 @@ from .errors import (
     StackUnderflow,
     TypeError,
     UndefinedFunc,
-    UndefinedModule,
     UndefinedName,
 )
-from .ir import Instr, OP, Program
+from .ir import (
+    BINOP_PY_FN,
+    BinOp,
+    CLOSURE_FLAG_KWARGS,
+    CLOSURE_FLAG_LEGACY,
+    CLOSURE_FLAG_VARARGS,
+    Instr,
+    OP,
+    Program,
+)
 from .modules import do_import
 
 
 class Cell:
+    __slots__ = ("value", "initialized")
+
     def __init__(self, value: Any = None, initialized: bool = False):
         self.value = value
         self.initialized = initialized
 
 
 class Closure:
+    __slots__ = (
+        "func_id",
+        "cells",
+        "arg_count",
+        "parameter_names",
+        "defaults",
+        "positional_count",
+        "vararg_name",
+        "kwarg_name",
+        "positional_only_count",
+    )
+
     def __init__(
         self,
         func_id: int,
@@ -66,9 +89,9 @@ class VM:
         self.globals_: dict[str, Any] = {}
         self.call_stack: list[Frame] = []
         self.try_stack: list[dict[str, Any]] = []
-        self.with_stack: list[Any] = []
         self.ip = 0
         self.funcs = program.funcs
+        self._try_end_by_ip = {try_ip: end_ip for try_ip, end_ip, _, _ in program.try_table}
         self.names = {value: key for key, value in program.names.items()}
         self._return_value: Any = None
         self._pending_instr: Instr | None = None
@@ -125,15 +148,18 @@ class VM:
     def _identical(left: Any, right: Any) -> bool:
         if left is right:
             return True
-        scalar_types = (bool, int, float, type(None))
-        if type(left) in scalar_types and type(right) is type(left):
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, float):
+            return left == right and math.copysign(1.0, left) == math.copysign(1.0, right)
+        if isinstance(left, (bool, int, type(None))):
             return left == right
-        return left is right
+        return False
 
     def _call_builtin(self, func_id: int, args: list[Any], kwargs: dict[str, Any] | None = None) -> Any:
         func = ALL_BUILTINS.get(func_id)
         if func is None:
-            raise UndefinedFunc(line=0, ip=self.ip, msg=f"undefined builtin func_id {func_id}")
+            raise UndefinedFunc(line=0, ip=self.ip, msg=f"undefined function {func_id}")
         if kwargs:
             return func(*args, **kwargs)
         return func(*args)
@@ -149,6 +175,93 @@ class VM:
             args.append(self._pop("arg"))
         args.reverse()
         return args
+
+    def _pop_keywords(self, nkw: int, line: int) -> dict[str, Any]:
+        keyword_items = []
+        for _ in range(nkw):
+            value = self._pop("keyword value")
+            name = self._name(int(self._pop("keyword name")))
+            keyword_items.append((name, value))
+        keywords: dict[str, Any] = {}
+        for name, value in reversed(keyword_items):
+            if name in keywords:
+                raise TypeError(line=line, ip=self.ip, msg=f"multiple values for keyword {name!r}")
+            keywords[name] = value
+        return keywords
+
+    def _build_closure(self, args: list[int | str], line: int) -> Closure:
+        func_id = int(args[0])
+        cell_count = int(args[1])
+        positional_only_count = int(args[2])
+        positional_count = int(args[3])
+        keyword_only_count = int(args[4])
+        positional_default_count = int(args[5])
+        keyword_default_count = int(args[6])
+        flags = int(args[7])
+
+        if flags & CLOSURE_FLAG_LEGACY:
+            if (
+                flags != CLOSURE_FLAG_LEGACY
+                or positional_only_count != 0
+                or keyword_only_count != 0
+                or positional_default_count != 0
+                or keyword_default_count != 0
+            ):
+                raise RuntimeError(line=line, ip=self.ip, msg="invalid closure signature")
+            cells = [self._pop("closure cell") for _ in range(cell_count)]
+            cells.reverse()
+            if func_id not in self.funcs:
+                raise UndefinedFunc(line=line, ip=self.ip, msg=f"undefined user function {func_id}")
+            return Closure(func_id, cells, positional_count)
+
+        if (
+            flags > (CLOSURE_FLAG_VARARGS | CLOSURE_FLAG_KWARGS)
+            or positional_only_count > positional_count
+            or positional_default_count > positional_count
+            or keyword_default_count > keyword_only_count
+        ):
+            raise RuntimeError(line=line, ip=self.ip, msg="invalid closure signature")
+        has_varargs = bool(flags & CLOSURE_FLAG_VARARGS)
+        has_kwargs = bool(flags & CLOSURE_FLAG_KWARGS)
+
+        kwarg_name = self._name(int(self._pop("kwarg name"))) if has_kwargs else None
+        vararg_name = self._name(int(self._pop("vararg name"))) if has_varargs else None
+        keyword_defaults = []
+        for _ in range(keyword_default_count):
+            value = self._pop("keyword-only default value")
+            name = self._name(int(self._pop("keyword-only default name")))
+            keyword_defaults.append((name, value))
+        keyword_defaults.reverse()
+        positional_defaults = [
+            self._pop("default value") for _ in range(positional_default_count)
+        ]
+        positional_defaults.reverse()
+        parameter_names = [
+            self._name(int(self._pop("parameter name")))
+            for _ in range(positional_count + keyword_only_count)
+        ]
+        parameter_names.reverse()
+        defaults = dict(
+            zip(
+                parameter_names[positional_count - positional_default_count:positional_count],
+                positional_defaults,
+            )
+        )
+        defaults.update(keyword_defaults)
+        cells = [self._pop("closure cell") for _ in range(cell_count)]
+        cells.reverse()
+        if func_id not in self.funcs:
+            raise UndefinedFunc(line=line, ip=self.ip, msg=f"undefined user function {func_id}")
+        return Closure(
+            func_id,
+            cells,
+            parameter_names,
+            defaults,
+            positional_count,
+            vararg_name,
+            kwarg_name,
+            positional_only_count,
+        )
 
     def _call_user_function(self, func_id: int, args: list[Any]) -> Any:
         if func_id not in self.funcs:
@@ -226,20 +339,6 @@ class VM:
             self.try_stack.pop()
         raise exc
 
-    def _sequential_call(self, func_id: int, nargs: int, kwargs: dict[str, Any] | None = None) -> Any:
-        args = []
-        for _ in range(nargs):
-            if not self.stack:
-                raise StackUnderflow(line=0, ip=self.ip, msg="missing args for call")
-            args.append(self._pop("arg"))
-        args.reverse()
-        if func_id >= 10000:
-            self._call_user_function(func_id, args)
-            return None
-        if func_id in ALL_BUILTINS:
-            return self._call_builtin(func_id, args, kwargs)
-        raise UndefinedFunc(line=0, ip=self.ip, msg=f"undefined function {func_id}")
-
     def _try_end_handler(self, frame: dict[str, Any]) -> None:
         stage = frame.get("stage")
         if stage in {"body", "catch"}:
@@ -247,7 +346,6 @@ class VM:
                 frame["exc"] = None
             if frame.get("finally_ip"):
                 frame["stage"] = "finally"
-                frame["saved_ip"] = frame["end_ip"]
                 self.ip = frame["finally_ip"]
                 return
             self.try_stack.pop()
@@ -259,7 +357,7 @@ class VM:
             if exc is not None:
                 self._raise(exc)
                 return
-            self.ip = frame["saved_ip"]
+            self.ip = frame["end_ip"]
             return
 
     def run(self) -> Any:
@@ -401,17 +499,6 @@ class VM:
                 self.ip += 1
                 continue
 
-            if op == OP.LOAD_ARG:
-                frame = self._current_frame()
-                if frame is None:
-                    raise UndefinedName(line=0, ip=self.ip, msg="LOAD_ARG outside function")
-                idx = int(args[0])
-                if idx >= len(frame.locals):
-                    raise UndefinedName(line=0, ip=self.ip, msg=f"undefined arg slot {idx}")
-                self._push(frame.locals[idx])
-                self.ip += 1
-                continue
-
             if op == OP.LOAD_LOCAL:
                 frame = self._current_frame()
                 if frame is None:
@@ -487,43 +574,22 @@ class VM:
                 op_id = int(args[0])
                 rhs = self._pop("rhs")
                 lhs = self._pop("lhs")
-                if op_id == 1:
-                    result = lhs + rhs
-                elif op_id == 2:
-                    result = lhs - rhs
-                elif op_id == 3:
-                    result = lhs * rhs
-                elif op_id == 4:
-                    result = lhs / rhs
-                elif op_id == 5:
-                    result = lhs % rhs
-                elif op_id == 16:
-                    result = lhs // rhs
-                elif op_id == 17:
-                    result = lhs ** rhs
-                elif op_id == 6:
-                    result = lhs == rhs
-                elif op_id == 7:
-                    result = lhs < rhs
-                elif op_id == 8:
-                    result = lhs > rhs
-                elif op_id == 9:
-                    result = lhs != rhs
-                elif op_id == 10:
-                    result = lhs <= rhs
-                elif op_id == 11:
-                    result = lhs >= rhs
-                elif op_id == 12:
-                    result = lhs in rhs
-                elif op_id == 13:
-                    result = lhs not in rhs
-                elif op_id == 14:
+                if op_id == BinOp.IS:
                     result = self._identical(lhs, rhs)
-                elif op_id == 15:
+                elif op_id == BinOp.IS_NOT:
                     result = not self._identical(lhs, rhs)
                 else:
-                    raise ParseError(line=0, ip=self.ip, msg=f"unsupported op_id {op_id}")
+                    fn = BINOP_PY_FN.get(op_id)
+                    if fn is None:
+                        raise ParseError(line=0, ip=self.ip, msg=f"unsupported op_id {op_id}")
+                    result = fn(lhs, rhs)
                 self._push(result)
+                self.ip += 1
+                continue
+
+            if op == OP.UNARY_INVERT:
+                operand = self._pop("unary operand")
+                self._push(operator.invert(operand))
                 self.ip += 1
                 continue
 
@@ -718,16 +784,7 @@ class VM:
                 else:
                     nargs = int(args[0])
                     nkw = 0 if op == OP.CALL_OBJ else int(args[1])
-                    keywords = {}
-                    keyword_items = []
-                    for _ in range(nkw):
-                        value = self._pop("keyword value")
-                        name = self._name(int(self._pop("keyword name")))
-                        keyword_items.append((name, value))
-                    for name, value in reversed(keyword_items):
-                        if name in keywords:
-                            raise TypeError(line=instr.line, ip=self.ip, msg=f"multiple values for keyword {name!r}")
-                        keywords[name] = value
+                    keywords = self._pop_keywords(nkw, instr.line) if nkw else {}
                     args_list = self._collect_args(nargs)
                     callable_obj = self._pop("callable")
                 if isinstance(callable_obj, Closure):
@@ -772,224 +829,29 @@ class VM:
                 continue
 
             if op == OP.MAKE_CLOSURE:
-                func_id = int(args[0])
-                cell_count = int(args[1])
-                arg_count = int(args[2])
-                cells = [self._pop("closure cell") for _ in range(cell_count)]
-                cells.reverse()
-                if func_id not in self.funcs:
-                    raise UndefinedFunc(line=instr.line, ip=self.ip, msg=f"undefined user function {func_id}")
-                self._push(Closure(func_id, cells, arg_count))
+                self._push(self._build_closure(args, instr.line))
                 self.ip += 1
                 continue
 
-            if op == OP.MAKE_CLOSURE_SIG:
-                func_id = int(args[0])
-                cell_count = int(args[1])
-                parameter_count = int(args[2])
-                default_count = int(args[3])
-                default_values = [self._pop("default value") for _ in range(default_count)]
-                default_values.reverse()
-                parameter_names = [
-                    self._name(int(self._pop("parameter name")))
-                    for _ in range(parameter_count)
-                ]
-                parameter_names.reverse()
-                defaults = dict(zip(parameter_names[-default_count:] if default_count else [], default_values))
-                cells = [self._pop("closure cell") for _ in range(cell_count)]
-                cells.reverse()
-                if func_id not in self.funcs:
-                    raise UndefinedFunc(line=instr.line, ip=self.ip, msg=f"undefined user function {func_id}")
-                self._push(Closure(func_id, cells, parameter_names, defaults))
-                self.ip += 1
-                continue
-
-            if op == OP.MAKE_CLOSURE_KWONLY:
-                func_id = int(args[0])
-                cell_count = int(args[1])
-                positional_count = int(args[2])
-                keyword_only_count = int(args[3])
-                positional_default_count = int(args[4])
-                keyword_default_count = int(args[5])
-                keyword_defaults = []
-                for _ in range(keyword_default_count):
-                    value = self._pop("keyword-only default value")
-                    name = self._name(int(self._pop("keyword-only default name")))
-                    keyword_defaults.append((name, value))
-                keyword_defaults.reverse()
-                positional_defaults = [
-                    self._pop("default value") for _ in range(positional_default_count)
-                ]
-                positional_defaults.reverse()
-                parameter_names = [
-                    self._name(int(self._pop("parameter name")))
-                    for _ in range(positional_count + keyword_only_count)
-                ]
-                parameter_names.reverse()
-                defaults = dict(
-                    zip(
-                        parameter_names[positional_count - positional_default_count:positional_count],
-                        positional_defaults,
-                    )
-                )
-                defaults.update(keyword_defaults)
-                cells = [self._pop("closure cell") for _ in range(cell_count)]
-                cells.reverse()
-                if func_id not in self.funcs:
-                    raise UndefinedFunc(line=instr.line, ip=self.ip, msg=f"undefined user function {func_id}")
-                self._push(Closure(func_id, cells, parameter_names, defaults, positional_count))
-                self.ip += 1
-                continue
-
-            if op == OP.MAKE_CLOSURE_ARGS:
-                func_id = int(args[0])
-                cell_count = int(args[1])
-                positional_count = int(args[2])
-                keyword_only_count = int(args[3])
-                positional_default_count = int(args[4])
-                keyword_default_count = int(args[5])
-                has_varargs = int(args[6]) == 1
-                has_kwargs = int(args[7]) == 1
-                if (
-                    int(args[6]) not in {0, 1}
-                    or int(args[7]) not in {0, 1}
-                    or positional_default_count > positional_count
-                    or keyword_default_count > keyword_only_count
-                ):
-                    raise RuntimeError(
-                        line=instr.line,
-                        ip=self.ip,
-                        msg="invalid variadic closure signature",
-                    )
-                kwarg_name = self._name(int(self._pop("kwarg name"))) if has_kwargs else None
-                vararg_name = self._name(int(self._pop("vararg name"))) if has_varargs else None
-                keyword_defaults = []
-                for _ in range(keyword_default_count):
-                    value = self._pop("keyword-only default value")
-                    name = self._name(int(self._pop("keyword-only default name")))
-                    keyword_defaults.append((name, value))
-                keyword_defaults.reverse()
-                positional_defaults = [
-                    self._pop("default value") for _ in range(positional_default_count)
-                ]
-                positional_defaults.reverse()
-                parameter_names = [
-                    self._name(int(self._pop("parameter name")))
-                    for _ in range(positional_count + keyword_only_count)
-                ]
-                parameter_names.reverse()
-                defaults = dict(
-                    zip(
-                        parameter_names[positional_count - positional_default_count:positional_count],
-                        positional_defaults,
-                    )
-                )
-                defaults.update(keyword_defaults)
-                cells = [self._pop("closure cell") for _ in range(cell_count)]
-                cells.reverse()
-                if func_id not in self.funcs:
-                    raise UndefinedFunc(line=instr.line, ip=self.ip, msg=f"undefined user function {func_id}")
-                self._push(
-                    Closure(
-                        func_id,
-                        cells,
-                        parameter_names,
-                        defaults,
-                        positional_count,
-                        vararg_name,
-                        kwarg_name,
-                    )
-                )
-                self.ip += 1
-                continue
-
-            if op == OP.MAKE_CLOSURE_POSONLY:
-                func_id = int(args[0])
-                cell_count = int(args[1])
-                positional_only_count = int(args[2])
-                positional_count = int(args[3])
-                keyword_only_count = int(args[4])
-                positional_default_count = int(args[5])
-                keyword_default_count = int(args[6])
-                has_varargs = int(args[7]) == 1
-                has_kwargs = int(args[8]) == 1
-                if (
-                    positional_only_count > positional_count
-                    or positional_default_count > positional_count
-                    or keyword_default_count > keyword_only_count
-                    or int(args[7]) not in {0, 1}
-                    or int(args[8]) not in {0, 1}
-                ):
-                    raise RuntimeError(line=instr.line, ip=self.ip, msg="invalid positional-only closure signature")
-                kwarg_name = self._name(int(self._pop("kwarg name"))) if has_kwargs else None
-                vararg_name = self._name(int(self._pop("vararg name"))) if has_varargs else None
-                keyword_defaults = []
-                for _ in range(keyword_default_count):
-                    value = self._pop("keyword-only default value")
-                    name = self._name(int(self._pop("keyword-only default name")))
-                    keyword_defaults.append((name, value))
-                keyword_defaults.reverse()
-                positional_defaults = [
-                    self._pop("default value") for _ in range(positional_default_count)
-                ]
-                positional_defaults.reverse()
-                parameter_names = [
-                    self._name(int(self._pop("parameter name")))
-                    for _ in range(positional_count + keyword_only_count)
-                ]
-                parameter_names.reverse()
-                defaults = dict(
-                    zip(
-                        parameter_names[positional_count - positional_default_count:positional_count],
-                        positional_defaults,
-                    )
-                )
-                defaults.update(keyword_defaults)
-                cells = [self._pop("closure cell") for _ in range(cell_count)]
-                cells.reverse()
-                if func_id not in self.funcs:
-                    raise UndefinedFunc(line=instr.line, ip=self.ip, msg=f"undefined user function {func_id}")
-                self._push(
-                    Closure(
-                        func_id,
-                        cells,
-                        parameter_names,
-                        defaults,
-                        positional_count,
-                        vararg_name,
-                        kwarg_name,
-                        positional_only_count,
-                    )
-                )
-                self.ip += 1
-                continue
-
-            if op == OP.CALL:
+            if op == OP.CALL_USER:
                 func_id = int(args[0])
                 nargs = int(args[1])
-                if func_id >= 10000:
-                    self._call_user_function(func_id, self._collect_args(nargs))
-                    continue
-                result = self._sequential_call(func_id, nargs)
-                self._push(result)
+                self._call_user_function(func_id, self._collect_args(nargs))
+                continue
+
+            if op == OP.CALL_BUILTIN:
+                func_id = int(args[0])
+                nargs = int(args[1])
+                self._push(self._call_builtin(func_id, self._collect_args(nargs)))
                 self.ip += 1
                 continue
 
-            if op == OP.CALL_KW:
+            if op == OP.CALL_BUILTIN_KW:
                 func_id = int(args[0])
                 npos = int(args[1])
                 nkw = int(args[2])
-                positional = []
-                for _ in range(npos):
-                    positional.append(self._pop("positional arg"))
-                positional.reverse()
-                kwargs = {}
-                for _ in range(nkw):
-                    value = self._pop("keyword value")
-                    name = self._pop("keyword name")
-                    kwargs[self._name(int(name))] = value
-                if func_id >= 10000:
-                    raise TypeError(line=0, ip=self.ip, msg="CALL_KW is not supported for user functions")
+                positional = self._collect_args(npos)
+                kwargs = self._pop_keywords(nkw, instr.line)
                 self._push(self._call_builtin(func_id, positional, kwargs))
                 self.ip += 1
                 continue
@@ -1066,17 +928,11 @@ class VM:
                 for target in (catch_ip, finally_ip):
                     if target != 0 and (target < 0 or target >= len(self.instrs)):
                         raise JumpOutOfRange(line=instr.line, ip=self.ip, msg=f"try target {target} out of range")
-                end_ip = self.ip + 1
-                if self.program.try_table:
-                    for try_ip, end, catch, finally_target in self.program.try_table:
-                        if try_ip == self.ip:
-                            end_ip = end
-                            break
+                end_ip = self._try_end_by_ip.get(self.ip, self.ip + 1)
                 self.try_stack.append({
                     "catch_ip": catch_ip,
                     "finally_ip": finally_ip,
                     "end_ip": end_ip,
-                    "saved_ip": end_ip,
                     "stage": "body",
                     "exc": None,
                     "call_depth": len(self.call_stack),
@@ -1091,17 +947,15 @@ class VM:
                 self._try_end_handler(self.try_stack[-1])
                 continue
 
-            if op == OP.SETUP_WITH:
-                obj = self._pop("context manager")
-                self.with_stack.append(obj)
-                self.ip += 1
-                continue
-
             if op == OP.RET:
                 value = self._pop("return value")
                 if not self.call_stack:
+                    self.try_stack.clear()
                     self._return_value = value
                     break
+                depth = len(self.call_stack)
+                while self.try_stack and self.try_stack[-1]["call_depth"] >= depth:
+                    self.try_stack.pop()
                 frame = self.call_stack.pop()
                 self.ip = frame.return_ip
                 self._push(value)

@@ -59,11 +59,19 @@ def test_native_runner_matches_reference_vm(name: str) -> None:
 
 
 @pytest.mark.skipif(not RUNNER.is_file(), reason="native runner is not built")
-def test_native_runner_reads_sidecar_names() -> None:
-    """quine.sp keeps its name table in quine.names.json."""
-    quine = ROOT / "tests" / "test_quine" / "quine.sp"
+def test_native_runner_reads_sidecar_names(tmp_path: Path) -> None:
+    """v1 .sp programs without embedded names load their sidecar .names.json."""
+    import json
+    from spacelang import compile_py, encode
+
+    program = compile_py('greeting = "sidecar"\nprint(greeting.upper())\n')
+    sp_path = tmp_path / "sidecar_demo.sp"
+    sp_path.write_text(encode(program, include_names=False), encoding="utf-8")
+    sp_path.with_suffix(".names.json").write_text(
+        json.dumps(program.names), encoding="utf-8"
+    )
     native = subprocess.run(
-        [str(RUNNER), str(quine)],
+        [str(RUNNER), str(sp_path)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -71,7 +79,7 @@ def test_native_runner_reads_sidecar_names() -> None:
         errors="replace",
         check=True,
     )
-    assert native.stdout == _cli("run", quine)
+    assert native.stdout == _cli("run", sp_path)
 
 
 @pytest.mark.skipif(

@@ -30,15 +30,22 @@ Experimental and actively developed. This project does not claim completion beyo
 - **Tools:** a Python reference VM, an experimental C++ engine, optimizer, CLI, tests, and browser visualizer.
 - **Native tools:** [native/](native/README.md) for native execution and compiler work.
 - **Self-hosting:** the runtime and compiler guide in [SELFHOSTING.md](SELFHOSTING.md).
-- **The `.sp` format:** integer tokens are encoded as runs of spaces terminated
-  by newlines; `.spz` is the gzip-compressed form.
-- **Language features:** functions and closures, loops, collections,
-  comprehensions, argument binding, and imports within a bounded subset.
+- **The `.sp` format:** canonical v1 (`[55, 1]` magic header, 0-based IDs, and
+  zig-zag relative jumps) encodes integer tokens as runs of spaces terminated by
+  newlines; `.spz` is the gzip-compressed form. Legacy v0 `.sp` files are
+  automatically lifted by `spacelang/compat_v0.py` (see [LEGACY_V0.md](LEGACY_V0.md)).
+- **Language features:** functions, `lambda` expressions, `@decorator` syntax,
+  closures, walrus `:=` expressions, bitwise operators (`<<`, `>>`, `&`, `|`,
+  `^`, `~`), loops, collections, comprehensions, argument binding, and imports
+  within a bounded subset.
 - **Presentation tools:** the browser visualizer and optional Manim and Remotion
   introduction videos.
 
 For the full architecture, language reference, instruction set, APIs, and
 development notes, see [the project documentation](documentation.md).
+
+For legacy `.sp` v0 format compatibility and the v0 → v1 lifting rules, see
+[LEGACY_V0.md](LEGACY_V0.md).
 
 For self-hosting, the Python-free runner, and the SpaceLang compiler, see the
 complete guide: [SELFHOSTING.md](SELFHOSTING.md).
@@ -251,16 +258,20 @@ The VMs expose capabilities such as file access and selected operating-system fu
 
 | Path | Purpose |
 | --- | --- |
-| `spacelang/pyfront.py` | Optional `.py` frontend lowering to `.sp` |
-| `spacelang/ir.py` | Internal compiler structures and instruction definitions |
+| `spacelang/pyfront.py`, `pyfront_desugar.py` | Optional `.py` frontend, AST desugaring (`@decorator`), and PEP 572 validation |
+| `spacelang/ir.py` | Single-source-of-truth Core IR (`OPCODE_SPECS`, `BINOP_SPECS`) |
+| `spacelang/compat_v0.py` | Isolated legacy `.sp`/`.spasm` v0 → v1 lifter |
 | `spacelang/asm.py`, `disasm.py` | Human-readable assembly tools |
 | `spacelang/encoder.py`, `lexer.py`, `parser.py` | SpaceLang artifact parsing and encoding |
+| `spacelang/equivalence.py` | Sandboxed differential behavioral equivalence verifier (`SafeVM` / C++ kernel) |
 | `spacelang/vm_py.py` | Reference VM |
-| `csrc/`, `spacelang/vm_cpp.py` | C++ VM and Python wrapper |
+| `csrc/`, `spacelang/vm_cpp.py` | C++17 VM and Python wrapper |
 | `bootstrap/` | Runtime self-hosting experiments |
 | `native/` | Native runner and compiler tools |
-| `tests/` | Automated tests and language examples |
+| `tests/` | Automated tests, frozen v0 corpus, and language examples |
 | [`documentation.md`](documentation.md) | Detailed project and technical reference |
+| [`LEGACY_V0.md`](LEGACY_V0.md) | Legacy `.sp` v0 format specification and v0 → v1 migration reference |
+| [`SELFHOSTING.md`](SELFHOSTING.md) | Runtime and 3-stage compiler self-hosting guide |
 
 ## Pipeline
 

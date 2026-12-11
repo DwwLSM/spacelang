@@ -70,6 +70,15 @@ export function describeError(result) {
   ) {
     return `Mirror rejected: ${result.message}`;
   }
+  if (
+    (result.error === "upstream_error"
+      || result.error === "bad_config"
+      || result.error === "python_unparsable"
+      || result.error === "bad_key")
+    && result.message
+  ) {
+    return `${base} (${result.message})`;
+  }
   return base;
 }
 
@@ -116,6 +125,8 @@ export async function refinePy({
     behavioral: body.behavioral,
     verify_mode: body.verify_mode,
     large_change: body.large_change,
+    attempts: body.attempts,
+    rejected_py: body.rejected_py,
   };
 }
 
@@ -127,4 +138,31 @@ export async function fetchLlmStatus(headers = {}) {
   } catch {
     return null;
   }
+}
+
+export async function testLlmConnection(headers = {}) {
+  let response;
+  try {
+    response = await fetch("api/llm-test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: "{}",
+    });
+  } catch (error) {
+    return { ok: false, error: "network_error", message: String(error?.message ?? error) };
+  }
+  let body = {};
+  try {
+    body = await response.json();
+  } catch {
+    body = {};
+  }
+  if (response.ok && body.ok) return body;
+  return {
+    ok: false,
+    status: response.status,
+    error: body.error || "request_failed",
+    message: body.message || "",
+    retry_after: body.retry_after,
+  };
 }

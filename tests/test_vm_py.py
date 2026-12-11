@@ -8,6 +8,7 @@ from spacelang.errors import (
     RuntimeError,
     StackUnderflow,
     TypeError,
+    UndefinedFunc,
     UndefinedName,
 )
 from spacelang.pyfront import compile_py
@@ -71,12 +72,12 @@ def test_vm_concat_and_local_lookup():
         vm.run()
 
 
-def test_vm_call_kw_rejects_user_functions():
-    vm = VM(_program([(OP.PUSH_INT, [1]), (OP.PUSH_INT, [2]), (OP.CALL_KW, [10000, 0, 0]), (OP.HALT, [])]))
-    with pytest.raises(TypeError):
+def test_vm_call_builtin_kw_rejects_unknown_builtin():
+    vm = VM(_program([(OP.PUSH_INT, [1]), (OP.PUSH_INT, [2]), (OP.CALL_BUILTIN_KW, [99, 0, 0]), (OP.HALT, [])]))
+    with pytest.raises(UndefinedFunc):
         vm.run()
 
-    vm = VM(_program([(OP.PUSH_STR, [1, ord("x")]), (OP.CALL, [3, 1]), (OP.HALT, [])]))
+    vm = VM(_program([(OP.PUSH_STR, [1, ord("x")]), (OP.CALL_BUILTIN, [3, 1]), (OP.HALT, [])]))
     with pytest.raises(RuntimeError):
         vm.run()
 
@@ -155,7 +156,7 @@ def test_vm_catches_call_errors_and_runs_finally():
         instrs=[
             Instr(OP.TRY, [5, 8]),
             Instr(OP.PUSH_STR, [1, ord("x")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.END_TRY),
             Instr(OP.NOP),
             Instr(OP.PUSH_INT, [1]),
@@ -180,12 +181,12 @@ def test_vm_catches_call_errors_and_runs_finally():
 def test_vm_unwinds_user_function_frames_before_catching_in_caller():
     program = Program(
         instrs=[
-            Instr(OP.DEF, [10000, 0]),
+            Instr(OP.DEF, [0, 0]),
             Instr(OP.PUSH_STR, [1, ord("x")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.RET),
             Instr(OP.TRY, [7, 0]),
-            Instr(OP.CALL, [10000, 0]),
+            Instr(OP.CALL_USER, [0, 0]),
             Instr(OP.END_TRY),
             Instr(OP.PUSH_INT, [1]),
             Instr(OP.STORE_GLOBAL, [0]),
@@ -193,7 +194,7 @@ def test_vm_unwinds_user_function_frames_before_catching_in_caller():
             Instr(OP.HALT),
         ],
         names={"caught": 0},
-        funcs={10000: (1, 4)},
+        funcs={0: (1, 4)},
         try_table=[(4, 10, 7, 0)],
     )
 

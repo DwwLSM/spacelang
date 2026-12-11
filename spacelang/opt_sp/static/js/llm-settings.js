@@ -6,9 +6,17 @@
  * server. Nothing here is persisted server-side.
  */
 
+import { describeError, fetchLlmStatus, testLlmConnection } from "./llm-bridge.js";
+
 const KEY = "opt-sp-llm";
 const MODES = ["manual", "auto", "off"];
 const VERIFY_MODES = ["behavioral", "exact"];
+
+function clampRepairs(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 1;
+  return Math.max(0, Math.min(2, Math.trunc(num)));
+}
 
 export function loadLLMSettings() {
   const fallback = {
@@ -17,6 +25,8 @@ export function loadLLMSettings() {
     key: "",
     mode: "manual",
     verify_mode: "behavioral",
+    max_repairs: 1,
+    disable_thinking: true,
   };
   try {
     const raw = localStorage.getItem(KEY);
@@ -30,6 +40,8 @@ export function loadLLMSettings() {
       verify_mode: VERIFY_MODES.includes(value?.verify_mode)
         ? value.verify_mode
         : "behavioral",
+      max_repairs: value?.max_repairs != null ? clampRepairs(value.max_repairs) : 1,
+      disable_thinking: typeof value?.disable_thinking === "boolean" ? value.disable_thinking : true,
     };
   } catch {
     return fallback;
@@ -59,6 +71,12 @@ export function llmHeaders(settings = loadLLMSettings()) {
   if (settings.key) headers["X-LLM-Key"] = settings.key;
   if (settings.mode) headers["X-LLM-Mode"] = settings.mode;
   if (settings.verify_mode) headers["X-LLM-Verify-Mode"] = settings.verify_mode;
+  if (settings.max_repairs != null) {
+    headers["X-LLM-Max-Repairs"] = String(clampRepairs(settings.max_repairs));
+  }
+  if (typeof settings.disable_thinking === "boolean") {
+    headers["X-LLM-Disable-Thinking"] = settings.disable_thinking ? "true" : "false";
+  }
   return headers;
 }
 
@@ -75,6 +93,11 @@ export function initLLMSettings({ dialog, openers = [] }) {
   const baseUrl = dialog.querySelector("#llm-base-url");
   const model = dialog.querySelector("#llm-model");
   const key = dialog.querySelector("#llm-key");
+  const maxRepairs = dialog.querySelector("#llm-max-repairs");
+  const disableThinking = dialog.querySelector("#llm-disable-thinking");
+  const statusBanner = dialog.querySelector("#llm-server-status");
+  const testButton = dialog.querySelector("#llm-test");
+  const testResult = dialog.querySelector("#llm-test-result");
   const save = dialog.querySelector("#llm-save");
   const clear = dialog.querySelector("#llm-clear");
 
@@ -83,6 +106,8 @@ export function initLLMSettings({ dialog, openers = [] }) {
     baseUrl.value = settings.base_url;
     model.value = settings.model;
     key.value = settings.key;
+    if (maxRepairs) maxRepairs.value = String(clampRepairs(settings.max_repairs));
+    if (disableThinking) disableThinking.checked = Boolean(settings.disable_thinking);
     for (const radio of dialog.querySelectorAll("input[name='llm-mode']")) {
       radio.checked = radio.value === settings.mode;
     }
@@ -102,16 +127,64 @@ export function initLLMSettings({ dialog, openers = [] }) {
       key: key.value.trim(),
       mode: MODES.includes(mode) ? mode : "manual",
       verify_mode: VERIFY_MODES.includes(verifyMode) ? verifyMode : "behavioral",
+      max_repairs: maxRepairs ? clampRepairs(maxRepairs.value) : 1,
+      disable_thinking: disableThinking ? Boolean(disableThinking.checked) : true,
     };
+  };
+
+  const refreshStatus = async () => {
+    if (!statusBanner) return;
+    statusBanner.textContent = "Checking active configuration\u2026";
+    statusBanner.dataset.state = "";
+    const info = await fetchLlmStatus(llmHeaders(read()));
+    if (!info) {
+      statusBanner.textContent = "Could not query server LLM status.";
+      statusBanner.dataset.state = "warn";
+      return;
+    }
+    const keyInfo = info.key_present
+      ? `key ready (${info.key_source || "configured"})`
+      : "no API key";
+    const rpm = info.limits?.rpm ? ` \u00b7 ${info.limits.rpm} rpm` : "";
+    statusBanner.textContent = `Active: ${info.model} @ ${info.base_url} \u00b7 ${keyInfo}${rpm}`;
+    statusBanner.dataset.state = info.key_present ? "ok" : "warn";
+  };
+
+  const setTestResult = (text, state = "") => {
+    if (!testResult) return;
+    testResult.hidden = !text;
+    testResult.textContent = text;
+    testResult.dataset.state = state;
   };
 
   const open = () => {
     fill();
+    setTestResult("");
     if (typeof dialog.showModal === "function") dialog.showModal();
     else dialog.setAttribute("open", "");
+    void refreshStatus();
   };
 
   for (const opener of openers) opener?.addEventListener("click", open);
+
+  testButton?.addEventListener("click", async () => {
+    testButton.disabled = true;
+    setTestResult("Testing connection\u2026");
+    try {
+      const result = await testLlmConnection(llmHeaders(read()));
+      if (result.ok) {
+        setTestResult(
+          result.message || `Connected to ${result.model} (${result.latency_ms} ms).`,
+          "ok",
+        );
+      } else {
+        setTestResult(describeError(result), "error");
+      }
+      void refreshStatus();
+    } finally {
+      testButton.disabled = false;
+    }
+  });
 
   save?.addEventListener("click", () => {
     saveLLMSettings(read());
@@ -121,6 +194,8 @@ export function initLLMSettings({ dialog, openers = [] }) {
   clear?.addEventListener("click", () => {
     clearLLMSettings();
     fill();
+    setTestResult("");
+    void refreshStatus();
   });
 
   return { get: loadLLMSettings, read, open };

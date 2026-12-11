@@ -147,3 +147,106 @@ def test_spc2_is_a_working_compiler(tmp_path: Path) -> None:
     result = _run([str(SPVM), str(compiled)])
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == "5"
+
+
+def test_spc_power_precedence_slice_step_and_none_return(tmp_path: Path) -> None:
+    """Verify native/spc.py compiles ** precedence, slice steps, and None returns accurately."""
+    spc_sp = tmp_path / "spc.sp"
+    comp = _run([PYTHON, "-S", "-m", "spacelang.main", "compile-py", str(SPC), str(spc_sp)])
+    assert comp.returncode == 0, comp.stdout + comp.stderr
+
+    src = tmp_path / "prog.py"
+    src.write_text(
+        "def noop():\n"
+        "    x = 1\n"
+        "def bare():\n"
+        "    return\n"
+        "xs = [1, 2, 3, 4]\n"
+        "print(2 * 3 ** 2, 2 ** 3 ** 2, -2 ** 2, xs[::-1], noop() is None, bare() is None)\n",
+        encoding="utf-8",
+    )
+    out_sp = tmp_path / "prog.sp"
+    res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(spc_sp), str(src), str(out_sp)])
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(out_sp)])
+    assert run_res.returncode == 0, run_res.stdout + run_res.stderr
+    assert run_res.stdout.strip() == "18 512 -4 [4, 3, 2, 1] True True"
+
+    bad_str = tmp_path / "bad_str.py"
+    bad_str.write_text('x = "unterminated\n', encoding="utf-8")
+    bad_out = tmp_path / "bad_str.sp"
+    bad_res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(spc_sp), str(bad_str), str(bad_out)])
+    assert "unterminated string literal" in bad_res.stdout
+
+    nested_def = tmp_path / "nested.py"
+    nested_def.write_text("def outer():\n    def inner():\n        return 1\n    return 2\n", encoding="utf-8")
+    nested_out = tmp_path / "nested.sp"
+    nested_res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(spc_sp), str(nested_def), str(nested_out)])
+    assert "nested functions are not supported" in nested_res.stdout
+
+
+def test_spc_compiles_bitwise_precedence_and_unary_invert(tmp_path: Path) -> None:
+    """Verify native/spc.py supports bitwise ops (18..22), unary +, and ~ (OP 54)."""
+    spc_sp = tmp_path / "spc.sp"
+    comp = _run([PYTHON, "-S", "-m", "spacelang.main", "compile-py", str(SPC), str(spc_sp)])
+    assert comp.returncode == 0, comp.stdout + comp.stderr
+
+    src = tmp_path / "bitwise.py"
+    src.write_text(
+        "print(1 | 2 ^ 3 & 4 << 1 + 1)\n"
+        "print(~0, ~5, ~(-1), ~2 ** 2, 2 ** ~1, +7)\n"
+        "print(32 >> 2, -8 >> 1, 6 & 3, 6 | 3, 6 ^ 3)\n",
+        encoding="utf-8",
+    )
+    out_sp = tmp_path / "bitwise.sp"
+    res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(spc_sp), str(src), str(out_sp)])
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(out_sp)])
+    assert run_res.returncode == 0, run_res.stdout + run_res.stderr
+    assert run_res.stdout.splitlines() == [
+        "3",
+        "-1 -6 0 -5 0.25 7",
+        "8 -4 2 7 5",
+    ]
+
+
+@needs_cxx
+def test_native_spvm_bitwise_and_runtime_fixes(tmp_path: Path) -> None:
+    """Compile native/spvm.cpp and verify bitwise ops, UNARY_INVERT, and audit bug fixes."""
+    from spacelang.encoder import encode
+    from spacelang.ir import Instr, OP, Program
+    from spacelang.pyfront import compile_py
+
+    spvm_exe = tmp_path / ("spvm_test.exe" if os.name == "nt" else "spvm_test")
+    build = _run([CXX, "-O2", "-std=c++17", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
+    assert build.returncode == 0, build.stdout + build.stderr
+
+    src = (
+        "def make(base):\n"
+        "    def f(a, b=10, *, c=100):\n"
+        "        return base + a + b + c\n"
+        "    return f\n"
+        "fn = make(1)\n"
+        "print(fn(2, c=300, b=20))\n"
+        "print('a' in 'abc', 'abc' in 'a', 3 in range(5), 5 in range(5))\n"
+        "print({1, 2} == {2, 1}, ({1, 2, 3} & {2, 3, 4}) == {2, 3}, ({1, 2} | {3}) == {1, 2, 3})\n"
+        "print(0.0 is -0.0, int('08'), int('ff', 16), 1 << 4, -7 >> 1, ~5, ~True)\n"
+    )
+    prog_sp = tmp_path / "prog.sp"
+    prog_sp.write_text(encode(compile_py(src), include_names=True), encoding="utf-8")
+    run_res = _run([str(spvm_exe), str(prog_sp)])
+    assert run_res.returncode == 0, run_res.stdout + run_res.stderr
+    assert run_res.stdout.splitlines() == [
+        "323",
+        "True False True False",
+        "True True True",
+        "False 8 255 16 -4 -6 -2",
+    ]
+
+    concat0_sp = tmp_path / "concat0.sp"
+    concat0_sp.write_text(
+        encode(Program(instrs=[Instr(OP.CONCAT, [0]), Instr(OP.CALL_BUILTIN, [0, 1]), Instr(OP.HALT)]), include_names=True),
+        encoding="utf-8",
+    )
+    c0_res = _run([str(spvm_exe), str(concat0_sp)])
+    assert c0_res.returncode == 0 and c0_res.stdout == "\n", c0_res.stderr

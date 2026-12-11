@@ -12,7 +12,7 @@ import tokenize
 
 from .encoder import encode
 from .errors import EncodingError, ParseError
-from .ir import Instr, OP, Program
+from .ir import BuiltinID, Instr, JUMP_OPS, ModuleID, NAME_ARG_OPS, OP, Program
 from .lexer import tokenize as tokenize_space
 from .parser import parse
 
@@ -50,7 +50,7 @@ def _hook_instruction(op: OP, *args: int) -> Instr:
 _HOOK_INSTRS = (
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__file__"]),
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_source"]),
-    _hook_instruction(OP.IMPORT, 2),
+    _hook_instruction(OP.IMPORT, int(ModuleID.OS)),
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["os"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["os"]),
     _hook_instruction(OP.GET_ATTR, _HOOK_NAME_IDS["path"]),
@@ -58,10 +58,10 @@ _HOOK_INSTRS = (
     _hook_instruction(OP.CALL_METHOD, _HOOK_NAME_IDS["splitext"], 1),
     _hook_instruction(OP.STACK, 1),
     _hook_instruction(OP.PUSH_INT, 0),
-    _hook_instruction(OP.INDEX, 0),
+    _hook_instruction(OP.INDEX),
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_root"]),
     _hook_instruction(OP.PUSH_INT, 1),
-    _hook_instruction(OP.INDEX, 0),
+    _hook_instruction(OP.INDEX),
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_extension"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_root"]),
     _push_string(".copy"),
@@ -70,7 +70,7 @@ _HOOK_INSTRS = (
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_output"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_source"]),
     _push_string("rb"),
-    _hook_instruction(OP.CALL, 10, 2),
+    _hook_instruction(OP.CALL_BUILTIN, int(BuiltinID.OPEN), 2),
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_file"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_file"]),
     _hook_instruction(OP.CALL_METHOD, _HOOK_NAME_IDS["read"], 0),
@@ -80,7 +80,7 @@ _HOOK_INSTRS = (
     _hook_instruction(OP.STACK, 3),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_output"]),
     _push_string("wb"),
-    _hook_instruction(OP.CALL, 10, 2),
+    _hook_instruction(OP.CALL_BUILTIN, int(BuiltinID.OPEN), 2),
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_file"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_file"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_data"]),
@@ -99,7 +99,7 @@ _HOOK_INSTRS = (
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_sidecar_output"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_sidecar_source"]),
     _push_string("rb"),
-    _hook_instruction(OP.CALL, 10, 2),
+    _hook_instruction(OP.CALL_BUILTIN, int(BuiltinID.OPEN), 2),
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_file"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_file"]),
     _hook_instruction(OP.CALL_METHOD, _HOOK_NAME_IDS["read"], 0),
@@ -109,7 +109,7 @@ _HOOK_INSTRS = (
     _hook_instruction(OP.STACK, 3),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_sidecar_output"]),
     _push_string("wb"),
-    _hook_instruction(OP.CALL, 10, 2),
+    _hook_instruction(OP.CALL_BUILTIN, int(BuiltinID.OPEN), 2),
     _hook_instruction(OP.STORE_GLOBAL, _HOOK_NAME_IDS["__quine_file"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_file"]),
     _hook_instruction(OP.LOAD_GLOBAL, _HOOK_NAME_IDS["__quine_sidecar_data"]),
@@ -150,23 +150,20 @@ def _load_name_table(
 
 
 def _referenced_name_ids(program: Program) -> set[int]:
-    name_ops = {OP.LOAD_GLOBAL, OP.STORE_GLOBAL, OP.GET_ATTR, OP.STORE_ATTR, OP.CALL_METHOD}
     return {
         int(instr.args[0])
         for instr in program.instrs
-        if instr.op in name_ops and instr.args
+        if instr.op in NAME_ARG_OPS and instr.args
     }
 
 
 def _shift_program(program: Program, instruction_offset: int, name_offset: int) -> list[Instr]:
     shifted: list[Instr] = []
-    name_ops = {OP.LOAD_GLOBAL, OP.STORE_GLOBAL, OP.GET_ATTR, OP.STORE_ATTR, OP.CALL_METHOD}
-    jump_ops = {OP.JMP, OP.JZ, OP.JNZ, OP.FOR_ITER}
     for instr in program.instrs:
         args = list(instr.args)
-        if instr.op in name_ops:
+        if instr.op in NAME_ARG_OPS:
             args[0] = int(args[0]) + name_offset
-        elif instr.op in jump_ops:
+        elif instr.op in JUMP_OPS:
             args[0] = int(args[0]) + instruction_offset
         elif instr.op == OP.TRY:
             if int(args[0]) != 0:
@@ -199,7 +196,7 @@ def _space_quine(src: Path, dst: Path, data: bytes) -> None:
             instr.op,
             [
                 int(arg) + name_offset
-                if instr.op in {OP.LOAD_GLOBAL, OP.STORE_GLOBAL, OP.GET_ATTR, OP.STORE_ATTR, OP.CALL_METHOD}
+                if instr.op in NAME_ARG_OPS
                 and index == 0
                 else arg
                 for index, arg in enumerate(instr.args)

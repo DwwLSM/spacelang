@@ -118,11 +118,15 @@ Python and calls back into it for globals, cells, closures and builtins.
 
 ## Supported
 
-- The whole instruction set `pyfront.py` can emit: `PUSH_INT`/`PUSH_STR`,
-  globals, locals, cells, closures (all five `MAKE_CLOSURE*` forms with full
-  argument binding), `OP` ids 1–17, `STACK`, jumps, `GET_ITER`/`FOR_ITER`,
+- Canonical **`.sp` v1** (`[55, 1]` header, zig-zag relative jumps, marker `49`
+  name table). Legacy v0 files are lifted by `spacelang/compat_v0.py` in the
+  Python toolchain; see [../LEGACY_V0.md](../LEGACY_V0.md).
+- The whole v1 Core IR instruction set `pyfront.py` can emit: `PUSH_INT`/`PUSH_STR`,
+  globals, locals, cells, unified `MAKE_CLOSURE` (full argument binding), `OP`
+  ids `1–22` plus `UNARY_INVERT`, `STACK`, jumps, `GET_ITER`/`FOR_ITER`,
   `UNPACK_SEQUENCE`, `BUILD_*`, `CONCAT`, `LIST_EXTEND`, `DICT_MERGE`/`UPDATE`,
-  `BUILD_SLICE`, `CALL*` (positional, keyword, expanded), `DEF`/`RET`/`HALT`.
+  `BUILD_SLICE`, `CALL_USER`/`CALL_BUILTIN*`/`CALL_OBJ*` (positional, keyword,
+  expanded), `DEF`/`RET`/`HALT`.
 - Builtins: `print` (with `sep`/`end`), `input`, `len`, `int`, `float`, `str`,
   `bool`, `abs`, `range`, `type`, `callable`, `repr`, `set`.
 - Methods: `str` (`upper`, `lower`, `strip`, `split`, `join`, `replace`,
@@ -135,7 +139,7 @@ Python and calls back into it for globals, cells, closures and builtins.
 
 ## Not supported (fails with a clear message)
 
-- `TRY`/`END_TRY`/`RAISE`/`SETUP_WITH` — the Python frontend cannot emit them.
+- `TRY`/`END_TRY`/`RAISE` — the Python frontend cannot emit them.
 - `IMPORT`, `GET_ATTR`, `STORE_ATTR` — no module system or attribute access, so
   `math.sqrt`, `os.path`, `re` and friends are unavailable. Use the Python or
   pybind11 engines for those.

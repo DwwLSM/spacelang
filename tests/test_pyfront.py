@@ -913,3 +913,311 @@ def test_pyfront_list_comprehensions_support_nested_generators():
 
 def test_pyfront_chained_comparisons_short_circuit_correctly():
     assert run_source("print(1 < 2 < 3)\nprint(1 < 2 > 3)") == "True\nFalse\n"
+
+
+def test_pyfront_function_without_return_returns_none():
+    source = textwrap.dedent("""
+    def no_return(x):
+        y = x + 1
+
+    def bare_return():
+        return
+
+    print(no_return(5) is None, bare_return() is None)
+    """)
+    assert run_source(source) == "True True\n"
+
+
+def test_pyfront_local_imports_do_not_leak_to_globals():
+    source = textwrap.dedent("""
+    def calc(v):
+        import math as m
+        from math import sqrt as s
+        return m.floor(s(v))
+
+    result = calc(10)
+    """)
+    program = compile_py(source)
+    vm = VM(program)
+    vm.run()
+    assert vm.globals_["result"] == 3
+    assert "m" not in vm.globals_
+    assert "s" not in vm.globals_
+
+
+def test_pyfront_comprehension_target_does_not_falsely_capture_outer_local():
+    source = textwrap.dedent("""
+    def outer():
+        x = 99
+        def inner():
+            return [x for x in range(3)]
+        return inner
+
+    def outer_uses_iter():
+        x = 4
+        def inner():
+            return [x for x in range(x)]
+        return inner
+
+    fn1 = outer()
+    fn2 = outer_uses_iter()
+    print(fn1(), fn2())
+    """)
+    program = compile_py(source)
+    vm = VM(program)
+    # fn1 should have zero captured cells (no false capture of outer x).
+    vm.run()
+    assert len(vm.globals_["fn1"].cells) == 0
+    assert len(vm.globals_["fn2"].cells) == 1
+    assert run_source(source) == "[0, 1, 2] [0, 1, 2, 3]\n"
+
+
+def test_pyfront_supports_chained_calls_and_method_keyword_args():
+    source = textwrap.dedent("""
+    def make_adder(base):
+        def add(x, scale=1):
+            return base + x * scale
+        return add
+
+    print(make_adder(10)(3))
+    print(make_adder(10)(3, scale=2))
+    print("{name:.2f}".format(name=1.5))
+    print(len((1).to_bytes(length=2, byteorder="big")))
+    """)
+    assert run_source(source) == "13\n16\n1.50\n2\n"
+
+
+def test_vm_py_float_zero_identity_distinguishes_negative_zero():
+    assert run_source("a = 0.0\nb = -0.0\nprint(a == b, a is b)\n") == "True False\n"
+
+
+def test_pyfront_walrus_scopes_short_circuit_and_comprehensions():
+    source = textwrap.dedent("""
+    # Nested walrus and left-to-right order
+    nested = (a := (b := 2) + 3)
+    ordered = [x := 1, x + 2]
+
+    # Short-circuit protection: untaken branches must NOT bind
+    sc1 = False and (never1 := 1)
+    sc2 = True or (never2 := 2)
+    sc3 = 10 if True else (never3 := 3)
+    sc4 = 10 < 5 < (never4 := 4)
+
+    # Module-level comprehension outer-scope binding (PEP 572)
+    doubled = [last_mod := n * 2 for n in [1, 2, 3]]
+    iter_bound = [k for k in (src_list := [7, 8])]
+
+    # Function-local, global, nonlocal, and closure-captured comprehension walrus
+    g_val = 0
+    def run_all(xs):
+        local_vals = [last_loc := v * 3 for v in xs if (filt := v) > 1]
+        def capture_last():
+            return (last_loc, filt)
+
+        def set_global():
+            global g_val
+            return (g_val := 55)
+
+        counter = 10
+        def bump_nonlocal():
+            nonlocal counter
+            return (counter := counter + 5)
+
+        # Lambda inside comprehension capturing walrus variable
+        getters = [lambda: seen for v in xs if (seen := v) >= 2]
+        return (local_vals, last_loc, capture_last(), set_global(), bump_nonlocal(), counter, getters[0]())
+
+    out = run_all([1, 2, 3])
+    print(nested, a, b, ordered, sc1, sc2, sc3, sc4, last_mod, doubled, src_list, iter_bound, g_val, out)
+    """)
+    program = compile_py(source)
+    vm = VM(program)
+    buf = StringIO()
+    with redirect_stdout(buf):
+        vm.run()
+    assert buf.getvalue() == (
+        "5 5 2 [1, 3] False True 10 False 6 [2, 4, 6] [7, 8] [7, 8] 55 "
+        "([6, 9], 9, (9, 3), 55, 15, 15, 3)\n"
+    )
+    for never_name in ("never1", "never2", "never3", "never4"):
+        assert never_name not in vm.globals_
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "[x := 1 for x in [2]]\n",
+        "[[x := 1 for y in [2]] for x in [3]]\n",
+        "[y for x in [1] if (y := x) for y in [2]]\n",
+        "{x: (x := 1) for x in [2]}\n",
+        "{x := 1 for x in [2]}\n",
+    ],
+)
+def test_pyfront_walrus_rejects_rebinding_comprehension_target(source):
+    with pytest.raises(ParseError, match="comprehension iteration variable"):
+        compile_py(source)
+
+
+def test_pyfront_walrus_inside_lambda_in_comprehension_is_allowed():
+    source = "fns = [lambda: (x := 42) for x in [1, 2]]\nprint(fns[0](), fns[1]())\n"
+    assert run_source(source) == "42 42\n"
+
+
+def test_pyfront_decorators_order_recursion_non_callable_and_nested():
+    source = textwrap.dedent("""
+    log = []
+
+    def make_dec(label):
+        log.append("eval:" + label)
+        def dec(fn):
+            log.append("apply:" + label)
+            def wrapper(x):
+                return label + "(" + str(fn(x)) + ")"
+            return wrapper
+        return dec
+
+    def default_marker():
+        log.append("default")
+        return 1
+
+    @make_dec("outer")
+    @make_dec("inner")
+    def target(x, y=default_marker()):
+        return x + y
+
+    # Module-level recursive @memoize must route recursive self-calls through wrapper
+    mod_calls = [0]
+    def memoize(fn):
+        cache = {}
+        def wrapper(n):
+            if n in cache:
+                return cache[n]
+            mod_calls[0] = mod_calls[0] + 1
+            val = fn(n)
+            cache[n] = val
+            return val
+        return wrapper
+
+    @memoize
+    def fib(n):
+        if n < 2:
+            return n
+        return fib(n - 1) + fib(n - 2)
+
+    # Decorator returning a non-callable value
+    @lambda f: 42
+    def answer():
+        return 0
+
+    # Nested & closure-capturing decorated recursive function
+    def make_nested(bonus):
+        nested_calls = [0]
+        def local_memo(fn):
+            cache = {}
+            def wrap(n):
+                if n in cache:
+                    return cache[n]
+                nested_calls[0] = nested_calls[0] + 1
+                res = fn(n)
+                cache[n] = res
+                return res
+            return wrap
+
+        @local_memo
+        def nfib(n):
+            if n < 2:
+                return n + bonus
+            return nfib(n - 1) + nfib(n - 2)
+
+        return (nfib(8), nested_calls[0])
+
+    print(log)
+    print(target(5))
+    print(fib(10), mod_calls[0])
+    print(answer)
+    print(make_nested(0))
+    """)
+    assert run_source(source) == (
+        "['eval:outer', 'eval:inner', 'default', 'apply:inner', 'apply:outer']\n"
+        "outer(inner(6))\n"
+        "55 11\n"
+        "42\n"
+        "(21, 9)\n"
+    )
+
+
+def test_pyfront_lambda_defaults_nested_closures_and_walrus():
+    source = textwrap.dedent("""
+    add_def = lambda x, y=10: x + y
+    curry = lambda x: lambda y: x + y
+    walrus_lam = lambda x: (y := x + 1) + y
+    short_lam = False and (lambda x: 1 / 0)
+
+    def outer_default(a):
+        def middle():
+            return lambda x=a: x * 2
+        return middle()
+
+    print(add_def(3), add_def(3, 4), curry(5)(7), walrus_lam(4), short_lam, outer_default(6)())
+    """)
+    program = compile_py(source)
+    vm = VM(program)
+    buf = StringIO()
+    with redirect_stdout(buf):
+        vm.run()
+    assert buf.getvalue() == "13 7 12 10 False 12\n"
+    assert "y" not in vm.globals_
+
+
+def test_pyfront_toplevel_def_first_class_identity_shadowing_and_rebinding():
+    source = textwrap.dedent("""
+    def inc(x):
+        return x + 1
+
+    def shadow_param(inc):
+        return inc * 10
+
+    def shadow_closure():
+        inc = 7
+        def inner():
+            return inc
+        return inner()
+
+    alias = inc
+    same_id = inc is alias
+
+    # Rebound top-level def must follow Python dynamic binding semantics
+    def dyn():
+        return 1
+    first = dyn()
+    dyn = 42
+
+    # Redefined top-level def
+    def redef():
+        return 10
+    r1 = redef()
+    def redef():
+        return 20
+    r2 = redef()
+
+    # Rebound via global inside function
+    def gfn():
+        return "old"
+    g1 = gfn()
+    def swap_gfn():
+        global gfn
+        gfn = lambda: "new"
+    swap_gfn()
+    g2 = gfn()
+
+    print(alias(4), same_id, shadow_param(3), shadow_closure(), first, dyn, r1, r2, g1, g2)
+    """)
+    assert run_source(source) == "5 True 30 7 1 42 10 20 old new\n"
+
+    # Reading a top-level def as a value BEFORE its def statement must fail with UndefinedName.
+    from spacelang.errors import UndefinedName
+
+    before_def = compile_py("x = later\ndef later():\n    return 1\n")
+    with pytest.raises(UndefinedName):
+        VM(before_def).run()
+

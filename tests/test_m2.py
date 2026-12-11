@@ -56,7 +56,7 @@ def test_disassembly_preserves_source_lines_spaces_names_and_labels():
     assert [(instr.op, instr.args, instr.line) for instr in restored.instrs] == [
         (instr.op, instr.args, instr.line) for instr in program.instrs
     ]
-    assert "; line=7 spaces=7,1" in listing
+    assert "; line=7 spaces=1,1" in listing
 
 
 def test_assemble_call_kw_operands():
@@ -150,7 +150,7 @@ def test_enddef_must_match_function_boundary():
         """
     )
     assert len(program.instrs) == 4
-    assert program.funcs == {10000: (1, 3)}
+    assert program.funcs == {0: (1, 3)}
     restored = assemble(disasm(program))
     assert restored.funcs == program.funcs
     assert [(instr.op, instr.args, instr.line) for instr in restored.instrs] == [
@@ -159,3 +159,15 @@ def test_enddef_must_match_function_boundary():
 
     with pytest.raises(ParseError, match="does not match"):
         assemble("DEF 10000 0\n.enddef\nPUSH_INT 1\nHALT\n")
+
+
+def test_assemble_rejects_mixing_v0_and_v1_mnemonics():
+    with pytest.raises(ParseError, match="cannot mix legacy v0 and v1"):
+        assemble("DEF 10000 0\nRET\nCALL_USER 0 0\nHALT\n")
+    with pytest.raises(ParseError, match="cannot mix legacy v0 and v1"):
+        assemble("PUSH_INT 1\nCALL 0 1\nINDEX\nHALT\n")
+
+
+def test_assemble_allows_large_push_int_without_wire_roundtrip():
+    program = assemble("PUSH_INT 100000\nHALT\n")
+    assert program.instrs[0].args == [100000]

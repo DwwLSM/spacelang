@@ -1,77 +1,31 @@
 from __future__ import annotations
 
-import shlex
 import re
+import shlex
 
-from .encoder import encode
+from .compat_v0 import (
+    V0_ARITY,
+    V0_BUILTIN_REMAP,
+    V0_MNEMONICS,
+    V0_ONLY_MNEMONICS,
+    V0_OP,
+    V0_USER_FUNC_BASE,
+    lift_v0_instructions,
+)
 from .errors import ParseError
-from .ir import Instr, OP, Program
-from .lexer import tokenize
-from .parser import parse
+from .ir import (
+    Instr,
+    NAME_ARG_OPS,
+    OP,
+    OPCODE_BY_NAME,
+    Program,
+    build_program_tables,
+)
 
-MNEMONICS = {
-    "NOP": OP.NOP,
-    "CALL": OP.CALL,
-    "CALL_KW": OP.CALL_KW,
-    "CALL_OBJ": OP.CALL_OBJ,
-    "IMPORT": OP.IMPORT,
-    "OP": OP.OP,
-    "STACK": OP.STACK,
-    "PUSH_INT": OP.PUSH_INT,
-    "PUSH_STR": OP.PUSH_STR,
-    "LOAD_GLOBAL": OP.LOAD_GLOBAL,
-    "STORE_GLOBAL": OP.STORE_GLOBAL,
-    "GET_ATTR": OP.GET_ATTR,
-    "CALL_METHOD": OP.CALL_METHOD,
-    "INDEX": OP.INDEX,
-    "BUILD_LIST": OP.BUILD_LIST,
-    "BUILD_TUPLE": OP.BUILD_TUPLE,
-    "BUILD_DICT": OP.BUILD_DICT,
-    "CALL_OBJ_EX": OP.CALL_OBJ_EX,
-    "CALL_BUILTIN_EX": OP.CALL_BUILTIN_EX,
-    "LIST_EXTEND": OP.LIST_EXTEND,
-    "DICT_MERGE": OP.DICT_MERGE,
-    "DICT_UPDATE": OP.DICT_UPDATE,
-    "BUILD_SET": OP.BUILD_SET,
-    "BUILD_SLICE": OP.BUILD_SLICE,
-    "MAKE_CLOSURE_POSONLY": OP.MAKE_CLOSURE_POSONLY,
-    "CONCAT": OP.CONCAT,
-    "DEF": OP.DEF,
-    "RET": OP.RET,
-    "LOAD_ARG": OP.LOAD_ARG,
-    "LOAD_LOCAL": OP.LOAD_LOCAL,
-    "STORE_LOCAL": OP.STORE_LOCAL,
-    "JMP": OP.JMP,
-    "JZ": OP.JZ,
-    "JNZ": OP.JNZ,
-    "RAISE": OP.RAISE,
-    "TRY": OP.TRY,
-    "END_TRY": OP.END_TRY,
-    "SETUP_WITH": OP.SETUP_WITH,
-    "HALT": OP.HALT,
-    "GET_ITER": OP.GET_ITER,
-    "FOR_ITER": OP.FOR_ITER,
-    "STORE_ATTR": OP.STORE_ATTR,
-    "STORE_INDEX": OP.STORE_INDEX,
-    "UNPACK_SEQUENCE": OP.UNPACK_SEQUENCE,
-    "PUSH_NONE": OP.PUSH_NONE,
-    "MAKE_CLOSURE": OP.MAKE_CLOSURE,
-    "CELLIFY": OP.CELLIFY,
-    "LOAD_CELL_REF": OP.LOAD_CELL_REF,
-    "LOAD_DEREF": OP.LOAD_DEREF,
-    "CALL_OBJ_KW": OP.CALL_OBJ_KW,
-    "MAKE_CLOSURE_SIG": OP.MAKE_CLOSURE_SIG,
-    "MAKE_CLOSURE_KWONLY": OP.MAKE_CLOSURE_KWONLY,
-    "MAKE_CLOSURE_ARGS": OP.MAKE_CLOSURE_ARGS,
-}
+MNEMONICS = {name: spec.op for name, spec in OPCODE_BY_NAME.items()}
 
-NAME_OPS = {
-    OP.LOAD_GLOBAL,
-    OP.STORE_GLOBAL,
-    OP.GET_ATTR,
-    OP.STORE_ATTR,
-    OP.CALL_METHOD,
-}
+_NAME_MNEMONICS = frozenset(op.name for op in NAME_ARG_OPS)
+_V1_ONLY_MNEMONICS = frozenset({"CALL_USER", "CALL_BUILTIN", "CALL_BUILTIN_KW"})
 
 
 def _as_int(token: str, line: int) -> int:
@@ -134,8 +88,10 @@ def _annotated_line(raw: str, fallback: int) -> int:
 def assemble(src: str) -> Program:
     names: dict[str, int] = {}
     labels: dict[str, int] = {}
-    instrs: list[Instr] = []
+    parsed_lines: list[tuple[str, list[int | str], int, int]] = []
     enddef_markers: list[tuple[int, int]] = []
+    saw_v0 = False
+    saw_v1 = False
     lines = src.splitlines()
 
     for line_no, raw in enumerate(lines, start=1):
@@ -165,101 +121,114 @@ def assemble(src: str) -> Program:
             if len(tokens) != 2:
                 raise ParseError(line=line_no, ip=0, msg="invalid label syntax")
             if tokens[1] in labels:
-                raise ParseError(line=line_no, ip=len(instrs), msg=f"duplicate label: {tokens[1]}")
-            labels[tokens[1]] = len(instrs)
+                raise ParseError(line=line_no, ip=len(parsed_lines), msg=f"duplicate label: {tokens[1]}")
+            labels[tokens[1]] = len(parsed_lines)
             continue
         if directive == ".name":
             continue
         if directive == ".enddef":
             if len(tokens) != 1:
-                raise ParseError(line=line_no, ip=len(instrs), msg="invalid .enddef syntax")
-            enddef_markers.append((len(instrs), line_no))
+                raise ParseError(line=line_no, ip=len(parsed_lines), msg="invalid .enddef syntax")
+            enddef_markers.append((len(parsed_lines), line_no))
             continue
 
         mnemonic = tokens[0].upper()
-        op = MNEMONICS.get(mnemonic)
-        if op is None:
+        if mnemonic not in OPCODE_BY_NAME and mnemonic not in V0_MNEMONICS:
             raise ParseError(line=line_no, ip=0, msg=f"unknown mnemonic: {mnemonic}")
 
         args: list[int | str] = []
         for token in tokens[1:]:
             if token.startswith(("'", '"')) and token.endswith(("'", '"')):
-                if op != OP.PUSH_STR:
+                if mnemonic != "PUSH_STR":
                     raise ParseError(line=line_no, ip=0, msg="string literal allowed only for PUSH_STR")
                 args.extend(_parse_string_literal(token, line_no))
                 continue
             try:
-                value = int(token, 0)
+                value: int | str = int(token, 0)
             except ValueError:
-                if op in NAME_OPS:
+                if mnemonic in _NAME_MNEMONICS:
                     value = _register_name(names, token)
                 else:
                     value = token
             args.append(value)
 
-        if op == OP.PUSH_STR:
+        if mnemonic == "PUSH_STR":
             if not args:
                 raise ParseError(line=line_no, ip=0, msg="PUSH_STR requires a string literal")
-            chars = args
-            encoded = [len(chars)] + chars
-            instrs.append(Instr(OP.PUSH_STR, encoded, line=source_line))
-        elif op == OP.CALL_KW and len(args) == 3:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op in {OP.CALL, OP.CALL_METHOD, OP.DEF} and len(args) == 2:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.MAKE_CLOSURE and len(args) == 3:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.MAKE_CLOSURE_SIG and len(args) == 4:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.MAKE_CLOSURE_KWONLY and len(args) == 6:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.MAKE_CLOSURE_ARGS and len(args) == 8:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.MAKE_CLOSURE_POSONLY and len(args) == 9:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.CALL_OBJ_KW and len(args) == 2:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.CALL_BUILTIN_EX and len(args) == 1:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.CALL_OBJ and len(args) == 1:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op == OP.TRY and len(args) == 2:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op in {OP.OP, OP.STACK, OP.IMPORT, OP.LOAD_GLOBAL, OP.STORE_GLOBAL, OP.GET_ATTR, OP.STORE_ATTR, OP.INDEX, OP.UNPACK_SEQUENCE, OP.BUILD_LIST, OP.BUILD_TUPLE, OP.BUILD_DICT, OP.BUILD_SET, OP.CONCAT, OP.LOAD_ARG, OP.LOAD_LOCAL, OP.STORE_LOCAL, OP.CELLIFY, OP.LOAD_CELL_REF, OP.LOAD_DEREF, OP.JMP, OP.JZ, OP.JNZ, OP.FOR_ITER, OP.PUSH_INT} and len(args) == 1:
-            instrs.append(Instr(op, args, line=source_line))
-        elif op in {
-            OP.NOP,
-            OP.RET,
-            OP.RAISE,
-            OP.END_TRY,
-            OP.SETUP_WITH,
-            OP.HALT,
-            OP.GET_ITER,
-            OP.STORE_INDEX,
-            OP.PUSH_NONE,
-            OP.CALL_OBJ_EX,
-            OP.LIST_EXTEND,
-            OP.DICT_MERGE,
-            OP.DICT_UPDATE,
-            OP.BUILD_SLICE,
-        } and len(args) == 0:
-            instrs.append(Instr(op, [], line=source_line))
+            args = [len(args), *args]
+        elif mnemonic in V0_ONLY_MNEMONICS:
+            saw_v0 = True
+            expected = V0_ARITY[V0_MNEMONICS[mnemonic]]
+            if len(args) != expected:
+                raise ParseError(line=line_no, ip=0, msg=f"invalid argument count for {mnemonic}")
+        elif mnemonic in _V1_ONLY_MNEMONICS:
+            saw_v1 = True
+            expected = len(OPCODE_BY_NAME[mnemonic].arg_kinds)
+            if len(args) != expected:
+                raise ParseError(line=line_no, ip=0, msg=f"invalid argument count for {mnemonic}")
+        elif mnemonic == "INDEX":
+            if len(args) == 0:
+                saw_v1 = True
+            elif len(args) == 1:
+                saw_v0 = True
+            else:
+                raise ParseError(line=line_no, ip=0, msg="invalid argument count for INDEX")
+        elif mnemonic == "MAKE_CLOSURE":
+            if len(args) == 8:
+                saw_v1 = True
+            elif len(args) == 3:
+                saw_v0 = True
+            else:
+                raise ParseError(line=line_no, ip=0, msg="invalid argument count for MAKE_CLOSURE")
         else:
-            raise ParseError(line=line_no, ip=0, msg=f"invalid argument count for {mnemonic}")
+            expected = len(OPCODE_BY_NAME[mnemonic].arg_kinds)
+            if len(args) != expected:
+                raise ParseError(line=line_no, ip=0, msg=f"invalid argument count for {mnemonic}")
+            if mnemonic == "DEF" and isinstance(args[0], int):
+                if args[0] >= V0_USER_FUNC_BASE:
+                    saw_v0 = True
+                else:
+                    saw_v1 = True
+            elif (
+                mnemonic == "CALL_BUILTIN_EX"
+                and isinstance(args[0], int)
+                and args[0] in V0_BUILTIN_REMAP
+            ):
+                saw_v0 = True
 
-    for instr in instrs:
-        for idx, arg in enumerate(instr.args):
-            if isinstance(arg, str) and arg in labels:
-                instr.args[idx] = labels[arg]
-            elif isinstance(arg, str):
-                raise ParseError(line=instr.line, ip=0, msg=f"undefined label: {arg}")
+        parsed_lines.append((mnemonic, args, source_line, line_no))
 
-    definitions = [idx for idx, instr in enumerate(instrs) if instr.op == OP.DEF]
-    valid_enddef_positions = set()
+    if saw_v0 and saw_v1:
+        raise ParseError(
+            line=0,
+            ip=0,
+            msg="cannot mix legacy v0 and v1 mnemonics in the same assembly file",
+        )
+
+    resolved: list[tuple[str, list[int], int]] = []
+    for ip, (mnemonic, raw_args, source_line, _raw_line) in enumerate(parsed_lines):
+        int_args: list[int] = []
+        for arg in raw_args:
+            if isinstance(arg, str):
+                if arg not in labels:
+                    raise ParseError(line=source_line, ip=ip, msg=f"undefined label: {arg}")
+                int_args.append(labels[arg])
+            else:
+                if arg < 0 and mnemonic != "PUSH_INT":
+                    raise ParseError(
+                        line=source_line,
+                        ip=ip,
+                        msg=f"negative argument {arg!r} not allowed for {mnemonic}",
+                    )
+                int_args.append(arg)
+        resolved.append((mnemonic, int_args, source_line))
+
+    definitions = [idx for idx, (mnemonic, _, _) in enumerate(resolved) if mnemonic == "DEF"]
+    valid_enddef_positions: set[int] = set()
     for position, def_ip in enumerate(definitions):
-        next_def = definitions[position + 1] if position + 1 < len(definitions) else len(instrs)
+        next_def = definitions[position + 1] if position + 1 < len(definitions) else len(resolved)
         end_ip = next(
-            (idx for idx in range(def_ip + 1, next_def) if instrs[idx].op == OP.HALT),
+            (idx for idx in range(def_ip + 1, next_def) if resolved[idx][0] == "HALT"),
             next_def,
         )
         valid_enddef_positions.add(end_ip)
@@ -269,39 +238,28 @@ def assemble(src: str) -> Program:
             raise ParseError(line=line_no, ip=marker_ip, msg=".enddef does not match a DEF boundary")
         seen_enddefs.add(marker_ip)
 
-    source_instrs = instrs
-    encoded_program = Program(instrs=source_instrs, names=names, labels=labels)
-    parsed = parse(tokenize(encode(encoded_program)))
+    if saw_v0:
+        raw_v0 = [
+            (V0_MNEMONICS[mnemonic], args, source_line)
+            for mnemonic, args, source_line in resolved
+        ]
+        if raw_v0 and raw_v0[-1][0] != V0_OP.HALT:
+            raw_v0.append((V0_OP.HALT, [], 0))
+        return lift_v0_instructions(raw_v0, names=names, labels=labels)
 
-    implicit_returns: list[tuple[int, int]] = []
-    for position, def_ip in enumerate(definitions):
-        next_def = definitions[position + 1] if position + 1 < len(definitions) else len(source_instrs)
-        last_ret_ip = -1
-        for idx in range(def_ip + 1, next_def):
-            if source_instrs[idx].op == OP.RET:
-                last_ret_ip = idx
-            elif source_instrs[idx].op == OP.HALT and last_ret_ip == -1:
-                implicit_returns.append((idx, source_instrs[def_ip].line))
-                break
-
-    def remap(ip: int) -> int:
-        return ip + 2 * sum(position <= ip for position, _ in implicit_returns)
-
-    original_lines = {idx: instr.line for idx, instr in enumerate(source_instrs)}
-    for old_ip, line in original_lines.items():
-        if remap(old_ip) < len(parsed.instrs):
-            parsed.instrs[remap(old_ip)].line = line
-    for position, line in implicit_returns:
-        insertion_ip = remap(position)
-        parsed.instrs[insertion_ip].line = line
-        parsed.instrs[insertion_ip + 1].line = line
-
+    instrs = [
+        Instr(OPCODE_BY_NAME[mnemonic].op, args, line=source_line)
+        for mnemonic, args, source_line in resolved
+    ]
+    if instrs and instrs[-1].op != OP.HALT:
+        instrs.append(Instr(OP.HALT))
+    funcs, try_table = build_program_tables(instrs, min_func_id=0)
     return Program(
-        instrs=parsed.instrs,
+        instrs=instrs,
         names=names,
-        labels={name: remap(ip) for name, ip in labels.items()},
-        funcs=parsed.funcs,
-        try_table=parsed.try_table,
+        labels=labels,
+        funcs=funcs,
+        try_table=try_table,
     )
 
 

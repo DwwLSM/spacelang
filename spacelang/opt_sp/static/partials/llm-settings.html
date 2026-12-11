@@ -1,5 +1,6 @@
 <dialog id="llm-settings" class="app-dialog" aria-labelledby="llm-settings-title">
   <h2 id="llm-settings-title">LLM settings</h2>
+  <p id="llm-server-status" class="llm-status-banner" role="status">Checking active configuration…</p>
   <label class="llm-field">
     <span>Base URL</span>
     <input id="llm-base-url" type="url" spellcheck="false" placeholder="https://host/litellm/v1">
@@ -25,8 +26,25 @@
     <label><input type="radio" name="llm-verify-mode" value="exact"> Exact instructions only</label>
     <p class="llm-hint">Exact equality runs first. Behavioral mode also accepts refactors that pass sandboxed differential runs on generated inputs (pure, bounded programs only).</p>
   </fieldset>
+  <fieldset class="llm-modes">
+    <legend>Reliability &amp; provider options</legend>
+    <div class="llm-option-row">
+      <label for="llm-max-repairs">Self-repair retries</label>
+      <select id="llm-max-repairs">
+        <option value="0">0 (single shot)</option>
+        <option value="1">1 (default)</option>
+        <option value="2">2 (extra retry)</option>
+      </select>
+    </div>
+    <label class="llm-checkbox">
+      <input id="llm-disable-thinking" type="checkbox" checked>
+      Disable hidden reasoning (<code>chat_template_kwargs</code>; auto-falls back if rejected)
+    </label>
+  </fieldset>
+  <p id="llm-test-result" class="llm-test-result" role="status" hidden></p>
   <p class="llm-hint">A key stored here is readable by any script on this page. Use it only for local work; never expose the studio on a network.</p>
   <form method="dialog" class="llm-actions">
+    <button id="llm-test" type="button">Test connection</button>
     <button id="llm-clear" type="button">Clear</button>
     <button id="llm-save" type="button">Save</button>
     <button value="close">Close</button>

@@ -52,64 +52,56 @@ S_STEP = 3
 SURROGATE_LOW = int("55296")
 SURROGATE_HIGH = int("56320")
 BMP_LIMIT = int("65536")
-USER_FUNC_BASE = int("10000")
 
-NAME_TABLE_OPCODE = 53
+SP_MAGIC_PREFIX = 55
+SP_FORMAT_VERSION = 1
+NAME_TABLE_MARKER = 49
 
-# Fixed operand counts for every opcode with a fixed shape.  PUSH_INT (7) and
-# PUSH_STR (8) carry variable payloads and are decoded separately.
+# Fixed operand counts for v1 Core IR opcodes (0..48). PUSH_INT (1), PUSH_STR
+# (15), relative jumps (10, 11, 12, 23), and TRY (45) are decoded explicitly.
 ARITY = {
     0: 0,
-    1: 2,
-    2: 3,
+    2: 1,
     3: 1,
     4: 1,
     5: 1,
     6: 1,
-    9: 1,
-    10: 1,
-    11: 1,
-    12: 2,
+    7: 2,
+    8: 2,
+    9: 2,
     13: 1,
-    14: 1,
-    15: 1,
-    16: 1,
+    14: 0,
+    16: 0,
     17: 2,
     18: 0,
     19: 1,
     20: 1,
-    21: 1,
-    22: 1,
-    23: 1,
+    21: 0,
+    22: 0,
     24: 1,
-    25: 0,
-    26: 2,
-    27: 0,
+    25: 1,
+    26: 1,
+    27: 1,
     28: 0,
-    29: 0,
-    30: 0,
-    31: 1,
-    32: 1,
+    29: 1,
+    30: 1,
+    31: 0,
+    32: 0,
     33: 0,
-    34: 1,
-    35: 0,
-    36: 3,
-    37: 1,
-    38: 1,
+    34: 0,
+    35: 1,
+    36: 2,
+    37: 0,
+    38: 3,
     39: 1,
-    40: 2,
-    41: 4,
-    42: 6,
-    43: 8,
+    40: 8,
+    41: 1,
+    42: 1,
+    43: 1,
     44: 1,
-    45: 0,
-    46: 1,
+    46: 0,
     47: 0,
     48: 0,
-    49: 9,
-    50: 0,
-    51: 1,
-    52: 0,
 }
 
 HEX_DIGITS = "0123456789abcdef"
@@ -244,21 +236,33 @@ def read_payload(tokens, start, count):
     return ["".join(characters), index]
 
 
+def decode_zigzag(encoded):
+    if encoded % 2 == 0:
+        return encoded // 2
+    return -(encoded + 1) // 2
+
+
 def decode(tokens):
-    """Turn a token stream into (code, names).
+    """Turn a v1 token stream into (code, names).
 
     Each instruction becomes a list whose first slot is the opcode; PUSH_INT
-    carries the decoded integer and PUSH_STR carries its length and payload.
+    carries the decoded integer, relative jumps are resolved to absolute IPs,
+    and PUSH_STR carries its length and payload.
     `names` maps numeric name ids to source identifiers.
     """
     code = []
     names = {}
     count = len(tokens)
-    index = 0
+    if count == 0:
+        return [code, names]
+    if count < 2 or tokens[0] != SP_MAGIC_PREFIX or tokens[1] != SP_FORMAT_VERSION:
+        vm_fail("expected SpaceLang v1 header (55, 1)")
+        return [code, names]
+    index = 2
     while index < count:
         op = tokens[index]
         index = index + 1
-        if op == NAME_TABLE_OPCODE:
+        if op == NAME_TABLE_MARKER:
             if index >= count:
                 break
             length = tokens[index]
@@ -269,17 +273,14 @@ def decode(tokens):
             for key in by_name:
                 names[by_name[key]] = key
             break
+        ip = len(code)
         instruction = [op]
-        if op == 7:
+        if op == 1:
             if index >= count:
                 break
-            encoded = tokens[index]
+            instruction.append(decode_zigzag(tokens[index]))
             index = index + 1
-            if encoded % 2 == 0:
-                instruction.append(encoded // 2)
-            else:
-                instruction.append(-(encoded + 1) // 2)
-        elif op == 8:
+        elif op == 15:
             if index >= count:
                 break
             length = tokens[index]
@@ -289,6 +290,25 @@ def decode(tokens):
             while index < stop and index < count:
                 instruction.append(tokens[index])
                 index = index + 1
+        elif op == 10 or op == 11 or op == 12 or op == 23:
+            if index >= count:
+                break
+            instruction.append(ip + decode_zigzag(tokens[index]))
+            index = index + 1
+        elif op == 45:
+            if index + 1 >= count:
+                break
+            raw_catch = tokens[index]
+            raw_finally = tokens[index + 1]
+            index = index + 2
+            if raw_catch == 0:
+                instruction.append(0)
+            else:
+                instruction.append(ip + decode_zigzag(raw_catch))
+            if raw_finally == 0:
+                instruction.append(0)
+            else:
+                instruction.append(ip + decode_zigzag(raw_finally))
         elif op in ARITY:
             wanted = ARITY[op]
             offset = 0
@@ -304,7 +324,7 @@ def decode(tokens):
 
 
 def build_funcs(code):
-    """Recover function ranges the way spacelang/parser.py does."""
+    """Recover function ranges the way spacelang/ir.py does."""
     definitions = []
     index = 0
     while index < len(code):
@@ -323,7 +343,7 @@ def build_funcs(code):
         cursor = limit - 1
         found = 0
         while cursor > start:
-            if code[cursor][0] == 18:
+            if code[cursor][0] == 16:
                 end = cursor + 1
                 found = 1
                 break
@@ -331,7 +351,7 @@ def build_funcs(code):
         if found == 0:
             cursor = start + 1
             while cursor < limit:
-                if code[cursor][0] == 29:
+                if code[cursor][0] == 48:
                     end = cursor
                     break
                 cursor = cursor + 1
@@ -602,8 +622,6 @@ def call_builtin(func_id, args, keywords):
     if func_id == 14:
         return repr(args[0])
     if func_id == 15:
-        if len(args) >= 3:
-            return isinstance(args[0], args[1])
         return isinstance(args[0], args[1])
     if func_id == 16:
         if len(args) == 0:
@@ -654,6 +672,16 @@ def binary(op_id, left, right):
         return left is right
     if op_id == 15:
         return left is not right
+    if op_id == 18:
+        return left << right
+    if op_id == 19:
+        return left >> right
+    if op_id == 20:
+        return left & right
+    if op_id == 21:
+        return left | right
+    if op_id == 22:
+        return left ^ right
     vm_fail("unsupported binary operation " + str(op_id))
     return None
 
@@ -745,103 +773,46 @@ def merge_defaults(parameters, positional_count, positional_defaults, keyword_de
 
 
 def make_closure(instruction, stack, names):
-    """Build a closure record from the MAKE_CLOSURE* operands.
+    """Build a closure record from the unified v1 MAKE_CLOSURE (40) operands.
 
-    Operands are popped in the reverse of the order the frontend pushes them:
-    keyword defaults, positional defaults, parameter names, then free cells.
+    Operands: (func_id, nfree, nposonly, npos, nkwonly, npos_def, nkw_def, flags).
+    Stack items are popped in reverse push order: **kwargs, *args, keyword
+    defaults, positional defaults, parameter names, then free cells.
     """
-    op = instruction[0]
     func_id = instruction[1]
     cell_count = instruction[2]
-    if op == 36:
+    positional_only_count = instruction[3]
+    positional_count = instruction[4]
+    keyword_only_count = instruction[5]
+    positional_defaults_count = instruction[6]
+    keyword_defaults_count = instruction[7]
+    flags = instruction[8]
+    if (flags & 4) != 0:
         cells = collect(stack, cell_count)
-        return [CLOSURE_MARK, func_id, cells, None, {}, instruction[3], None, None, 0]
-    if op == 41:
-        parameter_count = instruction[3]
-        default_count = instruction[4]
-        defaults = collect(stack, default_count)
-        parameters = pop_parameters(stack, names, parameter_count)
-        cells = collect(stack, cell_count)
-        table = {}
-        targets = tail_names(parameters, default_count)
-        index = 0
-        while index < len(targets) and index < len(defaults):
-            table[targets[index]] = defaults[index]
-            index = index + 1
-        return [
-            CLOSURE_MARK,
-            func_id,
-            cells,
-            parameters,
-            table,
-            parameter_count,
-            None,
-            None,
-            0,
-        ]
-    if op == 42:
-        positional_count = instruction[3]
-        keyword_only_count = instruction[4]
-        positional_defaults_count = instruction[5]
-        keyword_defaults_count = instruction[6]
-        keyword_defaults = pop_named_values(stack, names, keyword_defaults_count)
-        positional_defaults = collect(stack, positional_defaults_count)
-        parameters = pop_parameters(stack, names, positional_count + keyword_only_count)
-        cells = collect(stack, cell_count)
-        return [
-            CLOSURE_MARK,
-            func_id,
-            cells,
-            parameters,
-            merge_defaults(
-                parameters, positional_count, positional_defaults, keyword_defaults
-            ),
-            positional_count,
-            None,
-            None,
-            0,
-        ]
-    if op == 43 or op == 49:
-        if op == 43:
-            positional_only_count = 0
-            positional_count = instruction[3]
-            keyword_only_count = instruction[4]
-            positional_defaults_count = instruction[5]
-            keyword_defaults_count = instruction[6]
-            has_varargs = instruction[7]
-            has_kwargs = instruction[8]
-        else:
-            positional_only_count = instruction[3]
-            positional_count = instruction[4]
-            keyword_only_count = instruction[5]
-            positional_defaults_count = instruction[6]
-            keyword_defaults_count = instruction[7]
-            has_varargs = instruction[8]
-            has_kwargs = instruction[9]
-        kwarg_name = None
-        if has_kwargs == 1:
-            kwarg_name = names[stack.pop()]
-        vararg_name = None
-        if has_varargs == 1:
-            vararg_name = names[stack.pop()]
-        keyword_defaults = pop_named_values(stack, names, keyword_defaults_count)
-        positional_defaults = collect(stack, positional_defaults_count)
-        parameters = pop_parameters(stack, names, positional_count + keyword_only_count)
-        cells = collect(stack, cell_count)
-        return [
-            CLOSURE_MARK,
-            func_id,
-            cells,
-            parameters,
-            merge_defaults(
-                parameters, positional_count, positional_defaults, keyword_defaults
-            ),
-            positional_count,
-            vararg_name,
-            kwarg_name,
-            positional_only_count,
-        ]
-    return None
+        return [CLOSURE_MARK, func_id, cells, None, {}, positional_count, None, None, 0]
+    kwarg_name = None
+    if (flags & 2) != 0:
+        kwarg_name = names[stack.pop()]
+    vararg_name = None
+    if (flags & 1) != 0:
+        vararg_name = names[stack.pop()]
+    keyword_defaults = pop_named_values(stack, names, keyword_defaults_count)
+    positional_defaults = collect(stack, positional_defaults_count)
+    parameters = pop_parameters(stack, names, positional_count + keyword_only_count)
+    cells = collect(stack, cell_count)
+    return [
+        CLOSURE_MARK,
+        func_id,
+        cells,
+        parameters,
+        merge_defaults(
+            parameters, positional_count, positional_defaults, keyword_defaults
+        ),
+        positional_count,
+        vararg_name,
+        kwarg_name,
+        positional_only_count,
+    ]
 
 
 def is_closure(value):
@@ -866,51 +837,12 @@ def run(code, funcs, names, globals_):
         instruction = code[ip]
         op = instruction[0]
 
-        if op == 7:
+        if op == 1:  # PUSH_INT
             stack.append(instruction[1])
             ip = ip + 1
             continue
 
-        if op == 9:
-            stack.append(globals_[names[instruction[1]]])
-            ip = ip + 1
-            continue
-
-        if op == 5:
-            right = stack.pop()
-            left = stack.pop()
-            stack.append(binary(instruction[1], left, right))
-            ip = ip + 1
-            continue
-
-        if op == 23:
-            if not stack.pop():
-                ip = instruction[1]
-            else:
-                ip = ip + 1
-            continue
-
-        if op == 22:
-            ip = instruction[1]
-            continue
-
-        if op == 10:
-            globals_[names[instruction[1]]] = stack.pop()
-            ip = ip + 1
-            continue
-
-        if op == 1:
-            target = instruction[1]
-            args = collect(stack, instruction[2])
-            if target >= USER_FUNC_BASE:
-                push_frame(frames, target, args, ip + 1, [])
-                ip = funcs[target][0]
-            else:
-                stack.append(call_builtin(target, args, {}))
-                ip = ip + 1
-            continue
-
-        if op == 20:
+        if op == 2:  # LOAD_LOCAL
             frame = frames[len(frames) - 1]
             slot = instruction[1]
             locals_ = frame["l"]
@@ -928,7 +860,7 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 21:
+        if op == 3:  # STORE_LOCAL
             frame = frames[len(frames) - 1]
             slot = instruction[1]
             value = stack.pop()
@@ -948,7 +880,69 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 13:
+        if op == 4:  # LOAD_GLOBAL
+            stack.append(globals_[names[instruction[1]]])
+            ip = ip + 1
+            continue
+
+        if op == 5:  # STORE_GLOBAL
+            globals_[names[instruction[1]]] = stack.pop()
+            ip = ip + 1
+            continue
+
+        if op == 6:  # OP
+            right = stack.pop()
+            left = stack.pop()
+            stack.append(binary(instruction[1], left, right))
+            ip = ip + 1
+            continue
+
+        if op == 7:  # CALL_USER
+            target = instruction[1]
+            args = collect(stack, instruction[2])
+            push_frame(frames, target, args, ip + 1, [])
+            ip = funcs[target][0]
+            continue
+
+        if op == 8:  # CALL_BUILTIN
+            args = collect(stack, instruction[2])
+            stack.append(call_builtin(instruction[1], args, {}))
+            ip = ip + 1
+            continue
+
+        if op == 9:  # CALL_METHOD
+            args = collect(stack, instruction[2])
+            receiver = stack.pop()
+            method = getattr(receiver, names[instruction[1]])
+            stack.append(method(*args))
+            ip = ip + 1
+            continue
+
+        if op == 10:  # JMP
+            ip = instruction[1]
+            continue
+
+        if op == 11:  # JZ
+            if not stack.pop():
+                ip = instruction[1]
+            else:
+                ip = ip + 1
+            continue
+
+        if op == 12:  # JNZ
+            if stack.pop():
+                ip = instruction[1]
+            else:
+                ip = ip + 1
+            continue
+
+        if op == 13:  # STACK
+            if stack_op(instruction[1], stack) == 0:
+                return
+            ip = ip + 1
+            continue
+
+        if op == 14:  # INDEX
             key = stack.pop()
             container = stack.pop()
             if type(key) is T_LIST and len(key) == 4 and key[S_TAG] is SLICE_MARK:
@@ -961,27 +955,7 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 6:
-            if stack_op(instruction[1], stack) == 0:
-                return
-            ip = ip + 1
-            continue
-
-        if op == 12:
-            args = collect(stack, instruction[2])
-            receiver = stack.pop()
-            method = getattr(receiver, names[instruction[1]])
-            stack.append(method(*args))
-            ip = ip + 1
-            continue
-
-        if op == 11:
-            receiver = stack.pop()
-            stack.append(getattr(receiver, names[instruction[1]]))
-            ip = ip + 1
-            continue
-
-        if op == 8:
+        if op == 15:  # PUSH_STR
             payload = []
             index = 2
             while index < len(instruction):
@@ -991,7 +965,7 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 18:
+        if op == 16:  # RET
             value = stack.pop()
             if len(frames) == 0:
                 return
@@ -1000,19 +974,46 @@ def run(code, funcs, names, globals_):
             ip = frame["r"]
             continue
 
-        if op == 14:
-            stack.append(collect(stack, instruction[1]))
+        if op == 17:  # DEF
+            target = instruction[1]
+            ip = funcs[target][1]
+            continue
+
+        if op == 18:  # PUSH_NONE
+            stack.append(None)
             ip = ip + 1
             continue
 
-        if op == 24:
-            if stack.pop():
-                ip = instruction[1]
-            else:
-                ip = ip + 1
+        if op == 19:  # GET_ATTR
+            receiver = stack.pop()
+            stack.append(getattr(receiver, names[instruction[1]]))
+            ip = ip + 1
             continue
 
-        if op == 31:
+        if op == 20:  # STORE_ATTR
+            receiver = stack.pop()
+            value = stack.pop()
+            setattr(receiver, names[instruction[1]], value)
+            ip = ip + 1
+            continue
+
+        if op == 21:  # STORE_INDEX
+            key = stack.pop()
+            container = stack.pop()
+            value = stack.pop()
+            if type(key) is T_LIST and len(key) == 4 and key[S_TAG] is SLICE_MARK:
+                vm_fail("slice assignment is not supported")
+                return
+            container[key] = value
+            ip = ip + 1
+            continue
+
+        if op == 22:  # GET_ITER
+            stack.append([materialize(stack.pop()), 0])
+            ip = ip + 1
+            continue
+
+        if op == 23:  # FOR_ITER
             iterator = stack[len(stack) - 1]
             sequence = iterator[0]
             position = iterator[1]
@@ -1025,44 +1026,18 @@ def run(code, funcs, names, globals_):
                 ip = instruction[1]
             continue
 
-        if op == 30:
-            stack.append([materialize(stack.pop()), 0])
+        if op == 24:  # BUILD_LIST
+            stack.append(collect(stack, instruction[1]))
             ip = ip + 1
             continue
 
-        if op == 35:
-            stack.append(None)
+        if op == 25:  # BUILD_TUPLE
+            values = collect(stack, instruction[1])
+            stack.append(T_TUPLE(values))
             ip = ip + 1
             continue
 
-        if op == 16:
-            value = concat(collect(stack, instruction[1]))
-            if value is None:
-                return
-            stack.append(value)
-            ip = ip + 1
-            continue
-
-        if op == 3:
-            args = collect(stack, instruction[1])
-            target = stack.pop()
-            if is_closure(target):
-                bound = bind_closure(target, args, {})
-                if bound is None:
-                    return
-                push_frame(frames, target[K_FUNC], bound, ip + 1, target[K_CELLS])
-                ip = funcs[target[K_FUNC]][0]
-            else:
-                stack.append(target(*args))
-                ip = ip + 1
-            continue
-
-        if op == 17:
-            target = instruction[1]
-            ip = funcs[target][1]
-            continue
-
-        if op == 44:
+        if op == 26:  # BUILD_DICT
             items = []
             index = 0
             while index < instruction[1]:
@@ -1078,13 +1053,28 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 15:
-            values = collect(stack, instruction[1])
-            stack.append(T_TUPLE(values))
+        if op == 27:  # BUILD_SET
+            stack.append(T_SET(collect(stack, instruction[1])))
             ip = ip + 1
             continue
 
-        if op == 34:
+        if op == 28:  # BUILD_SLICE
+            step = stack.pop()
+            upper = stack.pop()
+            lower = stack.pop()
+            stack.append([SLICE_MARK, lower, upper, step])
+            ip = ip + 1
+            continue
+
+        if op == 29:  # CONCAT
+            value = concat(collect(stack, instruction[1]))
+            if value is None:
+                return
+            stack.append(value)
+            ip = ip + 1
+            continue
+
+        if op == 30:  # UNPACK_SEQUENCE
             values = materialize(stack.pop())
             if len(values) != instruction[1]:
                 vm_fail("cannot unpack sequence into " + str(instruction[1]) + " targets")
@@ -1096,27 +1086,55 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 29:
-            return
-
-        if op == 2:
-            positional = collect(stack, instruction[2])
-            keywords = {}
-            index = 0
-            while index < instruction[3]:
-                value = stack.pop()
-                key = names[stack.pop()]
-                keywords[key] = value
-                index = index + 1
-            target = instruction[1]
-            if target >= USER_FUNC_BASE:
-                vm_fail("keyword calls to user functions are not supported")
-                return
-            stack.append(call_builtin(target, positional, keywords))
+        if op == 31:  # LIST_EXTEND
+            iterable = stack.pop()
+            target = stack.pop()
+            target.extend(iterable)
+            stack.append(target)
             ip = ip + 1
             continue
 
-        if op == 40:
+        if op == 32:  # DICT_MERGE
+            mapping = stack.pop()
+            target = stack.pop()
+            for key in mapping:
+                if key in target:
+                    vm_fail("duplicate keyword argument " + str(key))
+                    return
+                target[key] = mapping[key]
+            stack.append(target)
+            ip = ip + 1
+            continue
+
+        if op == 33:  # DICT_UPDATE
+            mapping = stack.pop()
+            target = stack.pop()
+            for key in mapping:
+                target[key] = mapping[key]
+            stack.append(target)
+            ip = ip + 1
+            continue
+
+        if op == 34:  # UNARY_INVERT
+            stack.append(~stack.pop())
+            ip = ip + 1
+            continue
+
+        if op == 35:  # CALL_OBJ
+            args = collect(stack, instruction[1])
+            target = stack.pop()
+            if is_closure(target):
+                bound = bind_closure(target, args, {})
+                if bound is None:
+                    return
+                push_frame(frames, target[K_FUNC], bound, ip + 1, target[K_CELLS])
+                ip = funcs[target[K_FUNC]][0]
+            else:
+                stack.append(target(*args))
+                ip = ip + 1
+            continue
+
+        if op == 36:  # CALL_OBJ_KW
             keywords = {}
             index = 0
             while index < instruction[2]:
@@ -1137,14 +1155,7 @@ def run(code, funcs, names, globals_):
                 ip = ip + 1
             continue
 
-        if op == 46:
-            keywords = stack.pop()
-            positional = stack.pop()
-            stack.append(call_builtin(instruction[1], positional, keywords))
-            ip = ip + 1
-            continue
-
-        if op == 45:
+        if op == 37:  # CALL_OBJ_EX
             keywords = stack.pop()
             positional = stack.pop()
             target = stack.pop()
@@ -1159,15 +1170,35 @@ def run(code, funcs, names, globals_):
                 ip = ip + 1
             continue
 
-        if op == 52:
-            step = stack.pop()
-            upper = stack.pop()
-            lower = stack.pop()
-            stack.append([SLICE_MARK, lower, upper, step])
+        if op == 38:  # CALL_BUILTIN_KW
+            positional = collect(stack, instruction[2])
+            keywords = {}
+            index = 0
+            while index < instruction[3]:
+                value = stack.pop()
+                key = names[stack.pop()]
+                keywords[key] = value
+                index = index + 1
+            stack.append(call_builtin(instruction[1], positional, keywords))
             ip = ip + 1
             continue
 
-        if op == 37:
+        if op == 39:  # CALL_BUILTIN_EX
+            keywords = stack.pop()
+            positional = stack.pop()
+            stack.append(call_builtin(instruction[1], positional, keywords))
+            ip = ip + 1
+            continue
+
+        if op == 40:  # MAKE_CLOSURE
+            closure = make_closure(instruction, stack, names)
+            if closure is None:
+                return
+            stack.append(closure)
+            ip = ip + 1
+            continue
+
+        if op == 41:  # CELLIFY
             frame = frames[len(frames) - 1]
             slot = instruction[1]
             locals_ = frame["l"]
@@ -1181,7 +1212,7 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 38:
+        if op == 42:  # LOAD_CELL_REF
             frame = frames[len(frames) - 1]
             slot = instruction[1]
             locals_ = frame["l"]
@@ -1193,7 +1224,7 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 39:
+        if op == 43:  # LOAD_DEREF
             frame = frames[len(frames) - 1]
             cells = frame["c"]
             index = instruction[1]
@@ -1205,83 +1236,15 @@ def run(code, funcs, names, globals_):
             ip = ip + 1
             continue
 
-        if op == 19:
-            frame = frames[len(frames) - 1]
-            slot = instruction[1]
-            if slot < len(frame["l"]):
-                stack.append(frame["l"][slot])
-            else:
-                vm_fail("undefined argument slot " + str(slot))
-                return
-            ip = ip + 1
-            continue
-
-        if op == 32:
-            receiver = stack.pop()
-            value = stack.pop()
-            setattr(receiver, names[instruction[1]], value)
-            ip = ip + 1
-            continue
-
-        if op == 33:
-            key = stack.pop()
-            container = stack.pop()
-            value = stack.pop()
-            if type(key) is T_LIST and len(key) == 4 and key[S_TAG] is SLICE_MARK:
-                vm_fail("slice assignment is not supported")
-                return
-            container[key] = value
-            ip = ip + 1
-            continue
-
-        if op == 51:
-            stack.append(T_SET(collect(stack, instruction[1])))
-            ip = ip + 1
-            continue
-
-        if op == 47:
-            iterable = stack.pop()
-            target = stack.pop()
-            target.extend(iterable)
-            stack.append(target)
-            ip = ip + 1
-            continue
-
-        if op == 48:
-            mapping = stack.pop()
-            target = stack.pop()
-            for key in mapping:
-                if key in target:
-                    vm_fail("duplicate keyword argument " + str(key))
-                    return
-                target[key] = mapping[key]
-            stack.append(target)
-            ip = ip + 1
-            continue
-
-        if op == 50:
-            mapping = stack.pop()
-            target = stack.pop()
-            for key in mapping:
-                target[key] = mapping[key]
-            stack.append(target)
-            ip = ip + 1
-            continue
-
-        if op == 4:
+        if op == 44:  # IMPORT
             stack.append(module_for(instruction[1]))
             ip = ip + 1
             continue
 
-        if op == 36 or op == 41 or op == 42 or op == 43 or op == 49:
-            closure = make_closure(instruction, stack, names)
-            if closure is None:
-                return
-            stack.append(closure)
-            ip = ip + 1
-            continue
+        if op == 48:  # HALT
+            return
 
-        if op == 0:
+        if op == 0:  # NOP
             ip = ip + 1
             continue
 

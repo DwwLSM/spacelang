@@ -94,10 +94,36 @@ def test_vm_forwards_argv_to_the_program_it_runs(
 
 
 def test_self_hosted_vm_runs_a_program_that_uses_sidecar_names(
-    vm_program: Path,
+    vm_program: Path, tmp_path: Path
 ) -> None:
-    """tests/test_quine/quine.sp keeps its names in quine.names.json."""
-    quine = ROOT / "tests" / "test_quine" / "quine.sp"
-    reference = cli("run", quine).stdout
-    assert reference.startswith("source = ")
-    assert cli("run", vm_program, quine).stdout == reference
+    """v1 .sp programs without embedded names resolve them from a sidecar .names.json."""
+    import json
+    from spacelang import compile_py, encode
+
+    program = compile_py('greeting = "sidecar"\nprint(greeting.upper())\n')
+    sp_path = tmp_path / "sidecar_demo.sp"
+    sp_path.write_text(encode(program, include_names=False), encoding="utf-8")
+    sp_path.with_suffix(".names.json").write_text(
+        json.dumps(program.names), encoding="utf-8"
+    )
+    reference = cli("run", sp_path).stdout
+    assert reference == "SIDECAR\n"
+    assert cli("run", vm_program, sp_path).stdout == reference
+
+
+def test_self_hosted_vm_executes_bitwise_and_unary_invert(
+    vm_program: Path, tmp_path: Path
+) -> None:
+    """Depth 1 & depth 2: sp_vm.sp executes OP 18..22 and OP.UNARY_INVERT (54)."""
+    program = compile_source(
+        tmp_path,
+        "bitwise",
+        (
+            "print(1 << 4, 32 >> 2, -8 >> 1, 6 & 3, 6 | 3, 6 ^ 3)\n"
+            "print(~0, ~5, ~(-1), ~2 ** 2)\n"
+        ),
+    )
+    reference = cli("run", program).stdout
+    assert reference == "16 8 -4 2 7 5\n-1 -6 0 -5\n"
+    assert cli("run", vm_program, program).stdout == reference
+    assert cli("run", vm_program, vm_program, program).stdout == reference

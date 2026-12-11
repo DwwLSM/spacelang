@@ -206,15 +206,17 @@ def test_python_and_cpp_engines_validate_saved_closure_keyword_only_arguments(ca
 
 
 def test_python_and_cpp_engines_still_run_legacy_closure_bytecode():
+    # Raw legacy v0 bytecode: DEF 10000 1; LOAD_ARG 0; RET; MAKE_CLOSURE 10000 0 1;
+    # PUSH_INT 6 (zigzag 12); CALL_OBJ 1; HALT
     program = parse(
         [
-            OP.DEF, 10000, 1,
-            OP.LOAD_ARG, 0,
-            OP.RET,
-            OP.MAKE_CLOSURE, 10000, 0, 1,
-            OP.PUSH_INT, 12,
-            OP.CALL_OBJ, 1,
-            OP.HALT,
+            17, 10000, 1,
+            19, 0,
+            18,
+            36, 10000, 0, 1,
+            7, 12,
+            3, 1,
+            29,
         ]
     )
 
@@ -246,3 +248,130 @@ def test_python_and_cpp_engines_match_optimized_closures():
         outputs.append(output.getvalue())
 
     assert outputs == ["11 12\n", "11 12\n"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "print(1 << 4, 32 >> 2, -8 >> 1, 0 << 10, True << 3)",
+        "print(6 & 3, 6 | 3, 6 ^ 3, -5 & 3, -5 | 2, -5 ^ 3)",
+        "print(True & False, True | False, True ^ True, True ^ False)",
+        "print((1 << 70) >> 68, ((1 << 70) | 7) & 15, (1 << 70) ^ (1 << 70))",
+        "print({1, 2, 3} & {2, 3, 4}, {1, 2} | {2, 3}, {1, 2, 3} ^ {2, 3, 4})",
+        "x = 3\nx <<= 4\nx >>= 1\nx |= 5\nx &= 31\nx ^= 12\nprint(x)",
+        "print(~0, ~5, ~(-1), ~(-6), ~True, ~False, ~(1 << 70), ~(-(1 << 70)))",
+    ],
+)
+def test_python_and_cpp_engines_match_bitwise_and_unary_invert(source):
+    program = compile_py(source)
+    outputs = []
+    for vm_type in (PythonVM, CppVM):
+        output = StringIO()
+        with redirect_stdout(output):
+            vm_type(program).run()
+        outputs.append(output.getvalue())
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("source", ["~1.5\n", "~None\n", "1 << -1\n", "1 >> -1\n"])
+def test_python_and_cpp_engines_match_bitwise_errors(source):
+    program = compile_py(source)
+    errors = []
+    for vm_type in (PythonVM, CppVM):
+        with pytest.raises(SpaceError) as exc:
+            vm_type(program).run()
+        errors.append(exc.value)
+    assert type(errors[0]) is type(errors[1])
+    assert errors[0].msg == errors[1].msg
+
+
+def test_unary_invert_opcode_54_coexists_with_embedded_name_table_53():
+    from spacelang.asm import assemble
+    from spacelang.disasm import disassemble
+
+    program = compile_py("x = 42\nresult = ~x\n")
+    assert any(instr.op == OP.UNARY_INVERT for instr in program.instrs)
+    sp_text = encode(program, include_names=True)
+    decoded = parse(tokenize(sp_text))
+    assert decoded.names == program.names
+    reassembled = assemble(disassemble(decoded))
+    for vm_type in (PythonVM, CppVM):
+        vm = vm_type(reassembled)
+        vm.run()
+        assert vm.globals_["result"] == -43
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Walrus: nested, left-to-right, short-circuit, comprehension outer-scope + closure
+        (
+            "a = (b := (c := 2) + 3)\n"
+            "xs = [w := 1, w + 2]\n"
+            "s = (False and (no1 := 1), True or (no2 := 2), 9 if True else (no3 := 3))\n"
+            "def comp_fn(items):\n"
+            "    ys = [last := x * 2 for x in items if (kept := x) > 1]\n"
+            "    def get():\n"
+            "        return (last, kept)\n"
+            "    return (ys, get())\n"
+            "print(a, b, c, xs, s, comp_fn([1, 2, 3]))\n"
+        ),
+        # Decorators: top-down eval, bottom-up wrap, recursive @memoize, @lambda f: 42, nested
+        (
+            "order = []\n"
+            "def tag(t):\n"
+            "    order.append('e:' + t)\n"
+            "    def dec(fn):\n"
+            "        order.append('a:' + t)\n"
+            "        return lambda x: t + ':' + str(fn(x))\n"
+            "    return dec\n"
+            "@tag('A')\n"
+            "@tag('B')\n"
+            "def f(x):\n"
+            "    return x + 1\n"
+            "calls = [0]\n"
+            "def memo(fn):\n"
+            "    cache = {}\n"
+            "    def wrap(n):\n"
+            "        if n in cache:\n"
+            "            return cache[n]\n"
+            "        calls[0] = calls[0] + 1\n"
+            "        r = fn(n)\n"
+            "        cache[n] = r\n"
+            "        return r\n"
+            "    return wrap\n"
+            "@memo\n"
+            "def fib(n):\n"
+            "    return n if n < 2 else fib(n - 1) + fib(n - 2)\n"
+            "@lambda fn: 42\n"
+            "def const_val():\n"
+            "    return 0\n"
+            "print(order, f(5), fib(10), calls[0], const_val)\n"
+        ),
+        # Lambdas: defaults, nested closures, walrus inside lambda, top-level def rebind
+        (
+            "f1 = lambda x, y=10: x + y\n"
+            "f2 = lambda x: lambda y: x * y\n"
+            "f3 = lambda x: (t := x + 2) * t\n"
+            "def r():\n"
+            "    return 1\n"
+            "v1 = r()\n"
+            "r = lambda: 2\n"
+            "v2 = r()\n"
+            "print(f1(3), f1(3, 4), f2(6)(7), f3(3), v1, v2)\n"
+        ),
+    ],
+)
+def test_python_and_cpp_engines_match_walrus_decorators_and_lambdas(source):
+    program = compile_py(source)
+    sp_text = encode(program, include_names=True)
+    decoded = parse(tokenize(sp_text))
+    outputs = []
+    for vm_type in (PythonVM, CppVM):
+        output = StringIO()
+        with redirect_stdout(output):
+            vm_type(decoded).run()
+        outputs.append(output.getvalue())
+    assert outputs[0] == outputs[1]
+    assert outputs[0] != ""
+

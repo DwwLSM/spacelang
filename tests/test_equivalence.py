@@ -116,7 +116,7 @@ def test_behavioral_catches_hardcoded_constant_cheat(engine: str) -> None:
     assert result["ok"] is False
     assert result["error"] == "not_equivalent"
     assert result["counterexample"] is not None
-    assert result["counterexample"]["target"] == "func#10000"
+    assert result["counterexample"]["target"] == "func#0"
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -668,3 +668,331 @@ def test_sandbox_config_propagates_custom_limits(engine: str) -> None:
     out_steps = backend.run_toplevel(compile_py("x = 0\nfor i in range(10):\n    x = x + i\n"), config=tiny_step_cfg)
     assert out_steps.ok is False
     assert out_steps.abort_code == "step_limit"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_blocks_store_index_slice_and_dict_bombs(engine: str) -> None:
+    backend = select_backend(engine)
+    # Exponential doubling via slice assignment a[0:0] = a.
+    out_slice = backend.run_toplevel(compile_py("a = [1]\nfor i in range(30):\n    a[0:0] = a\n"))
+    assert out_slice.ok is False
+    assert out_slice.abort_code == "resource_limit"
+
+    # Unsized iterator slice assignment (step == 1) via raw GET_ITER -> STORE_INDEX:
+    # range(15) passes safe_range (<= 20), then 15 + 15 > 20 must be caught by STORE_INDEX.
+    unsized_step1 = assemble(
+        "PUSH_INT 15\n"
+        "CALL 8 1\n"
+        "GET_ITER\n"
+        "PUSH_INT 1\n"
+        "BUILD_LIST 1\n"
+        "PUSH_INT 15\n"
+        "OP 3\n"
+        "PUSH_INT 0\n"
+        "PUSH_INT 0\n"
+        "PUSH_NONE\n"
+        "BUILD_SLICE\n"
+        "STORE_INDEX\n"
+        "HALT\n"
+    )
+    out_unsized = backend.run_toplevel(unsized_step1, config=SandboxConfig(max_seq_len=20))
+    assert out_unsized.ok is False
+    assert out_unsized.abort_code == "resource_limit"
+    assert "slice assignment" in (out_unsized.error_msg or "")
+
+    # Benign unsized iterator slice assignment must preserve elements (not exhaust the iterator).
+    unsized_benign = assemble(
+        ".name target=0\n"
+        "PUSH_INT 10\n"
+        "PUSH_INT 20\n"
+        "BUILD_LIST 2\n"
+        "STORE_GLOBAL target\n"
+        "PUSH_INT 3\n"
+        "CALL 8 1\n"
+        "GET_ITER\n"
+        "LOAD_GLOBAL target\n"
+        "PUSH_INT 0\n"
+        "PUSH_INT 0\n"
+        "PUSH_NONE\n"
+        "BUILD_SLICE\n"
+        "STORE_INDEX\n"
+        "LOAD_GLOBAL target\n"
+        "HALT\n"
+    )
+    out_benign = backend.run_toplevel(unsized_benign, config=SandboxConfig(max_seq_len=20))
+    assert out_benign.ok is True, out_benign
+    assert out_benign.return_value == [0, 1, 2, 10, 20]
+
+    # Unsized iterator on extended slice (step != 1) preserves ValueError without unbounded allocation.
+    unsized_step2 = assemble(
+        "PUSH_INT 15\n"
+        "CALL 8 1\n"
+        "GET_ITER\n"
+        "PUSH_INT 1\n"
+        "PUSH_INT 2\n"
+        "PUSH_INT 3\n"
+        "PUSH_INT 4\n"
+        "BUILD_LIST 4\n"
+        "PUSH_NONE\n"
+        "PUSH_NONE\n"
+        "PUSH_INT 2\n"
+        "BUILD_SLICE\n"
+        "STORE_INDEX\n"
+        "HALT\n"
+    )
+    out_ext = backend.run_toplevel(unsized_step2, config=SandboxConfig(max_seq_len=20))
+    assert out_ext.ok is False
+    assert out_ext.abort_code is None
+    assert out_ext.error_type == "RuntimeError"
+
+    # Dict growth via STORE_INDEX respects max_seq_len.
+    out_dict = backend.run_toplevel(
+        compile_py("d = {}\nfor i in range(25):\n    d[i] = i\n"),
+        config=SandboxConfig(max_seq_len=20),
+    )
+    assert out_dict.ok is False
+    assert out_dict.abort_code == "resource_limit"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_str_replace_preguard_blocks_bomb_without_false_rejects(engine: str) -> None:
+    backend = select_backend(engine)
+    for src in (
+        "s = 'a' * 100000\nb = 'b' * 100000\nx = s.replace('a', b)\n",
+        "s = 'a' * 100000\nb = 'b' * 100000\nx = s.replace('a', b, -1)\n",
+        "s = 'a' * 100000\nb = 'b' * 100000\nx = s.replace('', b)\n",
+    ):
+        t0 = time.monotonic()
+        out = backend.run_toplevel(compile_py(src))
+        assert time.monotonic() - t0 < 1.0
+        assert out.ok is False, (engine, src, out)
+        assert out.abort_code == "resource_limit", (engine, src, out)
+
+    # Zero false rejects: pattern absent, count == 0, or small bounded count.
+    for src in (
+        "s = 'a' * 50000\nb = 'b' * 100000\nx = s.replace('z', b)\n",
+        "s = 'a' * 50000\nb = 'b' * 100000\nx = s.replace('a', b, 0)\n",
+        "s = 'a' * 50000\nx = s.replace('a', 'bb', 1)\n",
+    ):
+        out = backend.run_toplevel(compile_py(src))
+        assert out.ok is True, (engine, src, out)
+
+
+@pytest.mark.skipif(not _cpp_sandbox_available(), reason="native _spacelang_cpp sandbox kernel is not built")
+def test_cpp_standalone_sandbox_blocks_getattr_and_setattr_without_overrides() -> None:
+    from spacelang.errors import SandboxAbort
+    from spacelang.vm_cpp import VM as NativeVM
+
+    raw_getattr = assemble('PUSH_INT 1\nPUSH_STR "__class__"\nCALL 11 2\nHALT\n')
+    with pytest.raises(SandboxAbort) as exc1:
+        NativeVM(raw_getattr).run_sandboxed(max_steps=100)
+    assert exc1.value.code == "unsafe_operation"
+
+    raw_setattr = assemble('PUSH_INT 1\nPUSH_STR "x"\nPUSH_INT 2\nCALL 12 3\nHALT\n')
+    with pytest.raises(SandboxAbort) as exc2:
+        NativeVM(raw_setattr).run_sandboxed(max_steps=100)
+    assert exc2.value.code == "unsafe_operation"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_left_shift_guard_and_bitwise_behavioral_equivalence(engine: str) -> None:
+    backend = select_backend(engine)
+    for src in (
+        "x = 1 << 100000000\n",
+        "x = True << 100000\n",
+        "x = (-1) << 100000\n",
+        "x = 1 << (1 << 80)\n",
+    ):
+        t0 = time.monotonic()
+        out = backend.run_toplevel(compile_py(src))
+        assert time.monotonic() - t0 < 1.0
+        assert out.ok is False, (engine, src, out)
+        assert out.abort_code == "resource_limit", (engine, src, out)
+
+    # Zero left-shift and negative shift count are not falsely blocked.
+    for src in ("x = 0 << 100000000\n", "x = False << 100000000\n"):
+        out = backend.run_toplevel(compile_py(src))
+        assert out.ok is True, (engine, src, out)
+        assert out.globals_["x"] == 0
+
+    out_neg = backend.run_toplevel(compile_py("x = 1 << -1\n"))
+    assert out_neg.ok is False
+    assert out_neg.abort_code is None
+    assert out_neg.error_type == "RuntimeError"
+
+    # Unary invert preserves float TypeError distinction against (-x - 1).
+    eq_same = verify_behavioral(
+        compile_py("def f(x):\n    return ~x\n"),
+        compile_py("def f(x):\n    return ~(x ^ 0)\n"),
+        engine=engine,
+    )
+    assert eq_same["ok"] is True, eq_same
+    eq_diff = verify_behavioral(
+        compile_py("def f(x):\n    return ~x\n"),
+        compile_py("def f(x):\n    return -x - 1\n"),
+        engine=engine,
+    )
+    assert eq_diff["ok"] is False, eq_diff
+    assert eq_diff["error"] == "not_equivalent", eq_diff
+
+
+def test_standalone_sandbox_dense_builtin_parity_across_all_call_opcodes() -> None:
+    from spacelang.errors import SandboxAbort
+    from spacelang.equivalence import SafeVM, check_verifiable
+    from spacelang.ir import BuiltinID, Instr, OP, Program
+
+    runners: list[tuple[str, object]] = [
+        ("py", lambda prog: SafeVM(prog, max_steps=200).run()),
+    ]
+    if _cpp_sandbox_available():
+        from spacelang.vm_cpp import VM as NativeVM
+
+        runners.append(("cpp", lambda prog: NativeVM(prog).run_sandboxed(max_steps=200)["result"]))
+
+    # 1. Static check_verifiable still accepts safe getattr/setattr (not in FORBIDDEN_BUILTINS).
+    assert check_verifiable(compile_py("x = getattr('abc', 'upper')\n")).ok is True
+
+    # 2. Standalone mode without overrides: math (17..25) allowed via CALL_BUILTIN & CALL_BUILTIN_EX.
+    math_direct = Program(instrs=[Instr(OP.PUSH_INT, [9]), Instr(OP.CALL_BUILTIN, [int(BuiltinID.MATH_SQRT), 1]), Instr(OP.HALT)])
+    math_ex = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [9]),
+            Instr(OP.BUILD_LIST, [1]),
+            Instr(OP.BUILD_DICT, [0]),
+            Instr(OP.CALL_BUILTIN_EX, [int(BuiltinID.MATH_SQRT)]),
+            Instr(OP.HALT),
+        ]
+    )
+    for name, run_fn in runners:
+        assert run_fn(math_direct) == 3.0, name
+        assert run_fn(math_ex) == 3.0, name
+
+    # 3. Standalone mode without overrides: 10 (open), 11 (getattr), 12 (setattr), and 26..30 blocked
+    #    across CALL_BUILTIN, CALL_BUILTIN_KW, and CALL_BUILTIN_EX on BOTH engines.
+    blocked_ids = (
+        int(BuiltinID.OPEN),
+        int(BuiltinID.GETATTR),
+        int(BuiltinID.SETATTR),
+        int(BuiltinID.RANDOM_RANDOM),
+        int(BuiltinID.RANDOM_RANDINT),
+        int(BuiltinID.OS_SYSTEM),
+        int(BuiltinID.RE_COMPILE),
+        int(BuiltinID.SYS_EXIT),
+    )
+    for bid in blocked_ids:
+        variants = [
+            Program(instrs=[Instr(OP.CALL_BUILTIN, [bid, 0]), Instr(OP.HALT)]),
+            Program(
+                instrs=[
+                    Instr(OP.PUSH_INT, [0]),
+                    Instr(OP.PUSH_INT, [1]),
+                    Instr(OP.CALL_BUILTIN_KW, [bid, 0, 1]),
+                    Instr(OP.HALT),
+                ],
+                names={"k": 0},
+            ),
+            Program(
+                instrs=[
+                    Instr(OP.BUILD_LIST, [0]),
+                    Instr(OP.BUILD_DICT, [0]),
+                    Instr(OP.CALL_BUILTIN_EX, [bid]),
+                    Instr(OP.HALT),
+                ]
+            ),
+        ]
+        for prog in variants:
+            for name, run_fn in runners:
+                with pytest.raises(SandboxAbort) as exc:
+                    run_fn(prog)
+                assert exc.value.code == "unsafe_operation", (name, bid, exc.value)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_equivalence_for_walrus_decorators_and_lambdas(engine: str) -> None:
+    # 1. Walrus refactor matches non-walrus equivalent (and catches divergence).
+    eq_walrus = verify_behavioral(
+        compile_py("def f(xs):\n    out = [y * 2 for x in xs if (y := x + 1) > 2]\n    return out\n"),
+        compile_py("def f(xs):\n    out = []\n    for x in xs:\n        y = x + 1\n        if y > 2:\n            out.append(y * 2)\n    return out\n"),
+        engine=engine,
+    )
+    assert eq_walrus["ok"] is True, eq_walrus
+
+    diff_walrus = verify_behavioral(
+        compile_py("def f(xs):\n    return [y * 2 for x in xs if (y := x + 1) > 2]\n"),
+        compile_py("def f(xs):\n    return [y * 3 for x in xs if (y := x + 1) > 2]\n"),
+        engine=engine,
+    )
+    assert diff_walrus["ok"] is False and diff_walrus["error"] == "not_equivalent", diff_walrus
+
+    # 2. Nested @memoize recursion inside solve(n) matches iterative solve(n) across probed inputs.
+    memo_fib = (
+        "def solve(n):\n"
+        "    if n < 0:\n"
+        "        return 0\n"
+        "    def memo(fn):\n"
+        "        cache = {}\n"
+        "        def wrap(k):\n"
+        "            if k in cache:\n"
+        "                return cache[k]\n"
+        "            val = fn(k)\n"
+        "            cache[k] = val\n"
+        "            return val\n"
+        "        return wrap\n"
+        "    @memo\n"
+        "    def fib(k):\n"
+        "        return k if k < 2 else fib(k - 1) + fib(k - 2)\n"
+        "    return fib(n)\n"
+        "print(solve(10))\n"
+    )
+    iter_fib = (
+        "def solve(n):\n"
+        "    if n < 0:\n"
+        "        return 0\n"
+        "    a = 0\n"
+        "    b = 1\n"
+        "    for _ in range(n):\n"
+        "        a, b = b, a + b\n"
+        "    return a\n"
+        "print(solve(10))\n"
+    )
+    eq_dec = verify_behavioral(compile_py(memo_fib), compile_py(iter_fib), engine=engine)
+    assert eq_dec["ok"] is True, eq_dec
+
+    # 3. Non-callable decorator return (@lambda f: 42) matches constant refactor
+    #    with zero leaked __spacelang_temp_* globals.
+    eq_const = verify_behavioral(
+        compile_py("def f(x):\n    @lambda fn: 42\n    def answer():\n        return 0\n    return answer + x\nresult = f(8)\n"),
+        compile_py("def f(x):\n    return 42 + x\nresult = f(8)\n"),
+        engine=engine,
+    )
+    assert eq_const["ok"] is True, eq_const
+
+    # 4. Lambda closure refactor matches nested def closure.
+    eq_lam = verify_behavioral(
+        compile_py("def make(x):\n    return lambda y=5: x + y\nresult = (make(3)(), make(3)(7))\n"),
+        compile_py("def make(x):\n    def add(y=5):\n        return x + y\n    return add\nresult = (make(3)(), make(3)(7))\n"),
+        engine=engine,
+    )
+    assert eq_lam["ok"] is True, eq_lam
+
+    # 5. Module-level decorated refactor aligns cleanly and leaks zero __spacelang_temp_* globals.
+    mod_dec_a = (
+        "def double(fn):\n"
+        "    return lambda x: fn(x) * 2\n"
+        "@double\n"
+        "def inc(x):\n"
+        "    return x + 1\n"
+        "result = inc(5)\n"
+    )
+    mod_dec_b = (
+        "def double(fn):\n"
+        "    return lambda x: fn(x) + fn(x)\n"
+        "@double\n"
+        "def inc(x):\n"
+        "    return 1 + x\n"
+        "result = inc(5)\n"
+    )
+    eq_mod_dec = verify_behavioral(compile_py(mod_dec_a), compile_py(mod_dec_b), engine=engine)
+    assert eq_mod_dec["ok"] is True, eq_mod_dec
+
+

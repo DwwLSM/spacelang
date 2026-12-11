@@ -1,68 +1,74 @@
-"""Intermediate representation for the SpaceLang compiler."""
+"""Intermediate representation and single-source-of-truth opcode metadata for SpaceLang."""
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, field
-from enum import IntEnum
+from enum import Enum, IntEnum
+import operator
+from typing import Any, Callable
+
+from .errors import ParseError
+
+SP_MAGIC_PREFIX = 55
+SP_FORMAT_VERSION = 1
+NAME_TABLE_MARKER = 49
+
+CLOSURE_FLAG_VARARGS = 1
+CLOSURE_FLAG_KWARGS = 2
+CLOSURE_FLAG_LEGACY = 4
 
 
 class OP(IntEnum):
     NOP = 0
-    CALL = 1
-    CALL_KW = 2
-    CALL_OBJ = 3
-    IMPORT = 4
-    OP = 5
-    STACK = 6
-    PUSH_INT = 7
-    PUSH_STR = 8
-    LOAD_GLOBAL = 9
-    STORE_GLOBAL = 10
-    GET_ATTR = 11
-    CALL_METHOD = 12
-    INDEX = 13
-    BUILD_LIST = 14
-    BUILD_TUPLE = 15
-    CONCAT = 16
+    PUSH_INT = 1
+    LOAD_LOCAL = 2
+    STORE_LOCAL = 3
+    LOAD_GLOBAL = 4
+    STORE_GLOBAL = 5
+    OP = 6
+    CALL_USER = 7
+    CALL_BUILTIN = 8
+    CALL_METHOD = 9
+    JMP = 10
+    JZ = 11
+    JNZ = 12
+    STACK = 13
+    INDEX = 14
+    PUSH_STR = 15
+    RET = 16
     DEF = 17
-    RET = 18
-    LOAD_ARG = 19
-    LOAD_LOCAL = 20
-    STORE_LOCAL = 21
-    JMP = 22
-    JZ = 23
-    JNZ = 24
-    RAISE = 25
-    TRY = 26
-    END_TRY = 27
-    SETUP_WITH = 28
-    HALT = 29
-    GET_ITER = 30
-    FOR_ITER = 31
-    STORE_ATTR = 32
-    STORE_INDEX = 33
-    UNPACK_SEQUENCE = 34
-    PUSH_NONE = 35
-    MAKE_CLOSURE = 36
-    CELLIFY = 37
-    LOAD_CELL_REF = 38
-    LOAD_DEREF = 39
-    CALL_OBJ_KW = 40
-    MAKE_CLOSURE_SIG = 41
-    MAKE_CLOSURE_KWONLY = 42
-    MAKE_CLOSURE_ARGS = 43
-    BUILD_DICT = 44
-    CALL_OBJ_EX = 45
-    CALL_BUILTIN_EX = 46
-    LIST_EXTEND = 47
-    DICT_MERGE = 48
-    MAKE_CLOSURE_POSONLY = 49
-    DICT_UPDATE = 50
-    BUILD_SET = 51
-    BUILD_SLICE = 52
-
-
-USER_FUNC_ID_BASE = 10_000
+    PUSH_NONE = 18
+    GET_ATTR = 19
+    STORE_ATTR = 20
+    STORE_INDEX = 21
+    GET_ITER = 22
+    FOR_ITER = 23
+    BUILD_LIST = 24
+    BUILD_TUPLE = 25
+    BUILD_DICT = 26
+    BUILD_SET = 27
+    BUILD_SLICE = 28
+    CONCAT = 29
+    UNPACK_SEQUENCE = 30
+    LIST_EXTEND = 31
+    DICT_MERGE = 32
+    DICT_UPDATE = 33
+    UNARY_INVERT = 34
+    CALL_OBJ = 35
+    CALL_OBJ_KW = 36
+    CALL_OBJ_EX = 37
+    CALL_BUILTIN_KW = 38
+    CALL_BUILTIN_EX = 39
+    MAKE_CLOSURE = 40
+    CELLIFY = 41
+    LOAD_CELL_REF = 42
+    LOAD_DEREF = 43
+    IMPORT = 44
+    TRY = 45
+    END_TRY = 46
+    RAISE = 47
+    HALT = 48
 
 
 class BinOp(IntEnum):
@@ -83,6 +89,11 @@ class BinOp(IntEnum):
     IS_NOT = 15
     FLOORDIV = 16
     POW = 17
+    LSHIFT = 18
+    RSHIFT = 19
+    BITAND = 20
+    BITOR = 21
+    BITXOR = 22
 
 
 class BuiltinID(IntEnum):
@@ -103,20 +114,20 @@ class BuiltinID(IntEnum):
     REPR = 14
     ISINSTANCE = 15
     SET = 16
-    MATH_SQRT = 1000
-    MATH_SIN = 1001
-    MATH_COS = 1002
-    MATH_TAN = 1003
-    MATH_FLOOR = 1004
-    MATH_CEIL = 1005
-    MATH_FABS = 1006
-    MATH_EXP = 1007
-    MATH_LOG = 1008
-    RANDOM_RANDOM = 2000
-    RANDOM_RANDINT = 2001
-    OS_SYSTEM = 3000
-    RE_COMPILE = 4000
-    SYS_EXIT = 5000
+    MATH_SQRT = 17
+    MATH_SIN = 18
+    MATH_COS = 19
+    MATH_TAN = 20
+    MATH_FLOOR = 21
+    MATH_CEIL = 22
+    MATH_FABS = 23
+    MATH_EXP = 24
+    MATH_LOG = 25
+    RANDOM_RANDOM = 26
+    RANDOM_RANDINT = 27
+    OS_SYSTEM = 28
+    RE_COMPILE = 29
+    SYS_EXIT = 30
 
 
 class ModuleID(IntEnum):
@@ -125,6 +136,178 @@ class ModuleID(IntEnum):
     OS = 2
     RE = 3
     SYS = 4
+
+
+class ArgKind(Enum):
+    UINT = "uint"
+    ZIGZAG_INT = "zigzag_int"
+    NAME = "name"
+    JUMP = "jump"
+    OPT_JUMP = "opt_jump"
+    FUNC = "func"
+    BUILTIN = "builtin"
+    BINOP = "binop"
+    STACKOP = "stackop"
+    MODULE = "module"
+    FLAGS = "flags"
+    STR_PAYLOAD = "str_payload"
+
+
+@dataclass(frozen=True, slots=True)
+class OpcodeSpec:
+    op: OP
+    arg_kinds: tuple[ArgKind, ...] = ()
+    post_check: bool = False
+
+    @property
+    def is_varlen_str(self) -> bool:
+        return self.arg_kinds == (ArgKind.STR_PAYLOAD,)
+
+
+OPCODE_SPECS: tuple[OpcodeSpec, ...] = (
+    OpcodeSpec(OP.NOP, ()),
+    OpcodeSpec(OP.PUSH_INT, (ArgKind.ZIGZAG_INT,)),
+    OpcodeSpec(OP.LOAD_LOCAL, (ArgKind.UINT,)),
+    OpcodeSpec(OP.STORE_LOCAL, (ArgKind.UINT,)),
+    OpcodeSpec(OP.LOAD_GLOBAL, (ArgKind.NAME,)),
+    OpcodeSpec(OP.STORE_GLOBAL, (ArgKind.NAME,)),
+    OpcodeSpec(OP.OP, (ArgKind.BINOP,), post_check=True),
+    OpcodeSpec(OP.CALL_USER, (ArgKind.FUNC, ArgKind.UINT)),
+    OpcodeSpec(OP.CALL_BUILTIN, (ArgKind.BUILTIN, ArgKind.UINT), post_check=True),
+    OpcodeSpec(OP.CALL_METHOD, (ArgKind.NAME, ArgKind.UINT), post_check=True),
+    OpcodeSpec(OP.JMP, (ArgKind.JUMP,)),
+    OpcodeSpec(OP.JZ, (ArgKind.JUMP,)),
+    OpcodeSpec(OP.JNZ, (ArgKind.JUMP,)),
+    OpcodeSpec(OP.STACK, (ArgKind.STACKOP,)),
+    OpcodeSpec(OP.INDEX, ()),
+    OpcodeSpec(OP.PUSH_STR, (ArgKind.STR_PAYLOAD,)),
+    OpcodeSpec(OP.RET, ()),
+    OpcodeSpec(OP.DEF, (ArgKind.FUNC, ArgKind.UINT)),
+    OpcodeSpec(OP.PUSH_NONE, ()),
+    OpcodeSpec(OP.GET_ATTR, (ArgKind.NAME,)),
+    OpcodeSpec(OP.STORE_ATTR, (ArgKind.NAME,)),
+    OpcodeSpec(OP.STORE_INDEX, ()),
+    OpcodeSpec(OP.GET_ITER, ()),
+    OpcodeSpec(OP.FOR_ITER, (ArgKind.JUMP,)),
+    OpcodeSpec(OP.BUILD_LIST, (ArgKind.UINT,), post_check=True),
+    OpcodeSpec(OP.BUILD_TUPLE, (ArgKind.UINT,), post_check=True),
+    OpcodeSpec(OP.BUILD_DICT, (ArgKind.UINT,), post_check=True),
+    OpcodeSpec(OP.BUILD_SET, (ArgKind.UINT,), post_check=True),
+    OpcodeSpec(OP.BUILD_SLICE, ()),
+    OpcodeSpec(OP.CONCAT, (ArgKind.UINT,), post_check=True),
+    OpcodeSpec(OP.UNPACK_SEQUENCE, (ArgKind.UINT,)),
+    OpcodeSpec(OP.LIST_EXTEND, (), post_check=True),
+    OpcodeSpec(OP.DICT_MERGE, (), post_check=True),
+    OpcodeSpec(OP.DICT_UPDATE, (), post_check=True),
+    OpcodeSpec(OP.UNARY_INVERT, (), post_check=True),
+    OpcodeSpec(OP.CALL_OBJ, (ArgKind.UINT,), post_check=True),
+    OpcodeSpec(OP.CALL_OBJ_KW, (ArgKind.UINT, ArgKind.UINT), post_check=True),
+    OpcodeSpec(OP.CALL_OBJ_EX, (), post_check=True),
+    OpcodeSpec(OP.CALL_BUILTIN_KW, (ArgKind.BUILTIN, ArgKind.UINT, ArgKind.UINT), post_check=True),
+    OpcodeSpec(OP.CALL_BUILTIN_EX, (ArgKind.BUILTIN,), post_check=True),
+    OpcodeSpec(
+        OP.MAKE_CLOSURE,
+        (
+            ArgKind.FUNC,
+            ArgKind.UINT,
+            ArgKind.UINT,
+            ArgKind.UINT,
+            ArgKind.UINT,
+            ArgKind.UINT,
+            ArgKind.UINT,
+            ArgKind.FLAGS,
+        ),
+    ),
+    OpcodeSpec(OP.CELLIFY, (ArgKind.UINT,)),
+    OpcodeSpec(OP.LOAD_CELL_REF, (ArgKind.UINT,)),
+    OpcodeSpec(OP.LOAD_DEREF, (ArgKind.UINT,)),
+    OpcodeSpec(OP.IMPORT, (ArgKind.MODULE,)),
+    OpcodeSpec(OP.TRY, (ArgKind.OPT_JUMP, ArgKind.OPT_JUMP)),
+    OpcodeSpec(OP.END_TRY, ()),
+    OpcodeSpec(OP.RAISE, ()),
+    OpcodeSpec(OP.HALT, ()),
+)
+
+assert len(OPCODE_SPECS) == len(OP)
+assert all(int(spec.op) == index for index, spec in enumerate(OPCODE_SPECS))
+
+OPCODE_BY_ID: dict[int, OpcodeSpec] = {int(spec.op): spec for spec in OPCODE_SPECS}
+OPCODE_BY_NAME: dict[str, OpcodeSpec] = {spec.op.name: spec for spec in OPCODE_SPECS}
+NAME_ARG_OPS: frozenset[OP] = frozenset(
+    spec.op for spec in OPCODE_SPECS if ArgKind.NAME in spec.arg_kinds
+)
+JUMP_OPS: frozenset[OP] = frozenset(
+    spec.op for spec in OPCODE_SPECS if ArgKind.JUMP in spec.arg_kinds
+)
+OPT_JUMP_OPS: frozenset[OP] = frozenset(
+    spec.op for spec in OPCODE_SPECS if ArgKind.OPT_JUMP in spec.arg_kinds
+)
+POST_CHECK_OPS: frozenset[OP] = frozenset(
+    spec.op for spec in OPCODE_SPECS if spec.post_check
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BinOpSpec:
+    op: BinOp
+    symbol: str
+    ast_type: type[ast.operator | ast.cmpop]
+    py_fn: Callable[[Any, Any], Any]
+    foldable: bool = False
+
+
+BINOP_SPECS: tuple[BinOpSpec, ...] = (
+    BinOpSpec(BinOp.ADD, "+", ast.Add, operator.add, foldable=True),
+    BinOpSpec(BinOp.SUB, "-", ast.Sub, operator.sub, foldable=True),
+    BinOpSpec(BinOp.MUL, "*", ast.Mult, operator.mul, foldable=True),
+    BinOpSpec(BinOp.TRUEDIV, "/", ast.Div, operator.truediv, foldable=False),
+    BinOpSpec(BinOp.MOD, "%", ast.Mod, operator.mod, foldable=True),
+    BinOpSpec(BinOp.EQ, "==", ast.Eq, operator.eq, foldable=True),
+    BinOpSpec(BinOp.LT, "<", ast.Lt, operator.lt, foldable=True),
+    BinOpSpec(BinOp.GT, ">", ast.Gt, operator.gt, foldable=True),
+    BinOpSpec(BinOp.NE, "!=", ast.NotEq, operator.ne, foldable=True),
+    BinOpSpec(BinOp.LE, "<=", ast.LtE, operator.le, foldable=True),
+    BinOpSpec(BinOp.GE, ">=", ast.GtE, operator.ge, foldable=True),
+    BinOpSpec(BinOp.IN, "in", ast.In, lambda left, right: left in right, foldable=False),
+    BinOpSpec(BinOp.NOT_IN, "not in", ast.NotIn, lambda left, right: left not in right, foldable=False),
+    BinOpSpec(BinOp.IS, "is", ast.Is, operator.is_, foldable=False),
+    BinOpSpec(BinOp.IS_NOT, "is not", ast.IsNot, operator.is_not, foldable=False),
+    BinOpSpec(BinOp.FLOORDIV, "//", ast.FloorDiv, operator.floordiv, foldable=True),
+    BinOpSpec(BinOp.POW, "**", ast.Pow, operator.pow, foldable=False),
+    BinOpSpec(BinOp.LSHIFT, "<<", ast.LShift, operator.lshift, foldable=True),
+    BinOpSpec(BinOp.RSHIFT, ">>", ast.RShift, operator.rshift, foldable=True),
+    BinOpSpec(BinOp.BITAND, "&", ast.BitAnd, operator.and_, foldable=True),
+    BinOpSpec(BinOp.BITOR, "|", ast.BitOr, operator.or_, foldable=True),
+    BinOpSpec(BinOp.BITXOR, "^", ast.BitXor, operator.xor, foldable=True),
+)
+
+AST_TO_BINOP: dict[type[ast.operator | ast.cmpop], BinOp] = {
+    spec.ast_type: spec.op for spec in BINOP_SPECS
+}
+AUGASSIGN_AST_TO_BINOP: dict[type[ast.operator], BinOp] = {
+    spec.ast_type: spec.op
+    for spec in BINOP_SPECS
+    if issubclass(spec.ast_type, ast.operator)
+}
+COMPARE_AST_TO_BINOP: dict[type[ast.cmpop], BinOp] = {
+    spec.ast_type: spec.op
+    for spec in BINOP_SPECS
+    if issubclass(spec.ast_type, ast.cmpop)
+}
+BINOP_PY_FN: dict[int, Callable[[Any, Any], Any]] = {
+    int(spec.op): spec.py_fn for spec in BINOP_SPECS
+}
+FOLDABLE_BINOPS: dict[int, Callable[[Any, Any], Any]] = {
+    int(spec.op): spec.py_fn for spec in BINOP_SPECS if spec.foldable
+}
+
+
+def encode_zigzag(value: int) -> int:
+    return 2 * value if value >= 0 else -2 * value - 1
+
+
+def decode_zigzag(value: int) -> int:
+    return value // 2 if value % 2 == 0 else -(value + 1) // 2
 
 
 @dataclass(slots=True)
@@ -143,12 +326,99 @@ class Program:
     try_table: list[tuple[int, int, int, int]] = field(default_factory=list)
 
 
+def build_program_tables(
+    instrs: list[Instr],
+    *,
+    min_func_id: int = 0,
+) -> tuple[dict[int, tuple[int, int]], list[tuple[int, int, int, int]]]:
+    """Compute function bounds and try-table entries for a Core IR instruction stream."""
+    funcs: dict[int, tuple[int, int]] = {}
+    definition_indices = [idx for idx, instr in enumerate(instrs) if instr.op == OP.DEF]
+    for def_position, def_ip in enumerate(definition_indices):
+        func_id = int(instrs[def_ip].args[0])
+        if func_id < min_func_id:
+            raise ParseError(
+                line=instrs[def_ip].line,
+                ip=def_ip,
+                msg=f"DEF func_id must be >= {min_func_id}",
+            )
+        if func_id in funcs:
+            raise ParseError(
+                line=instrs[def_ip].line,
+                ip=def_ip,
+                msg=f"duplicate DEF func_id {func_id}",
+            )
+        end_ip = (
+            definition_indices[def_position + 1]
+            if def_position + 1 < len(definition_indices)
+            else len(instrs)
+        )
+        last_ret_ip = -1
+        for idx in range(def_ip + 1, end_ip):
+            if instrs[idx].op == OP.RET:
+                last_ret_ip = idx
+        if last_ret_ip != -1:
+            end_ip = last_ret_ip + 1
+        else:
+            for idx in range(def_ip + 1, end_ip):
+                if instrs[idx].op == OP.HALT:
+                    end_ip = idx
+                    break
+        funcs[func_id] = (def_ip + 1, end_ip)
+
+    try_table: list[tuple[int, int, int, int]] = []
+    pending_tries: list[list[int]] = []
+    for idx, instr in enumerate(instrs):
+        if instr.op == OP.TRY:
+            catch_ip, finally_ip = int(instr.args[0]), int(instr.args[1])
+            expected_ends = 1 + int(catch_ip != 0) + int(finally_ip != 0)
+            pending_tries.append([idx, expected_ends, catch_ip, finally_ip])
+        elif instr.op == OP.END_TRY:
+            if not pending_tries:
+                raise ParseError(line=instr.line, ip=idx, msg="END_TRY without TRY")
+            active = pending_tries[-1]
+            active[1] -= 1
+            if active[1] == 0:
+                try_ip, _, catch_ip, finally_ip = pending_tries.pop()
+                try_table.append((try_ip, idx + 1, catch_ip, finally_ip))
+
+    if pending_tries:
+        last_line = instrs[-1].line if instrs else 0
+        raise ParseError(line=last_line, ip=len(instrs), msg="TRY without END_TRY")
+
+    return funcs, try_table
+
+
 __all__ = [
-    "USER_FUNC_ID_BASE",
+    "SP_MAGIC_PREFIX",
+    "SP_FORMAT_VERSION",
+    "NAME_TABLE_MARKER",
+    "CLOSURE_FLAG_VARARGS",
+    "CLOSURE_FLAG_KWARGS",
+    "CLOSURE_FLAG_LEGACY",
     "OP",
+    "ArgKind",
+    "OpcodeSpec",
+    "OPCODE_SPECS",
+    "OPCODE_BY_ID",
+    "OPCODE_BY_NAME",
+    "NAME_ARG_OPS",
+    "JUMP_OPS",
+    "OPT_JUMP_OPS",
+    "POST_CHECK_OPS",
     "BinOp",
+    "BinOpSpec",
+    "BINOP_SPECS",
+    "AST_TO_BINOP",
+    "AUGASSIGN_AST_TO_BINOP",
+    "COMPARE_AST_TO_BINOP",
+    "BINOP_PY_FN",
+    "FOLDABLE_BINOPS",
     "BuiltinID",
     "ModuleID",
+    "encode_zigzag",
+    "decode_zigzag",
     "Instr",
     "Program",
+    "build_program_tables",
 ]

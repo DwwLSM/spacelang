@@ -25,7 +25,7 @@ import types
 from typing import Any, Callable
 
 from .errors import SandboxAbort, SpaceError
-from .ir import BinOp, BuiltinID, Instr, ModuleID, OP, Program, USER_FUNC_ID_BASE
+from .ir import BinOp, BuiltinID, Instr, ModuleID, OP, POST_CHECK_OPS, Program
 from .vm_py import Cell, Closure, VM as PythonVM
 
 ALLOWED_MODULES = frozenset({ModuleID.MATH})  # math only (re removed to prevent ReDoS)
@@ -54,35 +54,7 @@ DEFAULT_MAX_INT_BITS = 16_384
 MAX_CASES_PER_FUNCTION = 24
 MAX_RECORDED_CALLS = 64
 
-_CLOSURE_OPS = frozenset(
-    {
-        OP.MAKE_CLOSURE,
-        OP.MAKE_CLOSURE_SIG,
-        OP.MAKE_CLOSURE_KWONLY,
-        OP.MAKE_CLOSURE_ARGS,
-        OP.MAKE_CLOSURE_POSONLY,
-    }
-)
-_POST_CHECK_OPS = frozenset(
-    {
-        OP.OP,
-        OP.CALL,
-        OP.CALL_KW,
-        OP.CALL_OBJ,
-        OP.CALL_OBJ_KW,
-        OP.CALL_OBJ_EX,
-        OP.CALL_BUILTIN_EX,
-        OP.CALL_METHOD,
-        OP.CONCAT,
-        OP.LIST_EXTEND,
-        OP.DICT_MERGE,
-        OP.DICT_UPDATE,
-        OP.BUILD_LIST,
-        OP.BUILD_TUPLE,
-        OP.BUILD_DICT,
-        OP.BUILD_SET,
-    }
-)
+_POST_CHECK_OPS = POST_CHECK_OPS
 
 
 @dataclass(frozen=True)
@@ -257,7 +229,7 @@ def check_verifiable(program: Program) -> PurityReport:
 
     for instr in program.instrs:
         op = OP(instr.op)
-        if op in (OP.CALL, OP.CALL_KW, OP.CALL_BUILTIN_EX) and instr.args:
+        if op in (OP.CALL_BUILTIN, OP.CALL_BUILTIN_KW, OP.CALL_BUILTIN_EX) and instr.args:
             func_id = int(instr.args[0])
             if func_id in FORBIDDEN_BUILTINS:
                 return PurityReport(
@@ -589,6 +561,14 @@ def _check_python_binary_op(
     if op_id == BinOp.MOD:
         if isinstance(left, (str, bytes)):
             _check_percent_format(left, right, max_seq_len)
+        return
+    if op_id == BinOp.LSHIFT:
+        if isinstance(left, (int, bool)) and isinstance(right, (int, bool)):
+            lval = int(left)
+            rval = int(right)
+            if lval != 0 and rval > 0:
+                if rval > max_int_bits or abs(lval).bit_length() > max_int_bits - rval:
+                    raise SandboxAbort("resource_limit", "integer left shift exceeds bit-length limit")
 
 
 def _check_method_call(
@@ -635,6 +615,51 @@ def _check_method_call(
         tabsize = int(arg) if isinstance(arg, (int, bool)) and int(arg) > 0 else 0
         if len(receiver) > 0 and tabsize > 0 and len(receiver) * tabsize > max_seq_len:
             raise SandboxAbort("resource_limit", "expandtabs size exceeds sandbox limit")
+        return
+    if method_name == "replace" and isinstance(receiver, (str, bytes, bytearray)) and len(positional) >= 2:
+        old_val, new_val = positional[0], positional[1]
+        types_ok = (
+            (isinstance(old_val, str) and isinstance(new_val, str))
+            if isinstance(receiver, str)
+            else (isinstance(old_val, (bytes, bytearray)) and isinstance(new_val, (bytes, bytearray)))
+        )
+        if not types_ok:
+            return
+        count_arg = positional[2] if len(positional) >= 3 else keywords.get("count")
+        has_limit = False
+        limit = 0
+        if count_arg is not None:
+            if not isinstance(count_arg, int):
+                return
+            count_int = int(count_arg)
+            if count_int == 0:
+                return
+            if count_int > 0:
+                has_limit = True
+                limit = count_int
+        recv_len = len(receiver)
+        old_len = len(old_val)
+        new_len = len(new_val)
+        if new_len <= old_len:
+            return
+        delta = new_len - old_len
+        if old_len == 0:
+            reps = recv_len + 1
+            if has_limit and limit < reps:
+                reps = limit
+            if recv_len + reps * delta > max_seq_len:
+                raise SandboxAbort("resource_limit", "replace result exceeds sandbox limit")
+            return
+        upper_reps = recv_len // old_len
+        if has_limit and limit < upper_reps:
+            upper_reps = limit
+        if recv_len + upper_reps * delta <= max_seq_len:
+            return
+        actual_reps = receiver.count(old_val)  # type: ignore[arg-type]
+        if has_limit and limit < actual_reps:
+            actual_reps = limit
+        if recv_len + actual_reps * delta > max_seq_len:
+            raise SandboxAbort("resource_limit", "replace result exceeds sandbox limit")
         return
     if method_name == "join" and isinstance(receiver, (str, bytes, bytearray)) and positional:
         iterable = positional[0]
@@ -807,6 +832,57 @@ class SafeVM(PythonVM):
         if self.stack and isinstance(self.stack[-1], types.ModuleType):
             raise SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox")
 
+    def _guard_store_index(self, _instr: Instr) -> None:
+        if len(self.stack) < 3:
+            return
+        key = self.stack[-1]
+        target = self.stack[-2]
+        value = self.stack[-3]
+        self._pending_mutated_receiver = target
+        if isinstance(target, dict):
+            if len(target) >= self._max_seq_len:
+                try:
+                    present = key in target
+                except TypeError:
+                    return
+                if not present:
+                    raise SandboxAbort("resource_limit", "dict length exceeds sandbox limit")
+            return
+        if isinstance(target, (list, bytearray)) and isinstance(key, slice):
+            try:
+                start, stop, step = key.indices(len(target))
+            except ValueError:
+                return
+            slice_len = len(range(start, stop, step))
+            try:
+                val_len = len(value)
+            except TypeError:
+                val_len = None
+            if val_len is not None:
+                if step == 1 and (len(target) - slice_len) + val_len > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "slice assignment exceeds sandbox limit")
+                return
+            if not isinstance(target, list):
+                return
+            try:
+                it = iter(value)
+            except TypeError:
+                return
+            materialized: list[Any] = []
+            if step == 1:
+                budget = max(0, self._max_seq_len - (len(target) - slice_len))
+                for item in it:
+                    if len(materialized) >= budget:
+                        raise SandboxAbort("resource_limit", "slice assignment exceeds sandbox limit")
+                    materialized.append(item)
+            else:
+                cap = slice_len + 1
+                for item in it:
+                    materialized.append(item)
+                    if len(materialized) >= cap:
+                        break
+            self.stack[-3] = materialized
+
     def _guard_call_method(self, instr: Instr) -> None:
         if not instr.args:
             return
@@ -869,11 +945,11 @@ class SafeVM(PythonVM):
         if instr.args and int(instr.args[0]) > self._max_seq_len:
             raise SandboxAbort("resource_limit", "container literal exceeds sandbox limit")
 
-    def _guard_call(self, instr: Instr) -> None:
+    def _guard_call_user(self, instr: Instr) -> None:
         if len(instr.args) >= 2 and self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
             func_id = int(instr.args[0])
             nargs = int(instr.args[1])
-            if func_id >= USER_FUNC_ID_BASE and len(self.stack) >= nargs:
+            if len(self.stack) >= nargs:
                 call_args = tuple(self.stack[-nargs:]) if nargs > 0 else ()
                 self._recorded_calls.append((func_id, call_args))
 
@@ -921,6 +997,7 @@ class SafeVM(PythonVM):
         OP.IMPORT: _guard_import,
         OP.GET_ATTR: _guard_get_attr,
         OP.STORE_ATTR: _guard_store_attr,
+        OP.STORE_INDEX: _guard_store_index,
         OP.CALL_METHOD: _guard_call_method,
         OP.OP: _guard_binary_op,
         OP.CONCAT: _guard_concat,
@@ -931,7 +1008,7 @@ class SafeVM(PythonVM):
         OP.BUILD_TUPLE: _guard_build_container,
         OP.BUILD_DICT: _guard_build_container,
         OP.BUILD_SET: _guard_build_container,
-        OP.CALL: _guard_call,
+        OP.CALL_USER: _guard_call_user,
         OP.CALL_OBJ: _guard_call_obj,
         OP.CALL_OBJ_KW: _guard_call_obj_kw,
         OP.CALL_OBJ_EX: _guard_call_obj_ex,
@@ -996,6 +1073,11 @@ class SafeVM(PythonVM):
             raise SandboxAbort(
                 "unsafe_operation",
                 f"builtin {FORBIDDEN_BUILTINS[func_id]!r} is disallowed in sandbox",
+            )
+        if func_id in (BuiltinID.GETATTR, BuiltinID.SETATTR):
+            raise SandboxAbort(
+                "unsafe_operation",
+                f"builtin {func_id} is disallowed in sandbox without override",
             )
         return super()._call_builtin(func_id, args, kwargs)
 
@@ -1616,7 +1698,7 @@ def _discover_toplevel_functions(program: Program) -> list[TopLevelFunction]:
     captured_ids: set[int] = set()
     for instr in program.instrs:
         op = OP(instr.op)
-        if op in _CLOSURE_OPS and len(instr.args) >= 2:
+        if op == OP.MAKE_CLOSURE and len(instr.args) >= 2:
             if int(instr.args[1]) > 0:
                 captured_ids.add(int(instr.args[0]))
 
@@ -1630,11 +1712,9 @@ def _discover_toplevel_functions(program: Program) -> list[TopLevelFunction]:
         if _in_any_func(ip):
             continue
         op = OP(instr.op)
-        if op in (OP.CALL, OP.CALL_KW) and instr.args:
-            fid = int(instr.args[0])
-            if fid >= USER_FUNC_ID_BASE:
-                toplevel_called.add(fid)
-        elif op in _CLOSURE_OPS and instr.args:
+        if op == OP.CALL_USER and instr.args:
+            toplevel_called.add(int(instr.args[0]))
+        elif op == OP.MAKE_CLOSURE and instr.args:
             toplevel_called.add(int(instr.args[0]))
 
     functions: list[TopLevelFunction] = []

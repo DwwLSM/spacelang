@@ -35,10 +35,12 @@ from .llm_proxy import (
     LLMConfig,
     TokenBucket,
     chat_reply,
+    chat_reply_stream,
     is_loopback,
     refine_py,
     resolve_config,
     status as llm_status,
+    test_llm_connection,
 )
 
 _SOURCE_MODES = {".py": "python", ".sp": "sp", ".spasm": "asm"}
@@ -58,8 +60,11 @@ _MAX_CHAT_REQUEST = 64 * 1024
 _MAX_DRAIN = 1024 * 1024
 _LLM_STATUS = {
     "bad_config": 400,
+    "bad_context": 400,
     "bad_history": 400,
     "no_key": 400,
+    "sp_not_allowed": 400,
+    "unknown_field": 400,
     "input_too_large": 413,
     "rate_limited": 429,
     "busy": 429,
@@ -80,6 +85,7 @@ _PAGES = {
     "/editor": "editor.html",
     "/index.html": "editor.html",
     "/visualizer": "visualize.html",
+    "/visualize": "visualize.html",
     "/visualize.html": "visualize.html",
     "/studio": "studio.html",
     "/docs": "docs.html",
@@ -163,6 +169,8 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         llm_config: "LLMConfig | dict | None" = None,
         llm_bucket: TokenBucket | None = None,
         llm_gate: Gate | None = None,
+        sync_gate: Gate | None = None,
+        chat_gate: Gate | None = None,
         **kwargs,
     ):
         self.project_root = project_root
@@ -170,7 +178,9 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.stop_token = stop_token
         self.llm_config = llm_config
         self.llm_bucket = llm_bucket or TokenBucket()
-        self.llm_gate = llm_gate or Gate()
+        self.sync_gate = sync_gate or llm_gate or Gate()
+        self.chat_gate = chat_gate or Gate()
+        self.llm_gate = self.sync_gate
         super().__init__(*args, **kwargs)
 
     def log_message(self, format: str, *args) -> None:
@@ -262,6 +272,12 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             return
         if request_path == "/api/chat":
             self._chat()
+            return
+        if request_path == "/api/chat-stream":
+            self._chat_stream()
+            return
+        if request_path == "/api/llm-test":
+            self._llm_test()
             return
         if request_path == "/api/refine-py":
             self._refine_py()
@@ -407,7 +423,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 py_src,
                 spasm_src,
                 bucket=self.llm_bucket,
-                gate=self.llm_gate,
+                gate=self.sync_gate,
                 verify_mode=verify_mode,
             )
         except LLMError as error:
@@ -421,61 +437,158 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             return
         self._send_json(200, result)
 
-    def _chat(self) -> None:
-        """One assistant turn; the system prompt is chosen from ``page``."""
+    def _send_llm_error(self, error: LLMError) -> None:
+        detail: dict = {"ok": False, "error": error.code}
+        if error.message:
+            detail["message"] = error.message
+        if error.retry_after is not None:
+            detail["retry_after"] = error.retry_after
+        detail.update(error.details)
+        self._send_json(_LLM_STATUS.get(error.code, 502), detail)
+
+    def _read_chat_payload(self) -> dict | None:
         if not self._local_only():
-            return
+            return None
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
             self._send_json(400, {"ok": False, "error": "bad_request_size"})
-            return
+            return None
         if length < 0 or length > _MAX_CHAT_REQUEST:
             if 0 < length <= _MAX_DRAIN:
                 self.rfile.read(length)
             self._send_json(413, {"ok": False, "error": "input_too_large"})
-            return
+            return None
         try:
             body = self.rfile.read(length)
         except OSError:
-            return
+            return None
         if self.headers.get_content_type() != "application/json":
             self._send_json(415, {"ok": False, "error": "expected_json"})
-            return
+            return None
         try:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError):
             self._send_json(400, {"ok": False, "error": "invalid_json"})
-            return
+            return None
         if not isinstance(payload, dict):
             self._send_json(400, {"ok": False, "error": "invalid_json"})
-            return
-        extra = set(payload) - {"messages", "page"}
+            return None
+        extra = set(payload) - {"messages", "page", "context"}
         if extra:
             self._send_json(400, {
                 "ok": False,
                 "error": "unknown_field",
                 "message": f"unsupported fields: {', '.join(sorted(extra))}",
             })
-            return
+            return None
+        return payload
 
+    def _write_sse(self, event: str, data: object) -> None:
+        payload = json.dumps(data, ensure_ascii=False)
+        frame = f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
+        self.wfile.write(frame)
+        self.wfile.flush()
+
+    def _chat(self) -> None:
+        """One assistant turn; the system prompt is chosen from ``page``."""
+        payload = self._read_chat_payload()
+        if payload is None:
+            return
         try:
             config = resolve_config(self.llm_config, self.headers)
             result = chat_reply(
                 config,
                 payload.get("page"),
                 payload.get("messages"),
+                context=payload.get("context"),
                 bucket=self.llm_bucket,
-                gate=self.llm_gate,
+                gate=self.chat_gate,
             )
         except LLMError as error:
-            detail = {"ok": False, "error": error.code}
-            if error.message:
-                detail["message"] = error.message
-            if error.retry_after is not None:
-                detail["retry_after"] = error.retry_after
-            detail.update(error.details)
-            self._send_json(_LLM_STATUS.get(error.code, 502), detail)
+            self._send_llm_error(error)
+            return
+        self._send_json(200, result)
+
+    def _chat_stream(self) -> None:
+        """Streaming SSE variant of ``/api/chat`` with clean abort handling."""
+        payload = self._read_chat_payload()
+        if payload is None:
+            return
+        stream = None
+        try:
+            config = resolve_config(self.llm_config, self.headers)
+            stream = chat_reply_stream(
+                config,
+                payload.get("page"),
+                payload.get("messages"),
+                context=payload.get("context"),
+                bucket=self.llm_bucket,
+                gate=self.chat_gate,
+            )
+            first = next(stream)
+        except LLMError as error:
+            if stream is not None:
+                stream.close()
+            self._send_llm_error(error)
+            return
+        except StopIteration:
+            if stream is not None:
+                stream.close()
+            self._send_json(502, {"ok": False, "error": "empty_completion"})
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            if first[0] == "delta":
+                self._write_sse("delta", {"text": first[1]})
+            elif first[0] == "done":
+                self._write_sse("done", first[1])
+            for event_name, event_data in stream:
+                if event_name == "delta":
+                    self._write_sse("delta", {"text": event_data})
+                elif event_name == "done":
+                    self._write_sse("done", event_data)
+        except LLMError as error:
+            try:
+                self._write_sse("error", {
+                    "ok": False,
+                    "error": error.code,
+                    "message": error.message,
+                })
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            stream.close()
+
+    def _llm_test(self) -> None:
+        """Test configured endpoint, API key, and model connectivity."""
+        if not self._local_only():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        if 0 < length <= _MAX_DRAIN:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                return
+        try:
+            config = resolve_config(self.llm_config, self.headers)
+            result = test_llm_connection(
+                config,
+                bucket=self.llm_bucket,
+                gate=self.chat_gate,
+            )
+        except LLMError as error:
+            self._send_llm_error(error)
             return
         self._send_json(200, result)
 
@@ -765,6 +878,8 @@ def server(
         effective_llm = resolve_config(llm)
     except LLMError:
         effective_llm = LLMConfig()
+    sync_gate = Gate()
+    chat_gate = Gate()
     handler = partial(
         _QuietHandler,
         directory=str(static_dir()),
@@ -773,7 +888,9 @@ def server(
         stop_token=_stop_token,
         llm_config=llm,
         llm_bucket=TokenBucket(effective_llm.rate_limit_rpm, effective_llm.rate_limit_burst),
-        llm_gate=Gate(),
+        llm_gate=sync_gate,
+        sync_gate=sync_gate,
+        chat_gate=chat_gate,
     )
     httpd = _OPTSPHTTPServer((host, port), handler)
     if _ready_file is not None:

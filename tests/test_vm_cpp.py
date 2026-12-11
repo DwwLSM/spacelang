@@ -169,6 +169,8 @@ def test_native_vm_supports_division_and_comparison():
 def test_native_vm_identity_matches_python_for_scalar_edge_cases():
     cases = [
         ("import math\nvalue = math.nan\nresult = value is value\n", {}, True),
+        ("left = 0.0\nright = -0.0\nresult = left is right\n", {}, False),
+        ("left = 0.0\nright = -0.0\nresult = left is not right\n", {}, True),
         ("left = 10 ** 100\nright = int(str(left))\nresult = left is right\n", {}, True),
         (
             "result = left is right\n",
@@ -223,7 +225,7 @@ def test_native_vm_try_catch_finally_state_machine():
         instrs=[
             Instr(OP.TRY, [5, 8]),
             Instr(OP.PUSH_STR, [1, ord("x")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.END_TRY),
             Instr(OP.NOP),
             Instr(OP.PUSH_INT, [1]),
@@ -249,11 +251,11 @@ def test_native_vm_finally_exception_replaces_pending_exception():
         instrs=[
             Instr(OP.TRY, [0, 5]),
             Instr(OP.PUSH_STR, [1, ord("x")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.END_TRY),
             Instr(OP.NOP),
             Instr(OP.PUSH_STR, [1, ord("y")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.END_TRY),
             Instr(OP.HALT),
         ],
@@ -271,7 +273,7 @@ def test_native_vm_matches_catch_only_and_finally_only_transitions():
         instrs=[
             Instr(OP.TRY, [3, 0]),
             Instr(OP.PUSH_STR, [1, ord("x")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.PUSH_INT, [1]),
             Instr(OP.STORE_GLOBAL, [0]),
             Instr(OP.END_TRY),
@@ -317,6 +319,11 @@ def test_native_vm_matches_catch_only_and_finally_only_transitions():
         (9, 2, 3, True),
         (10, 2, 3, True),
         (11, 3, 2, True),
+        (18, 3, 4, 48),
+        (19, 48, 2, 12),
+        (20, 14, 11, 10),
+        (21, 10, 5, 15),
+        (22, 10, 6, 12),
     ],
 )
 def test_native_vm_supports_every_numeric_operator(op_id, left, right, expected):
@@ -378,7 +385,7 @@ def test_native_vm_object_calls_containers_raise_and_setup_with():
             Instr(OP.PUSH_INT, [2]),
             Instr(OP.BUILD_TUPLE, [2]),
             Instr(OP.PUSH_INT, [0]),
-            Instr(OP.INDEX, [0]),
+            Instr(OP.INDEX),
             Instr(OP.HALT),
         ]
     )
@@ -395,7 +402,7 @@ def test_native_vm_object_calls_containers_raise_and_setup_with():
         with pytest.raises(SpaceRuntimeError, match="native raise"):
             raise_vm.run()
 
-    with_program = Program(instrs=[Instr(OP.PUSH_STR, [1, ord("x")]), Instr(OP.SETUP_WITH), Instr(OP.HALT)])
+    with_program = Program(instrs=[Instr(OP.PUSH_STR, [1, ord("x")]), Instr(OP.STACK, [3]), Instr(OP.HALT)])
     for vm_type in (PythonVM, VM):
         assert vm_type(with_program).run() is None
 
@@ -446,20 +453,99 @@ def test_native_vm_concat_matches_reference_error_for_mixed_categories():
     )
 
 
+@pytest.mark.parametrize(
+    ("operand", "expected"),
+    [
+        (0, -1),
+        (5, -6),
+        (-1, 0),
+        ((1 << 63) - 1, -(1 << 63)),
+        (-(1 << 63), (1 << 63) - 1),
+    ],
+)
+def test_native_vm_unary_invert_int64_boundaries(operand, expected):
+    program = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [operand]),
+            Instr(OP.UNARY_INVERT),
+            Instr(OP.HALT),
+        ]
+    )
+    for vm_type in (PythonVM, VM):
+        assert vm_type(program).run() == expected
+
+
+def test_native_vm_rejects_out_of_range_and_marker_opcodes():
+    for invalid_op in (49, 53, 55):
+        with pytest.raises(ValueError, match="invalid native VM opcode"):
+            VM(Program(instrs=[Instr(invalid_op, []), Instr(OP.HALT)]))
+
+
+def test_native_and_reference_vms_unwind_stale_try_frames_on_early_ret():
+    # Function 0 enters TRY (catch=5) and immediately RETs without END_TRY.
+    # Caller has its own TRY (catch=12) and raises after the call returns.
+    # Both VMs must discard the stale inner TryFrame and route to the caller's catch=12.
+    program = Program(
+        instrs=[
+            Instr(OP.DEF, [0, 0]),           # 0
+            Instr(OP.TRY, [5, 0]),           # 1
+            Instr(OP.PUSH_INT, [7]),         # 2
+            Instr(OP.RET),                   # 3
+            Instr(OP.END_TRY),               # 4
+            Instr(OP.PUSH_INT, [999]),       # 5 (stale inner catch - must NOT run)
+            Instr(OP.STORE_GLOBAL, [0]),     # 6
+            Instr(OP.END_TRY),               # 7
+            Instr(OP.TRY, [12, 0]),          # 8 (caller try)
+            Instr(OP.CALL_USER, [0, 0]),     # 9
+            Instr(OP.PUSH_STR, [4, ord("b"), ord("o"), ord("o"), ord("m")]),  # 10
+            Instr(OP.RAISE),                 # 11
+            Instr(OP.PUSH_INT, [42]),        # 12 (caller catch - MUST run)
+            Instr(OP.STORE_GLOBAL, [1]),     # 13
+            Instr(OP.END_TRY),               # 14
+            Instr(OP.HALT),                  # 15
+        ],
+        names={"stale": 0, "caller_caught": 1},
+        funcs={0: (1, 8)},
+        try_table=[(1, 8, 5, 0), (8, 15, 12, 0)],
+    )
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        vm.run()
+        assert vm.globals_ == {"caller_caught": 42}
+
+
+def test_native_and_reference_vms_reject_duplicate_call_kw_keywords():
+    program = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [0]),
+            Instr(OP.PUSH_STR, [1, ord(",")]),
+            Instr(OP.PUSH_INT, [0]),
+            Instr(OP.PUSH_STR, [1, ord("-")]),
+            Instr(OP.PUSH_INT, [1]),
+            Instr(OP.CALL_BUILTIN_KW, [0, 1, 2]),
+            Instr(OP.HALT),
+        ],
+        names={"sep": 0},
+    )
+    for vm_type in (PythonVM, VM):
+        with pytest.raises(SpaceError, match="multiple values for keyword 'sep'"):
+            vm_type(program).run()
+
+
 def test_native_vm_preserves_none_in_function_arguments_and_locals():
     program = Program(
         instrs=[
-            Instr(OP.DEF, [10000, 0]),
-            Instr(OP.LOAD_ARG, [0]),
+            Instr(OP.DEF, [0, 0]),
+            Instr(OP.LOAD_LOCAL, [0]),
             Instr(OP.RET),
             Instr(OP.NOP),
             Instr(OP.NOP),
             Instr(OP.NOP),
-            Instr(OP.CALL, [0, 0]),
-            Instr(OP.CALL, [10000, 1]),
+            Instr(OP.CALL_BUILTIN, [0, 0]),
+            Instr(OP.CALL_USER, [0, 1]),
             Instr(OP.HALT),
         ],
-        funcs={10000: (1, 6)},
+        funcs={0: (1, 6)},
     )
     for vm_type in (PythonVM, VM):
         assert vm_type(program).run() is None
@@ -485,10 +571,10 @@ def test_native_vm_normalizes_host_exceptions_like_reference_vm():
         Program(instrs=[Instr(OP.OP, [1])]),
         Program(instrs=[Instr(OP.LOAD_GLOBAL, [0], line=7)], names={"missing": 0}),
         Program(instrs=[Instr(OP.JMP, [10])]),
-        Program(instrs=[Instr(OP.CALL, [10000, 0])]),
+        Program(instrs=[Instr(OP.CALL_USER, [0, 0])]),
         Program(instrs=[Instr(OP.STACK, [99])]),
         Program(instrs=[Instr(OP.OP, [99])]),
-        Program(instrs=[Instr(OP.CALL, [99, 0])]),
+        Program(instrs=[Instr(OP.CALL_BUILTIN, [99, 0])]),
     ],
 )
 def test_native_vm_matches_reference_space_errors(program):
@@ -502,3 +588,255 @@ def test_native_vm_matches_reference_space_errors(program):
     assert errors[0].line == errors[1].line
     assert errors[0].ip == errors[1].ip
     assert errors[0].msg == errors[1].msg
+
+
+def test_native_vm_vectorcall_zero_stack_and_heap_arities():
+    class Collector:
+        def collect(self, *args):
+            return sum(args)
+
+    # Exercises VectorcallArgs / VectorcallBorrowedArgs across 0, small (<=8), and heap (>8) arities.
+    src = """
+a = int()
+b = int("ff", 16)
+c = "abc".upper()
+d = "a-b-c".replace("-", "_", 1)
+e = helper.collect()
+f = helper.collect(1, 2)
+g = helper.collect(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+h = pyfn()
+i = pyfn(3, 4)
+j = pyfn(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+result = (a, b, c, d, e, f, g, h, i, j)
+"""
+    program = compile_py(src)
+    expected = (0, 255, "ABC", "a_b-c", 0, 3, 78, 0, 7, 78)
+
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        vm.globals_["helper"] = Collector()
+        vm.globals_["pyfn"] = lambda *args: sum(args)
+        vm.run()
+        assert vm.globals_["result"] == expected
+
+    # Also exercise Sandboxed CALL_BUILTIN with 12 positional args via builtin override.
+    twelve_builtin_src = """
+out = print(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+"""
+    twelve_prog = compile_py(twelve_builtin_src)
+    captured = []
+    vm = VM(twelve_prog)
+    res = vm.run_sandboxed(builtin_overrides={0: lambda *xs: captured.append(xs) or len(xs)})
+    assert res["steps"] > 0
+    assert captured == [(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)]
+    assert vm.globals_["out"] == 12
+
+    # Sandboxed CALL_METHOD with 0, 2, and 12 positional args (stack + heap VectorcallBorrowedArgs).
+    sandbox_str_prog = compile_py(
+        "r0 = 'hi'.upper()\n"
+        "r2 = 'a-b-c'.replace('-', '_', 1)\n"
+        "r_fmt = '{}{}{}{}{}{}{}{}{}{}{}{}'.format(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)\n"
+    )
+    from spacelang.equivalence import validate_format_string
+
+    vm_fmt = VM(sandbox_str_prog)
+    res_fmt = vm_fmt.run_sandboxed(format_validator=validate_format_string)
+    assert res_fmt["steps"] > 0
+    assert vm_fmt.globals_["r0"] == "HI"
+    assert vm_fmt.globals_["r2"] == "a_b-c"
+    assert vm_fmt.globals_["r_fmt"] == "123456789101112"
+
+
+def test_native_vm_closure_fast_path_and_slow_path_fallbacks():
+    src = """
+def make_closures(base):
+    def zero():
+        return base
+    def add2(a, b):
+        return base + a + b
+    def sum12(a, b, c, d, e, f, g, h, i, j, k, l):
+        return base + a + b + c + d + e + f + g + h + i + j + k + l
+    def with_default(x, y=10):
+        return base + x + y
+    def with_varargs(x, *rest):
+        total = base + x
+        for item in rest:
+            total = total + item
+        return total
+    return (zero, add2, sum12, with_default, with_varargs)
+
+z, a2, s12, wd, wv = make_closures(100)
+res = (
+    z(),
+    a2(5, 7),
+    s12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+    wd(3),
+    wd(3, 4),
+    wv(1, 2, 3, 4),
+)
+"""
+    program = compile_py(src)
+    expected = (100, 112, 178, 113, 107, 110)
+
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        vm.run()
+        assert vm.globals_["res"] == expected
+
+    # Verify sandboxed execution records fast-path closure calls identically.
+    cpp_vm = VM(program)
+    cpp_res = cpp_vm.run_sandboxed(record_calls=True)
+    assert cpp_res["steps"] > 0
+    assert cpp_vm.globals_["res"] == expected
+    recorded_args = [args for _fid, args in cpp_res["recorded_calls"]]
+    assert () in recorded_args
+    assert (5, 7) in recorded_args
+    assert (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) in recorded_args
+
+    # Wrong arity must fall back cleanly and raise identical TypeError on both engines
+    # (for both nested closures and first-class top-level functions).
+    from spacelang.errors import TypeError as SpaceTypeError
+
+    for bad_src in (
+        "def outer():\n    def f(x, y):\n        return x + y\n    return f\ng = outer()\ng(1)\n",
+        "def f(x, y):\n    return x + y\ng = f\ng(1)\n",
+    ):
+        bad_prog = compile_py(bad_src)
+        errors = []
+        for vm_type in (PythonVM, VM):
+            with pytest.raises(SpaceTypeError) as exc:
+                vm_type(bad_prog).run()
+            errors.append(exc.value)
+        assert type(errors[0]) is type(errors[1]) is SpaceTypeError
+        assert errors[0].msg == errors[1].msg
+
+    # Legacy closure (CLOSURE_FLAG_LEGACY = 4) also exercises the zero-dict fast path.
+    from spacelang.ir import CLOSURE_FLAG_LEGACY
+
+    legacy_prog = Program(
+        instrs=[
+            Instr(OP.DEF, [0, 2]),
+            Instr(OP.LOAD_LOCAL, [0]),
+            Instr(OP.LOAD_LOCAL, [1]),
+            Instr(OP.OP, [1]),
+            Instr(OP.RET),
+            Instr(OP.MAKE_CLOSURE, [0, 0, 0, 2, 0, 0, 0, CLOSURE_FLAG_LEGACY]),
+            Instr(OP.PUSH_INT, [19]),
+            Instr(OP.PUSH_INT, [23]),
+            Instr(OP.CALL_OBJ, [2]),
+            Instr(OP.HALT),
+        ],
+        funcs={0: (1, 5)},
+    )
+    for vm_type in (PythonVM, VM):
+        assert vm_type(legacy_prog).run() == 42
+
+
+def test_native_vm_fast_list_tuple_index_and_store_index_bounds():
+    src = """
+xs = [10, 20, 30]
+ts = (40, 50, 60)
+xs[1] = 25
+xs[-1] = 35
+xs[True] = 27
+out = (xs[0], xs[1], xs[-1], xs[False], xs[True], ts[0], ts[-1], ts[False], ts[True])
+"""
+    program = compile_py(src)
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        vm.run()
+        assert vm.globals_["out"] == (10, 27, 35, 10, 27, 40, 60, 40, 50)
+
+    # List/tuple subclasses must NOT bypass custom __getitem__/__setitem__.
+    class CustomList(list):
+        def __getitem__(self, idx):
+            return super().__getitem__(idx) * 10
+
+        def __setitem__(self, idx, val):
+            super().__setitem__(idx, val + 1)
+
+    class CustomTuple(tuple):
+        def __getitem__(self, idx):
+            return super().__getitem__(idx) + 100
+
+    sub_prog = compile_py("cl[0] = 5\nres = (cl[0], ct[1])\n")
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(sub_prog)
+        vm.globals_["cl"] = CustomList([1, 2])
+        vm.globals_["ct"] = CustomTuple((3, 4))
+        vm.run()
+        assert vm.globals_["res"] == (60, 104)
+
+    # Exact -len - 1 and INT64_MIN bounds raise identical IndexError without signed overflow.
+    int64_min_expr = "(-9223372036854775807 - 1)"
+    for bad_src in (
+        "xs = [1, 2]\nxs[5]\n",
+        "xs = [1, 2]\nxs[-3]\n",
+        f"xs = [1, 2]\nxs[{int64_min_expr}]\n",
+        "xs = [1, 2]\nxs[5] = 9\n",
+        "xs = [1, 2]\nxs[-3] = 9\n",
+        f"xs = [1, 2]\nxs[{int64_min_expr}] = 9\n",
+        "ts = (1, 2)\nts[5]\n",
+        "ts = (1, 2)\nts[-3]\n",
+        f"ts = (1, 2)\nts[{int64_min_expr}]\n",
+    ):
+        bad_prog = compile_py(bad_src)
+        errors = []
+        for vm_type in (PythonVM, VM):
+            with pytest.raises(SpaceRuntimeError, match="index out of range") as exc:
+                vm_type(bad_prog).run()
+            errors.append(exc.value)
+        assert type(errors[0]) is type(errors[1])
+        assert errors[0].msg == errors[1].msg
+
+    # Sandboxed STORE_INDEX slice growth still triggers resource_limit pre-guard.
+    from spacelang.errors import SandboxAbort
+
+    slice_bomb = compile_py("a = [1, 2]\nfor i in range(25):\n    a[0:0] = a\n")
+    with pytest.raises(SandboxAbort) as exc:
+        VM(slice_bomb).run_sandboxed(max_seq_len=1000)
+    assert exc.value.code == "resource_limit"
+
+
+def test_native_vm_sparse_high_func_and_name_ids_fallback():
+    high_id = 70000
+    program = Program(
+        instrs=[
+            Instr(OP.DEF, [high_id, 1]),
+            Instr(OP.LOAD_LOCAL, [0]),
+            Instr(OP.PUSH_INT, [1]),
+            Instr(OP.OP, [1]),
+            Instr(OP.RET),
+            Instr(OP.PUSH_INT, [41]),
+            Instr(OP.CALL_USER, [high_id, 1]),
+            Instr(OP.STORE_GLOBAL, [high_id]),
+            Instr(OP.LOAD_GLOBAL, [high_id]),
+            Instr(OP.HALT),
+        ],
+        names={"answer": high_id},
+        funcs={high_id: (1, 5)},
+    )
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        assert vm.run() == 42
+        assert vm.globals_["answer"] == 42
+
+
+def test_traced_vm_snapshots_slotted_cell_and_closure():
+    from spacelang.vm_trace import TracedVM
+
+    program = compile_py(
+        "def make_adder(x):\n"
+        "    def add(y):\n"
+        "        return x + y\n"
+        "    return add\n"
+        "f = make_adder(7)\n"
+        "ans = f(5)\n"
+    )
+    vm = TracedVM(program)
+    vm.run()
+    assert vm.globals_["ans"] == 12
+    heap_types = {obj["type"] for step in vm.trace for obj in step["heap"].values()}
+    assert "Closure" in heap_types
+    assert "Cell" in heap_types
+

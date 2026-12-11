@@ -19,11 +19,16 @@
           <span id="py-badge" class="pane-badge" data-state="synced">synced</span>
           <span class="pane-actions">
             <button id="py-sync-button" type="button" hidden>Sync with AI</button>
+            <button id="py-sync-cancel" type="button" hidden>Cancel</button>
             <button id="py-run-button" type="button" class="pane-run">Run</button>
           </span>
         </h2>
         <textarea id="py-editor" class="pane-editor" spellcheck="false" wrap="off" aria-label="Python surface syntax"></textarea>
         <div id="py-sync-status" class="pane-status" role="status" aria-live="polite" hidden></div>
+        <details id="py-rejected-details" class="pane-rejected" hidden>
+          <summary>Inspect rejected candidate</summary>
+          <pre id="py-rejected-code"></pre>
+        </details>
       </section>
       <div class="pane-splitter" role="separator" aria-orientation="horizontal" aria-label="Resize py and spasm panes" tabindex="0" data-split="0"></div>
       <section class="editor-pane" data-pane="spasm">

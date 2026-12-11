@@ -105,11 +105,11 @@ def test_sp_quine_shifts_names_jumps_and_functions(tmp_path):
     destination = tmp_path / "named_q.sp"
     program = Program(
         instrs=[
-            Instr(OP.DEF, [10000, 0]),
+            Instr(OP.DEF, [0, 0]),
             Instr(OP.PUSH_INT, [9]),
             Instr(OP.RET),
             Instr(OP.LOAD_GLOBAL, [0]),
-            Instr(OP.CALL, [0, 1]),
+            Instr(OP.CALL_BUILTIN, [0, 1]),
             Instr(OP.PUSH_INT, [1]),
             Instr(OP.JZ, [7]),
             Instr(OP.PUSH_INT, [4]),
@@ -126,7 +126,7 @@ def test_sp_quine_shifts_names_jumps_and_functions(tmp_path):
     names = json.loads(destination.with_suffix(".names.json").read_text())
     transformed.names = names
     offset = len(_HOOK_INSTRS)
-    assert transformed.funcs[10000] == (offset + 1, offset + 3)
+    assert transformed.funcs[0] == (offset + 1, offset + 3)
     assert transformed.instrs[offset + 3].op == OP.LOAD_GLOBAL
     assert transformed.instrs[offset + 3].args == [0]
     assert transformed.instrs[offset + 6].args == [offset + 7]

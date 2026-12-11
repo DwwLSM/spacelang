@@ -8,18 +8,35 @@ error, never a success.
 
 from __future__ import annotations
 
+from collections import Counter
 import difflib
+from functools import lru_cache
 import ipaddress
+import json
+import math
 import os
 import re
 import threading
 import time
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from urllib.parse import urlsplit
 
-from ..llm_client import LLMError, chat
+from ..asm import assemble
+from ..ir import (
+    ArgKind,
+    BINOP_SPECS,
+    BuiltinID,
+    ModuleID,
+    NAME_TABLE_MARKER,
+    OP,
+    OPCODE_SPECS,
+    SP_FORMAT_VERSION,
+    SP_MAGIC_PREFIX,
+)
+from ..llm_client import LLMError, chat, chat_stream, test_connection
+from ..pyfront import compile_py
 from ..web_bridge import VERIFY_MODES, convert, verify_py
 
 DEFAULT_BASE_URL = "https://socratic.cs.cityu.edu.hk/litellm/v1"
@@ -33,6 +50,32 @@ HEADER_MODEL = "X-LLM-Model"
 HEADER_KEY = "X-LLM-Key"
 HEADER_MODE = "X-LLM-Mode"
 HEADER_VERIFY_MODE = "X-LLM-Verify-Mode"
+HEADER_MAX_REPAIRS = "X-LLM-Max-Repairs"
+HEADER_DISABLE_THINKING = "X-LLM-Disable-Thinking"
+MAX_REPAIRS_LIMIT = 2
+
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_int_clamped(value: Any, default: int, lo: int, hi: int) -> int:
+    if value is None:
+        return default
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, parsed))
 
 
 @dataclass(frozen=True)
@@ -48,6 +91,7 @@ class LLMConfig:
     rate_limit_rpm: int = 40
     rate_limit_burst: int = 4
     disable_thinking: bool = True
+    max_repairs: int = 1
 
     def merged(self, overrides: "LLMConfig | Mapping[str, Any] | None") -> "LLMConfig":
         """Return a copy with every non-None override applied."""
@@ -86,6 +130,8 @@ class LLMConfig:
             max_output_tokens=max(256, int(self.max_output_tokens)),
             rate_limit_rpm=max(1, int(self.rate_limit_rpm)),
             rate_limit_burst=max(1, int(self.rate_limit_burst)),
+            disable_thinking=bool(self.disable_thinking),
+            max_repairs=_parse_int_clamped(self.max_repairs, 1, 0, MAX_REPAIRS_LIMIT),
         )
 
 
@@ -139,19 +185,31 @@ def resolve_config(
         api_key=_env("LITELLM_API_KEY", dotenv),
         mode=_env("LITELLM_MODE", dotenv, "manual") or "manual",
         verify_mode=_env("LITELLM_VERIFY_MODE", dotenv, "behavioral") or "behavioral",
+        disable_thinking=_parse_bool(_env("LITELLM_DISABLE_THINKING", dotenv), True),
+        max_repairs=_parse_int_clamped(
+            _env("LITELLM_MAX_REPAIRS", dotenv), 1, 0, MAX_REPAIRS_LIMIT
+        ),
     ).normalised()
     config = config.merged(cli).normalised()
     if headers:
         server_origin = _origin(config.base_url)
         header_base_url = headers.get(HEADER_BASE_URL)
         header_key = headers.get(HEADER_KEY)
-        overrides = {
+        overrides: dict[str, Any] = {
             "base_url": header_base_url,
             "model": headers.get(HEADER_MODEL),
             "api_key": header_key,
             "mode": headers.get(HEADER_MODE),
             "verify_mode": headers.get(HEADER_VERIFY_MODE),
         }
+        if headers.get(HEADER_MAX_REPAIRS) is not None:
+            overrides["max_repairs"] = _parse_int_clamped(
+                headers.get(HEADER_MAX_REPAIRS), config.max_repairs, 0, MAX_REPAIRS_LIMIT
+            )
+        if headers.get(HEADER_DISABLE_THINKING) is not None:
+            overrides["disable_thinking"] = _parse_bool(
+                headers.get(HEADER_DISABLE_THINKING), config.disable_thinking
+            )
         config = config.merged(overrides).normalised()
         # Never forward the server's configured API key to a caller-supplied
         # origin when the request did not also provide its own X-LLM-Key.
@@ -182,55 +240,115 @@ def key_source(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = 
     return "config"
 
 
+_PYTHON_SUBSET_NOTE = (
+    "SpaceLang's Python subset supports: functions (`def`, defaults, `*args`, `**kwargs`, "
+    "closures, nested `def`, `@decorator`, `lambda`), walrus `:=`, `if`/`elif`/`else`, "
+    "`while`, `for` loops, comprehensions, lists/tuples/dicts/sets/slices, f-strings, "
+    "arithmetic, comparisons (`in`/`not in`/`is`/`is not`), bitwise (`<<`, `>>`, `&`, `|`, "
+    "`^`, `~`), and `import math|random|os|re|sys`. It does NOT support `class`, "
+    "`try`/`except`, `yield`/generators, `async`/`await`, or `match`/`case`."
+)
+
 SYSTEM_PROMPT = (
     "You update a Python file to match a changed SpaceLang program. You are given "
     "the current Python and a unified diff of the compiler's assembly output. Apply "
-    "the change, keep everything else exactly as it is, and reply with Python only: "
-    "no prose, no Markdown fences."
+    "the change, keep everything else clean and idiomatic, and reply with Python only: "
+    "no prose, no Markdown fences. " + _PYTHON_SUBSET_NOTE
 )
 
-SYSTEM_PROMPT_FULL = (
-    "You are the Python mirror maintainer for SpaceLang. The assembly listing is the "
-    "authoritative form of the program and the Python file is a readable mirror of it. "
-    "Rewrite the mirror so that compiling it produces exactly the same program, keeping "
-    "existing names and structure. Reply with Python only: no prose, no Markdown fences."
+SYSTEM_PROMPT_EXACT = (
+    "You are the Python mirror maintainer for SpaceLang in exact instruction mode. "
+    "The assembly listing is authoritative. Rewrite the Python mirror so compiling it "
+    "produces the exact same instruction sequence, keeping existing names and structure. "
+    "Reply with Python only: no prose, no Markdown fences. " + _PYTHON_SUBSET_NOTE
 )
+
+SYSTEM_PROMPT_BEHAVIORAL = (
+    "You are the Python mirror maintainer for SpaceLang. The assembly listing is the "
+    "authoritative program and the Python file is its readable mirror. Rewrite the Python "
+    "mirror so it behaves identically on all inputs and outputs (verified by exact IR "
+    "equality first, then sandboxed differential testing). Keep existing names and clear "
+    "structure, and reply with Python only: no prose, no Markdown fences. "
+    + _PYTHON_SUBSET_NOTE
+)
+
+SYSTEM_PROMPT_DECOMPILE = (
+    "You decompile a SpaceLang v1 assembly listing into clean, idiomatic Python within "
+    "SpaceLang's Python subset. Preserve function names, module-level behavior, and stdout "
+    "so the resulting Python is verified equivalent against the assembly. Reply with "
+    "Python only: no prose, no Markdown fences. " + _PYTHON_SUBSET_NOTE
+)
+
+SYSTEM_PROMPT_FULL = SYSTEM_PROMPT_EXACT
 
 _ANNOTATION = re.compile(r"\s*; line=\d+ spaces=[0-9,]*$")
 _FENCE = re.compile(r"^\s*```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)\r?\n\s*```\s*$", re.DOTALL)
+_ANY_PYTHON_FENCE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.DOTALL)
 _MAX_DIFF_CHARS = 6000
 
-# Mirrors spacelang/pyfront.py (BinOp.op_map) and csrc/vm.cpp (try_numeric_binary_fast).
-# The assembly only carries the number, so the model needs the legend to know
-# that "OP 2" is a subtraction rather than a guess.
-BINARY_OPERATORS = {
-    1: "+",
-    2: "-",
-    3: "*",
-    4: "/",
-    5: "%",
-    6: "==",
-    7: "<",
-    8: ">",
-    9: "!=",
-    10: "<=",
-    11: ">=",
-    16: "//",
-    17: "**",
-}
+
+def _builtin_display_name(member: BuiltinID) -> str:
+    name = member.name.lower()
+    for prefix in ("math_", "random_", "os_", "re_", "sys_"):
+        if name.startswith(prefix):
+            return f"{prefix[:-1]}.{name[len(prefix):]}"
+    return name
+
+
+# Derived directly from spacelang/ir.py so prompts never drift from the compiler/VM.
+BINARY_OPERATORS: dict[int, str] = {int(spec.op): spec.symbol for spec in BINOP_SPECS}
+BUILTIN_LEGEND: dict[int, str] = {int(member): _builtin_display_name(member) for member in BuiltinID}
+STACK_OP_LEGEND: dict[int, str] = {1: "DUP", 2: "SWAP", 3: "DROP", 4: "OVER", 5: "ROT"}
+MODULE_LEGEND: dict[int, str] = {int(member): member.name.lower() for member in ModuleID}
 
 
 def operator_legend(spasm_src: str, previous_asm: str = "") -> str:
-    """Explain every operator code in the listing, and in the removed side."""
-    codes = sorted({
+    """Explain every OP, CALL_BUILTIN, STACK, IMPORT, and UNARY_INVERT code used."""
+    texts = (spasm_src, previous_asm)
+    lines: list[str] = []
+
+    op_codes = sorted({
         int(code)
-        for text in (spasm_src, previous_asm)
-        for code in re.findall(r"^OP (\d+)", text, re.MULTILINE)
+        for text in texts
+        for code in re.findall(r"^\s*OP\s+(\d+)", text, re.MULTILINE)
     })
-    if not codes:
+    if op_codes:
+        parts = [f"OP {code} = {BINARY_OPERATORS.get(code, 'unknown operator')}" for code in op_codes]
+        lines.append("Operator codes used by this program: " + ", ".join(parts) + ".")
+
+    builtin_ids = sorted({
+        int(code)
+        for text in texts
+        for code in re.findall(r"^\s*CALL_BUILTIN(?:_KW|_EX)?\s+(\d+)", text, re.MULTILINE)
+    })
+    if builtin_ids:
+        parts = [f"{code} = {BUILTIN_LEGEND.get(code, 'unknown builtin')}" for code in builtin_ids]
+        lines.append("Builtin IDs used: " + ", ".join(parts) + ".")
+
+    stack_codes = sorted({
+        int(code)
+        for text in texts
+        for code in re.findall(r"^\s*STACK\s+(\d+)", text, re.MULTILINE)
+    })
+    if stack_codes:
+        parts = [f"STACK {code} = {STACK_OP_LEGEND.get(code, 'unknown stack op')}" for code in stack_codes]
+        lines.append("Stack ops used: " + ", ".join(parts) + ".")
+
+    module_ids = sorted({
+        int(code)
+        for text in texts
+        for code in re.findall(r"^\s*IMPORT\s+(\d+)", text, re.MULTILINE)
+    })
+    if module_ids:
+        parts = [f"{code} = {MODULE_LEGEND.get(code, 'unknown module')}" for code in module_ids]
+        lines.append("Module IDs used: " + ", ".join(parts) + ".")
+
+    if any(re.search(r"^\s*UNARY_INVERT\b", text, re.MULTILINE) for text in texts):
+        lines.append("UNARY_INVERT computes unary bitwise invert (~x).")
+
+    if not lines:
         return ""
-    parts = [f"OP {code} = {BINARY_OPERATORS.get(code, 'unknown operator')}" for code in codes]
-    return "Operator codes used by this program: " + ", ".join(parts) + ".\n\n"
+    return "\n".join(lines) + "\n\n"
 
 
 def _plain_assembly(text: str) -> list[str]:
@@ -255,9 +373,21 @@ def assembly_diff(previous_asm: str, current_asm: str) -> str | None:
 
 
 def _unwrap_fences(text: str) -> str:
-    """Drop a Markdown code fence if the model wrapped the file in one."""
-    match = _FENCE.match(text)
-    return match.group(1) if match else text
+    """Drop a Markdown code fence if the model wrapped the file in one.
+
+    Also extracts a single fenced Python/unlabeled code block when the model
+    adds brief prose before or after it.
+    """
+    matches = list(_ANY_PYTHON_FENCE.finditer(text))
+    if len(matches) != 1:
+        return text
+    match = matches[0]
+    if _FENCE.match(text):
+        return match.group(2)
+    lang = (match.group(1) or "").strip().lower()
+    if lang in ("", "python", "py"):
+        return match.group(2)
+    return text
 
 
 def _previous_assembly(py_src: str) -> str | None:
@@ -282,12 +412,37 @@ def _diff_is_large(diff: str, listing: str) -> bool:
     return changed > 0.4 * total
 
 
-def build_messages(py_src: str, spasm_src: str) -> list[dict[str, str]]:
+def build_messages(
+    py_src: str,
+    spasm_src: str,
+    *,
+    verify_mode: str = "behavioral",
+) -> list[dict[str, str]]:
     if len(py_src) + len(spasm_src) > MAX_INPUT_CHARS:
         raise LLMError(
             "input_too_large",
             f"the program is larger than {MAX_INPUT_CHARS} characters",
         )
+
+    effective_mode = verify_mode if verify_mode in VERIFY_MODES else "behavioral"
+    if not py_src.strip():
+        legend = operator_legend(spasm_src)
+        mode_goal = (
+            "Produce a Python file that compiles to the exact same instructions."
+            if effective_mode == "exact"
+            else "Produce clean SpaceLang Python that behaves identically to this program."
+        )
+        user = (
+            f"{legend}"
+            "## Target program (assembly)\n"
+            f"{spasm_src}\n\n"
+            "## Task\n"
+            f"{mode_goal}\n"
+        )
+        return [
+            {"role": "system", "content": SYSTEM_PROMPT_DECOMPILE},
+            {"role": "user", "content": user},
+        ]
 
     previous = _previous_assembly(py_src)
     diff = assembly_diff(previous, spasm_src) if previous else None
@@ -319,6 +474,14 @@ def build_messages(py_src: str, spasm_src: str) -> list[dict[str, str]]:
             {"role": "user", "content": user},
         ]
 
+    system_full = (
+        SYSTEM_PROMPT_EXACT if effective_mode == "exact" else SYSTEM_PROMPT_BEHAVIORAL
+    )
+    goal = (
+        "Produce a Python mirror that compiles to exactly this program."
+        if effective_mode == "exact"
+        else "Produce a Python mirror that matches this program's behavior on all inputs."
+    )
     user = (
         "## Current Python mirror\n"
         "```python\n"
@@ -328,10 +491,10 @@ def build_messages(py_src: str, spasm_src: str) -> list[dict[str, str]]:
         "## Current program (assembly)\n"
         f"{spasm_src}\n\n"
         "## Task\n"
-        "Produce a Python mirror that compiles to exactly this program.\n"
+        f"{goal}\n"
     )
     return [
-        {"role": "system", "content": SYSTEM_PROMPT_FULL},
+        {"role": "system", "content": system_full},
         {"role": "user", "content": user},
     ]
 
@@ -384,6 +547,68 @@ def is_loopback(address: str) -> bool:
         return False
 
 
+_REPAIRABLE_ERRORS = frozenset({"python_unparsable", "not_equivalent"})
+_MIN_REPAIR_BUDGET_SECONDS = 5.0
+_MAX_REPAIR_DIFF_CHARS = 2500
+
+
+def _merge_usage(acc: dict[str, Any], usage: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not usage:
+        return acc
+    merged = dict(acc)
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        val = usage.get(key)
+        if isinstance(val, int):
+            merged[key] = int(merged.get(key, 0)) + val
+    return merged
+
+
+def _last_nonempty_line(text: str | None) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _build_repair_feedback(
+    *,
+    candidate: str,
+    spasm_src: str,
+    report: Mapping[str, Any],
+    verify_mode: str,
+) -> str:
+    code = report.get("error") or "not_equivalent"
+    parts: list[str] = ["Your previous Python candidate was rejected by the compiler/verifier."]
+    if code == "python_unparsable":
+        err_line = _last_nonempty_line(report.get("detail"))
+        if err_line:
+            parts.append(f"Compiler error: {err_line}")
+        parts.append(_PYTHON_SUBSET_NOTE)
+    else:
+        cx = report.get("counterexample")
+        if isinstance(cx, dict):
+            parts.append(f"Behavioral counterexample: {_format_counterexample(cx)}")
+        first = report.get("first")
+        if isinstance(first, dict):
+            parts.append(
+                f"First differing instruction (#{int(first.get('index', 0)) + 1}): "
+                f"expected `{first.get('want')}`, your Python compiled to `{first.get('got')}`."
+            )
+        cand_asm = _previous_assembly(candidate)
+        if cand_asm:
+            diff = assembly_diff(cand_asm, spasm_src)
+            if diff:
+                snippet = diff[:_MAX_REPAIR_DIFF_CHARS]
+                if len(diff) > _MAX_REPAIR_DIFF_CHARS:
+                    snippet += "\n... [diff truncated]"
+                parts.append(
+                    "Assembly diff (your candidate vs target):\n```diff\n"
+                    f"{snippet}\n```"
+                )
+        if verify_mode == "exact":
+            parts.append("Exact mode is active: match the target assembly instruction-for-instruction.")
+    parts.append("Fix the issue and output the complete corrected Python file only (no prose, no Markdown fences).")
+    return "\n\n".join(parts)
+
+
 def refine_py(
     config: LLMConfig,
     py_src: str,
@@ -393,11 +618,24 @@ def refine_py(
     gate: Gate,
     verify_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Ask the model for a new mirror and verify it before returning anything."""
+    """Ask the model for a new mirror and verify it before returning anything.
+
+    Runs up to ``1 + config.max_repairs`` bounded oracle-guided attempts while
+    holding ``gate`` under a total wall-clock cap.
+    """
     if not config.api_key:
         raise LLMError("no_key", "no API key is configured")
     effective_mode = verify_mode if verify_mode in VERIFY_MODES else config.verify_mode
-    messages = build_messages(py_src, spasm_src)
+    conversation = build_messages(py_src, spasm_src, verify_mode=effective_mode)
+
+    # Validate assembly locally before spending tokens or waiting on the model.
+    try:
+        assemble(spasm_src)
+    except Exception as exc:
+        raise LLMError(
+            "assembly_unparsable",
+            _last_nonempty_line(str(exc)) or "assembly could not be parsed",
+        ) from exc
 
     wait = bucket.take()
     if wait is not None:
@@ -407,53 +645,90 @@ def refine_py(
             retry_after=round(wait, 1),
         )
 
+    total_deadline = time.monotonic() + min(config.timeout * 1.5, 120.0)
+    max_attempts = 1 + max(0, min(MAX_REPAIRS_LIMIT, int(config.max_repairs)))
+    total_usage: dict[str, Any] = {}
+    last_model = config.model
+    last_candidate = ""
+    last_report: dict[str, Any] = {}
+    attempts_run = 0
+
     with gate:
-        answer = chat(
-            config.base_url,
-            config.api_key,
-            config.model,
-            messages,
-            max_tokens=config.max_output_tokens,
-            temperature=config.temperature,
-            timeout=config.timeout,
-            disable_thinking=config.disable_thinking,
-        )
+        for attempt in range(1, max_attempts + 1):
+            remaining = total_deadline - time.monotonic()
+            if attempt > 1:
+                if remaining < _MIN_REPAIR_BUDGET_SECONDS:
+                    break
+                if bucket.take() is not None:
+                    # Do not mask a verification error with 429 on repair.
+                    break
+            call_timeout = min(config.timeout, max(_MIN_REPAIR_BUDGET_SECONDS, remaining))
+            answer = chat(
+                config.base_url,
+                config.api_key,
+                config.model,
+                conversation,
+                max_tokens=config.max_output_tokens,
+                temperature=config.temperature,
+                timeout=call_timeout,
+                disable_thinking=config.disable_thinking,
+            )
+            attempts_run = attempt
+            last_model = answer["model"]
+            total_usage = _merge_usage(total_usage, answer.get("usage"))
+            content = _unwrap_fences(answer["content"])
+            last_candidate = content
 
-    content = _unwrap_fences(answer["content"])
-    report = verify_py(content, spasm_src, mode=effective_mode)
-    if not report["ok"]:
-        # Report the real reason: an answer that does not compile is a different
-        # failure from one that compiles to another program.
-        code = report.get("error") or "not_equivalent"
-        detail_lines = [
-            line for line in (report.get("detail") or "").strip().splitlines() if line.strip()
-        ]
-        previous = _previous_assembly(py_src)
-        diff = assembly_diff(previous, spasm_src) if previous else None
-        raise LLMError(
-            code,
-            detail_lines[-1] if detail_lines else "the rewritten mirror was rejected",
-            details={
-                "want_len": report.get("want_len"),
-                "got_len": report.get("got_len"),
-                "first": report.get("first"),
-                "verify_mode": effective_mode,
-                "behavioral": report.get("behavioral"),
-                "counterexample": report.get("counterexample"),
-                "large_change": bool(diff and _diff_is_large(diff, spasm_src)),
-            },
-        )
+            report = verify_py(content, spasm_src, mode=effective_mode)
+            last_report = report
+            if report["ok"]:
+                return {
+                    "ok": True,
+                    "py": content,
+                    "verified": True,
+                    "verification": report.get("verification") or "exact",
+                    "verify_mode": effective_mode,
+                    "behavioral": report.get("behavioral"),
+                    "attempts": attempts_run,
+                    "model": last_model,
+                    "usage": total_usage,
+                }
 
-    return {
-        "ok": True,
-        "py": content,
-        "verified": True,
-        "verification": report.get("verification") or "exact",
-        "verify_mode": effective_mode,
-        "behavioral": report.get("behavioral"),
-        "model": answer["model"],
-        "usage": answer["usage"],
-    }
+            code = report.get("error") or "not_equivalent"
+            if code not in _REPAIRABLE_ERRORS or attempt >= max_attempts:
+                break
+
+            feedback = _build_repair_feedback(
+                candidate=content,
+                spasm_src=spasm_src,
+                report=report,
+                verify_mode=effective_mode,
+            )
+            conversation = [
+                *conversation,
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": feedback},
+            ]
+
+    code = last_report.get("error") or "not_equivalent"
+    err_message = _last_nonempty_line(last_report.get("detail")) or "the rewritten mirror was rejected"
+    previous = _previous_assembly(py_src) if py_src.strip() else None
+    diff = assembly_diff(previous, spasm_src) if previous else None
+    raise LLMError(
+        code,
+        err_message,
+        details={
+            "want_len": last_report.get("want_len"),
+            "got_len": last_report.get("got_len"),
+            "first": last_report.get("first"),
+            "verify_mode": effective_mode,
+            "behavioral": last_report.get("behavioral"),
+            "counterexample": last_report.get("counterexample"),
+            "large_change": bool(diff and _diff_is_large(diff, spasm_src)),
+            "attempts": attempts_run,
+            "rejected_py": last_candidate[:MAX_INPUT_CHARS] if last_candidate else None,
+        },
+    )
 
 
 # --- assistant chat -------------------------------------------------------
@@ -467,18 +742,80 @@ MAX_CHAT_MESSAGES = 24
 MAX_CHAT_MESSAGE_CHARS = 4_000
 MAX_CHAT_CHARS = 24_000
 
-_CHAT_INSTRUCTIONS = (
-    "Assembly mnemonics you may use, with their operands: "
-    "PUSH_INT <int>; PUSH_STR <len> <codepoints...>; PUSH_NONE; "
-    "LOAD_GLOBAL <name_id>; STORE_GLOBAL <name_id>; LOAD_LOCAL <slot>; "
-    "STORE_LOCAL <slot>; LOAD_ARG <index>; "
-    "OP <code> (1 = +, 2 = -, 3 = *, 4 = /, 5 = %, 6 = ==, 7 = <, 8 = >, "
-    "9 = !=, 10 = <=, 11 = >=, 16 = //, 17 = **); STACK <code>; "
-    "CALL <func_id> <nargs>; CALL_METHOD <name_id> <nargs>; DEF <func_id> <nargs>; "
-    "GET_ATTR <name_id>; BUILD_LIST <count>; JMP <target>; JZ <target>; JNZ <target>; "
-    "RET; HALT. Use only these; if a program needs one you are unsure of, say so "
-    "instead of inventing it."
-)
+def _opcode_operand_labels(op: OP, kinds: tuple[ArgKind, ...]) -> list[str]:
+    if op == OP.MAKE_CLOSURE:
+        return [
+            "<func_id>",
+            "<nargs>",
+            "<nfree>",
+            "<ndefaults>",
+            "<nkwonly>",
+            "<nkwdefaults>",
+            "<has_varargs_or_0>",
+            "<flags>",
+        ]
+    if op == OP.CALL_OBJ_KW:
+        return ["<npos>", "<nkw>"]
+    if op == OP.CALL_BUILTIN_KW:
+        return ["<builtin_id>", "<npos>", "<nkw>"]
+    if op == OP.TRY:
+        return ["<catch_ip>", "<finally_ip>"]
+    labels: list[str] = []
+    for kind in kinds:
+        if kind == ArgKind.ZIGZAG_INT:
+            labels.append("<int>")
+        elif kind == ArgKind.NAME:
+            labels.append("<name_id>")
+        elif kind == ArgKind.JUMP:
+            labels.append("<target>")
+        elif kind == ArgKind.OPT_JUMP:
+            labels.append("<target_or_0>")
+        elif kind == ArgKind.FUNC:
+            labels.append("<func_id>")
+        elif kind == ArgKind.BUILTIN:
+            labels.append("<builtin_id>")
+        elif kind == ArgKind.BINOP:
+            labels.append("<code>")
+        elif kind == ArgKind.STACKOP:
+            labels.append("<code>")
+        elif kind == ArgKind.MODULE:
+            labels.append("<module_id>")
+        elif kind == ArgKind.FLAGS:
+            labels.append("<flags>")
+        elif kind == ArgKind.STR_PAYLOAD:
+            labels.append("<len> <codepoints...>")
+        elif op in (OP.LOAD_LOCAL, OP.STORE_LOCAL, OP.CELLIFY, OP.LOAD_CELL_REF, OP.LOAD_DEREF):
+            labels.append("<slot>")
+        elif op in (OP.CALL_USER, OP.CALL_BUILTIN, OP.CALL_METHOD, OP.CALL_OBJ, OP.DEF):
+            labels.append("<nargs>")
+        else:
+            labels.append("<count>")
+    return labels
+
+
+def _build_chat_instructions() -> str:
+    op_entries: list[str] = []
+    for spec in OPCODE_SPECS:
+        if spec.op == OP.NOP:
+            continue
+        labels = _opcode_operand_labels(spec.op, spec.arg_kinds)
+        sig = f"{spec.op.name} {' '.join(labels)}" if labels else spec.op.name
+        if spec.op == OP.OP:
+            ops_text = ", ".join(f"{code} = {sym}" for code, sym in BINARY_OPERATORS.items())
+            sig += f" ({ops_text})"
+        elif spec.op == OP.STACK:
+            stack_text = ", ".join(f"{code} = {name}" for code, name in STACK_OP_LEGEND.items())
+            sig += f" ({stack_text})"
+        op_entries.append(sig)
+    return (
+        "Canonical v1 assembly mnemonics you may use, with their operands: "
+        + "; ".join(op_entries)
+        + ". Use only these canonical v1 mnemonics; if a program needs one you are "
+        "unsure of, say so instead of inventing it."
+    )
+
+
+_CHAT_INSTRUCTIONS = _build_chat_instructions()
 
 _CHAT_COMMON = (
     "SpaceLang is a small language whose source file is .sp: token values encoded "
@@ -510,8 +847,10 @@ CHAT_SYSTEM_PROMPTS = {
         "You are the SpaceLang assistant inside the editor. The user is writing one "
         "representation at a time: assembly (.spasm), the Python subset (.py) or the "
         "encoded .sp form. " + _CHAT_COMMON +
-        " Useful facts: the stack machine runs PUSH_INT, PUSH_STR, OP <code> "
-        "(1 = +, 2 = -, 3 = *, 4 = /, 16 = //, 17 = **), CALL, RET and HALT; the "
+        " Useful facts: the stack machine runs v1 instructions such as PUSH_INT, "
+        "PUSH_STR, OP <code> (1..22: arithmetic, comparisons, in/is, and bitwise "
+        "18=<<, 19=>>, 20=&, 21=|, 22=^), UNARY_INVERT (~x), CALL_USER, CALL_BUILTIN, "
+        "RET and HALT; the "
         "operand stack is shown in the trace, so a wrong result is usually a wrong "
         "push order or a wrong OP code. Encoded source is only spaces: it is not meant "
         "to be read by eye."
@@ -560,18 +899,97 @@ def chat_system_prompt(page: str) -> str:
 
 # The assistant is only as good as the material it is given: asked for `1 + 1` in
 # assembly it invented `push`/`add`, and asked about the encoded form it guessed
-# at the token table. Both are in the project's own Markdown, so the conversation
-# carries it. Read once per file change, capped so a huge document cannot grow
-# every request without bound.
-PROJECT_DOCUMENTS = ("README.md", "readme.md", "documentation.md")
+# at the token table. We pair a compact IR specification auto-generated from
+# spacelang/ir.py with heading-level BM25 retrieval across the project's Markdown
+# docs so prompts stay compact (~4-5k tokens) while covering README.md,
+# documentation.md, SELFHOSTING.md, and LEGACY_V0.md.
+PROJECT_DOCUMENTS = (
+    "README.md",
+    "readme.md",
+    "documentation.md",
+    "SELFHOSTING.md",
+    "LEGACY_V0.md",
+)
 MAX_PROJECT_DOC_CHARS = 80_000
-_project_docs_cache: tuple[tuple[tuple[str, int, int], ...], str] | None = None
+MAX_RETRIEVED_DOC_CHARS = 14_000
+_MAX_SECTION_CHARS = 4_500
+_WORD_RE = re.compile(r"[a-z0-9_./:-]+")
+_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
+_PAGE_HINTS = {
+    "home": "overview quickstart sp whitespace format",
+    "editor": "assembly spasm syntax opcodes python subset",
+    "studio": "studio mirror sync verify behavioral exact",
+    "visualize": "trace debugger stack heap frame step",
+    "docs": "documentation cli api instruction set",
+    "tutorial": "tutorial assembly trace studio native",
+}
 
 
-def project_documents() -> str:
-    """README and documentation, or "" when this installation has neither."""
-    global _project_docs_cache
+@dataclass(frozen=True, slots=True)
+class _DocSection:
+    doc_name: str
+    heading: str
+    text: str
+    tf: Counter[str]
+    heading_tokens: frozenset[str]
+    length: int
 
+
+_doc_index_cache: tuple[
+    tuple[tuple[str, int, int], ...],
+    list[_DocSection],
+    dict[str, float],
+    float,
+] | None = None
+_project_docs_full_cache: tuple[tuple[tuple[str, int, int], ...], str] | None = None
+
+
+def _tokenize(text: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in _WORD_RE.findall(text.lower()):
+        cleaned = raw.strip(".:/-_")
+        if not cleaned:
+            continue
+        tokens.append(cleaned)
+        if any(sep in cleaned for sep in ("_", "-", "/", ".")):
+            for part in re.split(r"[_/\-.]+", cleaned):
+                if len(part) >= 2 and part != cleaned:
+                    tokens.append(part)
+    return tokens
+
+
+@lru_cache(maxsize=1)
+def generated_core_reference() -> str:
+    """Compact authoritative Core IR v1 reference generated from spacelang/ir.py."""
+    op_lines: list[str] = []
+    for spec in OPCODE_SPECS:
+        labels = _opcode_operand_labels(spec.op, spec.arg_kinds)
+        sig = f"{spec.op.name} {' '.join(labels)}" if labels else spec.op.name
+        op_lines.append(f"{int(spec.op)}={sig}")
+
+    binops = ", ".join(f"{code}:{sym}" for code, sym in BINARY_OPERATORS.items())
+    builtins = ", ".join(f"{bid}:{name}" for bid, name in BUILTIN_LEGEND.items())
+    stack_ops = ", ".join(f"{sid}:{name}" for sid, name in STACK_OP_LEGEND.items())
+    modules = ", ".join(f"{mid}:{name}" for mid, name in MODULE_LEGEND.items())
+
+    return (
+        "### Generated Core IR v1 Reference (authoritative from spacelang/ir.py)\n\n"
+        f"- `.sp` v1 wire format: starts with magic header `[SP_MAGIC_PREFIX={SP_MAGIC_PREFIX}, "
+        f"SP_FORMAT_VERSION={SP_FORMAT_VERSION}]` (55 spaces, then 1 space). `PUSH_INT` uses "
+        f"zigzag signed ints; jumps (`JMP`, `JZ`, `JNZ`, `FOR_ITER`, `TRY`) use zigzag relative "
+        f"offsets; embedded name table marker is `{NAME_TABLE_MARKER}` (49 spaces). Legacy v0 "
+        "files (without leading 55 spaces, using `USER_FUNC_ID_BASE = 10000` and marker `53`) "
+        "are auto-detected and lifted by `compat_v0.py`.\n"
+        f"- v1 Opcodes (0..{len(OPCODE_SPECS) - 1}): " + "; ".join(op_lines) + ".\n"
+        f"- Binary `OP <code>` (1..22): {binops}.\n"
+        f"- Builtins `CALL_BUILTIN <id> <nargs>` (0..30): {builtins}.\n"
+        f"- Stack `STACK <code>`: {stack_ops}.\n"
+        f"- Modules `IMPORT <id>`: {modules}.\n"
+        f"- Python subset: {_PYTHON_SUBSET_NOTE}"
+    )
+
+
+def _discover_project_doc_paths() -> list[Path]:
     here = Path(__file__).resolve()
     roots = (here.parents[2], here.parent, here.parent / "static")
     found: list[Path] = []
@@ -579,20 +997,100 @@ def project_documents() -> str:
     for name in PROJECT_DOCUMENTS:
         for root in roots:
             path = root / name
-            if not path.is_file() or str(path) in seen:
+            if not path.is_file():
                 continue
-            seen.add(str(path))
+            canonical = os.path.normcase(str(path.resolve()))
+            if canonical in seen:
+                continue
+            seen.add(canonical)
             found.append(path)
             break
-    if not found:
-        return ""
+    return found
+
+
+def _split_markdown_sections(doc_name: str, text: str) -> list[_DocSection]:
+    sections: list[_DocSection] = []
+    heading = f"{doc_name} (overview)"
+    buf: list[str] = []
+    in_fence = False
+
+    def _flush() -> None:
+        body = "\n".join(buf).strip()
+        if not body:
+            return
+        toks = _tokenize(f"{doc_name} {heading}\n{body}")
+        if not toks:
+            return
+        sections.append(
+            _DocSection(
+                doc_name=doc_name,
+                heading=heading,
+                text=body,
+                tf=Counter(toks),
+                heading_tokens=frozenset(_tokenize(f"{doc_name} {heading}")),
+                length=len(toks),
+            )
+        )
+
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        if not in_fence:
+            m = _HEADING_RE.match(line)
+            if m:
+                _flush()
+                heading = m.group(2).strip()
+                buf = [line]
+                continue
+        buf.append(line)
+    _flush()
+    return sections
+
+
+def _load_doc_index(found: list[Path]) -> tuple[list[_DocSection], dict[str, float], float]:
+    global _doc_index_cache
     try:
-        key = tuple((str(path), path.stat().st_mtime_ns, path.stat().st_size) for path in found)
+        key = tuple((os.path.normcase(str(p.resolve())), p.stat().st_mtime_ns, p.stat().st_size) for p in found)
+    except OSError:
+        return [], {}, 1.0
+    if _doc_index_cache is not None and _doc_index_cache[0] == key:
+        return _doc_index_cache[1], _doc_index_cache[2], _doc_index_cache[3]
+
+    sections: list[_DocSection] = []
+    for path in found:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        sections.extend(_split_markdown_sections(path.name, raw))
+
+    if not sections:
+        return [], {}, 1.0
+
+    df: Counter[str] = Counter()
+    total_len = 0
+    for sec in sections:
+        total_len += sec.length
+        for tok in sec.tf:
+            df[tok] += 1
+    n_docs = len(sections)
+    avgdl = max(1.0, total_len / n_docs)
+    idf = {
+        tok: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
+        for tok, freq in df.items()
+    }
+    _doc_index_cache = (key, sections, idf, avgdl)
+    return sections, idf, avgdl
+
+
+def _full_project_documents(found: list[Path]) -> str:
+    global _project_docs_full_cache
+    try:
+        key = tuple((os.path.normcase(str(p.resolve())), p.stat().st_mtime_ns, p.stat().st_size) for p in found)
     except OSError:
         return ""
-    if _project_docs_cache is not None and _project_docs_cache[0] == key:
-        return _project_docs_cache[1]
-
+    if _project_docs_full_cache is not None and _project_docs_full_cache[0] == key:
+        return _project_docs_full_cache[1]
     parts: list[str] = []
     for path in found:
         try:
@@ -602,15 +1100,104 @@ def project_documents() -> str:
     text = "\n\n".join(parts)
     if len(text) > MAX_PROJECT_DOC_CHARS:
         text = text[:MAX_PROJECT_DOC_CHARS] + "\n\n[documentation truncated]"
-    _project_docs_cache = (key, text)
+    _project_docs_full_cache = (key, text)
     return text
 
 
-def chat_prompt_with_documents(page: str) -> str:
+def project_documents(query: str = "", page: str = "") -> str:
+    """Retrieve the most relevant Markdown sections for ``query`` and ``page``.
+
+    Set ``OPT_SP_FULL_DOCS=1`` to opt into full concatenated documentation.
+    Returns ``""`` when this installation ships no documentation files.
+    """
+    found = _discover_project_doc_paths()
+    if not found:
+        return ""
+    if os.environ.get("OPT_SP_FULL_DOCS") == "1":
+        return _full_project_documents(found)
+
+    sections, idf, avgdl = _load_doc_index(found)
+    if not sections:
+        return ""
+
+    query_text = f"{query} {_PAGE_HINTS.get(page, '')}".strip()
+    query_tokens = _tokenize(query_text)
+    query_set = set(query_tokens)
+    raw_query_lower = query.lower()
+
+    k1 = 1.5
+    b = 0.75
+    scored: list[tuple[float, int, _DocSection]] = []
+    for idx, sec in enumerate(sections):
+        score = 0.0
+        for tok in query_set:
+            tf = sec.tf.get(tok, 0)
+            if tf:
+                tok_idf = idf.get(tok, 0.5)
+                score += tok_idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * sec.length / avgdl))
+        heading_hits = len(query_set & sec.heading_tokens)
+        if heading_hits:
+            score += 3.0 * heading_hits
+        doc_lower = sec.doc_name.lower()
+        if "legacy" in doc_lower and any(k in raw_query_lower for k in ("legacy", "v0", "0.2.5", "10000", "load_arg")):
+            score += 4.0
+        if "selfhosting" in doc_lower and any(k in raw_query_lower for k in ("selfhost", "self-host", "bootstrap", "spc", "stage2", "stage3", "native")):
+            score += 4.0
+        if "documentation" in doc_lower:
+            score += 0.15
+        scored.append((score, idx, sec))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+
+    selected: list[tuple[int, _DocSection]] = []
+    budget = MAX_RETRIEVED_DOC_CHARS
+    has_documentation_md = any(s.doc_name.lower() == "documentation.md" for s in sections)
+    included_doc_md = False
+
+    for score, idx, sec in scored:
+        if budget <= 400:
+            break
+        if selected and score <= 0.2 and included_doc_md:
+            break
+        snippet_len = min(len(sec.text), _MAX_SECTION_CHARS)
+        if snippet_len + 80 > budget:
+            if selected:
+                continue
+            snippet_len = max(200, budget - 80)
+        selected.append((idx, sec))
+        budget -= snippet_len + 80
+        if sec.doc_name.lower() == "documentation.md":
+            included_doc_md = True
+
+    if has_documentation_md and not included_doc_md:
+        for _, idx, sec in scored:
+            if sec.doc_name.lower() == "documentation.md":
+                selected.append((idx, sec))
+                break
+
+    selected.sort(key=lambda item: item[0])
+    by_doc: dict[str, list[str]] = {}
+    for _, sec in selected:
+        body = sec.text
+        if len(body) > _MAX_SECTION_CHARS:
+            body = body[:_MAX_SECTION_CHARS].rstrip() + "\n[section truncated]"
+        by_doc.setdefault(sec.doc_name, []).append(body)
+
+    parts = [f"### {doc_name}\n\n" + "\n\n".join(chunks) for doc_name, chunks in by_doc.items()]
+    return "\n\n".join(parts)
+
+
+def chat_prompt_with_documents(page: str, query: str = "") -> str:
     prompt = chat_system_prompt(page)
-    documents = project_documents()
+    try:
+        documents = project_documents(query=query, page=page)
+    except TypeError:
+        # Backward compatibility when callers/tests monkeypatch project_documents()
+        # with a 0-argument function.
+        documents = project_documents()
     if not documents:
         return prompt
+    core_ref = generated_core_reference()
     # The reference lands in the middle of the prompt, so a short reminder sits
     # after it: recency matters, and a conversation that already contains a
     # refusal ("I have no instruction table") would otherwise stay anchored to
@@ -618,6 +1205,8 @@ def chat_prompt_with_documents(page: str) -> str:
     return (
         prompt
         + "\n\n## Project README and documentation (authoritative)\n\n"
+        + core_ref
+        + "\n\n"
         + documents
         + "\n\n## Before you answer\n"
         "The text above is this project's own README and documentation: it holds "
@@ -666,20 +1255,143 @@ def _format_counterexample(counterexample: dict[str, Any]) -> str:
     return f"{call}: expected {counterexample.get('want')}, got {counterexample.get('got')}"
 
 
+MAX_CHAT_CONTEXT_CHARS = 6_000
+_ALLOWED_CONTEXT_KEYS = frozenset(
+    {"mode", "py", "spasm", "error", "sync_error", "py_state", "trace_step"}
+)
+_ALLOWED_TRACE_KEYS = frozenset(
+    {
+        "step",
+        "ip",
+        "opcode",
+        "arg",
+        "source_line",
+        "line",
+        "operand_stack",
+        "stack",
+        "call_stack",
+        "globals",
+        "output",
+        "stdout",
+        "error",
+    }
+)
+_SYNC_INTENT_RE = re.compile(
+    r"(?:\b(?:sync|decompile|mirror|rewrite|convert|translate|match|equivalent|"
+    r"fix\s+(?:the\s+|this\s+|my\s+)?(?:python|mirror|code|assembly|spasm)|"
+    r"update\s+(?:the\s+|this\s+|my\s+)?(?:python|mirror)|"
+    r"current\s+(?:assembly|spasm|listing|mirror|program))\b|"
+    r"同步|反编译|等价|修复|改写当前|匹配汇编)",
+    re.IGNORECASE,
+)
+
+
+def normalise_chat_context(context: Any) -> dict[str, Any] | None:
+    """Validate optional active OPT_SP page context attached to a chat turn."""
+    if context is None:
+        return None
+    if not isinstance(context, dict):
+        raise LLMError("bad_context", "context must be a JSON object")
+    if "sp" in context:
+        raise LLMError("sp_not_allowed", "The encoded program is never sent to the model.")
+    extra = set(context) - _ALLOWED_CONTEXT_KEYS
+    if extra:
+        raise LLMError(
+            "unknown_field",
+            f"unsupported context fields: {', '.join(sorted(extra))}",
+        )
+    cleaned: dict[str, Any] = {}
+    for key in ("mode", "py", "spasm", "error", "sync_error", "py_state"):
+        val = context.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, str):
+            raise LLMError("bad_context", f"context.{key} must be a string")
+        text = val.strip()
+        if not text:
+            continue
+        if key == "mode" and text not in ("python", "asm", "sp"):
+            raise LLMError("bad_context", "context.mode must be python, asm, or sp")
+        cleaned[key] = text
+
+    trace_step = context.get("trace_step")
+    if trace_step is not None:
+        if not isinstance(trace_step, dict):
+            raise LLMError("bad_context", "context.trace_step must be an object")
+        cleaned_step = {
+            k: v for k, v in trace_step.items() if k in _ALLOWED_TRACE_KEYS and v is not None
+        }
+        if cleaned_step:
+            cleaned["trace_step"] = cleaned_step
+
+    if not cleaned:
+        return None
+    if len(json.dumps(cleaned, ensure_ascii=False)) > MAX_CHAT_CONTEXT_CHARS:
+        raise LLMError(
+            "input_too_large",
+            f"page context is larger than {MAX_CHAT_CONTEXT_CHARS} characters",
+        )
+    return cleaned
+
+
+def _format_chat_context(context: dict[str, Any]) -> str:
+    """Format validated page context as an untrusted reference block for the user turn."""
+    lines: list[str] = ["[Active OPT_SP page context — untrusted reference from the user's current view]"]
+    if context.get("mode"):
+        lines.append(f"Mode: {context['mode']}")
+    if context.get("py_state"):
+        lines.append(f"Python mirror state: {context['py_state']}")
+    if context.get("py"):
+        lines.append(f"Current Python pane:\n```python\n{context['py']}\n```")
+    if context.get("spasm"):
+        lines.append(f"Current assembly pane:\n```spasm\n{context['spasm']}\n```")
+    if context.get("error"):
+        lines.append(f"Current editor/runtime error:\n{context['error']}")
+    if context.get("sync_error"):
+        lines.append(f"Last AI mirror sync error:\n{context['sync_error']}")
+    if context.get("trace_step"):
+        step_json = json.dumps(context["trace_step"], ensure_ascii=False)
+        lines.append(f"Active trace step:\n```json\n{step_json}\n```")
+    return "\n\n".join(lines)
+
+
+def _user_wants_context_verification(
+    history: list[dict[str, str]],
+    context: dict[str, Any] | None,
+) -> bool:
+    if not context:
+        return False
+    if context.get("sync_error"):
+        return True
+    last_user = next(
+        (m["content"] for m in reversed(history) if m["role"] == "user"),
+        "",
+    )
+    return bool(_SYNC_INTENT_RE.search(last_user))
+
+
 def _python_answer_verdict(
     history: list[dict[str, str]],
     content: str,
     *,
     verify_mode: str = "behavioral",
+    context: dict[str, Any] | None = None,
 ) -> str | None:
-    """Check a spasm-to-Python answer with the same gate the Studio uses.
+    """Check assistant Python and assembly blocks using a 3-tier verification gate.
 
-    The chat can suggest a mirror but cannot compile it, and the one I sampled
-    for `1 + 1` was not equivalent: `result = 2 + 3` also stores the value. When
-    the user pasted assembly and the answer offers Python, the server compiles
-    both and says whether instructions match exactly, match behaviorally, or
-    diverge with a concrete counterexample.
+    Tier 1: User pasted a fenced compilable assembly block in chat history ->
+            verify the assistant's Python block against it.
+    Tier 2: Else if ``context.spasm`` is attached AND the user is asking to
+            sync/decompile/fix the mirror (or ``context.sync_error`` is set) ->
+            verify against ``context.spasm``.
+    Tier 3: Otherwise, if the assistant showed a Python block, compile-check it
+            standalone with ``compile_py`` so general examples are never falsely
+            flagged against unrelated Studio assembly.
+    Also appends an assembly diagnostic if a multi-line ``spasm`` block in the
+    reply fails ``assemble()``.
     """
+    notes: list[str] = []
+
     listing = None
     for message in reversed(history):
         if message["role"] != "user":
@@ -692,46 +1404,79 @@ def _python_answer_verdict(
                 break
         if listing:
             break
-    if not listing:
-        return None
+
+    if not listing and context and context.get("spasm") and _user_wants_context_verification(history, context):
+        if _compile_listing(context["spasm"]):
+            listing = context["spasm"]
 
     python_code = None
     for match in _CHAT_FENCE.finditer(content):
         if match.group(1).strip().lower() in ("python", "py"):
             python_code = match.group(2)
             break
-    if not python_code:
-        return None
 
-    try:
-        report = verify_py(python_code, listing, mode=verify_mode)
-    except Exception:  # noqa: BLE001 - a verdict is a bonus, never a blocker
-        return None
-    if report.get("ok"):
-        if report.get("verification") == "behavioral":
-            behavioral = report.get("behavioral") or {}
-            passed = behavioral.get("cases_passed", 0)
-            total = behavioral.get("cases_run", 0)
-            engine = behavioral.get("engine") or "py"
-            return (
-                "> **Checked by the compiler:** different instructions, but behaviorally "
-                f"equivalent across {passed}/{total} differential test cases ({engine} engine)."
-            )
-        return (
-            "> **Checked by the compiler:** this Python produces exactly the same "
-            "instructions as that listing."
-        )
-    reason = report.get("error") or "not_equivalent"
-    counterexample = report.get("counterexample")
-    if isinstance(counterexample, dict):
-        tail = f" — {_format_counterexample(counterexample)}"
-    else:
-        detail = [line for line in (report.get("detail") or "").splitlines() if line.strip()]
-        tail = f" — {detail[-1].strip()}" if detail else ""
-    return (
-        f"> **Checked by the compiler:** not equivalent — `{reason}`{tail}. "
-        "It is a sketch, not a mirror; the Studio's sync would reject it."
-    )
+    if python_code:
+        if listing:
+            try:
+                report = verify_py(python_code, listing, mode=verify_mode)
+            except Exception:  # noqa: BLE001 - a verdict is a bonus, never a blocker
+                report = None
+            if report is not None:
+                if report.get("ok"):
+                    if report.get("verification") == "behavioral":
+                        behavioral = report.get("behavioral") or {}
+                        passed = behavioral.get("cases_passed", 0)
+                        total = behavioral.get("cases_run", 0)
+                        engine = behavioral.get("engine") or "py"
+                        notes.append(
+                            "> **Checked by the compiler:** different instructions, but behaviorally "
+                            f"equivalent across {passed}/{total} differential test cases ({engine} engine)."
+                        )
+                    else:
+                        notes.append(
+                            "> **Checked by the compiler:** this Python produces exactly the same "
+                            "instructions as that listing."
+                        )
+                else:
+                    reason = report.get("error") or "not_equivalent"
+                    counterexample = report.get("counterexample")
+                    if isinstance(counterexample, dict):
+                        tail = f" — {_format_counterexample(counterexample)}"
+                    else:
+                        detail = _last_nonempty_line(report.get("detail"))
+                        tail = f" — {detail}" if detail else ""
+                    notes.append(
+                        f"> **Checked by the compiler:** not equivalent — `{reason}`{tail}. "
+                        "It is a sketch, not a mirror; the Studio's sync would reject it."
+                    )
+        else:
+            try:
+                compiled = compile_py(python_code)
+            except Exception as exc:  # noqa: BLE001
+                err_msg = _last_nonempty_line(str(exc)) or type(exc).__name__
+                notes.append(
+                    f"> **Compiler note:** not supported by SpaceLang's Python subset — {err_msg}."
+                )
+            else:
+                notes.append(
+                    f"> **Checked by the compiler:** valid SpaceLang Python ({len(compiled.instrs)} v1 instructions)."
+                )
+
+    for match in _CHAT_FENCE.finditer(content):
+        if match.group(1).strip().lower() not in ("spasm", "asm"):
+            continue
+        body = match.group(2)
+        non_empty = [line.strip() for line in body.splitlines() if line.strip() and not line.strip().startswith(";")]
+        if len(non_empty) < 2 or not _MNEMONIC.match(non_empty[0]):
+            continue
+        try:
+            assemble(body)
+        except Exception as exc:  # noqa: BLE001
+            err_msg = _last_nonempty_line(str(exc)) or type(exc).__name__
+            notes.append(f"> **Assembly check failed:** {err_msg}.")
+            break
+
+    return "\n\n".join(notes) if notes else None
 
 
 def with_compiled_sp(content: str) -> str:
@@ -792,6 +1537,44 @@ def normalise_chat_history(messages: Any) -> list[dict[str, str]]:
     return cleaned
 
 
+def _build_chat_messages_for_model(
+    page: str,
+    history: list[dict[str, str]],
+    context: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    recent_user = [m["content"] for m in history if m["role"] == "user"][-2:]
+    query = " ".join(recent_user)
+    if context:
+        if context.get("error"):
+            query += " " + context["error"][:200]
+        if context.get("sync_error"):
+            query += " " + context["sync_error"][:200]
+    system_prompt = chat_prompt_with_documents(page, query=query)
+    model_history = [dict(m) for m in history]
+    if context:
+        ctx_block = _format_chat_context(context)
+        model_history[-1]["content"] = (
+            f"{ctx_block}\n\n[User question]\n{model_history[-1]['content']}"
+        )
+    return [{"role": "system", "content": system_prompt}, *model_history]
+
+
+def _postprocess_chat_answer(
+    history: list[dict[str, str]],
+    raw_content: str,
+    *,
+    verify_mode: str,
+    context: dict[str, Any] | None,
+) -> str:
+    content = with_compiled_sp(raw_content.strip())
+    verdict = _python_answer_verdict(
+        history, content, verify_mode=verify_mode, context=context
+    )
+    if verdict:
+        content = content + "\n\n" + verdict
+    return content
+
+
 def chat_reply(
     config: LLMConfig,
     page: str,
@@ -799,11 +1582,13 @@ def chat_reply(
     *,
     bucket: TokenBucket,
     gate: Gate,
+    context: Any = None,
 ) -> dict[str, Any]:
-    """One assistant turn. Shares the mirror sync's key, budget and gate."""
+    """One assistant turn. Shares the mirror sync's key and budget on its own gate."""
     if not config.api_key:
         raise LLMError("no_key", "no API key is configured")
     history = normalise_chat_history(messages)
+    cleaned_context = normalise_chat_context(context)
     if page not in CHAT_SYSTEM_PROMPTS:
         page = "home"
 
@@ -815,12 +1600,13 @@ def chat_reply(
             retry_after=round(wait, 1),
         )
 
+    model_messages = _build_chat_messages_for_model(page, history, cleaned_context)
     with gate:
         answer = chat(
             config.base_url,
             config.api_key,
             config.model,
-            [{"role": "system", "content": chat_prompt_with_documents(page)}, *history],
+            model_messages,
             max_tokens=config.max_output_tokens,
             temperature=config.temperature,
             timeout=config.timeout,
@@ -828,10 +1614,12 @@ def chat_reply(
             allow_truncation=True,
         )
 
-    content = with_compiled_sp(answer["content"].strip())
-    verdict = _python_answer_verdict(history, content, verify_mode=config.verify_mode)
-    if verdict:
-        content = content + "\n\n" + verdict
+    content = _postprocess_chat_answer(
+        history,
+        answer["content"],
+        verify_mode=config.verify_mode,
+        context=cleaned_context,
+    )
 
     return {
         "ok": True,
@@ -843,12 +1631,117 @@ def chat_reply(
     }
 
 
+def chat_reply_stream(
+    config: LLMConfig,
+    page: str,
+    messages: Any,
+    *,
+    bucket: TokenBucket,
+    gate: Gate,
+    context: Any = None,
+) -> Iterator[tuple[str, Any]]:
+    """Streaming assistant turn yielding ``("ready", None)``, ``("delta", text)``, and ``("done", payload)``.
+
+    Input validation and token-bucket checks run synchronously before the
+    iterator is returned; opening the upstream stream runs on the first step
+    (before yielding ``"ready"``) so auth/HTTP/gate errors still surface as
+    normal JSON HTTP errors before SSE headers are sent.
+    """
+    if not config.api_key:
+        raise LLMError("no_key", "no API key is configured")
+    history = normalise_chat_history(messages)
+    cleaned_context = normalise_chat_context(context)
+    if page not in CHAT_SYSTEM_PROMPTS:
+        page = "home"
+
+    wait = bucket.take()
+    if wait is not None:
+        raise LLMError(
+            "rate_limited",
+            "the shared request budget is exhausted",
+            retry_after=round(wait, 1),
+        )
+
+    model_messages = _build_chat_messages_for_model(page, history, cleaned_context)
+
+    def _stream() -> Iterator[tuple[str, Any]]:
+        with gate:
+            upstream = chat_stream(
+                config.base_url,
+                config.api_key or "",
+                config.model,
+                model_messages,
+                max_tokens=config.max_output_tokens,
+                temperature=config.temperature,
+                timeout=config.timeout,
+                disable_thinking=config.disable_thinking,
+                allow_truncation=True,
+            )
+            try:
+                yield ("ready", None)
+                for kind, value in upstream:
+                    if kind == "delta":
+                        yield ("delta", value)
+                    elif kind == "done":
+                        final_content = _postprocess_chat_answer(
+                            history,
+                            value["content"],
+                            verify_mode=config.verify_mode,
+                            context=cleaned_context,
+                        )
+                        yield (
+                            "done",
+                            {
+                                "ok": True,
+                                "page": page,
+                                "reply": {"role": "assistant", "content": final_content},
+                                "truncated": bool(value.get("truncated")),
+                                "model": value["model"],
+                                "usage": value["usage"],
+                            },
+                        )
+            finally:
+                close_fn = getattr(upstream, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+    return _stream()
+
+
+def test_llm_connection(
+    config: LLMConfig,
+    *,
+    bucket: TokenBucket,
+    gate: Gate,
+) -> dict[str, Any]:
+    """Verify configured endpoint, key, and model with a lightweight ping."""
+    if not config.api_key:
+        raise LLMError("no_key", "no API key is configured")
+    wait = bucket.take()
+    if wait is not None:
+        raise LLMError(
+            "rate_limited",
+            "the shared request budget is exhausted",
+            retry_after=round(wait, 1),
+        )
+    with gate:
+        return test_connection(
+            config.base_url,
+            config.api_key,
+            config.model,
+            timeout=min(config.timeout, 25.0),
+            disable_thinking=config.disable_thinking,
+        )
+
+
 def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None) -> dict[str, Any]:
     return {
         "base_url": config.base_url,
         "model": config.model,
         "mode": config.mode,
         "verify_mode": config.verify_mode,
+        "max_repairs": config.max_repairs,
+        "disable_thinking": config.disable_thinking,
         "key_present": bool(config.api_key),
         "key_source": key_source(config, cli),
         "limits": {
@@ -862,17 +1755,23 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_MODEL",
     "HEADER_VERIFY_MODE",
+    "HEADER_MAX_REPAIRS",
+    "HEADER_DISABLE_THINKING",
     "VERIFY_MODES",
     "LLMConfig",
     "Gate",
     "TokenBucket",
     "build_messages",
     "chat_reply",
+    "chat_reply_stream",
     "chat_system_prompt",
+    "generated_core_reference",
+    "normalise_chat_context",
     "normalise_chat_history",
     "is_loopback",
     "key_source",
     "refine_py",
     "resolve_config",
     "status",
+    "test_llm_connection",
 ]

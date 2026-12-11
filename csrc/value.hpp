@@ -31,6 +31,46 @@ struct Value {
     explicit Value(double value) : tag(Tag::FLOAT) { data.f = value; }
     explicit Value(bool value) : tag(Tag::BOOL) { data.b = value; }
 
+    static Value from_borrowed_pyobj(PyObject* obj) noexcept {
+        Value result;
+        result.tag = Tag::PYOBJ;
+        result.data.obj = obj;
+        Py_INCREF(obj);
+        return result;
+    }
+
+    static Value from_stolen_python(PyObject* raw) noexcept {
+        if (raw == Py_None) {
+            Py_DECREF(raw);
+            return Value();
+        }
+        if (PyBool_Check(raw)) {
+            const bool flag = (raw == Py_True);
+            Py_DECREF(raw);
+            return Value(flag);
+        }
+        if (PyLong_CheckExact(raw)) {
+            const auto integer = PyLong_AsLongLong(raw);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+            } else {
+                Py_DECREF(raw);
+                return Value(static_cast<std::int64_t>(integer));
+            }
+        }
+        if (PyFloat_CheckExact(raw)) {
+            const auto floating = PyFloat_AS_DOUBLE(raw);
+            if (!std::isnan(floating)) {
+                Py_DECREF(raw);
+                return Value(floating);
+            }
+        }
+        Value result;
+        result.tag = Tag::PYOBJ;
+        result.data.obj = raw;
+        return result;
+    }
+
     static Value from_python(py::handle value) {
         if (value.is_none()) {
             return Value();
@@ -87,6 +127,37 @@ struct Value {
         const auto previous_tag = tag;
         tag = other.tag;
         other.tag = previous_tag;
+    }
+
+    PyObject* to_python_new_ref() const {
+        switch (tag) {
+            case Tag::INT: {
+                PyObject* obj = PyLong_FromLongLong(data.i);
+                if (obj == nullptr) {
+                    throw py::error_already_set();
+                }
+                return obj;
+            }
+            case Tag::FLOAT: {
+                PyObject* obj = PyFloat_FromDouble(data.f);
+                if (obj == nullptr) {
+                    throw py::error_already_set();
+                }
+                return obj;
+            }
+            case Tag::BOOL: {
+                PyObject* obj = data.b ? Py_True : Py_False;
+                Py_INCREF(obj);
+                return obj;
+            }
+            case Tag::NONE:
+                Py_INCREF(Py_None);
+                return Py_None;
+            case Tag::PYOBJ:
+                Py_INCREF(data.obj);
+                return data.obj;
+        }
+        throw py::type_error("invalid SpaceLang Value tag");
     }
 
     py::object to_python() const {

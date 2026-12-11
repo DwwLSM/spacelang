@@ -3,27 +3,26 @@
  *
  * One transcript per page, kept in `localStorage` so a reload does not lose the
  * conversation, and one request in flight at a time. The server owns the system
- * prompt: this module only sends the page name plus the transcript, which is
- * also why the transcript is capped before it is sent.
+ * prompt: this module only sends the page name, sanitized transcript, and
+ * optional active page context.
  *
- * Two shapes share the code: a column that fills its container (home page) and
- * a drawer pinned to the right edge (editor and studio), where the page keeps
- * its full width until the assistant is asked for.
+ * Streams replies over SSE (`POST api/chat-stream`) with automatic fallback to
+ * `POST api/chat` on 404/405, supports mid-stream cancellation via Stop, and
+ * renders Markdown strictly through safe DOM APIs (zero innerHTML).
  */
 
+import { writeHandout } from "./handout.js";
+import { describeError } from "./llm-bridge.js";
 import { llmHeaders } from "./llm-settings.js";
 
 const HISTORY_LIMIT = 40;
 const SEND_HISTORY = 12;
 
-// The model writes light Markdown whatever the prompt says. Rendering it is a
-// kindness to the reader, so a tiny renderer covers fenced code, inline code and
-// bold; everything else stays text, and nothing here builds HTML from a string.
 const FENCE = /```([^\n]*)\n?([\s\S]*?)```/g;
-const BLANK = /^[ \t\r\n]*$/;
-const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g;
+const SAFE_HREF = /^(?:\/(?:docs|editor|studio|visualizer|visualize|tutorial)(?:[?#][^\s)]*)?|https?:\/\/[^\s)]+)$/i;
 
-function appendProse(target, text) {
+function appendInline(target, text) {
   if (!text) return;
   let cursor = 0;
   for (const match of text.matchAll(INLINE)) {
@@ -31,43 +30,212 @@ function appendProse(target, text) {
       target.append(document.createTextNode(text.slice(cursor, match.index)));
     }
     const token = match[0];
-    const element = document.createElement(token.startsWith("`") ? "code" : "strong");
-    element.textContent = token.startsWith("`") ? token.slice(1, -1) : token.slice(2, -2);
-    target.append(element);
+    if (token.startsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = token.slice(1, -1);
+      target.append(code);
+    } else if (token.startsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      target.append(strong);
+    } else if (token.startsWith("[")) {
+      const sep = token.indexOf("](");
+      const label = token.slice(1, sep);
+      const href = token.slice(sep + 2, -1);
+      if (SAFE_HREF.test(href)) {
+        const link = document.createElement("a");
+        link.href = href;
+        link.textContent = label;
+        if (/^https?:\/\//i.test(href)) {
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        }
+        target.append(link);
+      } else {
+        target.append(document.createTextNode(token));
+      }
+    }
     cursor = match.index + token.length;
   }
   if (cursor < text.length) target.append(document.createTextNode(text.slice(cursor)));
 }
 
-function renderRich(target, text) {
+function appendProseBlock(target, text) {
+  if (!text || !text.trim()) return;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let index = 0;
+
+  while (index < lines.length) {
+    const raw = lines[index];
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      index += 1;
+      continue;
+    }
+
+    // Blockquotes (including compiler verdict cards).
+    if (trimmed.startsWith(">")) {
+      const quoteLines = [];
+      while (index < lines.length && lines[index].trim().startsWith(">")) {
+        quoteLines.push(lines[index].trim().replace(/^>\s?/, ""));
+        index += 1;
+      }
+      const joined = quoteLines.join("\n");
+      const quote = document.createElement("blockquote");
+      quote.className = "chat-quote";
+      if (/Checked by the compiler:/i.test(joined)) {
+        quote.classList.add(/not equivalent/i.test(joined) ? "chat-quote--warn" : "chat-quote--ok");
+      } else if (/(?:Compiler note:|Assembly check failed:)/i.test(joined)) {
+        quote.classList.add("chat-quote--warn");
+      }
+      appendInline(quote, joined);
+      target.append(quote);
+      continue;
+    }
+
+    // Headings (## / ###).
+    const headingMatch = trimmed.match(/^#{2,4}\s+(.+)$/);
+    if (headingMatch) {
+      const heading = document.createElement("h3");
+      heading.className = "chat-heading";
+      appendInline(heading, headingMatch[1]);
+      target.append(heading);
+      index += 1;
+      continue;
+    }
+
+    // Unordered list.
+    if (/^[-*]\s+/.test(trimmed)) {
+      const ul = document.createElement("ul");
+      ul.className = "chat-list";
+      while (index < lines.length && /^[-*]\s+/.test(lines[index].trim())) {
+        const li = document.createElement("li");
+        appendInline(li, lines[index].trim().replace(/^[-*]\s+/, ""));
+        ul.append(li);
+        index += 1;
+      }
+      target.append(ul);
+      continue;
+    }
+
+    // Ordered list.
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const ol = document.createElement("ol");
+      ol.className = "chat-list";
+      while (index < lines.length && /^\d+\.\s+/.test(lines[index].trim())) {
+        const li = document.createElement("li");
+        appendInline(li, lines[index].trim().replace(/^\d+\.\s+/, ""));
+        ol.append(li);
+        index += 1;
+      }
+      target.append(ol);
+      continue;
+    }
+
+    // Regular paragraph until blank line or block boundary.
+    const paraLines = [];
+    while (index < lines.length) {
+      const cur = lines[index].trim();
+      if (
+        !cur ||
+        cur.startsWith(">") ||
+        /^#{2,4}\s+/.test(cur) ||
+        /^[-*]\s+/.test(cur) ||
+        /^\d+\.\s+/.test(cur)
+      ) {
+        break;
+      }
+      paraLines.push(lines[index]);
+      index += 1;
+    }
+    const p = document.createElement("p");
+    p.className = "chat-para";
+    appendInline(p, paraLines.join("\n"));
+    target.append(p);
+  }
+}
+
+function renderRich(target, text, { onApplyCode = null } = {}) {
+  target.replaceChildren();
   let cursor = 0;
   for (const match of text.matchAll(FENCE)) {
-    appendProse(target, text.slice(cursor, match.index));
-    const info = (match[1] || "").trim();
-    let body = match[2].replace(/\n$/, "");
-    // The encoded .sp form is nothing but spaces: drawing it verbatim shows an
-    // empty box, so the runs are made visible.
-    const encoded = info === "sp" || BLANK.test(body);
+    appendProseBlock(target, text.slice(cursor, match.index));
+    const info = (match[1] || "").trim().toLowerCase();
+    const body = match[2].replace(/\n$/, "");
+    // Only explicit ```sp blocks are rendered as visible whitespace glyphs.
+    const encoded = info === "sp";
     const pre = document.createElement("pre");
     const code = document.createElement("code");
     if (encoded) {
       pre.className = "chat-whitespace";
       code.textContent = body.replace(/ /g, "\u00b7");
+      pre.append(code);
+      target.append(pre);
+      const note = document.createElement("p");
+      note.className = "chat-note";
+      note.textContent = "Encoded .sp \u00b7 each space drawn as \u00b7, line breaks kept.";
+      target.append(note);
     } else {
       if (info) pre.dataset.language = info;
       code.textContent = body;
-    }
-    pre.append(code);
-    target.append(pre);
-    if (encoded) {
-      const note = document.createElement("p");
-      note.className = "chat-note";
-      note.textContent = "Encoded .sp · each space drawn as ·, line breaks kept.";
-      target.append(note);
+      pre.append(code);
+      if (body.trim()) {
+        const wrap = document.createElement("div");
+        wrap.className = "chat-code-block";
+        const bar = document.createElement("div");
+        bar.className = "chat-code-toolbar";
+        const lang = document.createElement("span");
+        lang.className = "chat-code-lang";
+        lang.textContent = info || "code";
+        bar.append(lang);
+
+        const actions = document.createElement("span");
+        actions.className = "chat-code-actions";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(body);
+            copyBtn.textContent = "Copied";
+          } catch {
+            copyBtn.textContent = "Failed";
+          }
+          setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
+        });
+        actions.append(copyBtn);
+
+        if (info === "spasm" || info === "asm" || info === "python" || info === "py") {
+          const mode = info === "python" || info === "py" ? "python" : "asm";
+          const applyBtn = document.createElement("button");
+          applyBtn.type = "button";
+          if (typeof onApplyCode === "function") {
+            applyBtn.textContent = "Apply";
+            applyBtn.addEventListener("click", () => {
+              onApplyCode(mode, body);
+              applyBtn.textContent = "Applied";
+              setTimeout(() => { applyBtn.textContent = "Apply"; }, 1200);
+            });
+          } else {
+            applyBtn.textContent = "Open in Editor";
+            applyBtn.addEventListener("click", () => {
+              writeHandout(mode, body, "editor");
+              location.href = "/editor";
+            });
+          }
+          actions.append(applyBtn);
+        }
+
+        bar.append(actions);
+        wrap.append(bar, pre);
+        target.append(wrap);
+      } else {
+        target.append(pre);
+      }
     }
     cursor = match.index + match[0].length;
   }
-  appendProse(target, text.slice(cursor));
+  appendProseBlock(target, text.slice(cursor));
 }
 
 const EMPTY_HINTS = {
@@ -110,19 +278,44 @@ function saveHistory(page, messages) {
   }
 }
 
-export function initChatPanel({ root, page, drawer = false }) {
+function formatErrorPayload(status, payload) {
+  if (payload && typeof payload === "object") {
+    if (payload.error && payload.error !== "request_failed") {
+      return describeError(payload);
+    }
+    if (payload.message) return payload.message;
+    if (payload.error) return payload.error;
+  }
+  return `Request failed (${status}).`;
+}
+
+export function initChatPanel({
+  root,
+  page,
+  drawer = false,
+  getContext = null,
+  onApplyCode = null,
+}) {
   if (!root) return null;
   const log = root.querySelector('[data-role="log"]');
   const form = root.querySelector('[data-role="form"]');
   const input = root.querySelector('[data-role="input"]');
   const send = root.querySelector('[data-role="send"]');
+  const stop = root.querySelector('[data-role="stop"]');
   const status = root.querySelector('[data-role="status"]');
   const clear = root.querySelector('[data-role="clear"]');
   const toggle = root.querySelector('[data-role="toggle"]');
+  const contextWrap = root.querySelector('[data-role="context-wrap"]');
+  const includeContext = root.querySelector('[data-role="include-context"]');
   const headerToggle = document.querySelector("#chat-toggle");
 
   let messages = loadHistory(page);
   let busy = false;
+  let activeController = null;
+
+  if (typeof getContext === "function" && contextWrap) {
+    contextWrap.hidden = false;
+  }
 
   if (drawer) {
     root.dataset.drawer = "true";
@@ -148,7 +341,7 @@ export function initChatPanel({ root, page, drawer = false }) {
       node.textContent = message.content;
       return node;
     }
-    renderRich(node, message.content);
+    renderRich(node, message.content, { onApplyCode });
     return node;
   }
 
@@ -168,20 +361,34 @@ export function initChatPanel({ root, page, drawer = false }) {
   function setBusy(value) {
     busy = value;
     root.classList.toggle("is-busy", value);
-    if (send) send.disabled = value;
+    if (send) {
+      send.disabled = value;
+      send.hidden = value && Boolean(stop);
+    }
+    if (stop) stop.hidden = !value;
     if (input) input.disabled = value;
-    if (value) setStatus("Asking…");
-    else setStatus("");
+    if (value) setStatus("Asking\u2026");
+  }
+
+  function apiMessages() {
+    return messages.filter(
+      (message) =>
+        message &&
+        (message.role === "user" || message.role === "assistant") &&
+        typeof message.content === "string" &&
+        message.content.trim(),
+    );
   }
 
   function persist() {
-    saveHistory(page, messages);
+    saveHistory(page, apiMessages());
   }
 
   function append(message) {
+    if (!message || !String(message.content || "").trim()) return;
     messages = [...messages, message].slice(-HISTORY_LIMIT);
     const node = messageNode(message);
-    if (messages.length === 1 && log?.querySelector(".chat-empty")) {
+    if (log?.querySelector(".chat-empty")) {
       log.replaceChildren(node);
     } else {
       log?.append(node);
@@ -190,41 +397,201 @@ export function initChatPanel({ root, page, drawer = false }) {
     persist();
   }
 
+  function appendError(text) {
+    // Render errors in the DOM without storing them in `messages` or
+    // `localStorage`, so a transient failure never bricks subsequent turns.
+    const node = messageNode({ role: "error", content: text });
+    if (log?.querySelector(".chat-empty")) {
+      log.replaceChildren(node);
+    } else {
+      log?.append(node);
+    }
+    scrollToEnd();
+  }
+
+  async function askLegacy(requestBody, signal) {
+    const response = await fetch("api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...llmHeaders() },
+      body: JSON.stringify(requestBody),
+      signal,
+    });
+    const raw = await response.text();
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        response.status === 404 || response.status === 405
+          ? "The running server does not serve this endpoint. Restart the OPT_SP server."
+          : `The server answered ${response.status} with a page instead of JSON.`,
+      );
+    }
+    if (!response.ok || payload.ok === false) {
+      throw new Error(formatErrorPayload(response.status, payload));
+    }
+    append(payload.reply);
+    setStatus(payload.truncated ? "The answer was cut off at the token limit." : "", payload.truncated ? "warn" : "");
+  }
+
   async function ask(text) {
     if (busy) return;
     append({ role: "user", content: text });
+    const controller = new AbortController();
+    activeController = controller;
     setBusy(true);
+
+    let streamNode = null;
+    let streamedText = "";
     try {
-      const response = await fetch("api/chat", {
+      const requestBody = { page, messages: apiMessages().slice(-SEND_HISTORY) };
+      if (typeof getContext === "function" && (!includeContext || includeContext.checked)) {
+        const ctx = getContext();
+        if (ctx && typeof ctx === "object" && Object.keys(ctx).length > 0) {
+          requestBody.context = ctx;
+        }
+      }
+
+      const response = await fetch("api/chat-stream", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...llmHeaders() },
-        body: JSON.stringify({ page, messages: messages.slice(-SEND_HISTORY) }),
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
       });
-      const raw = await response.text();
-      let payload;
-      try {
-        payload = JSON.parse(raw);
-      } catch {
+
+      // Check !response.ok BEFORE reading SSE: only 404/405 falls back to /api/chat.
+      if (!response.ok) {
+        if (response.status === 404 || response.status === 405) {
+          await askLegacy(requestBody, controller.signal);
+          return;
+        }
+        const raw = await response.text();
+        let payload = null;
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          payload = null;
+        }
         throw new Error(
-          response.status === 404 || response.status === 405
-            ? "The running server does not serve this endpoint. Restart the OPT_SP server."
+          payload
+            ? formatErrorPayload(response.status, payload)
             : `The server answered ${response.status} with a page instead of JSON.`,
         );
       }
-      if (!response.ok || payload.ok === false) {
-        throw new Error(payload.message || payload.error || `Request failed (${response.status}).`);
+
+      const contentType = (response.headers.get("Content-Type") || "").toLowerCase();
+      if (!contentType.includes("text/event-stream") || !response.body) {
+        const payload = await response.json();
+        if (payload.ok === false) throw new Error(formatErrorPayload(response.status, payload));
+        append(payload.reply);
+        setStatus(payload.truncated ? "The answer was cut off at the token limit." : "", payload.truncated ? "warn" : "");
+        return;
       }
-      append(payload.reply);
-      if (payload.truncated) setStatus("The answer was cut off at the token limit.", "warn");
+
+      // Create a temporary streaming bubble; commit to `messages` only once we
+      // have non-empty content or a final `done` frame.
+      streamNode = document.createElement("div");
+      streamNode.className = "chat-message chat-message--assistant";
+      if (log?.querySelector(".chat-empty")) {
+        log.replaceChildren(streamNode);
+      } else {
+        log?.append(streamNode);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let finalPayload = null;
+      let streamError = null;
+
+      const processBlock = (block) => {
+        let eventName = "message";
+        const dataLines = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (!dataLines.length) return;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(dataLines.join("\n"));
+        } catch {
+          return;
+        }
+        if (eventName === "delta" && typeof parsed?.text === "string") {
+          streamedText += parsed.text;
+          streamNode.textContent = streamedText;
+          scrollToEnd();
+        } else if (eventName === "done") {
+          finalPayload = parsed;
+        } else if (eventName === "error") {
+          streamError = new Error(formatErrorPayload(502, parsed));
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          if (block.trim()) processBlock(block);
+          boundary = buffer.indexOf("\n\n");
+        }
+        if (streamError) {
+          await reader.cancel();
+          throw streamError;
+        }
+      }
+      if (buffer.trim()) processBlock(buffer);
+      if (streamError) throw streamError;
+
+      const finalText = finalPayload?.reply?.content || streamedText;
+      if (finalText.trim()) {
+        renderRich(streamNode, finalText, { onApplyCode });
+        messages = [...messages, { role: "assistant", content: finalText }].slice(-HISTORY_LIMIT);
+        persist();
+        scrollToEnd();
+        if (finalPayload?.truncated) {
+          setStatus("The answer was cut off at the token limit.", "warn");
+        } else {
+          setStatus("");
+        }
+      } else {
+        streamNode.remove();
+        setStatus("");
+      }
     } catch (error) {
-      const text = error.message || String(error);
-      append({ role: "error", content: text });
-      setStatus("");
+      if (error?.name === "AbortError") {
+        if (streamNode && streamedText.trim()) {
+          renderRich(streamNode, streamedText, { onApplyCode });
+          messages = [...messages, { role: "assistant", content: streamedText }].slice(-HISTORY_LIMIT);
+          persist();
+        } else {
+          streamNode?.remove();
+        }
+        setStatus("Stopped.");
+      } else {
+        if (streamNode && !streamedText.trim()) streamNode.remove();
+        const errText = error.message || String(error);
+        appendError(errText);
+        setStatus("");
+      }
     } finally {
+      activeController = null;
       setBusy(false);
       if (input && !input.disabled) input.focus();
     }
   }
+
+  stop?.addEventListener("click", () => {
+    activeController?.abort();
+  });
 
   form?.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -241,6 +608,7 @@ export function initChatPanel({ root, page, drawer = false }) {
   });
 
   clear?.addEventListener("click", () => {
+    activeController?.abort();
     messages = [];
     persist();
     render();
@@ -274,8 +642,6 @@ export function initChatPanel({ root, page, drawer = false }) {
   const wasOpen = (() => {
     try {
       const stored = localStorage.getItem(`opt-sp-chat-open:${page}`);
-      // A drawer covers the page, so it waits to be asked for; the home column
-      // is part of the layout and starts visible.
       if (stored !== null) return stored === "1";
       return !drawer;
     } catch {

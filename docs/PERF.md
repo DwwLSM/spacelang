@@ -193,3 +193,27 @@ full (99 tests).
   regression can be spotted and bisected. Nothing fails the build yet: a hard
   threshold on a shared runner would mostly measure the runner. Turning this
   into a gate needs stable timings first.
+
+---
+
+## Third pass (`51cb72c` — v1 Core IR & stateless C++17 VM)
+
+Measured 2026-12-11 on Windows x64, CPython 3.13, MinGW-w64 UCRT64 GCC (`-O2 -std=c++17 -Wall -Wextra`, **computed-goto** dispatch enabled), comparing `87a148c` (v0 / `0.2.5` baseline) against `51cb72c` (3 uncontended invocations, median C++ `ns/instr`):
+
+| program | instrs | `87a148c` (ns/instr) | `51cb72c` median (ns/instr) | speedup vs `87a148c` | speedup vs Python VM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `arithmetic` | 180,007 | 10.9 | **7.2** | `1.51x` | `97.4x` (peak `100.7x`) |
+| `calls` | 62,005 | 7.7 | **7.4** | `1.04x` | `112.2x–114.7x` |
+| `strings` | 21,009 | 30.1 | **23.6** | `1.28x` | `32.2x–34.6x` |
+| `lists` | 21,010 | 29.4 | **8.9** | `3.30x` | `92.8x–95.3x` |
+| `modules` | 18,011 | 28.6 | **13.9** | `2.06x` | `57.0x–58.0x` |
+| `closure` | 32,020 | 24.6 | **16.2** | `1.52x` | `51.4x–54.7x` |
+| `higher-order` | 30,022 | 30.9 | **17.1** | `1.81x` | `50.9x–60.0x` |
+
+### What changed in `51cb72c`
+
+- **Flat 24-byte `Instr`** (`csrc/ir.hpp`) replacing heap-allocated `std::vector<int64_t> args`, with side-table `extra_args_` for rare >2-operand ops (`MAKE_CLOSURE`, `CALL_BUILTIN_KW`).
+- **Load-time `PUSH_STR` constant pool** and **dense 0-based `std::vector` tables** for interned names, functions, and builtins (`0..30`, capped at 65,536 with sparse fallback).
+- **PEP 590 Vectorcall** (`PyObject_Vectorcall` and `PyObject_VectorcallMethod` with a reserved `buf[0]` scratch slot for `PY_VECTORCALL_ARGUMENTS_OFFSET`) on `CALL_BUILTIN`, `CALL_METHOD`, and positional `CALL_OBJ` — directly addressing the `lists` and `modules` bottlenecks noted above.
+- **Direct `PyList_CheckExact`/`PyTuple_CheckExact` indexing**, zero-refcount `FOR_ITER`, and a zero-dict/zero-box positional `CALL_OBJ` closure fast path paired with `__slots__` on `Cell` and `Closure` (`spacelang/vm_py.py`).
+
