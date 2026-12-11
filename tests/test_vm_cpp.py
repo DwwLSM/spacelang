@@ -693,17 +693,22 @@ res = (
     assert (5, 7) in recorded_args
     assert (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) in recorded_args
 
-    # Wrong arity must fall back cleanly and raise identical TypeError on both engines.
+    # Wrong arity must fall back cleanly and raise identical TypeError on both engines
+    # (for both nested closures and first-class top-level functions).
     from spacelang.errors import TypeError as SpaceTypeError
 
-    bad_prog = compile_py("def outer():\n    def f(x, y):\n        return x + y\n    return f\ng = outer()\ng(1)\n")
-    errors = []
-    for vm_type in (PythonVM, VM):
-        with pytest.raises(SpaceTypeError) as exc:
-            vm_type(bad_prog).run()
-        errors.append(exc.value)
-    assert type(errors[0]) is type(errors[1]) is SpaceTypeError
-    assert errors[0].msg == errors[1].msg
+    for bad_src in (
+        "def outer():\n    def f(x, y):\n        return x + y\n    return f\ng = outer()\ng(1)\n",
+        "def f(x, y):\n    return x + y\ng = f\ng(1)\n",
+    ):
+        bad_prog = compile_py(bad_src)
+        errors = []
+        for vm_type in (PythonVM, VM):
+            with pytest.raises(SpaceTypeError) as exc:
+                vm_type(bad_prog).run()
+            errors.append(exc.value)
+        assert type(errors[0]) is type(errors[1]) is SpaceTypeError
+        assert errors[0].msg == errors[1].msg
 
     # Legacy closure (CLOSURE_FLAG_LEGACY = 4) also exercises the zero-dict fast path.
     from spacelang.ir import CLOSURE_FLAG_LEGACY

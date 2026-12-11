@@ -17,6 +17,7 @@ from .ir import (
     OP,
     Program,
 )
+from .pyfront_desugar import desugar_module
 
 BUILTIN_IDS = {
     "print": int(BuiltinID.PRINT),
@@ -56,7 +57,7 @@ class _LocalNameCollector(ast.NodeVisitor):
         self.global_names: set[str] = set()
         self.nonlocal_names: set[str] = set()
         self.loaded_names: set[str] = set()
-        self.nested_functions: list[ast.FunctionDef] = []
+        self.nested_functions: list[ast.FunctionDef | ast.Lambda] = []
         self._excluded_loads: set[str] = set()
 
     def _bind(self, name: str) -> None:
@@ -86,6 +87,19 @@ class _LocalNameCollector(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._bind(node.name)
+        for default in node.args.defaults:
+            self.visit(default)
+        for default in node.args.kw_defaults:
+            if default is not None:
+                self.visit(default)
+        self.nested_functions.append(node)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in node.args.defaults:
+            self.visit(default)
+        for default in node.args.kw_defaults:
+            if default is not None:
+                self.visit(default)
         self.nested_functions.append(node)
 
     @staticmethod
@@ -132,10 +146,146 @@ class _LocalNameCollector(ast.NodeVisitor):
     def visit_SetComp(self, node: ast.SetComp) -> None:
         self._visit_comprehension(node.generators, [node.elt])
 
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+
+class _ModuleAnalyzer(ast.NodeVisitor):
+    """Collect module-level functions, lambdas, rebindings, and value loads."""
+
+    def __init__(self) -> None:
+        self.toplevel_defs: list[tuple[ast.FunctionDef, bool]] = []
+        self.toplevel_lambdas: list[ast.Lambda] = []
+        self.module_assigned_names: set[str] = set()
+        self.value_loaded_names: set[str] = set()
+        self._in_function_depth = 0
+        self._in_conditional_depth = 0
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        for default in node.args.defaults:
+            self.visit(default)
+        for default in node.args.kw_defaults:
+            if default is not None:
+                self.visit(default)
+        if self._in_function_depth == 0:
+            self.toplevel_defs.append((node, self._in_conditional_depth > 0))
+        self._in_function_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._in_function_depth -= 1
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in node.args.defaults:
+            self.visit(default)
+        for default in node.args.kw_defaults:
+            if default is not None:
+                self.visit(default)
+        if self._in_function_depth == 0:
+            self.toplevel_lambdas.append(node)
+        self._in_function_depth += 1
+        try:
+            self.visit(node.body)
+        finally:
+            self._in_function_depth -= 1
+
+    def _visit_conditional_block(self, node: ast.AST) -> None:
+        if self._in_function_depth == 0:
+            self._in_conditional_depth += 1
+            try:
+                self.generic_visit(node)
+            finally:
+                self._in_conditional_depth -= 1
+        else:
+            self.generic_visit(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        if self._in_function_depth == 0:
+            self._in_conditional_depth += 1
+            try:
+                for stmt in node.body:
+                    self.visit(stmt)
+                for stmt in node.orelse:
+                    self.visit(stmt)
+            finally:
+                self._in_conditional_depth -= 1
+        else:
+            for stmt in node.body:
+                self.visit(stmt)
+            for stmt in node.orelse:
+                self.visit(stmt)
+
+    def visit_While(self, node: ast.While) -> None:
+        self._visit_conditional_block(node)
+
+    def visit_For(self, node: ast.For) -> None:
+        self._visit_conditional_block(node)
+
+    def visit_Try(self, node: ast.Try) -> None:
+        self._visit_conditional_block(node)
+
+    def visit_With(self, node: ast.With) -> None:
+        self._visit_conditional_block(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if not isinstance(node.func, ast.Name):
+            self.visit(node.func)
+        for arg in node.args:
+            self.visit(arg)
+        for kw in node.keywords:
+            self.visit(kw.value)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        if self._in_function_depth == 0:
+            for alias in node.names:
+                self.module_assigned_names.add(alias.asname or alias.name.split(".", 1)[0])
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if self._in_function_depth == 0:
+            for alias in node.names:
+                if alias.name != "*":
+                    self.module_assigned_names.add(alias.asname or alias.name)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Store):
+            if self._in_function_depth == 0:
+                self.module_assigned_names.add(node.id)
+        elif isinstance(node.ctx, ast.Load):
+            self.value_loaded_names.add(node.id)
+
+    def _visit_comp(
+        self,
+        generators: list[ast.comprehension],
+        body_exprs: list[ast.expr],
+    ) -> None:
+        # Comprehension `for` targets bind only comprehension-local temp slots,
+        # not module globals, whereas `:=` inside comprehensions DOES bind in
+        # the enclosing scope (handled normally by visit_Name).
+        for gen in generators:
+            self.visit(gen.iter)
+            for cond in gen.ifs:
+                self.visit(cond)
+        for expr in body_exprs:
+            self.visit(expr)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comp(node.generators, [node.elt])
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comp(node.generators, [node.elt])
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comp(node.generators, [node.key, node.value])
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comp(node.generators, [node.elt])
+
 
 @dataclass
 class _FunctionScope:
-    node: ast.FunctionDef
+    node: ast.FunctionDef | ast.Lambda
     local_names: set[str]
     assigned_names: list[str]
     global_names: set[str]
@@ -186,7 +336,7 @@ class _FunctionSignature:
 
 
 def _extract_signature(
-    node: ast.FunctionDef,
+    node: ast.FunctionDef | ast.Lambda,
     default_temps: dict[str, str] | None = None,
 ) -> _FunctionSignature:
     positional_only_names = [arg.arg for arg in node.args.posonlyargs]
@@ -223,8 +373,10 @@ class PyFront:
         self.function_nodes: dict[str, ast.FunctionDef] = {}
         self.function_id_by_node: dict[int, int] = {}
         self.function_scopes: dict[int, _FunctionScope] = {}
+        self.function_value_temps: dict[str, str] = {}
+        self.rebound_function_names: set[str] = set()
         self.next_func_id = 0
-        self.pending_nested_functions: list[ast.FunctionDef] = []
+        self.pending_nested_functions: list[ast.FunctionDef | ast.Lambda] = []
         self.next_temp_id = 0
         self.source_names: set[str] = set()
         self.name_overrides: list[dict[str, str]] = []
@@ -281,6 +433,8 @@ class PyFront:
             and name in self.locals_stack[-1]
         ):
             _emit(self.instrs, OP.LOAD_LOCAL, self.locals_stack[-1][name], line=line)
+        elif name in self.function_value_temps:
+            _emit(self.instrs, OP.LOAD_GLOBAL, self._name_id(self.function_value_temps[name]), line=line)
         else:
             _emit(self.instrs, OP.LOAD_GLOBAL, self._name_id(name), line=line)
 
@@ -318,25 +472,32 @@ class PyFront:
 
     def _nested_function_for_call(self, name: str) -> ast.FunctionDef | None:
         for scope in reversed(self.function_scope_stack):
-            if scope.node.name == name and name in scope.free_names:
+            if isinstance(scope.node, ast.FunctionDef) and scope.node.name == name and name in scope.free_names:
                 return scope.node
             if name in scope.global_names:
                 return None
             if name in scope.local_names:
                 return next(
-                    (child.node for child in scope.children if child.node.name == name),
+                    (
+                        child.node
+                        for child in scope.children
+                        if isinstance(child.node, ast.FunctionDef) and child.node.name == name
+                    ),
                     None,
                 )
         return None
 
     def _build_function_scope(
         self,
-        node: ast.FunctionDef,
+        node: ast.FunctionDef | ast.Lambda,
         ancestors: list[_FunctionScope],
     ) -> _FunctionScope:
         collector = _LocalNameCollector()
-        for stmt in node.body:
-            collector.visit(stmt)
+        if isinstance(node, ast.Lambda):
+            collector.visit(node.body)
+        else:
+            for stmt in node.body:
+                collector.visit(stmt)
         sig = _extract_signature(node)
         parameter_names = set(sig.all_local_parameters)
         conflicting = collector.global_names & collector.nonlocal_names
@@ -439,6 +600,26 @@ class PyFront:
 
         if isinstance(node, ast.Name):
             self._load_name(node.id, getattr(node, "lineno", 0))
+            return
+
+        if isinstance(node, ast.NamedExpr):
+            line = getattr(node, "lineno", 0)
+            if not isinstance(node.target, ast.Name):
+                raise ParseError(line=line, ip=0, msg="assignment expression target must be a name")
+            target_name = node.target.id
+            if any(target_name in overrides for overrides in self.name_overrides):
+                raise ParseError(
+                    line=line,
+                    ip=0,
+                    msg=f"assignment expression cannot rebind comprehension iteration variable {target_name!r}",
+                )
+            self._compile_expr(node.value)
+            _emit(self.instrs, OP.STACK, 1, line=line)
+            self._store_name(target_name, line)
+            return
+
+        if isinstance(node, ast.Lambda):
+            self._compile_lambda(node)
             return
 
         if isinstance(node, ast.IfExp):
@@ -1040,7 +1221,7 @@ class PyFront:
             line=line,
         )
 
-    def _compile_function(self, node: ast.FunctionDef, *, nested: bool = False) -> None:
+    def _compile_function(self, node: ast.FunctionDef | ast.Lambda, *, nested: bool = False) -> None:
         line = getattr(node, "lineno", 0)
         sig = _extract_signature(node)
         if any(
@@ -1052,17 +1233,27 @@ class PyFront:
         if func_id is None:
             func_id = self._next_func_id()
             self.function_id_by_node[id(node)] = func_id
+        signature = sig
         if not nested:
-            self.function_ids[node.name] = func_id
-            signature = self.function_signatures.get(node.name)
-            if signature is None:
-                sig.default_temps = {parameter_name: self._new_temp_name() for parameter_name in sig.defaults}
-                self.function_signatures[node.name] = sig
+            assert isinstance(node, ast.FunctionDef)
+            if node.name in self.rebound_function_names:
+                sig.default_temps = {
+                    parameter_name: self._new_temp_name() for parameter_name in sig.defaults
+                }
                 signature = sig
             else:
-                sig.default_temps = signature.default_temps
-                self.function_signatures[node.name] = sig
-                signature = sig
+                self.function_ids[node.name] = func_id
+                existing_sig = self.function_signatures.get(node.name)
+                if existing_sig is None:
+                    sig.default_temps = {
+                        parameter_name: self._new_temp_name() for parameter_name in sig.defaults
+                    }
+                    self.function_signatures[node.name] = sig
+                    signature = sig
+                else:
+                    sig.default_temps = existing_sig.default_temps
+                    self.function_signatures[node.name] = sig
+                    signature = sig
             for parameter_name, default in (*sig.positional_defaults, *sig.keyword_only_defaults):
                 self._compile_expr(default)
                 self._store_name(signature.default_temps[parameter_name], line)
@@ -1096,10 +1287,20 @@ class PyFront:
         self.function_scope_stack.append(scope)
 
         for name in sorted(scope.captured_names):
-            _emit(self.instrs, OP.CELLIFY, local_scope[name], line=node.lineno)
+            _emit(self.instrs, OP.CELLIFY, local_scope[name], line=line)
         for index, name in enumerate(scope.free_names):
-            _emit(self.instrs, OP.LOAD_DEREF, index, line=node.lineno)
-            _emit(self.instrs, OP.STORE_LOCAL, local_scope[name], line=node.lineno)
+            _emit(self.instrs, OP.LOAD_DEREF, index, line=line)
+            _emit(self.instrs, OP.STORE_LOCAL, local_scope[name], line=line)
+
+        if isinstance(node, ast.Lambda):
+            self._compile_expr(node.body)
+            self.global_names_stack.pop()
+            self.locals_stack.pop()
+            self.function_scope_stack.pop()
+            self.loop_stack = enclosing_loops
+            _emit(self.instrs, OP.RET, line=line)
+            self.funcs[func_id] = (start_ip, len(self.instrs))
+            return
 
         for stmt in node.body:
             self._compile_stmt(stmt)
@@ -1110,6 +1311,60 @@ class PyFront:
         _emit(self.instrs, OP.PUSH_NONE, line=line)
         _emit(self.instrs, OP.RET, line=line)
         self.funcs[func_id] = (start_ip, len(self.instrs))
+        if not nested:
+            if node.name in self.rebound_function_names:
+                self._emit_closure(
+                    func_id,
+                    signature,
+                    cell_count=0,
+                    default_temps=signature.default_temps,
+                    line=line,
+                )
+                _emit(self.instrs, OP.STORE_GLOBAL, self._name_id(node.name), line=line)
+            elif node.name in self.function_value_temps:
+                self._emit_closure(
+                    func_id,
+                    signature,
+                    cell_count=0,
+                    default_temps=signature.default_temps,
+                    line=line,
+                )
+                _emit(
+                    self.instrs,
+                    OP.STORE_GLOBAL,
+                    self._name_id(self.function_value_temps[node.name]),
+                    line=line,
+                )
+
+    def _compile_lambda(self, node: ast.Lambda) -> None:
+        line = getattr(node, "lineno", 0)
+        scope = self.function_scopes[id(node)]
+        func_id = self.function_id_by_node[id(node)]
+        for name in scope.free_names:
+            if (
+                name not in self.global_names_stack[-1]
+                and name in self.locals_stack[-1]
+            ):
+                _emit(
+                    self.instrs,
+                    OP.LOAD_CELL_REF,
+                    self.locals_stack[-1][name],
+                    line=line,
+                )
+            else:
+                raise ParseError(
+                    line=line,
+                    ip=0,
+                    msg=f"cannot capture enclosing name {name!r}",
+                )
+        self._emit_closure(
+            func_id,
+            _extract_signature(node),
+            cell_count=len(scope.free_names),
+            default_temps=None,
+            line=line,
+        )
+        self.pending_nested_functions.append(node)
 
     def _compile_nested_function(self, node: ast.FunctionDef) -> None:
         line = getattr(node, "lineno", 0)
@@ -1343,6 +1598,8 @@ class PyFront:
         self.source_names = {
             node.id for node in ast.walk(self._module) if isinstance(node, ast.Name)
         }
+        analyzer = _ModuleAnalyzer()
+        analyzer.visit(self._module)
 
         def assign_function_ids(scope: _FunctionScope) -> None:
             func_id = self._next_func_id()
@@ -1350,18 +1607,46 @@ class PyFront:
             for child in scope.children:
                 assign_function_ids(child)
 
-        for stmt in self._module.body:
-            if isinstance(stmt, ast.FunctionDef):
-                scope = self._build_function_scope(stmt, [])
-                assign_function_ids(scope)
-                self.function_ids[stmt.name] = self.function_id_by_node[id(stmt)]
-                self.function_nodes[stmt.name] = stmt
-                sig = _extract_signature(stmt)
-                sig.default_temps = {
-                    parameter_name: self._new_temp_name()
-                    for parameter_name in sig.defaults
-                }
-                self.function_signatures[stmt.name] = sig
+        def_counts: dict[str, int] = {}
+        conditional_defs: set[str] = set()
+        for fn_node, is_conditional in analyzer.toplevel_defs:
+            def_counts[fn_node.name] = def_counts.get(fn_node.name, 0) + 1
+            if is_conditional:
+                conditional_defs.add(fn_node.name)
+            scope = self._build_function_scope(fn_node, [])
+            assign_function_ids(scope)
+
+        for lam_node in analyzer.toplevel_lambdas:
+            scope = self._build_function_scope(lam_node, [])
+            assign_function_ids(scope)
+
+        rebound_via_global: set[str] = set()
+        for scope in self.function_scopes.values():
+            rebound_via_global.update(set(scope.assigned_names) & scope.global_names)
+
+        self.rebound_function_names = {
+            name
+            for name, count in def_counts.items()
+            if count > 1
+            or name in conditional_defs
+            or name in analyzer.module_assigned_names
+            or name in rebound_via_global
+        }
+
+        for fn_node, _is_conditional in analyzer.toplevel_defs:
+            if fn_node.name in self.rebound_function_names:
+                continue
+            self.function_ids[fn_node.name] = self.function_id_by_node[id(fn_node)]
+            self.function_nodes[fn_node.name] = fn_node
+            sig = _extract_signature(fn_node)
+            sig.default_temps = {
+                parameter_name: self._new_temp_name()
+                for parameter_name in sig.defaults
+            }
+            self.function_signatures[fn_node.name] = sig
+            if fn_node.name in analyzer.value_loaded_names:
+                self.function_value_temps[fn_node.name] = self._new_temp_name()
+
         for stmt in self._module.body:
             self._compile_stmt(stmt)
         _emit(self.instrs, OP.HALT)
@@ -1374,7 +1659,7 @@ class PyFront:
         return Program(instrs=self.instrs, names=self.names, labels=self.labels, funcs=self.funcs, try_table=[])
 
     def compile_module(self, node: ast.Module) -> Program:
-        self._module = node
+        self._module = desugar_module(node)
         return self.compile()
 
 

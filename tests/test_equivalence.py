@@ -906,3 +906,93 @@ def test_standalone_sandbox_dense_builtin_parity_across_all_call_opcodes() -> No
                     run_fn(prog)
                 assert exc.value.code == "unsafe_operation", (name, bid, exc.value)
 
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_equivalence_for_walrus_decorators_and_lambdas(engine: str) -> None:
+    # 1. Walrus refactor matches non-walrus equivalent (and catches divergence).
+    eq_walrus = verify_behavioral(
+        compile_py("def f(xs):\n    out = [y * 2 for x in xs if (y := x + 1) > 2]\n    return out\n"),
+        compile_py("def f(xs):\n    out = []\n    for x in xs:\n        y = x + 1\n        if y > 2:\n            out.append(y * 2)\n    return out\n"),
+        engine=engine,
+    )
+    assert eq_walrus["ok"] is True, eq_walrus
+
+    diff_walrus = verify_behavioral(
+        compile_py("def f(xs):\n    return [y * 2 for x in xs if (y := x + 1) > 2]\n"),
+        compile_py("def f(xs):\n    return [y * 3 for x in xs if (y := x + 1) > 2]\n"),
+        engine=engine,
+    )
+    assert diff_walrus["ok"] is False and diff_walrus["error"] == "not_equivalent", diff_walrus
+
+    # 2. Nested @memoize recursion inside solve(n) matches iterative solve(n) across probed inputs.
+    memo_fib = (
+        "def solve(n):\n"
+        "    if n < 0:\n"
+        "        return 0\n"
+        "    def memo(fn):\n"
+        "        cache = {}\n"
+        "        def wrap(k):\n"
+        "            if k in cache:\n"
+        "                return cache[k]\n"
+        "            val = fn(k)\n"
+        "            cache[k] = val\n"
+        "            return val\n"
+        "        return wrap\n"
+        "    @memo\n"
+        "    def fib(k):\n"
+        "        return k if k < 2 else fib(k - 1) + fib(k - 2)\n"
+        "    return fib(n)\n"
+        "print(solve(10))\n"
+    )
+    iter_fib = (
+        "def solve(n):\n"
+        "    if n < 0:\n"
+        "        return 0\n"
+        "    a = 0\n"
+        "    b = 1\n"
+        "    for _ in range(n):\n"
+        "        a, b = b, a + b\n"
+        "    return a\n"
+        "print(solve(10))\n"
+    )
+    eq_dec = verify_behavioral(compile_py(memo_fib), compile_py(iter_fib), engine=engine)
+    assert eq_dec["ok"] is True, eq_dec
+
+    # 3. Non-callable decorator return (@lambda f: 42) matches constant refactor
+    #    with zero leaked __spacelang_temp_* globals.
+    eq_const = verify_behavioral(
+        compile_py("def f(x):\n    @lambda fn: 42\n    def answer():\n        return 0\n    return answer + x\nresult = f(8)\n"),
+        compile_py("def f(x):\n    return 42 + x\nresult = f(8)\n"),
+        engine=engine,
+    )
+    assert eq_const["ok"] is True, eq_const
+
+    # 4. Lambda closure refactor matches nested def closure.
+    eq_lam = verify_behavioral(
+        compile_py("def make(x):\n    return lambda y=5: x + y\nresult = (make(3)(), make(3)(7))\n"),
+        compile_py("def make(x):\n    def add(y=5):\n        return x + y\n    return add\nresult = (make(3)(), make(3)(7))\n"),
+        engine=engine,
+    )
+    assert eq_lam["ok"] is True, eq_lam
+
+    # 5. Module-level decorated refactor aligns cleanly and leaks zero __spacelang_temp_* globals.
+    mod_dec_a = (
+        "def double(fn):\n"
+        "    return lambda x: fn(x) * 2\n"
+        "@double\n"
+        "def inc(x):\n"
+        "    return x + 1\n"
+        "result = inc(5)\n"
+    )
+    mod_dec_b = (
+        "def double(fn):\n"
+        "    return lambda x: fn(x) + fn(x)\n"
+        "@double\n"
+        "def inc(x):\n"
+        "    return 1 + x\n"
+        "result = inc(5)\n"
+    )
+    eq_mod_dec = verify_behavioral(compile_py(mod_dec_a), compile_py(mod_dec_b), engine=engine)
+    assert eq_mod_dec["ok"] is True, eq_mod_dec
+
+
