@@ -139,3 +139,30 @@ export async function fetchLlmStatus(headers = {}) {
     return null;
   }
 }
+
+export async function testLlmConnection(headers = {}) {
+  let response;
+  try {
+    response = await fetch("api/llm-test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: "{}",
+    });
+  } catch (error) {
+    return { ok: false, error: "network_error", message: String(error?.message ?? error) };
+  }
+  let body = {};
+  try {
+    body = await response.json();
+  } catch {
+    body = {};
+  }
+  if (response.ok && body.ok) return body;
+  return {
+    ok: false,
+    status: response.status,
+    error: body.error || "request_failed",
+    message: body.message || "",
+    retry_after: body.retry_after,
+  };
+}

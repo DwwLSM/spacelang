@@ -20,7 +20,7 @@ import threading
 import time
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from urllib.parse import urlsplit
 
 from ..asm import assemble
@@ -35,7 +35,7 @@ from ..ir import (
     SP_FORMAT_VERSION,
     SP_MAGIC_PREFIX,
 )
-from ..llm_client import LLMError, chat
+from ..llm_client import LLMError, chat, chat_stream, test_connection
 from ..pyfront import compile_py
 from ..web_bridge import VERIFY_MODES, convert, verify_py
 
@@ -1631,6 +1631,109 @@ def chat_reply(
     }
 
 
+def chat_reply_stream(
+    config: LLMConfig,
+    page: str,
+    messages: Any,
+    *,
+    bucket: TokenBucket,
+    gate: Gate,
+    context: Any = None,
+) -> Iterator[tuple[str, Any]]:
+    """Streaming assistant turn yielding ``("ready", None)``, ``("delta", text)``, and ``("done", payload)``.
+
+    Input validation and token-bucket checks run synchronously before the
+    iterator is returned; opening the upstream stream runs on the first step
+    (before yielding ``"ready"``) so auth/HTTP/gate errors still surface as
+    normal JSON HTTP errors before SSE headers are sent.
+    """
+    if not config.api_key:
+        raise LLMError("no_key", "no API key is configured")
+    history = normalise_chat_history(messages)
+    cleaned_context = normalise_chat_context(context)
+    if page not in CHAT_SYSTEM_PROMPTS:
+        page = "home"
+
+    wait = bucket.take()
+    if wait is not None:
+        raise LLMError(
+            "rate_limited",
+            "the shared request budget is exhausted",
+            retry_after=round(wait, 1),
+        )
+
+    model_messages = _build_chat_messages_for_model(page, history, cleaned_context)
+
+    def _stream() -> Iterator[tuple[str, Any]]:
+        with gate:
+            upstream = chat_stream(
+                config.base_url,
+                config.api_key or "",
+                config.model,
+                model_messages,
+                max_tokens=config.max_output_tokens,
+                temperature=config.temperature,
+                timeout=config.timeout,
+                disable_thinking=config.disable_thinking,
+                allow_truncation=True,
+            )
+            try:
+                yield ("ready", None)
+                for kind, value in upstream:
+                    if kind == "delta":
+                        yield ("delta", value)
+                    elif kind == "done":
+                        final_content = _postprocess_chat_answer(
+                            history,
+                            value["content"],
+                            verify_mode=config.verify_mode,
+                            context=cleaned_context,
+                        )
+                        yield (
+                            "done",
+                            {
+                                "ok": True,
+                                "page": page,
+                                "reply": {"role": "assistant", "content": final_content},
+                                "truncated": bool(value.get("truncated")),
+                                "model": value["model"],
+                                "usage": value["usage"],
+                            },
+                        )
+            finally:
+                close_fn = getattr(upstream, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+    return _stream()
+
+
+def test_llm_connection(
+    config: LLMConfig,
+    *,
+    bucket: TokenBucket,
+    gate: Gate,
+) -> dict[str, Any]:
+    """Verify configured endpoint, key, and model with a lightweight ping."""
+    if not config.api_key:
+        raise LLMError("no_key", "no API key is configured")
+    wait = bucket.take()
+    if wait is not None:
+        raise LLMError(
+            "rate_limited",
+            "the shared request budget is exhausted",
+            retry_after=round(wait, 1),
+        )
+    with gate:
+        return test_connection(
+            config.base_url,
+            config.api_key,
+            config.model,
+            timeout=min(config.timeout, 25.0),
+            disable_thinking=config.disable_thinking,
+        )
+
+
 def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None) -> dict[str, Any]:
     return {
         "base_url": config.base_url,
@@ -1660,6 +1763,7 @@ __all__ = [
     "TokenBucket",
     "build_messages",
     "chat_reply",
+    "chat_reply_stream",
     "chat_system_prompt",
     "generated_core_reference",
     "normalise_chat_context",
@@ -1669,4 +1773,5 @@ __all__ = [
     "refine_py",
     "resolve_config",
     "status",
+    "test_llm_connection",
 ]

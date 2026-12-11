@@ -99,6 +99,7 @@ function showStatus(target, text) {
 }
 
 let getChatContext = null;
+let applyChatCode = null;
 
 function summarizeTraceStep(step) {
   if (!step || typeof step !== "object") return null;
@@ -826,6 +827,12 @@ if (page === "editor") {
     if (errText) ctx.error = errText.slice(0, 500);
     return ctx;
   };
+  applyChatCode = (mode, code) => {
+    setSourceMode(mode);
+    editor.value = code;
+    scheduleWorkspaceSave();
+    editor.focus();
+  };
 } else if (page === "visualize") {
   const root = document.querySelector("#viz-root");
   let raw = sessionStorage.getItem("opt-sp-trace");
@@ -1047,8 +1054,12 @@ if (page === "editor") {
   const llmDialog = document.querySelector("#llm-settings");
   const llmSettings = initLLMSettings({ dialog: llmDialog, openers: [llmButton] });
   const syncButton = document.querySelector("#py-sync-button");
+  const syncCancelButton = document.querySelector("#py-sync-cancel");
   const syncStatus = document.querySelector("#py-sync-status");
+  const rejectedDetails = document.querySelector("#py-rejected-details");
+  const rejectedCode = document.querySelector("#py-rejected-code");
   let syncing = false;
+  let syncController = null;
   let lastSyncAt = 0;
   let autoTimer = null;
   let lastAttempt = null;
@@ -1060,6 +1071,19 @@ if (page === "editor") {
     syncStatus.classList.toggle("error", Boolean(text) && Boolean(isError));
   }
 
+  function setRejectedCandidate(code) {
+    if (!rejectedDetails || !rejectedCode) return;
+    if (code && code.trim()) {
+      rejectedCode.textContent = code;
+      rejectedDetails.hidden = false;
+      rejectedDetails.open = false;
+    } else {
+      rejectedCode.textContent = "";
+      rejectedDetails.hidden = true;
+      rejectedDetails.open = false;
+    }
+  }
+
   function updateSyncButton() {
     if (!syncButton) return;
     const mode = llmSettings.get().mode;
@@ -1067,6 +1091,7 @@ if (page === "editor") {
     const canSync = engine.state.py === "stale" || canDecompile;
     syncButton.hidden = mode === "off" || syncing || !canSync;
     syncButton.textContent = canDecompile ? "Generate Python" : "Sync with AI";
+    if (syncCancelButton) syncCancelButton.hidden = !syncing;
   }
 
   /**
@@ -1096,7 +1121,9 @@ if (page === "editor") {
       return;
     }
     syncing = true;
+    syncController = new AbortController();
     lastAttempt = { py: panes.py.value, spasm };
+    setRejectedCandidate("");
     if (syncButton) syncButton.disabled = true;
     updateSyncButton();
     setSyncStatus("asking the model\u2026");
@@ -1105,9 +1132,11 @@ if (page === "editor") {
         py: panes.py.value,
         spasm,
         headers: llmHeaders(llmSettings.get()),
+        signal: syncController.signal,
       });
       if (!result.ok) {
-        setSyncStatus(describeError(result), true);
+        setSyncStatus(describeError(result), result.error !== "cancelled");
+        if (result.rejected_py) setRejectedCandidate(result.rejected_py);
         return;
       }
       if (panes.spasm.value !== spasm) {
@@ -1121,16 +1150,18 @@ if (page === "editor") {
       engine.setState("py", isBehavioral ? "equivalent" : "synced");
       const tokens = result.usage?.completion_tokens;
       const tokenPart = tokens ? ` \u00b7 ${tokens} output tokens` : "";
+      const repairPart = result.attempts > 1 ? ` \u00b7 repaired in ${result.attempts} attempts` : "";
       if (isBehavioral) {
         const b = result.behavioral ?? {};
         const cases = b.cases_run ? `${b.cases_passed ?? 0}/${b.cases_run} cases` : "behavioral";
         const eng = b.engine ? ` \u00b7 ${b.engine}` : "";
-        setSyncStatus(`mirror verified (behavioral \u00b7 ${cases}${eng})${tokenPart}`);
+        setSyncStatus(`mirror verified (behavioral \u00b7 ${cases}${eng}${repairPart})${tokenPart}`);
       } else {
-        setSyncStatus(`mirror verified (exact)${tokenPart}`);
+        setSyncStatus(`mirror verified (exact${repairPart})${tokenPart}`);
       }
     } finally {
       syncing = false;
+      syncController = null;
       lastSyncAt = Date.now();
       if (syncButton) syncButton.disabled = false;
       updateSyncButton();
@@ -1139,6 +1170,9 @@ if (page === "editor") {
   }
 
   syncButton?.addEventListener("click", () => void syncPy());
+  syncCancelButton?.addEventListener("click", () => {
+    syncController?.abort();
+  });
   llmDialog?.addEventListener("close", () => {
     updateSyncButton();
     if (llmSettings.get().mode !== "auto") clearTimeout(autoTimer);
@@ -1271,8 +1305,17 @@ if (page === "editor") {
   });
 
   panes.sp.addEventListener("input", renderPreview);
-  panes.spasm.addEventListener("input", updateSyncButton);
+  panes.spasm.addEventListener("input", () => {
+    if (syncing) syncController?.abort();
+    updateSyncButton();
+  });
   panes.py.addEventListener("input", updateSyncButton);
+
+  applyChatCode = (mode, code) => {
+    const targetPane = mode === "python" ? "py" : "spasm";
+    panes[targetPane].value = code;
+    void engine.start(targetPane);
+  };
 
   getChatContext = () => {
     const ctx = { py_state: engine.state.py };
@@ -1373,6 +1416,7 @@ if (chatPanel) {
         page,
         drawer: page !== "home",
         getContext: getChatContext,
+        onApplyCode: applyChatCode,
       })
     )
     .catch((error) => console.error("Assistant failed to load:", error));

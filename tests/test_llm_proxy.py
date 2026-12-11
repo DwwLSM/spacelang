@@ -1351,3 +1351,157 @@ def test_chat_warns_on_unsupported_python_and_broken_multiline_spasm(stub_llm):
     reply = body["reply"]["content"]
     assert "Compiler note:" in reply
     assert "Assembly check failed:" in reply
+
+
+def _parse_sse(raw_bytes: bytes) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    text = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+    for block in text.split("\n\n"):
+        block = block.strip()
+        if not block:
+            continue
+        ev_name = "message"
+        data_lines = []
+        for line in block.split("\n"):
+            if line.startswith("event:"):
+                ev_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append((ev_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_chat_stream_emits_deltas_and_done_with_compiled_sp():
+    chunks = ["```spasm\nPUSH_INT 1\n", "PUSH_INT 2\nOP 1\nHALT\n```"]
+
+    class _SSEHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            self.server.requests.append(body)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            for idx, piece in enumerate(chunks):
+                frame = {
+                    "model": "Socrates",
+                    "choices": [{"delta": {"content": piece}, "finish_reason": None}],
+                }
+                self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            final = {
+                "model": "Socrates",
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135},
+            }
+            self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    sse = ThreadingHTTPServer(("127.0.0.1", 0), _SSEHandler)
+    sse.requests = []
+    thread = threading.Thread(target=sse.serve_forever, daemon=True)
+    thread.start()
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(sse))
+    try:
+        req = Request(
+            f"{url}/api/chat-stream",
+            data=json.dumps({
+                "page": "editor",
+                "messages": [{"role": "user", "content": "Show 1 + 2 in spasm"}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=20) as resp:
+            assert resp.status == 200
+            assert "text/event-stream" in (resp.headers.get("Content-Type") or "")
+            events = _parse_sse(resp.read())
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        sse.shutdown()
+        sse.server_close()
+
+    assert sse.requests[0]["stream"] is True
+    deltas = [data["text"] for name, data in events if name == "delta"]
+    done_events = [data for name, data in events if name == "done"]
+    assert "".join(deltas) == "".join(chunks)
+    assert len(done_events) == 1
+    assert done_events[0]["ok"] is True
+    assert "```sp\n" in done_events[0]["reply"]["content"]
+    assert done_events[0]["usage"]["prompt_tokens"] == 120
+
+
+def test_chat_stream_returns_json_errors_before_sse_headers(stub_llm):
+    # Upstream 401 returns JSON 502 bad_key before SSE starts.
+    stub_llm.status_code = 401
+    stub_llm.payload = {"error": {"message": "invalid token"}}
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        req = Request(
+            f"{url}/api/chat-stream",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc:
+            urlopen(req, timeout=10)
+        assert exc.value.code == 502
+        err_body = json.loads(exc.value.read())
+        assert err_body["error"] == "bad_key"
+        assert "invalid token" in err_body["message"]
+
+        # Unknown field returns JSON 400.
+        bad_req = Request(
+            f"{url}/api/chat-stream",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "system": "x"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as bad_exc:
+            urlopen(bad_req, timeout=10)
+        assert bad_exc.value.code == 400
+        assert json.loads(bad_exc.value.read())["error"] == "unknown_field"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_llm_test_endpoint_happy_path_and_failures(stub_llm):
+    _stub_reply(stub_llm, "OK")
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        llm=_llm(stub_llm, rate_limit_rpm=100, rate_limit_burst=10),
+    )
+    try:
+        req = Request(
+            f"{url}/api/llm-test",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=10) as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read())
+        assert body["ok"] is True
+        assert body["model"] == "Socrates"
+        assert isinstance(body["latency_ms"], int)
+
+        stub_llm.status_code = 401
+        stub_llm.payload = {"error": {"message": "bad api key"}}
+        with pytest.raises(HTTPError) as exc:
+            urlopen(req, timeout=10)
+        assert exc.value.code == 502
+        err_body = json.loads(exc.value.read())
+        assert err_body["error"] == "bad_key"
+        assert "bad api key" in err_body["message"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
