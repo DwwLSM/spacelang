@@ -65,6 +65,11 @@ public:
     std::uint64_t last_steps() const { return last_steps_; }
 
 private:
+    struct FuncBounds {
+        std::int64_t entry = -1;
+        std::int64_t end = -1;
+    };
+
     struct Frame {
         std::int64_t return_ip;
         std::vector<Value> locals;
@@ -86,9 +91,21 @@ private:
     };
 
     std::vector<Instr> instrs_;
+    std::vector<std::int64_t> extra_args_;
+    std::vector<pybind11::object> str_constants_;
     std::vector<Value> stack_;
-    std::unordered_map<std::int64_t, std::string> names_;
-    std::unordered_map<std::int64_t, std::pair<std::int64_t, std::int64_t>> funcs_;
+
+    // Dense 0-based tables for fast O(1) dispatch without hashing, paired with
+    // sparse fallback maps only for out-of-range synthetic IDs (>= 65536).
+    std::vector<std::string> dense_names_;
+    std::vector<bool> dense_name_present_;
+    std::vector<pybind11::object> dense_name_objects_;
+    std::unordered_map<std::int64_t, std::string> sparse_names_;
+    std::unordered_map<std::int64_t, pybind11::object> sparse_name_objects_;
+
+    std::vector<FuncBounds> dense_funcs_;
+    std::unordered_map<std::int64_t, FuncBounds> sparse_funcs_;
+
     std::unordered_map<std::int64_t, std::int64_t> try_end_by_ip_;
     std::vector<Frame> call_stack_;
     std::vector<TryFrame> try_stack_;
@@ -107,9 +124,6 @@ private:
     pybind11::object space_error_type_;
     pybind11::object runtime_error_type_;
     std::vector<pybind11::object> builtins_;
-    // Interned names for the global table, for attribute access and for the
-    // Cell/int attributes, so handlers never build a Python string.
-    std::unordered_map<std::int64_t, pybind11::object> name_objects_;
     pybind11::object cell_value_name_;
     pybind11::object cell_initialized_name_;
     pybind11::object bit_length_name_;
@@ -160,7 +174,7 @@ private:
     bool invoke_callable_object(
         const pybind11::object& callable,
         const std::vector<pybind11::object>& positional_values,
-        const pybind11::dict& keywords,
+        const pybind11::dict* keywords,
         std::int32_t line,
         bool record_call,
         std::int64_t& ip,
@@ -186,8 +200,9 @@ private:
     );
     void cache_python_objects();
     bool is_cell(const Value& value) const;
+    const FuncBounds* find_func(std::int64_t func_id) const noexcept;
     PyObject* name_object(std::int64_t name_id) const;
-    pybind11::object closure_field(const pybind11::object& closure, ClosureField field) const;
+    pybind11::object closure_field(PyObject* closure, ClosureField field) const;
     std::vector<pybind11::object> pop_positional_args(std::int64_t count);
     pybind11::dict pop_keyword_args(std::int64_t count, std::int32_t line);
     void pop_expanded_args(

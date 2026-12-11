@@ -588,3 +588,207 @@ def test_native_vm_matches_reference_space_errors(program):
     assert errors[0].line == errors[1].line
     assert errors[0].ip == errors[1].ip
     assert errors[0].msg == errors[1].msg
+
+
+def test_native_vm_vectorcall_zero_stack_and_heap_arities():
+    class Collector:
+        def collect(self, *args):
+            return sum(args)
+
+    # Exercises VectorcallArgs / VectorcallBorrowedArgs across 0, small (<=8), and heap (>8) arities.
+    src = """
+a = int()
+b = int("ff", 16)
+c = "abc".upper()
+d = "a-b-c".replace("-", "_", 1)
+e = helper.collect()
+f = helper.collect(1, 2)
+g = helper.collect(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+h = pyfn()
+i = pyfn(3, 4)
+j = pyfn(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+result = (a, b, c, d, e, f, g, h, i, j)
+"""
+    program = compile_py(src)
+    expected = (0, 255, "ABC", "a_b-c", 0, 3, 78, 0, 7, 78)
+
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        vm.globals_["helper"] = Collector()
+        vm.globals_["pyfn"] = lambda *args: sum(args)
+        vm.run()
+        assert vm.globals_["result"] == expected
+
+    # Also exercise Sandboxed CALL_BUILTIN with 12 positional args via builtin override.
+    twelve_builtin_src = """
+out = print(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+"""
+    twelve_prog = compile_py(twelve_builtin_src)
+    captured = []
+    vm = VM(twelve_prog)
+    res = vm.run_sandboxed(builtin_overrides={0: lambda *xs: captured.append(xs) or len(xs)})
+    assert res["steps"] > 0
+    assert captured == [(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)]
+    assert vm.globals_["out"] == 12
+
+    # Sandboxed CALL_METHOD with 0, 2, and 12 positional args (stack + heap VectorcallBorrowedArgs).
+    sandbox_str_prog = compile_py(
+        "r0 = 'hi'.upper()\n"
+        "r2 = 'a-b-c'.replace('-', '_', 1)\n"
+        "r_fmt = '{}{}{}{}{}{}{}{}{}{}{}{}'.format(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)\n"
+    )
+    from spacelang.equivalence import validate_format_string
+
+    vm_fmt = VM(sandbox_str_prog)
+    res_fmt = vm_fmt.run_sandboxed(format_validator=validate_format_string)
+    assert res_fmt["steps"] > 0
+    assert vm_fmt.globals_["r0"] == "HI"
+    assert vm_fmt.globals_["r2"] == "a_b-c"
+    assert vm_fmt.globals_["r_fmt"] == "123456789101112"
+
+
+def test_native_vm_closure_fast_path_and_slow_path_fallbacks():
+    src = """
+def make_closures(base):
+    def zero():
+        return base
+    def add2(a, b):
+        return base + a + b
+    def sum12(a, b, c, d, e, f, g, h, i, j, k, l):
+        return base + a + b + c + d + e + f + g + h + i + j + k + l
+    def with_default(x, y=10):
+        return base + x + y
+    def with_varargs(x, *rest):
+        total = base + x
+        for item in rest:
+            total = total + item
+        return total
+    return (zero, add2, sum12, with_default, with_varargs)
+
+z, a2, s12, wd, wv = make_closures(100)
+res = (
+    z(),
+    a2(5, 7),
+    s12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+    wd(3),
+    wd(3, 4),
+    wv(1, 2, 3, 4),
+)
+"""
+    program = compile_py(src)
+    expected = (100, 112, 178, 113, 107, 110)
+
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        vm.run()
+        assert vm.globals_["res"] == expected
+
+    # Verify sandboxed execution records fast-path closure calls identically.
+    cpp_vm = VM(program)
+    cpp_res = cpp_vm.run_sandboxed(record_calls=True)
+    assert cpp_res["steps"] > 0
+    assert cpp_vm.globals_["res"] == expected
+    recorded_args = [args for _fid, args in cpp_res["recorded_calls"]]
+    assert () in recorded_args
+    assert (5, 7) in recorded_args
+    assert (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) in recorded_args
+
+    # Wrong arity must fall back cleanly and raise identical TypeError on both engines.
+    bad_prog = compile_py("def f(x, y):\n    return x + y\ng = f\ng(1)\n")
+    errors = []
+    for vm_type in (PythonVM, VM):
+        with pytest.raises(SpaceError) as exc:
+            vm_type(bad_prog).run()
+        errors.append(exc.value)
+    assert type(errors[0]) is type(errors[1])
+    assert errors[0].msg == errors[1].msg
+
+    # Legacy closure (CLOSURE_FLAG_LEGACY = 4) also exercises the zero-dict fast path.
+    from spacelang.ir import CLOSURE_FLAG_LEGACY
+
+    legacy_prog = Program(
+        instrs=[
+            Instr(OP.DEF, [0, 2]),
+            Instr(OP.LOAD_LOCAL, [0]),
+            Instr(OP.LOAD_LOCAL, [1]),
+            Instr(OP.OP, [1]),
+            Instr(OP.RET),
+            Instr(OP.MAKE_CLOSURE, [0, 0, 0, 2, 0, 0, 0, CLOSURE_FLAG_LEGACY]),
+            Instr(OP.PUSH_INT, [19]),
+            Instr(OP.PUSH_INT, [23]),
+            Instr(OP.CALL_OBJ, [2]),
+            Instr(OP.HALT),
+        ],
+        funcs={0: (1, 5)},
+    )
+    for vm_type in (PythonVM, VM):
+        assert vm_type(legacy_prog).run() == 42
+
+
+def test_native_vm_fast_list_tuple_index_and_store_index_bounds():
+    src = """
+xs = [10, 20, 30]
+ts = (40, 50, 60)
+xs[1] = 25
+xs[-1] = 35
+out = (xs[0], xs[1], xs[-1], ts[0], ts[-1])
+"""
+    program = compile_py(src)
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        vm.run()
+        assert vm.globals_["out"] == (10, 25, 35, 40, 60)
+
+    for bad_src in ("xs = [1, 2]\nxs[5]\n", "xs = [1, 2]\nxs[-5]\n", "xs = [1, 2]\nxs[5] = 9\n", "ts = (1, 2)\nts[5]\n"):
+        bad_prog = compile_py(bad_src)
+        errors = []
+        for vm_type in (PythonVM, VM):
+            with pytest.raises(SpaceError) as exc:
+                vm_type(bad_prog).run()
+            errors.append(exc.value)
+        assert type(errors[0]) is type(errors[1])
+        assert errors[0].msg == errors[1].msg
+
+
+def test_native_vm_sparse_high_func_and_name_ids_fallback():
+    high_id = 70000
+    program = Program(
+        instrs=[
+            Instr(OP.DEF, [high_id, 1]),
+            Instr(OP.LOAD_LOCAL, [0]),
+            Instr(OP.PUSH_INT, [1]),
+            Instr(OP.OP, [1]),
+            Instr(OP.RET),
+            Instr(OP.PUSH_INT, [41]),
+            Instr(OP.CALL_USER, [high_id, 1]),
+            Instr(OP.STORE_GLOBAL, [high_id]),
+            Instr(OP.LOAD_GLOBAL, [high_id]),
+            Instr(OP.HALT),
+        ],
+        names={"answer": high_id},
+        funcs={high_id: (1, 5)},
+    )
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        assert vm.run() == 42
+        assert vm.globals_["answer"] == 42
+
+
+def test_traced_vm_snapshots_slotted_cell_and_closure():
+    from spacelang.vm_trace import TracedVM
+
+    program = compile_py(
+        "def make_adder(x):\n"
+        "    def add(y):\n"
+        "        return x + y\n"
+        "    return add\n"
+        "f = make_adder(7)\n"
+        "ans = f(5)\n"
+    )
+    vm = TracedVM(program)
+    vm.run()
+    assert vm.globals_["ans"] == 12
+    heap_types = {obj["type"] for step in vm.trace for obj in step["heap"].values()}
+    assert "Closure" in heap_types
+    assert "Cell" in heap_types
+

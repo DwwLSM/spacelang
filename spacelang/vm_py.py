@@ -30,12 +30,26 @@ from .modules import do_import
 
 
 class Cell:
+    __slots__ = ("value", "initialized")
+
     def __init__(self, value: Any = None, initialized: bool = False):
         self.value = value
         self.initialized = initialized
 
 
 class Closure:
+    __slots__ = (
+        "func_id",
+        "cells",
+        "arg_count",
+        "parameter_names",
+        "defaults",
+        "positional_count",
+        "vararg_name",
+        "kwarg_name",
+        "positional_only_count",
+    )
+
     def __init__(
         self,
         func_id: int,

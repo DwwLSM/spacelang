@@ -36,7 +36,7 @@ class TracedVM(VM):
     @staticmethod
     def _is_heap_object(value: Any) -> bool:
         return (
-            isinstance(value, (list, dict, tuple, set))
+            isinstance(value, (list, dict, tuple, set, Cell, Closure))
             or (
                 hasattr(value, "__dict__")
                 and not isinstance(value, (ModuleType, FunctionType, type))
