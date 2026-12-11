@@ -3,6 +3,7 @@ from __future__ import annotations
 import builtins as pybuiltins
 from dataclasses import dataclass, field
 import math
+import operator
 from typing import Any
 
 from .builtins_py import ALL_BUILTINS
@@ -500,6 +501,12 @@ class VM:
                         raise ParseError(line=0, ip=self.ip, msg=f"unsupported op_id {op_id}")
                     result = fn(lhs, rhs)
                 self._push(result)
+                self.ip += 1
+                continue
+
+            if op == OP.UNARY_INVERT:
+                operand = self._pop("unary operand")
+                self._push(operator.invert(operand))
                 self.ip += 1
                 continue
 

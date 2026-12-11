@@ -15,6 +15,8 @@ _CLOSURE_OPS = frozenset(
 )
 _MAX_FOLD_PASSES = 8
 _MAX_FOLD_INT_BITS = 16_384
+_MIN_INT64 = -(1 << 63)
+_MAX_INT64 = (1 << 63) - 1
 _MIN_POOL_INT_ABS = 5
 
 
@@ -105,8 +107,18 @@ def _fold_pass_once(program: Program) -> tuple[Program, bool]:
             can_fold = operation is not None
             if op_id in (BinOp.MOD, BinOp.FLOORDIV) and right == 0:
                 can_fold = False
-            if op_id == BinOp.MUL and left != 0 and right != 0:
+            elif op_id == BinOp.MUL and left != 0 and right != 0:
                 if abs(left).bit_length() + abs(right).bit_length() > _MAX_FOLD_INT_BITS:
+                    can_fold = False
+            elif op_id == BinOp.LSHIFT:
+                if (
+                    right < 0
+                    or right > _MAX_FOLD_INT_BITS
+                    or (left != 0 and abs(left).bit_length() > _MAX_FOLD_INT_BITS - right)
+                ):
+                    can_fold = False
+            elif op_id == BinOp.RSHIFT:
+                if right < 0 or right > _MAX_FOLD_INT_BITS:
                     can_fold = False
             if can_fold and operation is not None:
                 value = operation(left, right)
@@ -116,9 +128,21 @@ def _fold_pass_once(program: Program) -> tuple[Program, bool]:
                         Instr(OP.CALL, [int(BuiltinID.BOOL), 1], line=instrs[i].line),
                     ]
                     consumed = 3
-                elif isinstance(value, int) and value.bit_length() <= _MAX_FOLD_INT_BITS:
+                elif isinstance(value, int) and _MIN_INT64 <= value <= _MAX_INT64:
                     folded = [Instr(OP.PUSH_INT, [value], line=instrs[i].line)]
                     consumed = 3
+
+        if (
+            folded is None
+            and i + 1 < len(instrs)
+            and i + 1 not in targets
+            and instrs[i].op == OP.PUSH_INT
+            and instrs[i + 1].op == OP.UNARY_INVERT
+        ):
+            value = ~int(instrs[i].args[0])
+            if _MIN_INT64 <= value <= _MAX_INT64:
+                folded = [Instr(OP.PUSH_INT, [value], line=instrs[i].line)]
+                consumed = 2
 
         if (
             folded is None

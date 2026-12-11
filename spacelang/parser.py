@@ -80,10 +80,10 @@ def parse(token_stream) -> Program:
                     msg=f"invalid embedded name table: {exc}",
                 ) from exc
             break
-        if op_code not in range(53):
-            raise ParseError(line=op_line, ip=op_index, msg=f"unknown opcode {op_code}")
-
-        op = OP(op_code)
+        try:
+            op = OP(op_code)
+        except ValueError as exc:
+            raise ParseError(line=op_line, ip=op_index, msg=f"unknown opcode {op_code}") from exc
         args: list[int | str] = []
         if op == OP.CALL_KW:
             func_id, i = _parse_int_value(token_stream, i, op_line)
@@ -189,6 +189,7 @@ def parse(token_stream) -> Program:
             OP.DICT_MERGE,
             OP.DICT_UPDATE,
             OP.BUILD_SLICE,
+            OP.UNARY_INVERT,
         }:
             pass
 

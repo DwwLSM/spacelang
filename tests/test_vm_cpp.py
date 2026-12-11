@@ -169,6 +169,8 @@ def test_native_vm_supports_division_and_comparison():
 def test_native_vm_identity_matches_python_for_scalar_edge_cases():
     cases = [
         ("import math\nvalue = math.nan\nresult = value is value\n", {}, True),
+        ("left = 0.0\nright = -0.0\nresult = left is right\n", {}, False),
+        ("left = 0.0\nright = -0.0\nresult = left is not right\n", {}, True),
         ("left = 10 ** 100\nright = int(str(left))\nresult = left is right\n", {}, True),
         (
             "result = left is right\n",
@@ -317,6 +319,11 @@ def test_native_vm_matches_catch_only_and_finally_only_transitions():
         (9, 2, 3, True),
         (10, 2, 3, True),
         (11, 3, 2, True),
+        (18, 3, 4, 48),
+        (19, 48, 2, 12),
+        (20, 14, 11, 10),
+        (21, 10, 5, 15),
+        (22, 10, 6, 12),
     ],
 )
 def test_native_vm_supports_every_numeric_operator(op_id, left, right, expected):
@@ -444,6 +451,66 @@ def test_native_vm_concat_matches_reference_error_for_mixed_categories():
         errors[1].ip,
         errors[1].msg,
     )
+
+
+@pytest.mark.parametrize(
+    ("operand", "expected"),
+    [
+        (0, -1),
+        (5, -6),
+        (-1, 0),
+        ((1 << 63) - 1, -(1 << 63)),
+        (-(1 << 63), (1 << 63) - 1),
+    ],
+)
+def test_native_vm_unary_invert_int64_boundaries(operand, expected):
+    program = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [operand]),
+            Instr(OP.UNARY_INVERT),
+            Instr(OP.HALT),
+        ]
+    )
+    for vm_type in (PythonVM, VM):
+        assert vm_type(program).run() == expected
+
+
+def test_native_vm_rejects_reserved_name_table_opcode_53():
+    with pytest.raises(ValueError, match="invalid native VM opcode"):
+        VM(Program(instrs=[Instr(53, []), Instr(OP.HALT)]))
+
+
+def test_native_and_reference_vms_unwind_stale_try_frames_on_early_ret():
+    # Function 10000 enters TRY (catch=5) and immediately RETs without END_TRY.
+    # Caller has its own TRY (catch=12) and raises after the call returns.
+    # Both VMs must discard the stale inner TryFrame and route to the caller's catch=12.
+    program = Program(
+        instrs=[
+            Instr(OP.DEF, [10000, 0]),       # 0
+            Instr(OP.TRY, [5, 0]),           # 1
+            Instr(OP.PUSH_INT, [7]),         # 2
+            Instr(OP.RET),                   # 3
+            Instr(OP.END_TRY),               # 4
+            Instr(OP.PUSH_INT, [999]),       # 5 (stale inner catch - must NOT run)
+            Instr(OP.STORE_GLOBAL, [0]),     # 6
+            Instr(OP.END_TRY),               # 7
+            Instr(OP.TRY, [12, 0]),          # 8 (caller try)
+            Instr(OP.CALL, [10000, 0]),      # 9
+            Instr(OP.PUSH_STR, [4, ord("b"), ord("o"), ord("o"), ord("m")]),  # 10
+            Instr(OP.RAISE),                 # 11
+            Instr(OP.PUSH_INT, [42]),        # 12 (caller catch - MUST run)
+            Instr(OP.STORE_GLOBAL, [1]),     # 13
+            Instr(OP.END_TRY),               # 14
+            Instr(OP.HALT),                  # 15
+        ],
+        names={"stale": 0, "caller_caught": 1},
+        funcs={10000: (1, 8)},
+        try_table=[(1, 8, 5, 0), (8, 15, 12, 0)],
+    )
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(program)
+        vm.run()
+        assert vm.globals_ == {"caller_caught": 42}
 
 
 def test_native_vm_preserves_none_in_function_arguments_and_locals():

@@ -183,3 +183,27 @@ def test_dead_code_preserves_uncalled_toplevel_def_and_closures_but_strips_unrea
     opt_dead = optimize(dead_fn_prog, constant_pool=False)
     assert 10000 not in opt_dead.funcs
     assert VM(opt_dead).run() == 7
+
+
+def test_constant_folding_bitwise_and_shift_overflow_guards():
+    # Small bitwise expressions and chained unary ~ fold cleanly.
+    folded = optimize(compile_py("print(~(1 << 4), 1024 >> 3, 6 & 3, 6 | 3, 6 ^ 3)\n"), constant_pool=False)
+    pushed = [instr.args[0] for instr in folded.instrs if instr.op == OP.PUSH_INT]
+    assert pushed == [-17, 128, 2, 7, 5]
+    assert not any(instr.op in (OP.OP, OP.UNARY_INVERT) for instr in folded.instrs)
+
+    # Huge shift does NOT OOM the compiler and stays unfolded for runtime/sandbox handling.
+    huge_shift = optimize(compile_py("x = 1 << 100000000\n"), constant_pool=False)
+    assert any(instr.op == OP.OP and instr.args == [18] for instr in huge_shift.instrs)
+
+    # Shift exceeding int64 stays unfolded so C++ VM and encoder remain valid.
+    bigint_shift = optimize(compile_py("x = 1 << 100\n"), constant_pool=False)
+    assert any(instr.op == OP.OP and instr.args == [18] for instr in bigint_shift.instrs)
+    vm = VM(bigint_shift)
+    vm.run()
+    assert vm.globals_["x"] == 1 << 100
+    assert encode(bigint_shift)
+
+    # Negative shift counts are not folded so runtime ValueError is preserved.
+    neg_shift = optimize(compile_py("x = 1 << -1\n"), constant_pool=False)
+    assert any(instr.op == OP.OP and instr.args == [18] for instr in neg_shift.instrs)

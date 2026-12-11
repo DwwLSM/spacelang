@@ -1,13 +1,16 @@
 from spacelang import OP, Program, SpaceError, TypeError, compile_py, pack_bytes, quine
 from spacelang.errors import EncodingError
-from spacelang.ir import Instr
+from spacelang.ir import Instr, NAME_TABLE_OPCODE
 from spacelang.names import NameTable
 
 
 def test_import_and_ir_basics():
     assert OP.PUSH_INT == 7
     assert OP.HALT == 29
-    assert len(OP) == 53
+    assert OP.UNARY_INVERT == 54
+    assert NAME_TABLE_OPCODE == 53
+    assert NAME_TABLE_OPCODE not in {int(op) for op in OP}
+    assert len(OP) == 54
 
 
 def test_error_types_have_line_and_ip():

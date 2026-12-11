@@ -67,6 +67,8 @@ class OP(IntEnum):
     DICT_UPDATE = 50
     BUILD_SET = 51
     BUILD_SLICE = 52
+    # 53 is reserved for NAME_TABLE_OPCODE in the .sp wire format.
+    UNARY_INVERT = 54
 
 
 class BinOp(IntEnum):
@@ -87,6 +89,11 @@ class BinOp(IntEnum):
     IS_NOT = 15
     FLOORDIV = 16
     POW = 17
+    LSHIFT = 18
+    RSHIFT = 19
+    BITAND = 20
+    BITOR = 21
+    BITXOR = 22
 
 
 class BuiltinID(IntEnum):
@@ -158,6 +165,11 @@ BINOP_SPECS: tuple[BinOpSpec, ...] = (
     BinOpSpec(BinOp.IS_NOT, "is not", ast.IsNot, operator.is_not, foldable=False),
     BinOpSpec(BinOp.FLOORDIV, "//", ast.FloorDiv, operator.floordiv, foldable=True),
     BinOpSpec(BinOp.POW, "**", ast.Pow, operator.pow, foldable=False),
+    BinOpSpec(BinOp.LSHIFT, "<<", ast.LShift, operator.lshift, foldable=True),
+    BinOpSpec(BinOp.RSHIFT, ">>", ast.RShift, operator.rshift, foldable=True),
+    BinOpSpec(BinOp.BITAND, "&", ast.BitAnd, operator.and_, foldable=True),
+    BinOpSpec(BinOp.BITOR, "|", ast.BitOr, operator.or_, foldable=True),
+    BinOpSpec(BinOp.BITXOR, "^", ast.BitXor, operator.xor, foldable=True),
 )
 
 AST_TO_BINOP: dict[type[ast.operator | ast.cmpop], BinOp] = {

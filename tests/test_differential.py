@@ -246,3 +246,54 @@ def test_python_and_cpp_engines_match_optimized_closures():
         outputs.append(output.getvalue())
 
     assert outputs == ["11 12\n", "11 12\n"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "print(1 << 4, 32 >> 2, -8 >> 1, 0 << 10, True << 3)",
+        "print(6 & 3, 6 | 3, 6 ^ 3, -5 & 3, -5 | 2, -5 ^ 3)",
+        "print(True & False, True | False, True ^ True, True ^ False)",
+        "print((1 << 70) >> 68, ((1 << 70) | 7) & 15, (1 << 70) ^ (1 << 70))",
+        "print({1, 2, 3} & {2, 3, 4}, {1, 2} | {2, 3}, {1, 2, 3} ^ {2, 3, 4})",
+        "x = 3\nx <<= 4\nx >>= 1\nx |= 5\nx &= 31\nx ^= 12\nprint(x)",
+        "print(~0, ~5, ~(-1), ~(-6), ~True, ~False, ~(1 << 70), ~(-(1 << 70)))",
+    ],
+)
+def test_python_and_cpp_engines_match_bitwise_and_unary_invert(source):
+    program = compile_py(source)
+    outputs = []
+    for vm_type in (PythonVM, CppVM):
+        output = StringIO()
+        with redirect_stdout(output):
+            vm_type(program).run()
+        outputs.append(output.getvalue())
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("source", ["~1.5\n", "~None\n", "1 << -1\n", "1 >> -1\n"])
+def test_python_and_cpp_engines_match_bitwise_errors(source):
+    program = compile_py(source)
+    errors = []
+    for vm_type in (PythonVM, CppVM):
+        with pytest.raises(SpaceError) as exc:
+            vm_type(program).run()
+        errors.append(exc.value)
+    assert type(errors[0]) is type(errors[1])
+    assert errors[0].msg == errors[1].msg
+
+
+def test_unary_invert_opcode_54_coexists_with_embedded_name_table_53():
+    from spacelang.asm import assemble
+    from spacelang.disasm import disassemble
+
+    program = compile_py("x = 42\nresult = ~x\n")
+    assert any(instr.op == OP.UNARY_INVERT for instr in program.instrs)
+    sp_text = encode(program, include_names=True)
+    decoded = parse(tokenize(sp_text))
+    assert decoded.names == program.names
+    reassembled = assemble(disassemble(decoded))
+    for vm_type in (PythonVM, CppVM):
+        vm = vm_type(reassembled)
+        vm.run()
+        assert vm.globals_["result"] == -43

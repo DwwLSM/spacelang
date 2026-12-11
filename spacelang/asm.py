@@ -34,6 +34,7 @@ MNEMONICS = {
     "DICT_UPDATE": OP.DICT_UPDATE,
     "BUILD_SET": OP.BUILD_SET,
     "BUILD_SLICE": OP.BUILD_SLICE,
+    "UNARY_INVERT": OP.UNARY_INVERT,
     "MAKE_CLOSURE_POSONLY": OP.MAKE_CLOSURE_POSONLY,
     "CONCAT": OP.CONCAT,
     "DEF": OP.DEF,
@@ -242,6 +243,7 @@ def assemble(src: str) -> Program:
             OP.DICT_MERGE,
             OP.DICT_UPDATE,
             OP.BUILD_SLICE,
+            OP.UNARY_INVERT,
         } and len(args) == 0:
             instrs.append(Instr(op, [], line=source_line))
         else:

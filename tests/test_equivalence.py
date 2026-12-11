@@ -792,3 +792,45 @@ def test_cpp_standalone_sandbox_blocks_getattr_and_setattr_without_overrides() -
     with pytest.raises(SandboxAbort) as exc2:
         NativeVM(raw_setattr).run_sandboxed(max_steps=100)
     assert exc2.value.code == "unsafe_operation"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_left_shift_guard_and_bitwise_behavioral_equivalence(engine: str) -> None:
+    backend = select_backend(engine)
+    for src in (
+        "x = 1 << 100000000\n",
+        "x = True << 100000\n",
+        "x = (-1) << 100000\n",
+        "x = 1 << (1 << 80)\n",
+    ):
+        t0 = time.monotonic()
+        out = backend.run_toplevel(compile_py(src))
+        assert time.monotonic() - t0 < 1.0
+        assert out.ok is False, (engine, src, out)
+        assert out.abort_code == "resource_limit", (engine, src, out)
+
+    # Zero left-shift and negative shift count are not falsely blocked.
+    for src in ("x = 0 << 100000000\n", "x = False << 100000000\n"):
+        out = backend.run_toplevel(compile_py(src))
+        assert out.ok is True, (engine, src, out)
+        assert out.globals_["x"] == 0
+
+    out_neg = backend.run_toplevel(compile_py("x = 1 << -1\n"))
+    assert out_neg.ok is False
+    assert out_neg.abort_code is None
+    assert out_neg.error_type == "RuntimeError"
+
+    # Unary invert preserves float TypeError distinction against (-x - 1).
+    eq_same = verify_behavioral(
+        compile_py("def f(x):\n    return ~x\n"),
+        compile_py("def f(x):\n    return ~(x ^ 0)\n"),
+        engine=engine,
+    )
+    assert eq_same["ok"] is True, eq_same
+    eq_diff = verify_behavioral(
+        compile_py("def f(x):\n    return ~x\n"),
+        compile_py("def f(x):\n    return -x - 1\n"),
+        engine=engine,
+    )
+    assert eq_diff["ok"] is False, eq_diff
+    assert eq_diff["error"] == "not_equivalent", eq_diff

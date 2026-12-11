@@ -522,6 +522,9 @@ class PyFront:
                 self._compile_expr(node.operand)
                 _emit(self.instrs, OP.PUSH_INT, -1, line=line)
                 _emit(self.instrs, OP.OP, int(BinOp.MUL), line=line)
+            elif isinstance(node.op, ast.Invert):
+                self._compile_expr(node.operand)
+                _emit(self.instrs, OP.UNARY_INVERT, line=line)
             elif isinstance(node.op, ast.Not):
                 true_label = f"not_true_{len(self.instrs)}"
                 end_label = f"not_end_{len(self.instrs)}"

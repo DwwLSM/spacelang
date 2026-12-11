@@ -66,6 +66,7 @@ _CLOSURE_OPS = frozenset(
 _POST_CHECK_OPS = frozenset(
     {
         OP.OP,
+        OP.UNARY_INVERT,
         OP.CALL,
         OP.CALL_KW,
         OP.CALL_OBJ,
@@ -589,6 +590,14 @@ def _check_python_binary_op(
     if op_id == BinOp.MOD:
         if isinstance(left, (str, bytes)):
             _check_percent_format(left, right, max_seq_len)
+        return
+    if op_id == BinOp.LSHIFT:
+        if isinstance(left, (int, bool)) and isinstance(right, (int, bool)):
+            lval = int(left)
+            rval = int(right)
+            if lval != 0 and rval > 0:
+                if rval > max_int_bits or abs(lval).bit_length() > max_int_bits - rval:
+                    raise SandboxAbort("resource_limit", "integer left shift exceeds bit-length limit")
 
 
 def _check_method_call(
