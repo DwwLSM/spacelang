@@ -134,7 +134,7 @@ Representing programs or hidden payloads exclusively with whitespace characters 
 
 SpaceLang does not claim novelty for encoding instructions in whitespace; in fact, its unary space-count encoding is deliberately simpler and significantly larger per token than Whitespace's binary `{space, tab}` encoding (for instance, integer literals above `32767` and Unicode characters above `U+FFFF` exceed `MAX_LINE = 65535` unless transformed or avoided). SpaceLang's contribution is the **full systems and developer-tooling pipeline** built around the format:
 
-1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, bitwise operations, and `*args`/`**kwargs` into a 54-opcode stack-machine IR (IDs `0..52` and `54`, with `53` reserved for the embedded name-table trailer), paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
+1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, bitwise operations, and `*args`/`**kwargs` into a contiguous 49-opcode stack-machine Core IR (`0..48`, with `49` as the embedded name-table trailer and `[55, 1]` as the v1 whitespace magic header; legacy v0 `.sp` files are automatically lifted via `compat_v0.py`), paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
 2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++17 engine (`csrc/`), alongside a standalone Python-free C++17 runner (`native/spvm.cpp`).
 3. **Verified runtime and compiler bootstrapping:** Both a self-hosted interpreter (`bootstrap/sp_vm.sp`, demonstrated to depth 2) and a standalone self-hosting compiler (`native/spc.py` embedded in `compiler.exe`) that reproduces itself to a byte-identical fixed point (`stage2 == stage3`).
 4. **Browser-based visual debugging and verified sync:** The `OPT_SP` web debugger and `/studio` workspace run the reference toolchain in-browser via Pyodide, visualizing stacks, frames, and heap objects step by step and gating optional LLM-assisted Python mirror rewrites behind a two-tier verifier (exact instruction equality first, followed by sandboxed differential behavioral testing on generated inputs).
@@ -393,71 +393,72 @@ name and label concepts are resolved before serialization.
 
 ## Instruction set reference
 
-This table describes the instruction IDs in `spacelang/ir.py`. Stack effects
-are described from the perspective of the Python VM. `name_id` refers to an
-entry in the `Program` name table; `target` is an instruction index. For exact
-runtime behavior, particularly for hand-written `.sp`, the VM source remains
-authoritative.
+This table describes the canonical v1 Core IR instruction IDs (`0..48`) defined
+in `OPCODE_SPECS` inside `spacelang/ir.py`. Stack effects are described from the
+perspective of the Python VM. `name_id` refers to an entry in the `Program` name
+table; `func_id` is 0-based; `target` is an absolute instruction index in Core IR
+(encoded as a zig-zag relative offset `target - ip` in the v1 `.sp` wire format).
+Legacy v0 `.sp` files (no magic header) and v0 `.spasm` mnemonics are lifted into
+this single Core IR by `spacelang/compat_v0.py`.
 
 | ID | Mnemonic | Arguments | Summary |
 | ---: | --- | --- | --- |
 | 0 | `NOP` | — | No operation. |
-| 1 | `CALL` | `func_id, nargs` | Call a builtin or registered function with positional arguments. |
-| 2 | `CALL_KW` | `func_id, npos, nkw` | Call a builtin with positional and keyword arguments. |
-| 3 | `CALL_OBJ` | `nargs` | Call a callable popped from the stack with positional arguments. |
-| 4 | `IMPORT` | `module_id` | Import a module from the fixed module table. |
-| 5 | `OP` | `operation_id` | Apply a binary operation to the top two values. |
-| 6 | `STACK` | `stack_operation_id` | Apply a stack manipulation operation. |
-| 7 | `PUSH_INT` | `integer` | Push a signed integer (zig-zag encoded in the token stream). |
-| 8 | `PUSH_STR` | `length, codepoint...` | Push a string from Unicode code points. |
-| 9 | `LOAD_GLOBAL` | `name_id` | Push a global value. |
-| 10 | `STORE_GLOBAL` | `name_id` | Pop and store a global value. |
-| 11 | `GET_ATTR` | `name_id` | Replace an object on the stack with its named attribute. |
-| 12 | `CALL_METHOD` | `name_id, nargs` | Call a named method on a receiver. |
-| 13 | `INDEX` | `reserved` | Pop key and container, then push `container[key]`; operand is currently ignored. |
-| 14 | `BUILD_LIST` | `count` | Pop values and build a list in source order. |
-| 15 | `BUILD_TUPLE` | `count` | Pop values and build a tuple in source order. |
-| 16 | `CONCAT` | `count` | Pop and concatenate homogeneous strings, bytes, lists, or tuples. |
-| 17 | `DEF` | `func_id, nargs` | Register/mark a function body and skip it in normal instruction flow. |
-| 18 | `RET` | — | Return the top value from the active function. |
-| 19 | `LOAD_ARG` | `index` | Push an argument by slot index. |
-| 20 | `LOAD_LOCAL` | `slot` | Push a local variable by slot index. |
-| 21 | `STORE_LOCAL` | `slot` | Pop and store a local variable. |
-| 22 | `JMP` | `target` | Unconditional jump. |
-| 23 | `JZ` | `target` | Pop a value; jump if it is false. |
-| 24 | `JNZ` | `target` | Pop a value; jump if it is true. |
-| 25 | `RAISE` | — | Pop and raise an exception through active VM handlers. |
-| 26 | `TRY` | `catch_ip, finally_ip` | Enter a protected region; zero indicates an absent handler. |
-| 27 | `END_TRY` | — | Finish a protected region. |
-| 28 | `SETUP_WITH` | — | Pop and discard a context-manager operand; this alone is not Python's full `with` protocol. |
-| 29 | `HALT` | — | Stop; return the top stack value if available. |
-| 30 | `GET_ITER` | — | Replace an iterable with its iterator. |
-| 31 | `FOR_ITER` | `target` | Push the next iterator value, or pop exhausted iterator and jump. |
-| 32 | `STORE_ATTR` | `name_id` | Pop object and value, then assign the named attribute. |
-| 33 | `STORE_INDEX` | — | Pop key, container, and value; assign `container[key] = value`. |
-| 34 | `UNPACK_SEQUENCE` | `count` | Unpack exactly `count` iterable values onto the stack. |
-| 35 | `PUSH_NONE` | — | Push `None`. |
-| 36 | `MAKE_CLOSURE` | `func_id, cell_count, arg_count` | Create a legacy positional-only closure from captured cells. |
-| 37 | `CELLIFY` | `local_slot` | Wrap a local slot in a shared closure cell. |
-| 38 | `LOAD_CELL_REF` | `local_slot` | Push the cell object in a local slot. |
-| 39 | `LOAD_DEREF` | `closure_index` | Push a captured cell reference. |
-| 40 | `CALL_OBJ_KW` | `positional_count, keyword_count` | Call a stack-provided callable with positional and named arguments. |
-| 41 | `MAKE_CLOSURE_SIG` | `func_id, cell_count, arg_count, default_count` | Create a closure with positional signature/default metadata. |
-| 42 | `MAKE_CLOSURE_KWONLY` | `func_id, cell_count, positional_count, keyword_only_count, positional_default_count, keyword_default_count` | Create a closure with keyword-only parameter metadata. |
-| 43 | `MAKE_CLOSURE_ARGS` | `func_id, cell_count, positional_count, keyword_only_count, positional_default_count, keyword_default_count, has_varargs, has_kwargs` | Create a closure with variadic parameter metadata. |
-| 44 | `BUILD_DICT` | `count` | Pop key/value pairs and build a dictionary. |
-| 45 | `CALL_OBJ_EX` | — | Call a stack-provided callable with expanded positional and keyword containers. |
-| 46 | `CALL_BUILTIN_EX` | `func_id` | Call a builtin with expanded positional and keyword containers. |
-| 47 | `LIST_EXTEND` | — | Extend the list below the stack top with the iterable at the top. |
-| 48 | `DICT_MERGE` | — | Merge a mapping into a keyword dictionary; duplicate or non-string keys are rejected. |
-| 49 | `MAKE_CLOSURE_POSONLY` | `func_id, cell_count, positional_only_count, positional_count, keyword_only_count, positional_default_count, keyword_default_count, has_varargs, has_kwargs` | Create a closure with positional-only and other signature metadata. |
-| 50 | `DICT_UPDATE` | — | Pop a mapping and target dictionary, then update the target with mapping values. |
-| 51 | `BUILD_SET` | `count` | Pop values and build a set. |
-| 52 | `BUILD_SLICE` | — | Pop lower, upper, and step values; push a Python slice object. |
-| 54 | `UNARY_INVERT` | — | Pop one value and push its bitwise inversion (`~value`). |
+| 1 | `PUSH_INT` | `integer` | Push a signed integer (zig-zag encoded in the token stream). |
+| 2 | `LOAD_LOCAL` | `slot` | Push a local variable (or unboxed closure cell) by slot index. |
+| 3 | `STORE_LOCAL` | `slot` | Pop and store a local variable (updating cell if cellified). |
+| 4 | `LOAD_GLOBAL` | `name_id` | Push a global value. |
+| 5 | `STORE_GLOBAL` | `name_id` | Pop and store a global value. |
+| 6 | `OP` | `operation_id` | Apply a binary operation (`BinOp`, `1..22`) to the top two values. |
+| 7 | `CALL_USER` | `func_id, nargs` | Call a 0-based user function defined by `DEF` with positional arguments. |
+| 8 | `CALL_BUILTIN` | `builtin_id, nargs` | Call a builtin (`BuiltinID`, `0..30`) with positional arguments. |
+| 9 | `CALL_METHOD` | `name_id, nargs` | Call a named method on a receiver. |
+| 10 | `JMP` | `target` | Unconditional jump (v1 wire: zig-zag `target - ip`). |
+| 11 | `JZ` | `target` | Pop a value; jump if falsy (v1 wire: zig-zag `target - ip`). |
+| 12 | `JNZ` | `target` | Pop a value; jump if truthy (v1 wire: zig-zag `target - ip`). |
+| 13 | `STACK` | `stack_operation_id` | Apply a stack manipulation operation (`1..5`). |
+| 14 | `INDEX` | — | Pop key and container, then push `container[key]`. |
+| 15 | `PUSH_STR` | `length, codepoint...` | Push a string from Unicode code points. |
+| 16 | `RET` | — | Return the top value from the active function. |
+| 17 | `DEF` | `func_id, nargs` | Define a 0-based function body and skip over it in normal flow. |
+| 18 | `PUSH_NONE` | — | Push `None`. |
+| 19 | `GET_ATTR` | `name_id` | Replace an object on the stack with its named attribute. |
+| 20 | `STORE_ATTR` | `name_id` | Pop object and value, then assign the named attribute. |
+| 21 | `STORE_INDEX` | — | Pop key, container, and value; assign `container[key] = value`. |
+| 22 | `GET_ITER` | — | Replace an iterable with its iterator. |
+| 23 | `FOR_ITER` | `target` | Push the next iterator value, or pop exhausted iterator and jump (v1 wire: zig-zag `target - ip`). |
+| 24 | `BUILD_LIST` | `count` | Pop values and build a list in source order. |
+| 25 | `BUILD_TUPLE` | `count` | Pop values and build a tuple in source order. |
+| 26 | `BUILD_DICT` | `count` | Pop key/value pairs and build a dictionary. |
+| 27 | `BUILD_SET` | `count` | Pop values and build a set. |
+| 28 | `BUILD_SLICE` | — | Pop lower, upper, and step values; push a Python slice object. |
+| 29 | `CONCAT` | `count` | Pop and concatenate homogeneous strings, bytes, lists, or tuples. |
+| 30 | `UNPACK_SEQUENCE` | `count` | Unpack exactly `count` iterable values onto the stack. |
+| 31 | `LIST_EXTEND` | — | Extend the list below the stack top with the iterable at the top. |
+| 32 | `DICT_MERGE` | — | Merge a mapping into a keyword dictionary; duplicate or non-string keys are rejected. |
+| 33 | `DICT_UPDATE` | — | Pop a mapping and target dictionary, then update the target with mapping values. |
+| 34 | `UNARY_INVERT` | — | Pop one value and push its bitwise inversion (`~value`). |
+| 35 | `CALL_OBJ` | `nargs` | Call a callable popped from the stack with positional arguments. |
+| 36 | `CALL_OBJ_KW` | `npos, nkw` | Call a stack-provided callable with positional and named arguments. |
+| 37 | `CALL_OBJ_EX` | — | Call a stack-provided callable with expanded positional and keyword containers. |
+| 38 | `CALL_BUILTIN_KW` | `builtin_id, npos, nkw` | Call a builtin with positional and keyword arguments. |
+| 39 | `CALL_BUILTIN_EX` | `builtin_id` | Call a builtin with expanded positional and keyword containers. |
+| 40 | `MAKE_CLOSURE` | `func_id, nfree, nposonly, npos, nkwonly, npos_def, nkw_def, flags` | Create a closure (`flags`: `1=*args`, `2=**kwargs`, `4=legacy positional-only`). |
+| 41 | `CELLIFY` | `local_slot` | Wrap a local slot in a shared closure cell. |
+| 42 | `LOAD_CELL_REF` | `local_slot` | Push the cell object in a local slot. |
+| 43 | `LOAD_DEREF` | `closure_index` | Push a captured cell reference. |
+| 44 | `IMPORT` | `module_id` | Import a module from the fixed module table. |
+| 45 | `TRY` | `catch_ip, finally_ip` | Enter a protected region; zero indicates an absent handler (v1 wire: `0` or zig-zag `target - ip`). |
+| 46 | `END_TRY` | — | Finish a protected region. |
+| 47 | `RAISE` | — | Pop and raise an exception through active VM handlers. |
+| 48 | `HALT` | — | Stop; return the top stack value if available. |
 
-Opcode 53 is **not** an executable instruction. It marks an optional embedded
-JSON name-table trailer after `HALT` (`NAME_TABLE_OPCODE = 53`).
+Marker `49` (`NAME_TABLE_MARKER = 49`) is **not** an executable instruction: it
+marks the optional embedded JSON name-table trailer immediately after `HALT` in
+v1 `.sp` files. Prefix token `55` (`SP_MAGIC_PREFIX = 55`) followed by `1`
+(`SP_FORMAT_VERSION = 1`) is the v1 whitespace-only file header. Legacy v0 files
+(starting directly with a v0 opcode in `0..52` or `54` and using marker `53`)
+are auto-detected by `spacelang/parser.py` and lifted by `spacelang/compat_v0.py`.
 
 ### Binary operation IDs
 
@@ -522,15 +523,20 @@ integer value is the number of spaces in that run. The newline terminates a
 token; instructions are reconstructed from opcode IDs and the known number of
 operands for each opcode.
 
+Every canonical v1 `.sp` file begins with the two-token whitespace magic header
+`55, 1` (`SP_MAGIC_PREFIX = 55`, `SP_FORMAT_VERSION = 1`). Files without this
+header are automatically treated as legacy v0 and lifted into v1 Core IR by
+`spacelang/compat_v0.py`.
+
 For example:
 
 ```text
 PUSH_INT 2
 ```
 
-is encoded as token values `7, 4`: `7` is the `PUSH_INT` opcode, and `4` is
+is encoded as token values `1, 4`: `1` is the v1 `PUSH_INT` opcode, and `4` is
 the zig-zag representation of positive integer `2`. Similarly `OP 1` becomes
-`5, 1`.
+`6, 1`.
 
 The assembly example:
 
@@ -538,21 +544,26 @@ The assembly example:
 PUSH_INT 2
 PUSH_INT 3
 OP 1
-CALL 0 1
+CALL_BUILTIN 0 1
 STACK 3
 HALT
 ```
 
-has token groups:
+has token groups (preceded by the `[55, 1]` header):
 
 | Assembly | Tokens |
 | --- | --- |
-| `PUSH_INT 2` | `7, 4` |
-| `PUSH_INT 3` | `7, 6` |
-| `OP 1` | `5, 1` |
-| `CALL 0 1` | `1, 0, 1` |
-| `STACK 3` | `6, 3` |
-| `HALT` | `29` |
+| *(v1 header)* | `55, 1` |
+| `PUSH_INT 2` | `1, 4` |
+| `PUSH_INT 3` | `1, 6` |
+| `OP 1` | `6, 1` |
+| `CALL_BUILTIN 0 1` | `8, 0, 1` |
+| `STACK 3` | `13, 3` |
+| `HALT` | `48` |
+
+Branch operands (`JMP`, `JZ`, `JNZ`, `FOR_ITER`, and non-zero `TRY` handlers)
+store zig-zag relative offsets (`target - ip`) in v1 `.sp` streams and are
+resolved back to absolute instruction pointers during parsing.
 
 The lexer accepts spaces and newlines (and normalizes CRLF); other characters
 raise `LexError`. A final token without a trailing newline is accepted, but
@@ -572,10 +583,11 @@ therefore be treated as data, not as a visually meaningful text listing.
 ### Embedded names and `.names.json`
 
 Names in instructions are stored by numeric ID. CLI output embeds the name
-table after the final `HALT`, using opcode marker 53, a JSON payload length,
-and the payload's character-code tokens. The parser recognizes this as
-metadata, not executable code. This makes normal compiled `.sp` and `.spz`
-files self-describing for disassembly and execution.
+table after the final `HALT`, using marker `49` (`NAME_TABLE_MARKER = 49`;
+legacy v0 files used `53`), a JSON payload length, and the payload's
+character-code tokens. The parser recognizes this as metadata, not executable
+code. This makes normal compiled `.sp` and `.spz` files self-describing for
+disassembly and execution.
 
 Some quine workflows also emit a companion `.names.json` file for SpaceLang
 programs. The CLI loader can read this sidecar when an encoded program has no

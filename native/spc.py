@@ -78,35 +78,38 @@ BUILTINS = {
 }
 TWO_CHAR_OPS = ["==", "!=", "<=", ">=", "//", "**", "<<", ">>"]
 
-# Opcode constants, for readability where an instruction is not emitted through
-# one of the small helpers below.
-OP_CALL = 1
-OP_OP = 5
-OP_STACK = 6
-OP_PUSH_INT = 7
-OP_PUSH_STR = 8
-OP_LOAD_GLOBAL = 9
-OP_STORE_GLOBAL = 10
-OP_GET_ATTR = 11
-OP_CALL_METHOD = 12
-OP_INDEX = 13
-OP_BUILD_LIST = 14
+# Format header and v1 Core IR opcode constants.
+SP_MAGIC_PREFIX = 55
+SP_FORMAT_VERSION = 1
+
+OP_PUSH_INT = 1
+OP_LOAD_LOCAL = 2
+OP_STORE_LOCAL = 3
+OP_LOAD_GLOBAL = 4
+OP_STORE_GLOBAL = 5
+OP_OP = 6
+OP_CALL_USER = 7
+OP_CALL_BUILTIN = 8
+OP_CALL_METHOD = 9
+OP_JMP = 10
+OP_JZ = 11
+OP_JNZ = 12
+OP_STACK = 13
+OP_INDEX = 14
+OP_PUSH_STR = 15
+OP_RET = 16
 OP_DEF = 17
-OP_RET = 18
-OP_LOAD_LOCAL = 20
-OP_STORE_LOCAL = 21
-OP_JMP = 22
-OP_JZ = 23
-OP_JNZ = 24
-OP_HALT = 29
-OP_GET_ITER = 30
-OP_FOR_ITER = 31
-OP_STORE_INDEX = 33
-OP_PUSH_NONE = 35
-OP_BUILD_DICT = 44
-OP_BUILD_SLICE = 52
-OP_NAMES = 53
-OP_UNARY_INVERT = 54
+OP_PUSH_NONE = 18
+OP_GET_ATTR = 19
+OP_STORE_INDEX = 21
+OP_GET_ITER = 22
+OP_FOR_ITER = 23
+OP_BUILD_LIST = 24
+OP_BUILD_DICT = 26
+OP_BUILD_SLICE = 28
+OP_UNARY_INVERT = 34
+OP_HALT = 48
+OP_NAMES = 49
 
 # ---------------------------------------------------------------- global state
 INSTR = []
@@ -916,7 +919,7 @@ def collect_functions(statements):
     while index < len(statements):
         statement = statements[index]
         if statement["k"] == "def":
-            FUNCS[statement["name"]] = 10000 + count
+            FUNCS[statement["name"]] = count
             count = count + 1
         index = index + 1
 
@@ -966,7 +969,7 @@ def gen_expr(node):
         return
     if kind == "bool":
         emit1(OP_PUSH_INT, node["v"])
-        emit2(OP_CALL, BUILTINS["bool"], 1)
+        emit2(OP_CALL_BUILTIN, BUILTINS["bool"], 1)
         return
     if kind == "none":
         emit0(OP_PUSH_NONE)
@@ -1015,7 +1018,7 @@ def gen_expr(node):
         place(true_label)
         emit1(OP_PUSH_INT, 1)
         place(end_label)
-        emit2(OP_CALL, BUILTINS["bool"], 1)
+        emit2(OP_CALL_BUILTIN, BUILTINS["bool"], 1)
         return
     if kind == "and":
         gen_expr(node["l"])
@@ -1043,7 +1046,7 @@ def gen_expr(node):
             while index < len(arguments):
                 gen_expr(arguments[index])
                 index = index + 1
-            emit2(OP_CALL, FUNCS[name], len(arguments))
+            emit2(OP_CALL_USER, FUNCS[name], len(arguments))
             return
         builtin = BUILTINS.get(name)
         if builtin is None:
@@ -1052,7 +1055,7 @@ def gen_expr(node):
         while index < len(arguments):
             gen_expr(arguments[index])
             index = index + 1
-        emit2(OP_CALL, builtin, len(arguments))
+        emit2(OP_CALL_BUILTIN, builtin, len(arguments))
         return
     if kind == "method":
         gen_expr(node["obj"])
@@ -1070,7 +1073,7 @@ def gen_expr(node):
     if kind == "index":
         gen_expr(node["obj"])
         gen_subscript_index(node["index"])
-        emit1(OP_INDEX, 0)
+        emit0(OP_INDEX)
         return
     if kind == "list":
         items = node["items"]
@@ -1243,7 +1246,7 @@ def zigzag(value):
 
 
 def encode():
-    parts = []
+    parts = [token(SP_MAGIC_PREFIX), token(SP_FORMAT_VERSION)]
     index = 0
     while index < len(INSTR):
         instruction = INSTR[index]
@@ -1254,6 +1257,8 @@ def encode():
             value = instruction[slot]
             if op == OP_PUSH_INT and slot == 1:
                 parts.append(token(zigzag(value)))
+            elif (op == OP_JMP or op == OP_JZ or op == OP_JNZ or op == OP_FOR_ITER) and slot == 1:
+                parts.append(token(zigzag(value - index)))
             else:
                 parts.append(token(value))
             slot = slot + 1

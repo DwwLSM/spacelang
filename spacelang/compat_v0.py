@@ -10,7 +10,7 @@ from __future__ import annotations
 from enum import IntEnum
 import json
 
-from .errors import EncodingError, ParseError
+from .errors import ParseError
 from .ir import (
     BuiltinID,
     CLOSURE_FLAG_KWARGS,
@@ -18,18 +18,14 @@ from .ir import (
     CLOSURE_FLAG_VARARGS,
     Instr,
     OP,
-    OPCODE_BY_ID,
     Program,
     build_program_tables,
     decode_zigzag,
-    encode_zigzag,
 )
 from .names import NameTable
 
 V0_NAME_TABLE_OPCODE = 53
 V0_USER_FUNC_BASE = 10_000
-_MAX_LINE = 65535
-_MAX_STRING_CHUNK = 1000
 _MAX_DENSE_BUILTIN_ID = max(int(b) for b in BuiltinID)
 
 
@@ -178,8 +174,6 @@ V0_BUILTIN_REMAP: dict[int, int] = {
     5000: int(BuiltinID.SYS_EXIT),
 }
 
-_V1_TO_V0_BUILTIN: dict[int, int] = {v1: v0 for v0, v1 in V0_BUILTIN_REMAP.items()}
-
 _SIMPLE_V0_TO_V1: dict[V0_OP, OP] = {
     V0_OP.NOP: OP.NOP,
     V0_OP.CALL_OBJ: OP.CALL_OBJ,
@@ -225,8 +219,6 @@ _SIMPLE_V0_TO_V1: dict[V0_OP, OP] = {
     V0_OP.UNARY_INVERT: OP.UNARY_INVERT,
 }
 
-_V1_TO_SIMPLE_V0: dict[OP, V0_OP] = {v1: v0 for v0, v1 in _SIMPLE_V0_TO_V1.items()}
-
 
 def remap_v0_builtin(builtin_id: int) -> int:
     if builtin_id in V0_BUILTIN_REMAP:
@@ -241,7 +233,6 @@ def remap_v0_builtin(builtin_id: int) -> int:
 
 def _closure_flags(raw_varargs: int, raw_kwargs: int) -> int:
     if raw_varargs not in (0, 1) or raw_kwargs not in (0, 1):
-        # Preserve invalid variadic signature error at runtime via invalid flag bit.
         return 8
     return (CLOSURE_FLAG_VARARGS if raw_varargs == 1 else 0) | (
         CLOSURE_FLAG_KWARGS if raw_kwargs == 1 else 0
@@ -495,145 +486,6 @@ def parse_v0_tokens(values: list[int], lines: list[int]) -> Program:
     return lift_v0_instructions(raw_instrs, names=names)
 
 
-def encode_v0(program: Program, *, include_names: bool = False) -> str:
-    """Temporary M1-only bridge encoding v1 Core IR into v0 `.sp` format.
-
-    Kept strictly for Milestone 1 so legacy v0 self-hosting/native tests stay
-    green until Milestone 2 flips the wire format to v1 and syncs native/ and
-    bootstrap/. Deleted in Milestone 2.
-    """
-    instrs = list(program.instrs)
-    if not instrs or instrs[-1].op != OP.HALT:
-        instrs.append(Instr(OP.HALT))
-
-    lines: list[str] = []
-    for ip, instr in enumerate(instrs):
-        try:
-            op = OP(instr.op)
-        except ValueError as exc:
-            raise EncodingError(line=instr.line, ip=ip, msg=f"unknown opcode {instr.op}") from exc
-
-        spec = OPCODE_BY_ID[int(op)]
-        if not spec.is_varlen_str and len(instr.args) != len(spec.arg_kinds):
-            raise EncodingError(line=instr.line, ip=ip, msg=f"invalid argument count for {op.name}")
-
-        for arg in instr.args:
-            if type(arg) is not int:
-                raise EncodingError(line=instr.line, ip=ip, msg="instruction arguments must be integers")
-            if arg < 0 and op != OP.PUSH_INT:
-                raise EncodingError(line=instr.line, ip=ip, msg=f"negative argument {arg!r} not allowed")
-
-        token_values: list[int]
-        if op == OP.PUSH_INT:
-            value = int(instr.args[0])
-            if not -(1 << 63) <= value < (1 << 63):
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_INT value is outside int64 range")
-            token_values = [int(V0_OP.PUSH_INT), encode_zigzag(value)]
-        elif op == OP.PUSH_STR:
-            if not instr.args:
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR requires a length")
-            count = int(instr.args[0])
-            if count < 0:
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR length may not be negative")
-            chars = instr.args[1:]
-            if len(chars) != count:
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR payload length mismatch")
-            if count > _MAX_STRING_CHUNK:
-                raise EncodingError(line=instr.line, ip=ip, msg=f"PUSH_STR length exceeds {_MAX_STRING_CHUNK}")
-            if any(char < 0 or char > _MAX_LINE for char in chars):
-                raise EncodingError(line=instr.line, ip=ip, msg=f"PUSH_STR code points must be between 0 and {_MAX_LINE}")
-            token_values = [int(V0_OP.PUSH_STR), count, *(int(c) for c in chars)]
-        elif op == OP.DEF:
-            token_values = [int(V0_OP.DEF), V0_USER_FUNC_BASE + int(instr.args[0]), int(instr.args[1])]
-        elif op == OP.CALL_USER:
-            token_values = [int(V0_OP.CALL), V0_USER_FUNC_BASE + int(instr.args[0]), int(instr.args[1])]
-        elif op == OP.CALL_BUILTIN:
-            bid = int(instr.args[0])
-            token_values = [int(V0_OP.CALL), _V1_TO_V0_BUILTIN.get(bid, bid), int(instr.args[1])]
-        elif op == OP.CALL_BUILTIN_KW:
-            bid = int(instr.args[0])
-            token_values = [
-                int(V0_OP.CALL_KW),
-                _V1_TO_V0_BUILTIN.get(bid, bid),
-                int(instr.args[1]),
-                int(instr.args[2]),
-            ]
-        elif op == OP.CALL_BUILTIN_EX:
-            bid = int(instr.args[0])
-            token_values = [int(V0_OP.CALL_BUILTIN_EX), _V1_TO_V0_BUILTIN.get(bid, bid)]
-        elif op == OP.INDEX:
-            token_values = [int(V0_OP.INDEX), 0]
-        elif op == OP.MAKE_CLOSURE:
-            fid, nfree, nposonly, npos, nkwonly, npos_def, nkw_def, flags = (int(a) for a in instr.args)
-            v0_fid = V0_USER_FUNC_BASE + fid
-            if flags & CLOSURE_FLAG_LEGACY:
-                token_values = [int(V0_OP.MAKE_CLOSURE), v0_fid, nfree, npos]
-            elif nposonly > 0:
-                token_values = [
-                    int(V0_OP.MAKE_CLOSURE_POSONLY),
-                    v0_fid,
-                    nfree,
-                    nposonly,
-                    npos,
-                    nkwonly,
-                    npos_def,
-                    nkw_def,
-                    int(bool(flags & CLOSURE_FLAG_VARARGS)),
-                    int(bool(flags & CLOSURE_FLAG_KWARGS)),
-                ]
-            elif flags & (CLOSURE_FLAG_VARARGS | CLOSURE_FLAG_KWARGS):
-                token_values = [
-                    int(V0_OP.MAKE_CLOSURE_ARGS),
-                    v0_fid,
-                    nfree,
-                    npos,
-                    nkwonly,
-                    npos_def,
-                    nkw_def,
-                    int(bool(flags & CLOSURE_FLAG_VARARGS)),
-                    int(bool(flags & CLOSURE_FLAG_KWARGS)),
-                ]
-            elif nkwonly > 0 or nkw_def > 0:
-                token_values = [
-                    int(V0_OP.MAKE_CLOSURE_KWONLY),
-                    v0_fid,
-                    nfree,
-                    npos,
-                    nkwonly,
-                    npos_def,
-                    nkw_def,
-                ]
-            else:
-                token_values = [int(V0_OP.MAKE_CLOSURE_SIG), v0_fid, nfree, npos, npos_def]
-        else:
-            v0_op = _V1_TO_SIMPLE_V0[op]
-            token_values = [int(v0_op), *(int(a) for a in instr.args)]
-
-        if any(value < 0 or value > _MAX_LINE for value in token_values):
-            raise EncodingError(line=instr.line, ip=ip, msg=f"token exceeds MAX_LINE ({_MAX_LINE})")
-
-        lines.extend(" " * value + "\n" for value in token_values)
-
-    if include_names and program.names:
-        try:
-            NameTable.from_dict(program.names)
-        except (TypeError, ValueError) as exc:
-            raise EncodingError(line=0, ip=len(instrs), msg=f"invalid name table: {exc}") from exc
-        name_data = json.dumps(program.names, ensure_ascii=True, separators=(",", ":"))
-        if len(name_data) > _MAX_LINE:
-            raise EncodingError(
-                line=0,
-                ip=len(instrs),
-                msg=f"embedded name table exceeds {_MAX_LINE} characters",
-            )
-        lines.extend(
-            " " * value + "\n"
-            for value in (V0_NAME_TABLE_OPCODE, len(name_data), *(ord(char) for char in name_data))
-        )
-
-    return "".join(lines)
-
-
 __all__ = [
     "V0_NAME_TABLE_OPCODE",
     "V0_USER_FUNC_BASE",
@@ -645,5 +497,4 @@ __all__ = [
     "remap_v0_builtin",
     "lift_v0_instructions",
     "parse_v0_tokens",
-    "encode_v0",
 ]

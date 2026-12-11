@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 
-from .compat_v0 import encode_v0
 from .errors import EncodingError
 from .ir import (
     ArgKind,
@@ -91,7 +90,7 @@ def encode_v1_instruction(instr: Instr, ip: int) -> list[int]:
     return token_values
 
 
-def encode_v1(program: Program, *, include_names: bool = False) -> str:
+def encode(program: Program, *, include_names: bool = False) -> str:
     """Encode a Core IR Program into canonical SpaceLang v1 wire format."""
     instrs = list(program.instrs)
     if not instrs or instrs[-1].op != OP.HALT:
@@ -127,13 +126,4 @@ def encode_v1(program: Program, *, include_names: bool = False) -> str:
     return "".join(lines)
 
 
-def encode(program: Program, *, include_names: bool = False) -> str:
-    """Encode a Program to SpaceLang source.
-
-    Temporarily delegates to ``encode_v0`` during Milestone 1 while ``native/``
-    and ``bootstrap/`` still speak v0; switched to ``encode_v1`` in Milestone 2.
-    """
-    return encode_v0(program, include_names=include_names)
-
-
-__all__ = ["MAX_LINE", "MAX_STRING_CHUNK", "decode", "encode", "encode_v1", "encode_v1_instruction"]
+__all__ = ["MAX_LINE", "MAX_STRING_CHUNK", "decode", "encode", "encode_v1_instruction"]

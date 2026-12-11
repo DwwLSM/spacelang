@@ -94,13 +94,21 @@ def test_vm_forwards_argv_to_the_program_it_runs(
 
 
 def test_self_hosted_vm_runs_a_program_that_uses_sidecar_names(
-    vm_program: Path,
+    vm_program: Path, tmp_path: Path
 ) -> None:
-    """tests/test_quine/quine.sp keeps its names in quine.names.json."""
-    quine = ROOT / "tests" / "test_quine" / "quine.sp"
-    reference = cli("run", quine).stdout
-    assert reference.startswith("source = ")
-    assert cli("run", vm_program, quine).stdout == reference
+    """v1 .sp programs without embedded names resolve them from a sidecar .names.json."""
+    import json
+    from spacelang import compile_py, encode
+
+    program = compile_py('greeting = "sidecar"\nprint(greeting.upper())\n')
+    sp_path = tmp_path / "sidecar_demo.sp"
+    sp_path.write_text(encode(program, include_names=False), encoding="utf-8")
+    sp_path.with_suffix(".names.json").write_text(
+        json.dumps(program.names), encoding="utf-8"
+    )
+    reference = cli("run", sp_path).stdout
+    assert reference == "SIDECAR\n"
+    assert cli("run", vm_program, sp_path).stdout == reference
 
 
 def test_self_hosted_vm_executes_bitwise_and_unary_invert(

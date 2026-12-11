@@ -1,7 +1,6 @@
 import pytest
 
 from spacelang import Instr, OP, Program, decode, encode, parse, tokenize
-from spacelang.encoder import encode_v1
 from spacelang.errors import EncodingError, LexError, ParseError
 from spacelang.ir import (
     CLOSURE_FLAG_KWARGS,
@@ -78,10 +77,9 @@ def test_decode_accepts_canonical_source():
 def test_call_builtin_kw_roundtrip_has_three_operands():
     program = parse([SP_MAGIC_PREFIX, SP_FORMAT_VERSION, OP.CALL_BUILTIN_KW, 0, 2, 1])
     assert program.instrs[0].args == [0, 2, 1]
-    for encoder in (encode, encode_v1):
-        reparsed = parse(tokenize(encoder(program)))
-        assert reparsed.instrs[0].op == OP.CALL_BUILTIN_KW
-        assert reparsed.instrs[0].args == [0, 2, 1]
+    reparsed = parse(tokenize(encode(program)))
+    assert reparsed.instrs[0].op == OP.CALL_BUILTIN_KW
+    assert reparsed.instrs[0].args == [0, 2, 1]
 
 
 def test_iterator_and_closure_opcodes_roundtrip():
@@ -119,9 +117,8 @@ def test_iterator_and_closure_opcodes_roundtrip():
         ]
     )
     expected = [(instr.op, instr.args) for instr in program.instrs]
-    for encoder in (encode, encode_v1):
-        reparsed = parse(tokenize(encoder(program)))
-        assert [(instr.op, instr.args) for instr in reparsed.instrs] == expected
+    reparsed = parse(tokenize(encode(program)))
+    assert [(instr.op, instr.args) for instr in reparsed.instrs] == expected
 
 
 def test_parser_matches_try_catch_finally_end_markers():
@@ -196,16 +193,14 @@ def test_unknown_opcode_and_missing_arg():
 
 def test_encoder_appends_halt_and_enforces_token_limits():
     parsed = parse([SP_MAGIC_PREFIX, SP_FORMAT_VERSION, OP.PUSH_INT, 0])
-    assert decode(encode(parsed)).instrs[-1].op == OP.HALT
-    assert encode_v1(parsed).endswith("\n" + " " * int(OP.HALT) + "\n")
+    assert encode(parsed).endswith("\n" + " " * int(OP.HALT) + "\n")
 
-    for encoder in (encode, encode_v1):
-        with pytest.raises(EncodingError):
-            encoder(Program(instrs=[Instr(OP.PUSH_INT, [32768])]))
-        with pytest.raises(EncodingError):
-            encoder(Program(instrs=[Instr(OP.PUSH_STR, [1, 65536])]))
-        with pytest.raises(EncodingError):
-            encoder(Program(instrs=[Instr(OP.OP, [1.5])]))
+    with pytest.raises(EncodingError):
+        encode(Program(instrs=[Instr(OP.PUSH_INT, [32768])]))
+    with pytest.raises(EncodingError):
+        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 65536])]))
+    with pytest.raises(EncodingError):
+        encode(Program(instrs=[Instr(OP.OP, [1.5])]))
 
     with pytest.raises(EncodingError, match="TRY handler target"):
-        encode_v1(Program(instrs=[Instr(OP.NOP), Instr(OP.TRY, [1, 0]), Instr(OP.HALT)]))
+        encode(Program(instrs=[Instr(OP.NOP), Instr(OP.TRY, [1, 0]), Instr(OP.HALT)]))

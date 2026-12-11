@@ -111,27 +111,34 @@ calls back into CPython, so it does not count as Python-free.
 
 SpaceLang source is compiled to a flat list of instructions over a value stack.
 Each instruction is `op, arg, arg…`, e.g. `PUSH_INT 2`, `OP 3` (multiply),
-`CALL 0 1` (call builtin 0 = `print` with one argument), `HALT`.
+`CALL_BUILTIN 0 1` (call builtin 0 = `print` with one argument), `HALT`.
 
-The full table lives in `spacelang/ir.py`; 53 opcodes exist. The subset that
-`pyfront.py` can emit is what everything here supports.
+The full v1 Core IR table (`OPCODE_SPECS`) lives in `spacelang/ir.py`; 49
+contiguous opcodes (`0..48`) exist, with `CALL_USER` (7) and `CALL_BUILTIN` (8)
+distinct so user function IDs are 0-based. The subset that `pyfront.py` can emit
+is what everything here supports.
 
 ### 3.2 The `.sp` format
 
 A `.sp` file is **not** text in any readable sense. Each integer token is written
-as that many **spaces** followed by a newline:
+as that many **spaces** followed by a newline, preceded by the two-token v1
+whitespace magic header `55, 1`:
 
 ```
-PUSH_INT 2      →  tokens 7, 4      →  "       \n    \n"       (7 spaces, 4 spaces)
+PUSH_INT 2      →  tokens 1, 4      →  " \n    \n"       (1 space, 4 spaces)
 ```
 
-* `PUSH_INT` values are **zig-zag** encoded (`2v` for `v ≥ 0`, `−2v−1` otherwise),
-  so `2 → 4`, `−1 → 1`.
+* `PUSH_INT` values and branch offsets (`JMP`, `JZ`, `JNZ`, `FOR_ITER`, `TRY`)
+  are **zig-zag** encoded (`2v` for `v ≥ 0`, `−2v−1` otherwise), so `2 → 4`,
+  `−1 → 1`; branch operands store relative offsets `target - ip`.
 * `PUSH_STR` is a length followed by the character codes.
-* The name table is appended after `HALT` as opcode `53`, a length, and the JSON
+* The name table is appended after `HALT` as marker `49`, a length, and the JSON
   payload `{"name":0,…}` as character codes.
 * `MAX_LINE = 65535` per token, which is why integer literals above **32767**
-  cannot be encoded directly (`spacelang/encoder.py:130`).
+  cannot be encoded directly.
+* `native/` and `bootstrap/` operate strictly on v1 `.sp` files, while the main
+  Python CLI (`spacelang/parser.py`) automatically lifts legacy v0 `.sp` files
+  via `spacelang/compat_v0.py`.
 
 ### 3.3 Stage-0 bootstrapping
 
@@ -504,7 +511,7 @@ Why the fixed point is reachable:
   aware `prepare`, recursive-descent parser, static scope analysis, code
   generator and encoder. `tools/bootstrap_audit.py` reports that the "missing
   constructs" table is empty.
-* Function ids are allocated in source order starting at 10000, the name table
+* Function ids are allocated in source order starting at 0, the name table
   is numbered on first use in emission order, and every container iteration in
   the compiler follows insertion order. No timestamp, path, random value or
   hash order reaches the output.
@@ -514,9 +521,10 @@ Why the fixed point is reachable:
 
 Caveats:
 
-* `.sp` encodes integers unary, so the self-compiled compiler is about 5 MB and
-  a self-compile takes about 0.8 s in `compiler.exe`; the artifact size is not
-  a bug (see [§10](#10-performance)).
+* Because v1 `.sp` uses 0-based function ids and zig-zag relative jumps, the
+  self-compiled compiler (`spc2.sp == spc3.sp`) shrinks from ~5.6 MB in v0 to
+  **501,437 bytes** (~501 KB), and `bootstrap/sp_vm.sp` shrinks from 2.82 MB to
+  **534,897 bytes** (~535 KB).
 * `tests/test_bootstrap.py` guards both milestones (self-hosting and the fixed
   point). `tools/bootstrap_audit.py` is the regression detector for "did the
   source grow syntax the compiler does not accept?" — keep its missing table
@@ -542,7 +550,7 @@ print(f"answer = {total}")
 
 ```text
 .name total=1
-DEF 10000 1              ; def double(value)
+DEF 0 1                  ; def double(value)
 LOAD_LOCAL 0             ;   value
 PUSH_INT 2               ;   2
 OP 3                     ;   *
@@ -550,29 +558,32 @@ RET
 PUSH_INT 21              ; double(21)
 STORE_GLOBAL __spacelang_temp_0
 LOAD_GLOBAL __spacelang_temp_0
-CALL 10000 1
+CALL_USER 0 1
 STORE_GLOBAL total
 PUSH_STR "answer = "     ; f-string → str() + concat
 LOAD_GLOBAL total
-CALL 5 1                 ; str(
+CALL_BUILTIN 5 1         ; str(
 CONCAT 2
-CALL 0 1                 ; print(
+CALL_BUILTIN 0 1         ; print(
 STACK 3                  ; drop the return value
 HALT
 ```
 
-Encoded, that is the token list `17, 10000, 1, 20, 0, 7, 4, 5, 3, 18, …`, where
-`10000` alone occupies 10,000 bytes. This 4-line program is 24 KB of `.sp` —
-the format's honest cost, see [§10](#10-performance).
+Encoded with the v1 header `[55, 1]`, that is the token list
+`55, 1, 17, 0, 1, 2, 0, 1, 4, 6, 3, 16, …` — with 0-based `func_id`s, this
+4-line program shrinks by an order of magnitude compared to v0's `10000`-space
+function IDs.
 
 ### 9.2 Loading a `.sp`
 
 All three runtimes do the same four steps:
 
 1. read bytes; reject anything that is not a space, newline or CRLF;
-2. count spaces per line → integer tokens;
-3. decode by opcode shape: fixed arity table, `PUSH_INT` zig-zag, `PUSH_STR`
-   length + payload, opcode 53 → name table;
+2. count spaces per line → integer tokens; verify v1 magic header `[55, 1]`
+   (the Python CLI additionally lifts headerless v0 streams via `compat_v0.py`);
+3. decode by opcode shape: fixed arity table, `PUSH_INT` zig-zag, relative
+   jumps (`JMP`/`JZ`/`JNZ`/`FOR_ITER`/`TRY`), `PUSH_STR` length + payload,
+   marker `49` → name table;
 4. compute function ranges from `DEF` positions (next `DEF` bounds a body; the
    end is the last `RET`+1).
 
@@ -588,8 +599,8 @@ A stack machine with:
 * **iterators** — Python's `PyObject_GetIter` in C++, materialized lists in
   SpaceLang.
 
-Function ids start at 10000 by construction (`parser.py:236`), which is how a
-`CALL` distinguishes a user function from a builtin.
+User function calls (`CALL_USER`, opcode `7`) and builtin calls (`CALL_BUILTIN`,
+opcode `8`) are distinct opcodes, so function ids start cleanly at `0`.
 
 ### 9.4 The three runtimes must agree
 
@@ -638,7 +649,7 @@ spends most of its time appending unary-encoded function ids.
 | `Python was not found` | Windows Store alias stub | use `py` instead of `python` |
 | `import spacelang` resolves to another directory | a stale editable install of a different clone shadows the checkout | run subprocesses with `-S` and `PYTHONPATH=<repo root>` (the driver already does); or `pip uninstall` the stale editable install |
 | `EncodingError: token exceeds MAX_LINE (65535)` | integer literal > 32767, **including values produced by constant folding** (`256*256`) | compile with `--compress-source`, or compute the value at run time (`int("65535")`) |
-| `spvm: unsupported opcode 4` | the native runner met `IMPORT` — e.g. you gave it `sp_vm.sp` | run `sp_vm.sp` on the Python VM instead, or extend `spvm.cpp` |
+| `spvm: unsupported opcode 44` | the native runner met `IMPORT` — e.g. you gave it `sp_vm.sp` | run `sp_vm.sp` on the Python VM instead, or extend `spvm.cpp` |
 | `spc: unknown function: foo` | `compiler.exe` resolves calls to builtins and to module-level `def`s in the same file; nested functions and callable values are unsupported | define the function at module level in the same source file |
 | fixed point fails: `spc2.sp != spc3.sp` | the name table or function ids became non-deterministic (hash order, dict iteration, temp naming) | keep ids/names in traversal order; run `py -S tools/bootstrap_check.py` to see the first 20 differing lines |
 | `spc: expected an indented block` | body not indented, or tabs used | indent with 4 spaces |
