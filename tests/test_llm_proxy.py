@@ -1122,3 +1122,232 @@ def test_resolve_config_max_repairs_disable_thinking_and_visualize_route(stub_ll
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_generated_core_reference_and_bm25_doc_retrieval():
+    from spacelang.opt_sp.llm_proxy import (
+        chat_prompt_with_documents,
+        generated_core_reference,
+    )
+
+    core = generated_core_reference()
+    assert "SP_MAGIC_PREFIX=55" in core
+    assert "CALL_USER" in core
+    assert "UNARY_INVERT" in core
+    assert "22:^" in core
+    assert "17:math.sqrt" in core
+
+    legacy_prompt = chat_prompt_with_documents(
+        "docs", query="Explain legacy v0 format and USER_FUNC_ID_BASE 10000"
+    )
+    assert "### LEGACY_V0.md" in legacy_prompt
+    assert "### documentation.md" in legacy_prompt
+    assert len(legacy_prompt) < 26_000
+
+    selfhost_prompt = chat_prompt_with_documents(
+        "docs", query="How does selfhosting bootstrap spc2.sp stage3 work?"
+    )
+    assert "### SELFHOSTING.md" in selfhost_prompt
+    assert len(selfhost_prompt) < 26_000
+
+
+def test_refine_py_self_repair_recovers_on_second_attempt():
+    responses = [
+        PY_SOURCE.replace("* 2", "* 3"),  # attempt 1: wrong behavior
+        PY_SOURCE,                         # attempt 2: fixed using counterexample
+    ]
+
+    class _SequenceHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            idx = len(self.server.requests)
+            self.server.requests.append(body)
+            content = responses[min(idx, len(responses) - 1)]
+            data = json.dumps({
+                "model": "Socrates",
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    seq = ThreadingHTTPServer(("127.0.0.1", 0), _SequenceHandler)
+    seq.requests = []
+    thread = threading.Thread(target=seq.serve_forever, daemon=True)
+    thread.start()
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(seq))
+    try:
+        status, body = _post(url, {"py": PY_SOURCE, "spasm": _asm()})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        seq.shutdown()
+        seq.server_close()
+
+    assert status == 200
+    assert body["ok"] is True
+    assert body["attempts"] == 2
+    assert body["usage"]["prompt_tokens"] == 100
+    assert len(seq.requests) == 2
+    repair_msgs = seq.requests[1]["messages"]
+    assert repair_msgs[-2]["role"] == "assistant"
+    assert repair_msgs[-1]["role"] == "user"
+    assert "counterexample" in repair_msgs[-1]["content"].lower()
+
+
+def test_refine_py_no_retry_on_impure_and_no_429_masking_on_repair(stub_llm):
+    # Impure candidate must not spend a repair retry.
+    stub_llm.payload = {
+        "model": "Socrates",
+        "choices": [{"finish_reason": "stop", "message": {"content": "import os\nprint(42)\n"}}],
+        "usage": {},
+    }
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _expect_error(url, {"py": PY_SOURCE, "spasm": _asm()})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 422
+    assert body["error"] == "not_verifiable_impure"
+    assert body["attempts"] == 1
+    assert len(stub_llm.requests) == 1
+
+    # With burst=1, repair skips cleanly instead of returning 429.
+    stub_llm.requests.clear()
+    stub_llm.payload = {
+        "model": "Socrates",
+        "choices": [{"finish_reason": "stop", "message": {"content": PY_SOURCE.replace("* 2", "* 3")}}],
+        "usage": {},
+    }
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        llm=_llm(stub_llm, rate_limit_rpm=1, rate_limit_burst=1),
+    )
+    try:
+        status, body = _expect_error(url, {"py": PY_SOURCE, "spasm": _asm()})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 422
+    assert body["error"] == "not_equivalent"
+    assert body["attempts"] == 1
+    assert "value * 3" in (body.get("rejected_py") or "")
+    assert len(stub_llm.requests) == 1
+
+
+def test_refine_py_from_scratch_decompilation(stub_llm):
+    stub_llm.payload = {
+        "model": "Socrates",
+        "choices": [{"finish_reason": "stop", "message": {"content": PY_SOURCE}}],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 20},
+    }
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _post(url, {"py": "", "spasm": _asm()})
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 200
+    assert body["ok"] is True
+    assert body["verified"] is True
+    messages = stub_llm.requests[0]["body"]["messages"]
+    assert "decompile" in messages[0]["content"].lower()
+    assert "Current Python mirror" not in messages[1]["content"]
+
+
+def test_chat_context_and_guardrail_1_verdicts(stub_llm):
+    decorator_demo = (
+        "Here is a decorator demo:\n\n"
+        "```python\n"
+        "def bump(fn):\n"
+        "    def wrapped(x):\n"
+        "        return fn(x) + 1\n"
+        "    return wrapped\n\n"
+        "@bump\n"
+        "def inc(n):\n"
+        "    return n\n\n"
+        "print(inc(5))\n"
+        "```"
+    )
+    _stub_reply(stub_llm, decorator_demo)
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        llm=_llm(stub_llm, rate_limit_rpm=100, rate_limit_burst=10),
+    )
+    try:
+        # Guardrail 1 (Tier 3): general question with unrelated Studio context.spasm
+        # must NOT falsely compare against context.spasm.
+        status, body = _post_chat(url, {
+            "page": "studio",
+            "messages": [{"role": "user", "content": "Show me a @decorator example in Python"}],
+            "context": {"spasm": _asm(), "py_state": "stale"},
+        })
+        assert status == 200
+        reply = body["reply"]["content"]
+        assert "valid SpaceLang Python" in reply
+        assert "not equivalent" not in reply
+        # Context must live in user message, never system prompt.
+        sent = stub_llm.requests[-1]["body"]["messages"]
+        assert "Active OPT_SP page context" not in sent[0]["content"]
+        assert "Active OPT_SP page context" in sent[-1]["content"]
+
+        # Guardrail 1 (Tier 2): sync/fix question with context.spasm DOES verify against it.
+        _stub_reply(stub_llm, "```python\nresult = 1\n```")
+        status, body = _post_chat(url, {
+            "page": "studio",
+            "messages": [{"role": "user", "content": "Fix the Python mirror to match the current assembly"}],
+            "context": {"spasm": _asm(), "py_state": "stale"},
+        })
+        assert status == 200
+        assert "not equivalent" in body["reply"]["content"]
+
+        # Reject raw .sp in context and oversized context.
+        bad_status, bad_body = _expect_chat_error(url, {
+            "messages": [{"role": "user", "content": "hi"}],
+            "context": {"sp": "   \n"},
+        })
+        assert bad_status == 400
+        assert bad_body["error"] == "sp_not_allowed"
+
+        big_status, big_body = _expect_chat_error(url, {
+            "messages": [{"role": "user", "content": "hi"}],
+            "context": {"py": "x = 1\n" * 1500},
+        })
+        assert big_status == 413
+        assert big_body["error"] == "input_too_large"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_chat_warns_on_unsupported_python_and_broken_multiline_spasm(stub_llm):
+    _stub_reply(
+        stub_llm,
+        "Try:\n```python\nclass Foo:\n    pass\n```\n\n"
+        "Or assembly:\n```spasm\nPUSH_INT 1\nBOGUS_OP 99\nHALT\n```",
+    )
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        status, body = _post_chat(url, {
+            "page": "editor",
+            "messages": [{"role": "user", "content": "show me an example"}],
+        })
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert status == 200
+    reply = body["reply"]["content"]
+    assert "Compiler note:" in reply
+    assert "Assembly check failed:" in reply

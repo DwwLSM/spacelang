@@ -110,7 +110,7 @@ function saveHistory(page, messages) {
   }
 }
 
-export function initChatPanel({ root, page, drawer = false }) {
+export function initChatPanel({ root, page, drawer = false, getContext = null }) {
   if (!root) return null;
   const log = root.querySelector('[data-role="log"]');
   const form = root.querySelector('[data-role="form"]');
@@ -119,10 +119,16 @@ export function initChatPanel({ root, page, drawer = false }) {
   const status = root.querySelector('[data-role="status"]');
   const clear = root.querySelector('[data-role="clear"]');
   const toggle = root.querySelector('[data-role="toggle"]');
+  const contextWrap = root.querySelector('[data-role="context-wrap"]');
+  const includeContext = root.querySelector('[data-role="include-context"]');
   const headerToggle = document.querySelector("#chat-toggle");
 
   let messages = loadHistory(page);
   let busy = false;
+
+  if (typeof getContext === "function" && contextWrap) {
+    contextWrap.hidden = false;
+  }
 
   if (drawer) {
     root.dataset.drawer = "true";
@@ -217,10 +223,17 @@ export function initChatPanel({ root, page, drawer = false }) {
     append({ role: "user", content: text });
     setBusy(true);
     try {
+      const requestBody = { page, messages: apiMessages().slice(-SEND_HISTORY) };
+      if (typeof getContext === "function" && (!includeContext || includeContext.checked)) {
+        const ctx = getContext();
+        if (ctx && typeof ctx === "object" && Object.keys(ctx).length > 0) {
+          requestBody.context = ctx;
+        }
+      }
       const response = await fetch("api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...llmHeaders() },
-        body: JSON.stringify({ page, messages: apiMessages().slice(-SEND_HISTORY) }),
+        body: JSON.stringify(requestBody),
       });
       const raw = await response.text();
       let payload;

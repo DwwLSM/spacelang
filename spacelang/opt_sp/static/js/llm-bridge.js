@@ -125,6 +125,8 @@ export async function refinePy({
     behavioral: body.behavioral,
     verify_mode: body.verify_mode,
     large_change: body.large_change,
+    attempts: body.attempts,
+    rejected_py: body.rejected_py,
   };
 }
 

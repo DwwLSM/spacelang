@@ -98,6 +98,36 @@ function showStatus(target, text) {
   target.replaceChildren(status);
 }
 
+let getChatContext = null;
+
+function summarizeTraceStep(step) {
+  if (!step || typeof step !== "object") return null;
+  const stack = Array.isArray(step.operand_stack)
+    ? step.operand_stack.slice(-8).map((v) => v?.repr ?? String(v))
+    : [];
+  const callStack = Array.isArray(step.call_stack)
+    ? step.call_stack.slice(-6).map((f) => f?.func ?? String(f))
+    : [];
+  const globals = {};
+  if (step.globals && typeof step.globals === "object") {
+    for (const [k, v] of Object.entries(step.globals).slice(0, 12)) {
+      globals[k] = v?.repr ?? String(v);
+    }
+  }
+  return {
+    step: step.step,
+    ip: step.ip,
+    opcode: step.opcode,
+    arg: step.arg ?? null,
+    line: step.source_line ?? null,
+    stack,
+    call_stack: callStack,
+    globals,
+    stdout: typeof step.output === "string" ? step.output.slice(-300) : "",
+    error: step.error ?? null,
+  };
+}
+
 if (page === "editor") {
   const runButton = document.querySelector("#run-button");
   const editor = document.querySelector("#code-editor");
@@ -785,6 +815,17 @@ if (page === "editor") {
     editor.addEventListener("keydown", stop, { once: true });
     editor.addEventListener("paste", stop, { once: true });
   }
+
+  getChatContext = () => {
+    const mode = sourceModeSelect.value;
+    const ctx = { mode };
+    const text = editor.value.trim();
+    if (mode === "python" && text) ctx.py = text.slice(0, 4000);
+    else if (mode === "asm" && text) ctx.spasm = text.slice(0, 4000);
+    const errText = message.textContent?.trim();
+    if (errText) ctx.error = errText.slice(0, 500);
+    return ctx;
+  };
 } else if (page === "visualize") {
   const root = document.querySelector("#viz-root");
   let raw = sessionStorage.getItem("opt-sp-trace");
@@ -892,6 +933,16 @@ if (page === "editor") {
         if (event.key === "ArrowLeft") visualizer.render(visualizer.stepIndex - 1);
         if (event.key === "ArrowRight") visualizer.render(visualizer.stepIndex + 1);
       });
+      getChatContext = () => {
+        const ctx = { mode: visualizer.mode };
+        const src = (visualizer.liveMode ? visualizer.liveEditor.value : visualizer.sourceText).trim();
+        if (visualizer.mode === "python" && src) ctx.py = src.slice(0, 2000);
+        else if (visualizer.mode === "asm" && src) ctx.spasm = src.slice(0, 2000);
+        const step = visualizer.trace?.[visualizer.stepIndex];
+        const summary = summarizeTraceStep(step);
+        if (summary) ctx.trace_step = summary;
+        return ctx;
+      };
     }
   }
 } else if (page === "studio") {
@@ -929,8 +980,10 @@ if (page === "editor") {
     },
     onWrite: (name) => {
       if (name === "sp") renderPreview();
+      if (name === "spasm" || name === "py") updateSyncButton();
     },
     onDerived: (name) => {
+      updateSyncButton();
       if (name !== "py") scheduleAutoSync();
     },
   });
@@ -1010,7 +1063,10 @@ if (page === "editor") {
   function updateSyncButton() {
     if (!syncButton) return;
     const mode = llmSettings.get().mode;
-    syncButton.hidden = mode === "off" || syncing || engine.state.py !== "stale";
+    const canDecompile = !panes.py.value.trim() && Boolean(panes.spasm.value.trim());
+    const canSync = engine.state.py === "stale" || canDecompile;
+    syncButton.hidden = mode === "off" || syncing || !canSync;
+    syncButton.textContent = canDecompile ? "Generate Python" : "Sync with AI";
   }
 
   /**
@@ -1215,6 +1271,23 @@ if (page === "editor") {
   });
 
   panes.sp.addEventListener("input", renderPreview);
+  panes.spasm.addEventListener("input", updateSyncButton);
+  panes.py.addEventListener("input", updateSyncButton);
+
+  getChatContext = () => {
+    const ctx = { py_state: engine.state.py };
+    const pyText = panes.py.value.trim();
+    const spasmText = stripAnnotations(panes.spasm.value).trim();
+    if (pyText) ctx.py = pyText.slice(0, 2000);
+    if (spasmText) ctx.spasm = spasmText.slice(0, 2000);
+    if (syncStatus && !syncStatus.hidden && syncStatus.classList.contains("error")) {
+      ctx.sync_error = syncStatus.textContent.trim().slice(0, 500);
+    }
+    const step = panel.trace?.[panel.stepIndex];
+    const summary = summarizeTraceStep(step);
+    if (summary) ctx.trace_step = summary;
+    return ctx;
+  };
 
   const handoff = takeHandout();
   if (handoff) {
@@ -1295,7 +1368,12 @@ if (chatPanel) {
   chatPanel.dataset.page = page;
   import("./chat-panel.js")
     .then((module) =>
-      module.initChatPanel({ root: chatPanel, page, drawer: page !== "home" })
+      module.initChatPanel({
+        root: chatPanel,
+        page,
+        drawer: page !== "home",
+        getContext: getChatContext,
+      })
     )
     .catch((error) => console.error("Assistant failed to load:", error));
 }

@@ -58,8 +58,11 @@ _MAX_CHAT_REQUEST = 64 * 1024
 _MAX_DRAIN = 1024 * 1024
 _LLM_STATUS = {
     "bad_config": 400,
+    "bad_context": 400,
     "bad_history": 400,
     "no_key": 400,
+    "sp_not_allowed": 400,
+    "unknown_field": 400,
     "input_too_large": 413,
     "rate_limited": 429,
     "busy": 429,
@@ -455,7 +458,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         if not isinstance(payload, dict):
             self._send_json(400, {"ok": False, "error": "invalid_json"})
             return
-        extra = set(payload) - {"messages", "page"}
+        extra = set(payload) - {"messages", "page", "context"}
         if extra:
             self._send_json(400, {
                 "ok": False,
@@ -470,6 +473,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 config,
                 payload.get("page"),
                 payload.get("messages"),
+                context=payload.get("context"),
                 bucket=self.llm_bucket,
                 gate=self.chat_gate,
             )
