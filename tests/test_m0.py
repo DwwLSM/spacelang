@@ -1,16 +1,26 @@
 from spacelang import OP, Program, SpaceError, TypeError, compile_py, pack_bytes, quine
 from spacelang.errors import EncodingError
-from spacelang.ir import Instr, NAME_TABLE_OPCODE
+from spacelang.ir import (
+    Instr,
+    NAME_TABLE_MARKER,
+    OPCODE_SPECS,
+    SP_FORMAT_VERSION,
+    SP_MAGIC_PREFIX,
+)
 from spacelang.names import NameTable
 
 
 def test_import_and_ir_basics():
-    assert OP.PUSH_INT == 7
-    assert OP.HALT == 29
-    assert OP.UNARY_INVERT == 54
-    assert NAME_TABLE_OPCODE == 53
-    assert NAME_TABLE_OPCODE not in {int(op) for op in OP}
-    assert len(OP) == 54
+    assert OP.PUSH_INT == 1
+    assert OP.HALT == 48
+    assert OP.UNARY_INVERT == 34
+    assert NAME_TABLE_MARKER == 49
+    assert SP_MAGIC_PREFIX == 55
+    assert SP_FORMAT_VERSION == 1
+    assert NAME_TABLE_MARKER not in {int(op) for op in OP}
+    assert SP_MAGIC_PREFIX not in {int(op) for op in OP}
+    assert len(OP) == 49
+    assert len(OPCODE_SPECS) == len(OP)
 
 
 def test_error_types_have_line_and_ip():
@@ -25,10 +35,10 @@ def test_program_dataclass_fields():
         instrs=[Instr(OP.PUSH_INT, [42], line=1)],
         names={"x": 1},
         labels={"start": 0},
-        funcs={10000: (0, 1)},
+        funcs={0: (0, 1)},
         try_table=[(0, 1, 2, 3)],
     )
-    assert program.funcs[10000] == (0, 1)
+    assert program.funcs[0] == (0, 1)
     assert program.try_table == [(0, 1, 2, 3)]
 
 

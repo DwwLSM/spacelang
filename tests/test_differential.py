@@ -206,15 +206,17 @@ def test_python_and_cpp_engines_validate_saved_closure_keyword_only_arguments(ca
 
 
 def test_python_and_cpp_engines_still_run_legacy_closure_bytecode():
+    # Raw legacy v0 bytecode: DEF 10000 1; LOAD_ARG 0; RET; MAKE_CLOSURE 10000 0 1;
+    # PUSH_INT 6 (zigzag 12); CALL_OBJ 1; HALT
     program = parse(
         [
-            OP.DEF, 10000, 1,
-            OP.LOAD_ARG, 0,
-            OP.RET,
-            OP.MAKE_CLOSURE, 10000, 0, 1,
-            OP.PUSH_INT, 12,
-            OP.CALL_OBJ, 1,
-            OP.HALT,
+            17, 10000, 1,
+            19, 0,
+            18,
+            36, 10000, 0, 1,
+            7, 12,
+            3, 1,
+            29,
         ]
     )
 

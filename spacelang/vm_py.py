@@ -16,7 +16,16 @@ from .errors import (
     UndefinedFunc,
     UndefinedName,
 )
-from .ir import BINOP_PY_FN, BinOp, Instr, OP, Program
+from .ir import (
+    BINOP_PY_FN,
+    BinOp,
+    CLOSURE_FLAG_KWARGS,
+    CLOSURE_FLAG_LEGACY,
+    CLOSURE_FLAG_VARARGS,
+    Instr,
+    OP,
+    Program,
+)
 from .modules import do_import
 
 
@@ -136,7 +145,7 @@ class VM:
     def _call_builtin(self, func_id: int, args: list[Any], kwargs: dict[str, Any] | None = None) -> Any:
         func = ALL_BUILTINS.get(func_id)
         if func is None:
-            raise UndefinedFunc(line=0, ip=self.ip, msg=f"undefined builtin func_id {func_id}")
+            raise UndefinedFunc(line=0, ip=self.ip, msg=f"undefined function {func_id}")
         if kwargs:
             return func(*args, **kwargs)
         return func(*args)
@@ -166,60 +175,40 @@ class VM:
             keywords[name] = value
         return keywords
 
-    def _build_closure(self, op: OP, args: list[int | str], line: int) -> Closure:
+    def _build_closure(self, args: list[int | str], line: int) -> Closure:
         func_id = int(args[0])
         cell_count = int(args[1])
-        if op == OP.MAKE_CLOSURE:
-            arg_count = int(args[2])
+        positional_only_count = int(args[2])
+        positional_count = int(args[3])
+        keyword_only_count = int(args[4])
+        positional_default_count = int(args[5])
+        keyword_default_count = int(args[6])
+        flags = int(args[7])
+
+        if flags & CLOSURE_FLAG_LEGACY:
+            if (
+                flags != CLOSURE_FLAG_LEGACY
+                or positional_only_count != 0
+                or keyword_only_count != 0
+                or positional_default_count != 0
+                or keyword_default_count != 0
+            ):
+                raise RuntimeError(line=line, ip=self.ip, msg="invalid closure signature")
             cells = [self._pop("closure cell") for _ in range(cell_count)]
             cells.reverse()
             if func_id not in self.funcs:
                 raise UndefinedFunc(line=line, ip=self.ip, msg=f"undefined user function {func_id}")
-            return Closure(func_id, cells, arg_count)
+            return Closure(func_id, cells, positional_count)
 
-        positional_only_count = 0
-        keyword_only_count = 0
-        keyword_default_count = 0
-        has_varargs = False
-        has_kwargs = False
-
-        if op == OP.MAKE_CLOSURE_SIG:
-            positional_count = int(args[2])
-            positional_default_count = int(args[3])
-            if positional_default_count > positional_count:
-                raise RuntimeError(line=line, ip=self.ip, msg="closure default count exceeds parameter count")
-        elif op == OP.MAKE_CLOSURE_KWONLY:
-            positional_count = int(args[2])
-            keyword_only_count = int(args[3])
-            positional_default_count = int(args[4])
-            keyword_default_count = int(args[5])
-            if positional_default_count > positional_count:
-                raise RuntimeError(line=line, ip=self.ip, msg="closure positional defaults exceed parameter count")
-        else:
-            has_posonly = op == OP.MAKE_CLOSURE_POSONLY
-            base = 3 if has_posonly else 2
-            positional_only_count = int(args[2]) if has_posonly else 0
-            positional_count = int(args[base])
-            keyword_only_count = int(args[base + 1])
-            positional_default_count = int(args[base + 2])
-            keyword_default_count = int(args[base + 3])
-            raw_varargs = int(args[base + 4])
-            raw_kwargs = int(args[base + 5])
-            if (
-                positional_only_count > positional_count
-                or positional_default_count > positional_count
-                or keyword_default_count > keyword_only_count
-                or raw_varargs not in {0, 1}
-                or raw_kwargs not in {0, 1}
-            ):
-                msg = (
-                    "invalid positional-only closure signature"
-                    if has_posonly
-                    else "invalid variadic closure signature"
-                )
-                raise RuntimeError(line=line, ip=self.ip, msg=msg)
-            has_varargs = raw_varargs == 1
-            has_kwargs = raw_kwargs == 1
+        if (
+            flags > (CLOSURE_FLAG_VARARGS | CLOSURE_FLAG_KWARGS)
+            or positional_only_count > positional_count
+            or positional_default_count > positional_count
+            or keyword_default_count > keyword_only_count
+        ):
+            raise RuntimeError(line=line, ip=self.ip, msg="invalid closure signature")
+        has_varargs = bool(flags & CLOSURE_FLAG_VARARGS)
+        has_kwargs = bool(flags & CLOSURE_FLAG_KWARGS)
 
         kwarg_name = self._name(int(self._pop("kwarg name"))) if has_kwargs else None
         vararg_name = self._name(int(self._pop("vararg name"))) if has_varargs else None
@@ -335,20 +324,6 @@ class VM:
                 return
             self.try_stack.pop()
         raise exc
-
-    def _sequential_call(self, func_id: int, nargs: int, kwargs: dict[str, Any] | None = None) -> Any:
-        args = []
-        for _ in range(nargs):
-            if not self.stack:
-                raise StackUnderflow(line=0, ip=self.ip, msg="missing args for call")
-            args.append(self._pop("arg"))
-        args.reverse()
-        if func_id >= 10000:
-            self._call_user_function(func_id, args)
-            return None
-        if func_id in ALL_BUILTINS:
-            return self._call_builtin(func_id, args, kwargs)
-        raise UndefinedFunc(line=0, ip=self.ip, msg=f"undefined function {func_id}")
 
     def _try_end_handler(self, frame: dict[str, Any]) -> None:
         stage = frame.get("stage")
@@ -507,17 +482,6 @@ class VM:
                 name = self._name(int(args[0]))
                 value = self._pop("global value")
                 self.globals_[name] = value
-                self.ip += 1
-                continue
-
-            if op == OP.LOAD_ARG:
-                frame = self._current_frame()
-                if frame is None:
-                    raise UndefinedName(line=0, ip=self.ip, msg="LOAD_ARG outside function")
-                idx = int(args[0])
-                if idx >= len(frame.locals):
-                    raise UndefinedName(line=0, ip=self.ip, msg=f"undefined arg slot {idx}")
-                self._push(frame.locals[idx])
                 self.ip += 1
                 continue
 
@@ -850,36 +814,30 @@ class VM:
                 self.ip += 1
                 continue
 
-            if op in {
-                OP.MAKE_CLOSURE,
-                OP.MAKE_CLOSURE_SIG,
-                OP.MAKE_CLOSURE_KWONLY,
-                OP.MAKE_CLOSURE_ARGS,
-                OP.MAKE_CLOSURE_POSONLY,
-            }:
-                self._push(self._build_closure(op, args, instr.line))
+            if op == OP.MAKE_CLOSURE:
+                self._push(self._build_closure(args, instr.line))
                 self.ip += 1
                 continue
 
-            if op == OP.CALL:
+            if op == OP.CALL_USER:
                 func_id = int(args[0])
                 nargs = int(args[1])
-                if func_id >= 10000:
-                    self._call_user_function(func_id, self._collect_args(nargs))
-                    continue
-                result = self._sequential_call(func_id, nargs)
-                self._push(result)
+                self._call_user_function(func_id, self._collect_args(nargs))
+                continue
+
+            if op == OP.CALL_BUILTIN:
+                func_id = int(args[0])
+                nargs = int(args[1])
+                self._push(self._call_builtin(func_id, self._collect_args(nargs)))
                 self.ip += 1
                 continue
 
-            if op == OP.CALL_KW:
+            if op == OP.CALL_BUILTIN_KW:
                 func_id = int(args[0])
                 npos = int(args[1])
                 nkw = int(args[2])
                 positional = self._collect_args(npos)
                 kwargs = self._pop_keywords(nkw, instr.line)
-                if func_id >= 10000:
-                    raise TypeError(line=0, ip=self.ip, msg="CALL_KW is not supported for user functions")
                 self._push(self._call_builtin(func_id, positional, kwargs))
                 self.ip += 1
                 continue
@@ -973,11 +931,6 @@ class VM:
                 if not self.try_stack:
                     raise ParseError(line=0, ip=self.ip, msg="END_TRY without TRY")
                 self._try_end_handler(self.try_stack[-1])
-                continue
-
-            if op == OP.SETUP_WITH:
-                self._pop("context manager")
-                self.ip += 1
                 continue
 
             if op == OP.RET:

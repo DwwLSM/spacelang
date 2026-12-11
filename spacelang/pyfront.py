@@ -9,12 +9,13 @@ from .ir import (
     AUGASSIGN_AST_TO_BINOP,
     BinOp,
     BuiltinID,
+    CLOSURE_FLAG_KWARGS,
+    CLOSURE_FLAG_VARARGS,
     COMPARE_AST_TO_BINOP,
     Instr,
     ModuleID,
     OP,
     Program,
-    USER_FUNC_ID_BASE,
 )
 
 BUILTIN_IDS = {
@@ -222,7 +223,7 @@ class PyFront:
         self.function_nodes: dict[str, ast.FunctionDef] = {}
         self.function_id_by_node: dict[int, int] = {}
         self.function_scopes: dict[int, _FunctionScope] = {}
-        self.next_func_id = USER_FUNC_ID_BASE
+        self.next_func_id = 0
         self.pending_nested_functions: list[ast.FunctionDef] = []
         self.next_temp_id = 0
         self.source_names: set[str] = set()
@@ -387,14 +388,14 @@ class PyFront:
             value = node.value
             if isinstance(value, bool):
                 _emit(self.instrs, OP.PUSH_INT, int(value), line=getattr(node, "lineno", 0))
-                _emit(self.instrs, OP.CALL, BUILTIN_IDS["bool"], 1, line=getattr(node, "lineno", 0))
+                _emit(self.instrs, OP.CALL_BUILTIN, BUILTIN_IDS["bool"], 1, line=getattr(node, "lineno", 0))
             elif isinstance(value, int):
                 _emit(self.instrs, OP.PUSH_INT, value, line=getattr(node, "lineno", 0))
             elif isinstance(value, float):
                 literal = repr(value)
                 chars = [ord(ch) for ch in literal]
                 _emit(self.instrs, OP.PUSH_STR, len(chars), *chars, line=getattr(node, "lineno", 0))
-                _emit(self.instrs, OP.CALL, BUILTIN_IDS["float"], 1, line=getattr(node, "lineno", 0))
+                _emit(self.instrs, OP.CALL_BUILTIN, BUILTIN_IDS["float"], 1, line=getattr(node, "lineno", 0))
             elif isinstance(value, str):
                 chars = [ord(ch) for ch in value]
                 chunks = [chars[index:index + 1000] for index in range(0, len(chars), 1000)]
@@ -426,7 +427,7 @@ class PyFront:
                         raise ParseError(line=line, ip=0, msg="f-string conversion is unsupported")
                     self._compile_expr(value.value)
                     formatter = "repr" if value.conversion == ord("r") else "str"
-                    _emit(self.instrs, OP.CALL, BUILTIN_IDS[formatter], 1, line=line)
+                    _emit(self.instrs, OP.CALL_BUILTIN, BUILTIN_IDS[formatter], 1, line=line)
                 else:
                     raise ParseError(line=line, ip=0, msg="unsupported f-string format specifier")
                 part_count += 1
@@ -484,7 +485,7 @@ class PyFront:
                 self._store_name(index_name, line)
                 self._load_name(object_name, line)
                 self._load_name(index_name, line)
-                _emit(self.instrs, OP.INDEX, 0, line=line)
+                _emit(self.instrs, OP.INDEX, line=line)
             else:
                 raise ParseError(line=line, ip=0, msg="unsupported augmented assignment target")
             self._compile_expr(node.value)
@@ -535,7 +536,7 @@ class PyFront:
                 self._emit_label(true_label)
                 _emit(self.instrs, OP.PUSH_INT, 1, line=line)
                 self._emit_label(end_label)
-                _emit(self.instrs, OP.CALL, BUILTIN_IDS["bool"], 1, line=line)
+                _emit(self.instrs, OP.CALL_BUILTIN, BUILTIN_IDS["bool"], 1, line=line)
             else:
                 raise ParseError(line=line, ip=0, msg=f"unsupported unary op: {type(node.op).__name__}")
             return
@@ -584,7 +585,7 @@ class PyFront:
                 _emit(self.instrs, OP.JMP, end_label, line=line)
                 self._emit_label(false_label)
                 _emit(self.instrs, OP.PUSH_INT, 0, line=line)
-                _emit(self.instrs, OP.CALL, BUILTIN_IDS["bool"], 1, line=line)
+                _emit(self.instrs, OP.CALL_BUILTIN, BUILTIN_IDS["bool"], 1, line=line)
                 self._emit_label(end_label)
             return
 
@@ -606,7 +607,7 @@ class PyFront:
                             self._compile_expr(arg)
                         _emit(
                             self.instrs,
-                            OP.CALL_KW,
+                            OP.CALL_BUILTIN_KW,
                             BUILTIN_IDS[name],
                             len(node.args),
                             len(node.keywords),
@@ -615,7 +616,7 @@ class PyFront:
                     else:
                         for arg in node.args:
                             self._compile_expr(arg)
-                        _emit(self.instrs, OP.CALL, BUILTIN_IDS[name], len(node.args), line=line)
+                        _emit(self.instrs, OP.CALL_BUILTIN, BUILTIN_IDS[name], len(node.args), line=line)
                     return
                 if name in self.function_ids and not local_callable:
                     self._compile_user_function_call(node, name)
@@ -643,7 +644,7 @@ class PyFront:
         if isinstance(node, ast.Subscript):
             self._compile_expr(node.value)
             self._compile_subscript_index(node.slice, getattr(node, "lineno", 0))
-            _emit(self.instrs, OP.INDEX, 0, line=getattr(node, "lineno", 0))
+            _emit(self.instrs, OP.INDEX, line=getattr(node, "lineno", 0))
             return
 
         if isinstance(node, ast.List):
@@ -1021,57 +1022,23 @@ class PyFront:
             _emit(self.instrs, OP.PUSH_INT, self._name_id(sig.vararg_name), line=line)
         if sig.kwarg_name:
             _emit(self.instrs, OP.PUSH_INT, self._name_id(sig.kwarg_name), line=line)
-        if sig.positional_only_count > 0:
-            _emit(
-                self.instrs,
-                OP.MAKE_CLOSURE_POSONLY,
-                func_id,
-                cell_count,
-                sig.positional_only_count,
-                len(sig.positional_names),
-                len(sig.keyword_only_names),
-                len(pos_defaults),
-                len(kw_defaults),
-                int(sig.vararg_name is not None),
-                int(sig.kwarg_name is not None),
-                line=line,
-            )
-        elif sig.vararg_name or sig.kwarg_name:
-            _emit(
-                self.instrs,
-                OP.MAKE_CLOSURE_ARGS,
-                func_id,
-                cell_count,
-                len(sig.positional_names),
-                len(sig.keyword_only_names),
-                len(pos_defaults),
-                len(kw_defaults),
-                int(sig.vararg_name is not None),
-                int(sig.kwarg_name is not None),
-                line=line,
-            )
-        elif sig.keyword_only_names:
-            _emit(
-                self.instrs,
-                OP.MAKE_CLOSURE_KWONLY,
-                func_id,
-                cell_count,
-                len(sig.positional_names),
-                len(sig.keyword_only_names),
-                len(pos_defaults),
-                len(kw_defaults),
-                line=line,
-            )
-        else:
-            _emit(
-                self.instrs,
-                OP.MAKE_CLOSURE_SIG,
-                func_id,
-                cell_count,
-                len(sig.parameter_names),
-                len(pos_defaults),
-                line=line,
-            )
+        flags = (
+            (CLOSURE_FLAG_VARARGS if sig.vararg_name is not None else 0)
+            | (CLOSURE_FLAG_KWARGS if sig.kwarg_name is not None else 0)
+        )
+        _emit(
+            self.instrs,
+            OP.MAKE_CLOSURE,
+            func_id,
+            cell_count,
+            sig.positional_only_count,
+            len(sig.positional_names),
+            len(sig.keyword_only_names),
+            len(pos_defaults),
+            len(kw_defaults),
+            flags,
+            line=line,
+        )
 
     def _compile_function(self, node: ast.FunctionDef, *, nested: bool = False) -> None:
         line = getattr(node, "lineno", 0)
@@ -1370,7 +1337,7 @@ class PyFront:
                 self._load_name(temp_name, line)
             _emit(self.instrs, OP.BUILD_DICT, len(extra_keyword_temps), line=line)
         argument_count = len(signature.all_local_parameters)
-        _emit(self.instrs, OP.CALL, self.function_ids[name], argument_count, line=line)
+        _emit(self.instrs, OP.CALL_USER, self.function_ids[name], argument_count, line=line)
 
     def compile(self) -> Program:
         self.source_names = {

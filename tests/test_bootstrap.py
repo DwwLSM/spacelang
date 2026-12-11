@@ -245,7 +245,7 @@ def test_native_spvm_bitwise_and_runtime_fixes(tmp_path: Path) -> None:
 
     concat0_sp = tmp_path / "concat0.sp"
     concat0_sp.write_text(
-        encode(Program(instrs=[Instr(OP.CONCAT, [0]), Instr(OP.CALL, [0, 1]), Instr(OP.HALT)]), include_names=True),
+        encode(Program(instrs=[Instr(OP.CONCAT, [0]), Instr(OP.CALL_BUILTIN, [0, 1]), Instr(OP.HALT)]), include_names=True),
         encoding="utf-8",
     )
     c0_res = _run([str(spvm_exe), str(concat0_sp)])

@@ -284,7 +284,7 @@ def test_refine_py_rejects_hardcoded_cheat_with_counterexample(stub_llm):
         httpd.server_close()
     assert status == 422
     assert body["error"] == "not_equivalent"
-    assert body["counterexample"]["target"] == "func#10000"
+    assert body["counterexample"]["target"] == "func#0"
 
 
 def test_refine_py_rejects_impure_candidate(stub_llm):

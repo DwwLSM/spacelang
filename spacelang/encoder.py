@@ -2,8 +2,20 @@ from __future__ import annotations
 
 import json
 
+from .compat_v0 import encode_v0
 from .errors import EncodingError
-from .ir import Instr, NAME_TABLE_OPCODE, OP, Program
+from .ir import (
+    ArgKind,
+    Instr,
+    NAME_TABLE_MARKER,
+    OP,
+    OPCODE_BY_ID,
+    Program,
+    SP_FORMAT_VERSION,
+    SP_MAGIC_PREFIX,
+    decode_zigzag,
+    encode_zigzag,
+)
 from .names import NameTable
 
 MAX_LINE = 65535
@@ -11,125 +23,88 @@ MAX_STRING_CHUNK = 1000
 
 
 def _encode_zigzag(value: int) -> int:
-    if value >= 0:
-        return 2 * value
-    return -2 * value - 1
+    return encode_zigzag(value)
 
 
 def decode(value: int) -> int:
-    return value // 2 if value % 2 == 0 else -(value + 1) // 2
+    return decode_zigzag(value)
 
 
-def encode(program: Program, *, include_names: bool = False) -> str:
-    """Encode a Program back to canonical SpaceLang token stream."""
+def encode_v1_instruction(instr: Instr, ip: int) -> list[int]:
+    """Encode a single v1 Core IR instruction at ``ip`` into integer token values."""
+    try:
+        op = OP(instr.op)
+    except ValueError as exc:
+        raise EncodingError(line=instr.line, ip=ip, msg=f"unknown opcode {instr.op}") from exc
+
+    spec = OPCODE_BY_ID[int(op)]
+    if not spec.is_varlen_str and len(instr.args) != len(spec.arg_kinds):
+        raise EncodingError(line=instr.line, ip=ip, msg=f"invalid argument count for {op.name}")
+
+    op_value = int(op)
+    if spec.is_varlen_str:
+        if not instr.args:
+            raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR requires a length")
+        if type(instr.args[0]) is not int:
+            raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR length must be an integer")
+        count = int(instr.args[0])
+        if count < 0:
+            raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR length may not be negative")
+        chars = instr.args[1:]
+        if len(chars) != count:
+            raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR payload length mismatch")
+        if count > MAX_STRING_CHUNK:
+            raise EncodingError(line=instr.line, ip=ip, msg=f"PUSH_STR length exceeds {MAX_STRING_CHUNK}")
+        if any(type(char) is not int or char < 0 or char > MAX_LINE for char in chars):
+            raise EncodingError(line=instr.line, ip=ip, msg=f"PUSH_STR code points must be between 0 and {MAX_LINE}")
+        return [op_value, count, *(int(c) for c in chars)]
+
+    token_values = [op_value]
+    for kind, arg in zip(spec.arg_kinds, instr.args):
+        if type(arg) is not int:
+            raise EncodingError(line=instr.line, ip=ip, msg="instruction arguments must be integers")
+        if kind == ArgKind.ZIGZAG_INT:
+            if not -(1 << 63) <= arg < (1 << 63):
+                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_INT value is outside int64 range")
+            token_values.append(encode_zigzag(arg))
+        elif kind == ArgKind.JUMP:
+            if arg < 0:
+                raise EncodingError(line=instr.line, ip=ip, msg=f"negative argument {arg!r} not allowed")
+            token_values.append(encode_zigzag(arg - ip))
+        elif kind == ArgKind.OPT_JUMP:
+            if arg < 0:
+                raise EncodingError(line=instr.line, ip=ip, msg=f"negative argument {arg!r} not allowed")
+            if arg == 0:
+                token_values.append(0)
+            else:
+                if arg == ip:
+                    raise EncodingError(
+                        line=instr.line,
+                        ip=ip,
+                        msg="TRY handler target cannot equal TRY instruction index",
+                    )
+                token_values.append(encode_zigzag(arg - ip))
+        else:
+            if arg < 0:
+                raise EncodingError(line=instr.line, ip=ip, msg=f"negative argument {arg!r} not allowed")
+            token_values.append(arg)
+    return token_values
+
+
+def encode_v1(program: Program, *, include_names: bool = False) -> str:
+    """Encode a Core IR Program into canonical SpaceLang v1 wire format."""
     instrs = list(program.instrs)
     if not instrs or instrs[-1].op != OP.HALT:
         instrs.append(Instr(OP.HALT))
 
-    lines: list[str] = []
+    lines: list[str] = [
+        " " * SP_MAGIC_PREFIX + "\n",
+        " " * SP_FORMAT_VERSION + "\n",
+    ]
     for ip, instr in enumerate(instrs):
-        try:
-            op = OP(instr.op)
-        except ValueError as exc:
-            raise EncodingError(line=instr.line, ip=ip, msg=f"unknown opcode {instr.op}") from exc
-
-        expected_args = {
-            OP.NOP: 0,
-            OP.CALL: 2,
-            OP.CALL_KW: 3,
-            OP.CALL_OBJ: 1,
-            OP.IMPORT: 1,
-            OP.OP: 1,
-            OP.STACK: 1,
-            OP.PUSH_INT: 1,
-            OP.LOAD_GLOBAL: 1,
-            OP.STORE_GLOBAL: 1,
-            OP.GET_ATTR: 1,
-            OP.CALL_METHOD: 2,
-            OP.INDEX: 1,
-            OP.BUILD_LIST: 1,
-            OP.BUILD_TUPLE: 1,
-            OP.CONCAT: 1,
-            OP.DEF: 2,
-            OP.RET: 0,
-            OP.LOAD_ARG: 1,
-            OP.LOAD_LOCAL: 1,
-            OP.STORE_LOCAL: 1,
-            OP.JMP: 1,
-            OP.JZ: 1,
-            OP.JNZ: 1,
-            OP.RAISE: 0,
-            OP.TRY: 2,
-            OP.END_TRY: 0,
-            OP.SETUP_WITH: 0,
-            OP.HALT: 0,
-            OP.GET_ITER: 0,
-            OP.FOR_ITER: 1,
-            OP.STORE_ATTR: 1,
-            OP.STORE_INDEX: 0,
-            OP.UNPACK_SEQUENCE: 1,
-            OP.PUSH_NONE: 0,
-            OP.MAKE_CLOSURE: 3,
-            OP.CELLIFY: 1,
-            OP.LOAD_CELL_REF: 1,
-            OP.LOAD_DEREF: 1,
-            OP.CALL_OBJ_KW: 2,
-            OP.MAKE_CLOSURE_SIG: 4,
-            OP.MAKE_CLOSURE_KWONLY: 6,
-            OP.MAKE_CLOSURE_ARGS: 8,
-            OP.BUILD_DICT: 1,
-            OP.CALL_OBJ_EX: 0,
-            OP.CALL_BUILTIN_EX: 1,
-            OP.LIST_EXTEND: 0,
-            OP.DICT_MERGE: 0,
-            OP.MAKE_CLOSURE_POSONLY: 9,
-            OP.DICT_UPDATE: 0,
-            OP.BUILD_SET: 1,
-            OP.BUILD_SLICE: 0,
-            OP.UNARY_INVERT: 0,
-        }
-        if op != OP.PUSH_STR and len(instr.args) != expected_args[op]:
-            raise EncodingError(line=instr.line, ip=ip, msg=f"invalid argument count for {op.name}")
-
-        token_values: list[int] = []
-        op_value = int(op)
-        token_values.append(op_value)
-
-        for arg in instr.args:
-            if type(arg) is not int:
-                raise EncodingError(line=instr.line, ip=ip, msg="instruction arguments must be integers")
-            if arg < 0:
-                if op != OP.PUSH_INT:
-                    raise EncodingError(line=instr.line, ip=ip, msg=f"negative argument {arg!r} not allowed")
-                arg = _encode_zigzag(arg)
-            token_values.append(arg)
-
-        if op == OP.PUSH_INT:
-            value = int(instr.args[0])
-            if not -(1 << 63) <= value < (1 << 63):
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_INT value is outside int64 range")
-            token_values = [op_value, _encode_zigzag(value)]
-
-        if op == OP.PUSH_STR:
-            if not instr.args:
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR requires a length")
-            if type(instr.args[0]) is not int:
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR length must be an integer")
-            count = int(instr.args[0])
-            if count < 0:
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR length may not be negative")
-            chars = instr.args[1:]
-            if len(chars) != count:
-                raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR payload length mismatch")
-            if count > MAX_STRING_CHUNK:
-                raise EncodingError(line=instr.line, ip=ip, msg=f"PUSH_STR length exceeds {MAX_STRING_CHUNK}")
-            if any(not isinstance(char, int) or char < 0 or char > MAX_LINE for char in chars):
-                raise EncodingError(line=instr.line, ip=ip, msg=f"PUSH_STR code points must be between 0 and {MAX_LINE}")
-            token_values = [op_value, count, *[int(c) for c in chars]]
-
+        token_values = encode_v1_instruction(instr, ip)
         if any(value < 0 or value > MAX_LINE for value in token_values):
             raise EncodingError(line=instr.line, ip=ip, msg=f"token exceeds MAX_LINE ({MAX_LINE})")
-
         lines.extend(" " * value + "\n" for value in token_values)
 
     if include_names and program.names:
@@ -146,7 +121,19 @@ def encode(program: Program, *, include_names: bool = False) -> str:
             )
         lines.extend(
             " " * value + "\n"
-            for value in (NAME_TABLE_OPCODE, len(name_data), *(ord(char) for char in name_data))
+            for value in (NAME_TABLE_MARKER, len(name_data), *(ord(char) for char in name_data))
         )
 
     return "".join(lines)
+
+
+def encode(program: Program, *, include_names: bool = False) -> str:
+    """Encode a Program to SpaceLang source.
+
+    Temporarily delegates to ``encode_v0`` during Milestone 1 while ``native/``
+    and ``bootstrap/`` still speak v0; switched to ``encode_v1`` in Milestone 2.
+    """
+    return encode_v0(program, include_names=include_names)
+
+
+__all__ = ["MAX_LINE", "MAX_STRING_CHUNK", "decode", "encode", "encode_v1", "encode_v1_instruction"]

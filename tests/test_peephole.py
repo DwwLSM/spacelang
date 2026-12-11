@@ -10,7 +10,7 @@ def test_constant_folding_runs_arithmetic_program_correctly():
     optimized = optimize(program, constant_pool=False)
     assert [(instr.op, instr.args) for instr in optimized.instrs] == [
         (OP.PUSH_INT, [2]),
-        (OP.CALL, [0, 1]),
+        (OP.CALL_BUILTIN, [0, 1]),
         (OP.STACK, [3]),
         (OP.HALT, []),
     ]
@@ -69,9 +69,9 @@ def test_constant_pool_initializes_before_control_flow_can_skip_its_first_use(ca
             Instr(OP.PUSH_INT, [1]),
             Instr(OP.JNZ, [4]),
             Instr(OP.PUSH_INT, [42]),
-            Instr(OP.CALL, [0, 1]),
+            Instr(OP.CALL_BUILTIN, [0, 1]),
             Instr(OP.PUSH_INT, [42]),
-            Instr(OP.CALL, [0, 1]),
+            Instr(OP.CALL_BUILTIN, [0, 1]),
             Instr(OP.HALT),
         ],
         names={},
@@ -131,7 +131,7 @@ def test_constant_folding_converges_on_chained_expressions():
     optimized = optimize(program, constant_pool=False)
     assert [(instr.op, instr.args) for instr in optimized.instrs] == [
         (OP.PUSH_INT, [10]),
-        (OP.CALL, [0, 1]),
+        (OP.CALL_BUILTIN, [0, 1]),
         (OP.STACK, [3]),
         (OP.HALT, []),
     ]
@@ -153,7 +153,7 @@ def test_dead_code_preserves_uncalled_toplevel_def_and_closures_but_strips_unrea
         "print(42)\n"
     )
     optimized = optimize(prog, constant_pool=False)
-    assert 10000 in optimized.funcs
+    assert 0 in optimized.funcs
     assert not any(instr.op == OP.PUSH_INT and instr.args == [999] for instr in optimized.instrs)
 
     # Nested closures referenced via MAKE_CLOSURE* remain reachable and executable.
@@ -174,14 +174,14 @@ def test_dead_code_preserves_uncalled_toplevel_def_and_closures_but_strips_unrea
         instrs=[
             Instr(OP.PUSH_INT, [7]),
             Instr(OP.HALT),
-            Instr(OP.DEF, [10000, 0]),
+            Instr(OP.DEF, [0, 0]),
             Instr(OP.PUSH_INT, [999]),
             Instr(OP.RET),
         ],
-        funcs={10000: (3, 5)},
+        funcs={0: (3, 5)},
     )
     opt_dead = optimize(dead_fn_prog, constant_pool=False)
-    assert 10000 not in opt_dead.funcs
+    assert 0 not in opt_dead.funcs
     assert VM(opt_dead).run() == 7
 
 

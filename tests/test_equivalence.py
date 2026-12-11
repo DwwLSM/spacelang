@@ -116,7 +116,7 @@ def test_behavioral_catches_hardcoded_constant_cheat(engine: str) -> None:
     assert result["ok"] is False
     assert result["error"] == "not_equivalent"
     assert result["counterexample"] is not None
-    assert result["counterexample"]["target"] == "func#10000"
+    assert result["counterexample"]["target"] == "func#0"
 
 
 @pytest.mark.parametrize("engine", ENGINES)

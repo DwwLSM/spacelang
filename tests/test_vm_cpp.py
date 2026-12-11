@@ -225,7 +225,7 @@ def test_native_vm_try_catch_finally_state_machine():
         instrs=[
             Instr(OP.TRY, [5, 8]),
             Instr(OP.PUSH_STR, [1, ord("x")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.END_TRY),
             Instr(OP.NOP),
             Instr(OP.PUSH_INT, [1]),
@@ -251,11 +251,11 @@ def test_native_vm_finally_exception_replaces_pending_exception():
         instrs=[
             Instr(OP.TRY, [0, 5]),
             Instr(OP.PUSH_STR, [1, ord("x")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.END_TRY),
             Instr(OP.NOP),
             Instr(OP.PUSH_STR, [1, ord("y")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.END_TRY),
             Instr(OP.HALT),
         ],
@@ -273,7 +273,7 @@ def test_native_vm_matches_catch_only_and_finally_only_transitions():
         instrs=[
             Instr(OP.TRY, [3, 0]),
             Instr(OP.PUSH_STR, [1, ord("x")]),
-            Instr(OP.CALL, [3, 1]),
+            Instr(OP.CALL_BUILTIN, [3, 1]),
             Instr(OP.PUSH_INT, [1]),
             Instr(OP.STORE_GLOBAL, [0]),
             Instr(OP.END_TRY),
@@ -385,7 +385,7 @@ def test_native_vm_object_calls_containers_raise_and_setup_with():
             Instr(OP.PUSH_INT, [2]),
             Instr(OP.BUILD_TUPLE, [2]),
             Instr(OP.PUSH_INT, [0]),
-            Instr(OP.INDEX, [0]),
+            Instr(OP.INDEX),
             Instr(OP.HALT),
         ]
     )
@@ -402,7 +402,7 @@ def test_native_vm_object_calls_containers_raise_and_setup_with():
         with pytest.raises(SpaceRuntimeError, match="native raise"):
             raise_vm.run()
 
-    with_program = Program(instrs=[Instr(OP.PUSH_STR, [1, ord("x")]), Instr(OP.SETUP_WITH), Instr(OP.HALT)])
+    with_program = Program(instrs=[Instr(OP.PUSH_STR, [1, ord("x")]), Instr(OP.STACK, [3]), Instr(OP.HALT)])
     for vm_type in (PythonVM, VM):
         assert vm_type(with_program).run() is None
 
@@ -475,18 +475,19 @@ def test_native_vm_unary_invert_int64_boundaries(operand, expected):
         assert vm_type(program).run() == expected
 
 
-def test_native_vm_rejects_reserved_name_table_opcode_53():
-    with pytest.raises(ValueError, match="invalid native VM opcode"):
-        VM(Program(instrs=[Instr(53, []), Instr(OP.HALT)]))
+def test_native_vm_rejects_out_of_range_and_marker_opcodes():
+    for invalid_op in (49, 53, 55):
+        with pytest.raises(ValueError, match="invalid native VM opcode"):
+            VM(Program(instrs=[Instr(invalid_op, []), Instr(OP.HALT)]))
 
 
 def test_native_and_reference_vms_unwind_stale_try_frames_on_early_ret():
-    # Function 10000 enters TRY (catch=5) and immediately RETs without END_TRY.
+    # Function 0 enters TRY (catch=5) and immediately RETs without END_TRY.
     # Caller has its own TRY (catch=12) and raises after the call returns.
     # Both VMs must discard the stale inner TryFrame and route to the caller's catch=12.
     program = Program(
         instrs=[
-            Instr(OP.DEF, [10000, 0]),       # 0
+            Instr(OP.DEF, [0, 0]),           # 0
             Instr(OP.TRY, [5, 0]),           # 1
             Instr(OP.PUSH_INT, [7]),         # 2
             Instr(OP.RET),                   # 3
@@ -495,7 +496,7 @@ def test_native_and_reference_vms_unwind_stale_try_frames_on_early_ret():
             Instr(OP.STORE_GLOBAL, [0]),     # 6
             Instr(OP.END_TRY),               # 7
             Instr(OP.TRY, [12, 0]),          # 8 (caller try)
-            Instr(OP.CALL, [10000, 0]),      # 9
+            Instr(OP.CALL_USER, [0, 0]),     # 9
             Instr(OP.PUSH_STR, [4, ord("b"), ord("o"), ord("o"), ord("m")]),  # 10
             Instr(OP.RAISE),                 # 11
             Instr(OP.PUSH_INT, [42]),        # 12 (caller catch - MUST run)
@@ -504,7 +505,7 @@ def test_native_and_reference_vms_unwind_stale_try_frames_on_early_ret():
             Instr(OP.HALT),                  # 15
         ],
         names={"stale": 0, "caller_caught": 1},
-        funcs={10000: (1, 8)},
+        funcs={0: (1, 8)},
         try_table=[(1, 8, 5, 0), (8, 15, 12, 0)],
     )
     for vm_type in (PythonVM, VM):
@@ -521,7 +522,7 @@ def test_native_and_reference_vms_reject_duplicate_call_kw_keywords():
             Instr(OP.PUSH_INT, [0]),
             Instr(OP.PUSH_STR, [1, ord("-")]),
             Instr(OP.PUSH_INT, [1]),
-            Instr(OP.CALL_KW, [0, 1, 2]),
+            Instr(OP.CALL_BUILTIN_KW, [0, 1, 2]),
             Instr(OP.HALT),
         ],
         names={"sep": 0},
@@ -534,17 +535,17 @@ def test_native_and_reference_vms_reject_duplicate_call_kw_keywords():
 def test_native_vm_preserves_none_in_function_arguments_and_locals():
     program = Program(
         instrs=[
-            Instr(OP.DEF, [10000, 0]),
-            Instr(OP.LOAD_ARG, [0]),
+            Instr(OP.DEF, [0, 0]),
+            Instr(OP.LOAD_LOCAL, [0]),
             Instr(OP.RET),
             Instr(OP.NOP),
             Instr(OP.NOP),
             Instr(OP.NOP),
-            Instr(OP.CALL, [0, 0]),
-            Instr(OP.CALL, [10000, 1]),
+            Instr(OP.CALL_BUILTIN, [0, 0]),
+            Instr(OP.CALL_USER, [0, 1]),
             Instr(OP.HALT),
         ],
-        funcs={10000: (1, 6)},
+        funcs={0: (1, 6)},
     )
     for vm_type in (PythonVM, VM):
         assert vm_type(program).run() is None
@@ -570,10 +571,10 @@ def test_native_vm_normalizes_host_exceptions_like_reference_vm():
         Program(instrs=[Instr(OP.OP, [1])]),
         Program(instrs=[Instr(OP.LOAD_GLOBAL, [0], line=7)], names={"missing": 0}),
         Program(instrs=[Instr(OP.JMP, [10])]),
-        Program(instrs=[Instr(OP.CALL, [10000, 0])]),
+        Program(instrs=[Instr(OP.CALL_USER, [0, 0])]),
         Program(instrs=[Instr(OP.STACK, [99])]),
         Program(instrs=[Instr(OP.OP, [99])]),
-        Program(instrs=[Instr(OP.CALL, [99, 0])]),
+        Program(instrs=[Instr(OP.CALL_BUILTIN, [99, 0])]),
     ],
 )
 def test_native_vm_matches_reference_space_errors(program):

@@ -1,23 +1,18 @@
 from __future__ import annotations
 
-from .encoder import _encode_zigzag
-from .ir import OP, Program
+from .encoder import encode_v1_instruction
+from .ir import ArgKind, OP, OPCODE_BY_ID, Program
 
 OP_NAMES = {op.value: op.name for op in OP}
 
 
 def _string_literal(value: list[int]) -> str:
     text = "".join(chr(code) for code in value)
-    return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n') + '"'
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
 
 
-def _encoded_values(instr) -> list[int]:
-    op = OP(instr.op)
-    if op == OP.PUSH_INT:
-        return [int(op), _encode_zigzag(int(instr.args[0]))]
-    if op == OP.PUSH_STR:
-        return [int(op), *(int(value) for value in instr.args)]
-    return [int(op), *(int(value) for value in instr.args)]
+def _encoded_values(instr, ip: int = 0) -> list[int]:
+    return encode_v1_instruction(instr, ip)
 
 
 def disassemble(program: Program) -> str:
@@ -31,29 +26,27 @@ def disassemble(program: Program) -> str:
     for idx, instr in enumerate(program.instrs):
         if idx in labels:
             lines.append(f".label {labels[idx]}")
-        op_name = OP_NAMES.get(int(instr.op), str(int(instr.op)))
+        op_code = int(instr.op)
+        spec = OPCODE_BY_ID.get(op_code)
+        op_name = OP_NAMES.get(op_code, str(op_code))
         rendered: list[str] = []
-        for arg in instr.args:
-            if instr.op in {OP.LOAD_GLOBAL, OP.STORE_GLOBAL, OP.GET_ATTR, OP.STORE_ATTR, OP.CALL_METHOD}:
-                rendered.append(reverse_names.get(int(arg), str(arg)))
-            elif instr.op == OP.PUSH_STR and arg == instr.args[0]:
-                chars = instr.args[1:]
-                rendered.append(_string_literal(chars))
-                break
-            else:
-                rendered.append(str(arg))
-        if instr.op == OP.PUSH_STR:
-            payload = instr.args[1:]
+        if spec is None:
+            rendered = [str(arg) for arg in instr.args]
+        elif spec.is_varlen_str:
+            payload = [int(v) for v in instr.args[1:]]
             rendered = [_string_literal(payload)]
-        if instr.op in {OP.JMP, OP.JZ, OP.JNZ, OP.FOR_ITER}:
-            target = instr.args[0]
-            rendered = [labels.get(int(target), str(target))]
-        if instr.op == OP.TRY:
-            rendered = [str(instr.args[0]), str(instr.args[1])]
-        line = f"{op_name}"
+        else:
+            for kind, arg in zip(spec.arg_kinds, instr.args):
+                if kind == ArgKind.NAME:
+                    rendered.append(reverse_names.get(int(arg), str(arg)))
+                elif kind == ArgKind.JUMP:
+                    rendered.append(labels.get(int(arg), str(arg)))
+                else:
+                    rendered.append(str(arg))
+        line = op_name
         if rendered:
             line += " " + " ".join(rendered)
-        spaces = ",".join(str(value) for value in _encoded_values(instr))
+        spaces = ",".join(str(value) for value in _encoded_values(instr, idx))
         line += f" ; line={instr.line} spaces={spaces}"
         lines.append(line)
 

@@ -2,17 +2,8 @@ from __future__ import annotations
 
 from collections import Counter, deque
 
-from .ir import BinOp, BuiltinID, FOLDABLE_BINOPS, Instr, OP, Program
+from .ir import BinOp, BuiltinID, FOLDABLE_BINOPS, Instr, JUMP_OPS, OP, Program
 
-_CLOSURE_OPS = frozenset(
-    {
-        OP.MAKE_CLOSURE,
-        OP.MAKE_CLOSURE_SIG,
-        OP.MAKE_CLOSURE_KWONLY,
-        OP.MAKE_CLOSURE_ARGS,
-        OP.MAKE_CLOSURE_POSONLY,
-    }
-)
 _MAX_FOLD_PASSES = 8
 _MAX_FOLD_INT_BITS = 16_384
 _MIN_INT64 = -(1 << 63)
@@ -28,7 +19,7 @@ def _branch_targets(program: Program) -> set[int]:
     targets = {
         int(instr.args[0])
         for instr in program.instrs
-        if instr.op in {OP.JMP, OP.JZ, OP.JNZ, OP.FOR_ITER} and instr.args
+        if instr.op in JUMP_OPS and instr.args
     }
     for instr in program.instrs:
         if instr.op == OP.TRY and instr.args:
@@ -53,7 +44,7 @@ def _remap_program(
         return ip
 
     for instr in instrs:
-        if instr.op in {OP.JMP, OP.JZ, OP.JNZ, OP.FOR_ITER} and instr.args:
+        if instr.op in JUMP_OPS and instr.args:
             instr.args[0] = remap(int(instr.args[0]))
         elif instr.op == OP.TRY:
             instr.args[0] = remap(int(instr.args[0]))
@@ -125,7 +116,7 @@ def _fold_pass_once(program: Program) -> tuple[Program, bool]:
                 if isinstance(value, bool):
                     folded = [
                         Instr(OP.PUSH_INT, [int(value)], line=instrs[i].line),
-                        Instr(OP.CALL, [int(BuiltinID.BOOL), 1], line=instrs[i].line),
+                        Instr(OP.CALL_BUILTIN, [int(BuiltinID.BOOL), 1], line=instrs[i].line),
                     ]
                     consumed = 3
                 elif isinstance(value, int) and _MIN_INT64 <= value <= _MAX_INT64:
@@ -243,9 +234,9 @@ def _reachable_instructions(program: Program) -> tuple[set[int], set[int]]:
             work.append(entry_ip)
             work.append(end_ip)
             continue
-        if op in {OP.CALL, OP.CALL_KW} and instr.args:
+        if op == OP.CALL_USER and instr.args:
             mark_function(int(instr.args[0]))
-        elif op in _CLOSURE_OPS and instr.args:
+        elif op == OP.MAKE_CLOSURE and instr.args:
             mark_function(int(instr.args[0]))
         work.append(ip + 1)
     return reachable, live_funcs
@@ -350,7 +341,7 @@ def _compress_source(program: Program) -> Program:
             replacement = [Instr(OP.PUSH_INT, [factors[0]], line=instr.line)]
             for factor in factors[1:]:
                 replacement.append(Instr(OP.PUSH_INT, [factor], line=instr.line))
-                replacement.append(Instr(OP.OP, [3], line=instr.line))
+                replacement.append(Instr(OP.OP, [int(BinOp.MUL)], line=instr.line))
         elif abs(value) <= 32767:
             continue
         else:
@@ -366,14 +357,14 @@ def _compress_source(program: Program) -> Program:
                 replacement.extend(
                     [
                         Instr(OP.PUSH_INT, [32767], line=instr.line),
-                        Instr(OP.OP, [3], line=instr.line),
+                        Instr(OP.OP, [int(BinOp.MUL)], line=instr.line),
                     ]
                 )
                 if digit:
                     replacement.extend(
                         [
                             Instr(OP.PUSH_INT, [sign * digit], line=instr.line),
-                            Instr(OP.OP, [1], line=instr.line),
+                            Instr(OP.OP, [int(BinOp.ADD)], line=instr.line),
                         ]
                     )
         replacements[ip] = replacement

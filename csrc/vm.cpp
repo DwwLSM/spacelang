@@ -15,64 +15,61 @@ namespace {
 
 enum Opcode : std::uint8_t {
     NOP = 0,
-    CALL = 1,
-    CALL_KW = 2,
-    CALL_OBJ = 3,
-    IMPORT = 4,
-    OP = 5,
-    STACK = 6,
-    PUSH_INT = 7,
-    PUSH_STR = 8,
-    LOAD_GLOBAL = 9,
-    STORE_GLOBAL = 10,
-    GET_ATTR = 11,
-    CALL_METHOD = 12,
-    INDEX = 13,
-    BUILD_LIST = 14,
-    BUILD_TUPLE = 15,
-    CONCAT = 16,
+    PUSH_INT = 1,
+    LOAD_LOCAL = 2,
+    STORE_LOCAL = 3,
+    LOAD_GLOBAL = 4,
+    STORE_GLOBAL = 5,
+    OP = 6,
+    CALL_USER = 7,
+    CALL_BUILTIN = 8,
+    CALL_METHOD = 9,
+    JMP = 10,
+    JZ = 11,
+    JNZ = 12,
+    STACK = 13,
+    INDEX = 14,
+    PUSH_STR = 15,
+    RET = 16,
     DEF = 17,
-    RET = 18,
-    LOAD_ARG = 19,
-    LOAD_LOCAL = 20,
-    STORE_LOCAL = 21,
-    JMP = 22,
-    JZ = 23,
-    JNZ = 24,
-    RAISE = 25,
-    TRY = 26,
-    END_TRY = 27,
-    SETUP_WITH = 28,
-    HALT = 29,
-    GET_ITER = 30,
-    FOR_ITER = 31,
-    STORE_ATTR = 32,
-    STORE_INDEX = 33,
-    UNPACK_SEQUENCE = 34,
-    PUSH_NONE = 35,
-    MAKE_CLOSURE = 36,
-    CELLIFY = 37,
-    LOAD_CELL_REF = 38,
-    LOAD_DEREF = 39,
-    CALL_OBJ_KW = 40,
-    MAKE_CLOSURE_SIG = 41,
-    MAKE_CLOSURE_KWONLY = 42,
-    MAKE_CLOSURE_ARGS = 43,
-    BUILD_DICT = 44,
-    CALL_OBJ_EX = 45,
-    CALL_BUILTIN_EX = 46,
-    LIST_EXTEND = 47,
-    DICT_MERGE = 48,
-    MAKE_CLOSURE_POSONLY = 49,
-    DICT_UPDATE = 50,
-    BUILD_SET = 51,
-    BUILD_SLICE = 52,
-    // 53 is reserved for NAME_TABLE_OPCODE in the .sp wire format.
-    UNARY_INVERT = 54,
+    PUSH_NONE = 18,
+    GET_ATTR = 19,
+    STORE_ATTR = 20,
+    STORE_INDEX = 21,
+    GET_ITER = 22,
+    FOR_ITER = 23,
+    BUILD_LIST = 24,
+    BUILD_TUPLE = 25,
+    BUILD_DICT = 26,
+    BUILD_SET = 27,
+    BUILD_SLICE = 28,
+    CONCAT = 29,
+    UNPACK_SEQUENCE = 30,
+    LIST_EXTEND = 31,
+    DICT_MERGE = 32,
+    DICT_UPDATE = 33,
+    UNARY_INVERT = 34,
+    CALL_OBJ = 35,
+    CALL_OBJ_KW = 36,
+    CALL_OBJ_EX = 37,
+    CALL_BUILTIN_KW = 38,
+    CALL_BUILTIN_EX = 39,
+    MAKE_CLOSURE = 40,
+    CELLIFY = 41,
+    LOAD_CELL_REF = 42,
+    LOAD_DEREF = 43,
+    IMPORT = 44,
+    TRY = 45,
+    END_TRY = 46,
+    RAISE = 47,
+    HALT = 48,
 };
 
-constexpr std::int64_t kReservedNameTableOpcode = 53;
+constexpr std::int64_t kMaxOpcode = HALT;
 constexpr std::int64_t kMaxBinOpId = 22;
+constexpr std::int64_t kClosureFlagVarargs = 1;
+constexpr std::int64_t kClosureFlagKwargs = 2;
+constexpr std::int64_t kClosureFlagLegacy = 4;
 
 bool checked_add(std::int64_t left, std::int64_t right, std::int64_t& result) {
     if ((right > 0 && left > std::numeric_limits<std::int64_t>::max() - right)
@@ -1096,13 +1093,14 @@ struct StepsGuard {
 
 VM::VM(pybind11::object program) {
     static constexpr std::size_t expected[] = {
-        0, 2, 3, 1, 1, 1, 1, 1, 0, 1, 1, 1, 2, 1, 1, 1,
-        1, 2, 0, 1, 1, 1, 1, 1, 1, 0, 2, 0, 0, 0, 0, 1,
-        1, 0, 1, 0, 3, 1, 1, 1, 2, 4, 6, 8, 1, 0, 1, 0,
-        0, 9, 0, 1, 0, 0, 0,
+        0, 1, 1, 1, 1, 1, 1, 2, 2, 2,
+        1, 1, 1, 1, 0, 0, 0, 2, 0, 1,
+        1, 0, 0, 1, 1, 1, 1, 1, 0, 1,
+        1, 0, 0, 0, 0, 1, 2, 0, 3, 1,
+        8, 1, 1, 1, 1, 2, 0, 0, 0,
     };
     static_assert(
-        std::size(expected) == static_cast<std::size_t>(UNARY_INVERT) + 1,
+        std::size(expected) == static_cast<std::size_t>(HALT) + 1,
         "expected arg count table must cover every Opcode"
     );
 
@@ -1111,7 +1109,7 @@ VM::VM(pybind11::object program) {
     for (const auto item : source) {
         Instr instr;
         const auto opcode = item.attr("op").cast<std::int64_t>();
-        if (opcode < 0 || opcode > UNARY_INVERT || opcode == kReservedNameTableOpcode) {
+        if (opcode < 0 || opcode > kMaxOpcode) {
             throw pybind11::value_error("invalid native VM opcode");
         }
         instr.op = static_cast<std::uint8_t>(opcode);
@@ -1183,9 +1181,10 @@ void VM::cache_python_objects() {
         "print", "input", "len", "int", "float", "str", "bool", "abs",
         "range", "type", "open", "getattr", "setattr", "callable", "repr", "isinstance", "set",
     };
-    builtins_.reserve(std::size(builtin_names));
-    for (const char* builtin_name : builtin_names) {
-        builtins_.push_back(builtins_module.attr(builtin_name));
+    constexpr std::size_t kTotalBuiltinSlots = 31;
+    builtins_.resize(kTotalBuiltinSlots);
+    for (std::size_t idx = 0; idx < std::size(builtin_names); ++idx) {
+        builtins_[idx] = builtins_module.attr(builtin_names[idx]);
     }
 
     name_objects_.reserve(names_.size());
@@ -1308,27 +1307,24 @@ void VM::raise_space_error(const char* type, const std::string& message, std::in
 
 pybind11::object VM::builtin(std::int64_t func_id) {
     if (func_id >= 0 && func_id < static_cast<std::int64_t>(builtins_.size())) {
-        return builtins_[static_cast<std::size_t>(func_id)];
-    }
-    const auto cached = extra_builtins_.find(func_id);
-    if (cached != extra_builtins_.end()) {
-        return cached->second;
-    }
-    const std::pair<std::int64_t, std::pair<const char*, const char*>> table[] = {
-        {1000, {"math", "sqrt"}}, {1001, {"math", "sin"}}, {1002, {"math", "cos"}},
-        {1003, {"math", "tan"}}, {1004, {"math", "floor"}}, {1005, {"math", "ceil"}},
-        {1006, {"math", "fabs"}}, {1007, {"math", "exp"}}, {1008, {"math", "log"}},
-        {2000, {"random", "random"}}, {2001, {"random", "randint"}},
-        {3000, {"os", "system"}}, {4000, {"re", "compile"}}, {5000, {"sys", "exit"}},
-    };
-    for (const auto& item : table) {
-        if (item.first != func_id) {
-            continue;
+        auto& slot = builtins_[static_cast<std::size_t>(func_id)];
+        if (slot) {
+            return slot;
         }
-        pybind11::object value =
-            pybind11::module_::import(item.second.first).attr(item.second.second);
-        extra_builtins_[func_id] = value;
-        return value;
+        static constexpr std::pair<const char*, const char*> kModuleBuiltins[] = {
+            {"math", "sqrt"}, {"math", "sin"}, {"math", "cos"},
+            {"math", "tan"}, {"math", "floor"}, {"math", "ceil"},
+            {"math", "fabs"}, {"math", "exp"}, {"math", "log"},
+            {"random", "random"}, {"random", "randint"},
+            {"os", "system"}, {"re", "compile"}, {"sys", "exit"},
+        };
+        constexpr std::int64_t kModuleBuiltinBase = 17;
+        const auto offset = static_cast<std::size_t>(func_id - kModuleBuiltinBase);
+        if (func_id >= kModuleBuiltinBase && offset < std::size(kModuleBuiltins)) {
+            slot = pybind11::module_::import(kModuleBuiltins[offset].first)
+                       .attr(kModuleBuiltins[offset].second);
+            return slot;
+        }
     }
     raise_space_error("UndefinedFunc", "undefined function " + std::to_string(func_id));
 }
@@ -1390,8 +1386,7 @@ pybind11::object VM::resolve_builtin(std::int64_t func_id, SandboxContext* sandb
             return found->second;
         }
         if (func_id == 10 || func_id == 11 || func_id == 12
-            || func_id == 2000 || func_id == 2001
-            || func_id == 3000 || func_id == 4000 || func_id == 5000) {
+            || (func_id >= 26 && func_id <= 30)) {
             throw SandboxAbort("unsafe_operation", "builtin " + std::to_string(func_id) + " is disallowed in sandbox");
         }
     }
@@ -1848,55 +1843,36 @@ pybind11::object VM::build_closure(const Instr& instr) {
         raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id), instr.line);
     }
     const auto cell_count = static_cast<std::size_t>(instr.args[1]);
-    if (instr.op == MAKE_CLOSURE) {
+    const auto positional_only_count = static_cast<std::size_t>(instr.args[2]);
+    const auto positional_count = static_cast<std::size_t>(instr.args[3]);
+    const auto keyword_only_count = static_cast<std::size_t>(instr.args[4]);
+    const auto positional_default_count = static_cast<std::size_t>(instr.args[5]);
+    const auto keyword_default_count = static_cast<std::size_t>(instr.args[6]);
+    const auto flags = instr.args[7];
+
+    if ((flags & kClosureFlagLegacy) != 0) {
+        if (flags != kClosureFlagLegacy
+            || positional_only_count != 0
+            || keyword_only_count != 0
+            || positional_default_count != 0
+            || keyword_default_count != 0) {
+            raise_space_error("RuntimeError", "invalid closure signature", instr.line);
+        }
         pybind11::list cells(cell_count);
         for (std::size_t index = cell_count; index > 0; --index) {
             cells[index - 1] = pop("closure cell").to_python();
         }
-        return closure_type_(func_id, cells, instr.args[2]);
+        return closure_type_(func_id, cells, instr.args[3]);
     }
 
-    std::size_t positional_only_count = 0;
-    std::size_t positional_count = 0;
-    std::size_t keyword_only_count = 0;
-    std::size_t positional_default_count = 0;
-    std::size_t keyword_default_count = 0;
-    bool has_varargs = false;
-    bool has_kwargs = false;
-
-    if (instr.op == MAKE_CLOSURE_SIG) {
-        positional_count = static_cast<std::size_t>(instr.args[2]);
-        positional_default_count = static_cast<std::size_t>(instr.args[3]);
-        if (positional_default_count > positional_count) {
-            raise_space_error("RuntimeError", "closure default count exceeds parameter count", instr.line);
-        }
-    } else if (instr.op == MAKE_CLOSURE_KWONLY) {
-        positional_count = static_cast<std::size_t>(instr.args[2]);
-        keyword_only_count = static_cast<std::size_t>(instr.args[3]);
-        positional_default_count = static_cast<std::size_t>(instr.args[4]);
-        keyword_default_count = static_cast<std::size_t>(instr.args[5]);
-        if (positional_default_count > positional_count) {
-            raise_space_error("RuntimeError", "closure positional defaults exceed parameter count", instr.line);
-        }
-    } else {
-        const bool has_posonly = instr.op == MAKE_CLOSURE_POSONLY;
-        const std::size_t base = has_posonly ? 3 : 2;
-        positional_only_count = has_posonly ? static_cast<std::size_t>(instr.args[2]) : 0;
-        positional_count = static_cast<std::size_t>(instr.args[base]);
-        keyword_only_count = static_cast<std::size_t>(instr.args[base + 1]);
-        positional_default_count = static_cast<std::size_t>(instr.args[base + 2]);
-        keyword_default_count = static_cast<std::size_t>(instr.args[base + 3]);
-        const auto raw_varargs = instr.args[base + 4];
-        const auto raw_kwargs = instr.args[base + 5];
-        has_varargs = raw_varargs == 1;
-        has_kwargs = raw_kwargs == 1;
-        if (raw_varargs > 1 || raw_kwargs > 1
-            || positional_only_count > positional_count
-            || positional_default_count > positional_count
-            || keyword_default_count > keyword_only_count) {
-            raise_space_error("RuntimeError", "invalid variadic closure signature", instr.line);
-        }
+    if (flags > (kClosureFlagVarargs | kClosureFlagKwargs)
+        || positional_only_count > positional_count
+        || positional_default_count > positional_count
+        || keyword_default_count > keyword_only_count) {
+        raise_space_error("RuntimeError", "invalid closure signature", instr.line);
     }
+    const bool has_varargs = (flags & kClosureFlagVarargs) != 0;
+    const bool has_kwargs = (flags & kClosureFlagKwargs) != 0;
 
     std::int64_t kwarg_name_id = -1;
     std::int64_t vararg_name_id = -1;
@@ -1990,24 +1966,22 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
         try {
 #if defined(__GNUC__) || defined(__clang__)
         static const void* dispatch_table[] = {
-            &&op_nop, &&op_call, &&op_call_kw, &&op_call_obj, &&op_import,
-            &&op_operation, &&op_stack, &&op_push_int, &&op_push_str,
-            &&op_load_global, &&op_store_global, &&op_get_attr, &&op_call_method,
-            &&op_index, &&op_build_list, &&op_build_tuple, &&op_concat, &&op_def,
-            &&op_ret, &&op_load_arg, &&op_load_local, &&op_store_local, &&op_jmp,
-            &&op_jz, &&op_jnz, &&op_raise, &&op_try, &&op_end_try,
-            &&op_setup_with, &&op_halt, &&op_get_iter, &&op_for_iter,
-            &&op_store_attr, &&op_store_index, &&op_unpack_sequence,
-            &&op_push_none, &&op_make_closure, &&op_cellify,
-            &&op_load_cell_ref, &&op_load_deref, &&op_call_obj_kw,
-            &&op_make_closure_sig, &&op_make_closure_kwonly, &&op_make_closure_args,
-            &&op_build_dict, &&op_call_obj_ex, &&op_call_builtin_ex,
-            &&op_list_extend, &&op_dict_merge, &&op_make_closure_posonly,
-            &&op_dict_update, &&op_build_set,
-            &&op_build_slice, &&op_invalid, &&op_unary_invert,
+            &&op_nop, &&op_push_int, &&op_load_local, &&op_store_local,
+            &&op_load_global, &&op_store_global, &&op_operation, &&op_call_user,
+            &&op_call_builtin, &&op_call_method, &&op_jmp, &&op_jz,
+            &&op_jnz, &&op_stack, &&op_index, &&op_push_str,
+            &&op_ret, &&op_def, &&op_push_none, &&op_get_attr,
+            &&op_store_attr, &&op_store_index, &&op_get_iter, &&op_for_iter,
+            &&op_build_list, &&op_build_tuple, &&op_build_dict, &&op_build_set,
+            &&op_build_slice, &&op_concat, &&op_unpack_sequence, &&op_list_extend,
+            &&op_dict_merge, &&op_dict_update, &&op_unary_invert, &&op_call_obj,
+            &&op_call_obj_kw, &&op_call_obj_ex, &&op_call_builtin_kw, &&op_call_builtin_ex,
+            &&op_make_closure, &&op_cellify, &&op_load_cell_ref, &&op_load_deref,
+            &&op_import, &&op_try, &&op_end_try, &&op_raise,
+            &&op_halt,
         };
         static_assert(
-            std::size(dispatch_table) == static_cast<std::size_t>(UNARY_INVERT) + 1,
+            std::size(dispatch_table) == static_cast<std::size_t>(HALT) + 1,
             "dispatch_table must cover every Opcode"
         );
         goto *dispatch_table[instr.op];
@@ -2102,41 +2076,45 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case CALL: {
+            case CALL_USER: {
 #if defined(__GNUC__) || defined(__clang__)
-            op_call:
+            op_call_user:
 #endif
                 const std::int64_t func_id = instr.args[0];
                 const std::int64_t positional_count = instr.args[1];
-                if (func_id >= 10000) {
-                    const auto function = funcs_.find(func_id);
-                    if (function == funcs_.end()) {
-                        raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id));
-                    }
-                    Frame frame = make_frame(ip + 1, static_cast<std::size_t>(positional_count));
-                    for (std::int64_t index = positional_count - 1; index >= 0; --index) {
-                        frame.locals[static_cast<std::size_t>(index)] = pop("function argument");
-                    }
-                    if constexpr (Sandboxed) {
-                        if (sandbox->record_calls
-                            && sandbox->recorded_calls.size() < sandbox->max_recorded_calls) {
-                            pybind11::tuple call_args(static_cast<std::size_t>(positional_count));
-                            for (std::int64_t index = 0; index < positional_count; ++index) {
-                                PyTuple_SET_ITEM(
-                                    call_args.ptr(),
-                                    static_cast<Py_ssize_t>(index),
-                                    frame.locals[static_cast<std::size_t>(index)].to_python().release().ptr()
-                                );
-                            }
-                            sandbox->recorded_calls.append(pybind11::make_tuple(func_id, call_args));
-                        }
-                    }
-                    call_stack_.push_back(std::move(frame));
-                    ip = function->second.first;
-                    break;
+                const auto function = funcs_.find(func_id);
+                if (function == funcs_.end()) {
+                    raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id));
                 }
+                Frame frame = make_frame(ip + 1, static_cast<std::size_t>(positional_count));
+                for (std::int64_t index = positional_count - 1; index >= 0; --index) {
+                    frame.locals[static_cast<std::size_t>(index)] = pop("function argument");
+                }
+                if constexpr (Sandboxed) {
+                    if (sandbox->record_calls
+                        && sandbox->recorded_calls.size() < sandbox->max_recorded_calls) {
+                        pybind11::tuple call_args(static_cast<std::size_t>(positional_count));
+                        for (std::int64_t index = 0; index < positional_count; ++index) {
+                            PyTuple_SET_ITEM(
+                                call_args.ptr(),
+                                static_cast<Py_ssize_t>(index),
+                                frame.locals[static_cast<std::size_t>(index)].to_python().release().ptr()
+                            );
+                        }
+                        sandbox->recorded_calls.append(pybind11::make_tuple(func_id, call_args));
+                    }
+                }
+                call_stack_.push_back(std::move(frame));
+                ip = function->second.first;
+                break;
+            }
+            case CALL_BUILTIN: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_call_builtin:
+#endif
+                const std::int64_t func_id = instr.args[0];
                 const auto callable = resolve_builtin<Sandboxed>(func_id, sandbox);
-                const auto arg_count = static_cast<std::size_t>(positional_count);
+                const auto arg_count = static_cast<std::size_t>(instr.args[1]);
                 if (stack_.size() < arg_count) {
                     raise_space_error("StackUnderflow", "stack underflow while popping call argument");
                 }
@@ -2162,14 +2140,11 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case CALL_KW: {
+            case CALL_BUILTIN_KW: {
 #if defined(__GNUC__) || defined(__clang__)
-            op_call_kw:
+            op_call_builtin_kw:
 #endif
                 const std::int64_t func_id = instr.args[0];
-                if (func_id >= 10000) {
-                    raise_space_error("TypeError", "CALL_KW is not supported for user functions");
-                }
                 const auto callable = resolve_builtin<Sandboxed>(func_id, sandbox);
                 const auto positional_values = pop_positional_args(instr.args[1]);
                 const auto keywords = pop_keyword_args(instr.args[2], instr.line);
@@ -2710,28 +2685,21 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ip = function == funcs_.end() ? ip + 1 : function->second.second;
                 break;
             }
-            case LOAD_ARG:
             case LOAD_LOCAL: {
 #if defined(__GNUC__) || defined(__clang__)
-            op_load_arg:
             op_load_local:
 #endif
                 if (call_stack_.empty()) {
-                    raise_space_error(
-                        "UndefinedName",
-                        instr.op == LOAD_ARG ? "LOAD_ARG outside function" : "LOAD_LOCAL outside function"
-                    );
+                    raise_space_error("UndefinedName", "LOAD_LOCAL outside function");
                 }
                 const auto slot = instr.args[0];
                 const auto& frame = call_stack_.back();
                 if (slot < 0 || slot >= static_cast<std::int64_t>(frame.locals.size())
                     || !frame.initialized[static_cast<std::size_t>(slot)]) {
-                    const auto message = std::string(instr.op == LOAD_ARG ? "undefined arg slot " : "undefined local slot ")
-                        + std::to_string(slot);
-                    raise_space_error("UndefinedName", message, instr.line);
+                    raise_space_error("UndefinedName", "undefined local slot " + std::to_string(slot), instr.line);
                 }
                 const auto& local = frame.locals[static_cast<std::size_t>(slot)];
-                if (instr.op == LOAD_LOCAL && is_cell(local)) {
+                if (is_cell(local)) {
                     PyObject* initialized = PyObject_GetAttr(local.data.obj, cell_initialized_name_.ptr());
                     if (initialized == nullptr) {
                         throw pybind11::error_already_set();
@@ -2848,17 +2816,9 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case MAKE_CLOSURE:
-            case MAKE_CLOSURE_SIG:
-            case MAKE_CLOSURE_KWONLY:
-            case MAKE_CLOSURE_ARGS:
-            case MAKE_CLOSURE_POSONLY: {
+            case MAKE_CLOSURE: {
 #if defined(__GNUC__) || defined(__clang__)
             op_make_closure:
-            op_make_closure_sig:
-            op_make_closure_kwonly:
-            op_make_closure_args:
-            op_make_closure_posonly:
 #endif
                 stack_.push_back(Value::from_python(build_closure(instr)));
                 ++ip;
@@ -3033,13 +2993,6 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ip = jump ? instr.args[0] : ip + 1;
                 break;
             }
-            case SETUP_WITH:
-#if defined(__GNUC__) || defined(__clang__)
-            op_setup_with:
-#endif
-                (void)pop("context manager");
-                ++ip;
-                break;
             case RAISE: {
 #if defined(__GNUC__) || defined(__clang__)
             op_raise:
@@ -3113,9 +3066,6 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 }
                 return pop("halt result").to_python();
             default:
-#if defined(__GNUC__) || defined(__clang__)
-            op_invalid:
-#endif
                 throw pybind11::value_error("opcode is not implemented by the native VM yet");
         }
         } catch (pybind11::error_already_set& exception) {

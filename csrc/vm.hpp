@@ -107,7 +107,6 @@ private:
     pybind11::object space_error_type_;
     pybind11::object runtime_error_type_;
     std::vector<pybind11::object> builtins_;
-    std::unordered_map<std::int64_t, pybind11::object> extra_builtins_;
     // Interned names for the global table, for attribute access and for the
     // Cell/int attributes, so handlers never build a Python string.
     std::unordered_map<std::int64_t, pybind11::object> name_objects_;

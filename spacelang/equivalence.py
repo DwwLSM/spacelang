@@ -25,7 +25,7 @@ import types
 from typing import Any, Callable
 
 from .errors import SandboxAbort, SpaceError
-from .ir import BinOp, BuiltinID, Instr, ModuleID, OP, Program, USER_FUNC_ID_BASE
+from .ir import BinOp, BuiltinID, Instr, ModuleID, OP, POST_CHECK_OPS, Program
 from .vm_py import Cell, Closure, VM as PythonVM
 
 ALLOWED_MODULES = frozenset({ModuleID.MATH})  # math only (re removed to prevent ReDoS)
@@ -54,36 +54,7 @@ DEFAULT_MAX_INT_BITS = 16_384
 MAX_CASES_PER_FUNCTION = 24
 MAX_RECORDED_CALLS = 64
 
-_CLOSURE_OPS = frozenset(
-    {
-        OP.MAKE_CLOSURE,
-        OP.MAKE_CLOSURE_SIG,
-        OP.MAKE_CLOSURE_KWONLY,
-        OP.MAKE_CLOSURE_ARGS,
-        OP.MAKE_CLOSURE_POSONLY,
-    }
-)
-_POST_CHECK_OPS = frozenset(
-    {
-        OP.OP,
-        OP.UNARY_INVERT,
-        OP.CALL,
-        OP.CALL_KW,
-        OP.CALL_OBJ,
-        OP.CALL_OBJ_KW,
-        OP.CALL_OBJ_EX,
-        OP.CALL_BUILTIN_EX,
-        OP.CALL_METHOD,
-        OP.CONCAT,
-        OP.LIST_EXTEND,
-        OP.DICT_MERGE,
-        OP.DICT_UPDATE,
-        OP.BUILD_LIST,
-        OP.BUILD_TUPLE,
-        OP.BUILD_DICT,
-        OP.BUILD_SET,
-    }
-)
+_POST_CHECK_OPS = POST_CHECK_OPS
 
 
 @dataclass(frozen=True)
@@ -258,7 +229,7 @@ def check_verifiable(program: Program) -> PurityReport:
 
     for instr in program.instrs:
         op = OP(instr.op)
-        if op in (OP.CALL, OP.CALL_KW, OP.CALL_BUILTIN_EX) and instr.args:
+        if op in (OP.CALL_BUILTIN, OP.CALL_BUILTIN_KW, OP.CALL_BUILTIN_EX) and instr.args:
             func_id = int(instr.args[0])
             if func_id in FORBIDDEN_BUILTINS:
                 return PurityReport(
@@ -974,11 +945,11 @@ class SafeVM(PythonVM):
         if instr.args and int(instr.args[0]) > self._max_seq_len:
             raise SandboxAbort("resource_limit", "container literal exceeds sandbox limit")
 
-    def _guard_call(self, instr: Instr) -> None:
+    def _guard_call_user(self, instr: Instr) -> None:
         if len(instr.args) >= 2 and self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
             func_id = int(instr.args[0])
             nargs = int(instr.args[1])
-            if func_id >= USER_FUNC_ID_BASE and len(self.stack) >= nargs:
+            if len(self.stack) >= nargs:
                 call_args = tuple(self.stack[-nargs:]) if nargs > 0 else ()
                 self._recorded_calls.append((func_id, call_args))
 
@@ -1037,7 +1008,7 @@ class SafeVM(PythonVM):
         OP.BUILD_TUPLE: _guard_build_container,
         OP.BUILD_DICT: _guard_build_container,
         OP.BUILD_SET: _guard_build_container,
-        OP.CALL: _guard_call,
+        OP.CALL_USER: _guard_call_user,
         OP.CALL_OBJ: _guard_call_obj,
         OP.CALL_OBJ_KW: _guard_call_obj_kw,
         OP.CALL_OBJ_EX: _guard_call_obj_ex,
@@ -1722,7 +1693,7 @@ def _discover_toplevel_functions(program: Program) -> list[TopLevelFunction]:
     captured_ids: set[int] = set()
     for instr in program.instrs:
         op = OP(instr.op)
-        if op in _CLOSURE_OPS and len(instr.args) >= 2:
+        if op == OP.MAKE_CLOSURE and len(instr.args) >= 2:
             if int(instr.args[1]) > 0:
                 captured_ids.add(int(instr.args[0]))
 
@@ -1736,11 +1707,9 @@ def _discover_toplevel_functions(program: Program) -> list[TopLevelFunction]:
         if _in_any_func(ip):
             continue
         op = OP(instr.op)
-        if op in (OP.CALL, OP.CALL_KW) and instr.args:
-            fid = int(instr.args[0])
-            if fid >= USER_FUNC_ID_BASE:
-                toplevel_called.add(fid)
-        elif op in _CLOSURE_OPS and instr.args:
+        if op == OP.CALL_USER and instr.args:
+            toplevel_called.add(int(instr.args[0]))
+        elif op == OP.MAKE_CLOSURE and instr.args:
             toplevel_called.add(int(instr.args[0]))
 
     functions: list[TopLevelFunction] = []
