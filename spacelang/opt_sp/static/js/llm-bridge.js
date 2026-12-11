@@ -70,6 +70,15 @@ export function describeError(result) {
   ) {
     return `Mirror rejected: ${result.message}`;
   }
+  if (
+    (result.error === "upstream_error"
+      || result.error === "bad_config"
+      || result.error === "python_unparsable"
+      || result.error === "bad_key")
+    && result.message
+  ) {
+    return `${base} (${result.message})`;
+  }
   return base;
 }
 

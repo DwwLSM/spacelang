@@ -909,3 +909,216 @@ def test_gate_allows_one_caller():
             with gate:
                 pass
     assert error.value.code == "busy"
+
+
+def test_operator_legend_covers_v1_bitwise_builtins_stack_and_invert():
+    from spacelang.opt_sp.llm_proxy import operator_legend
+
+    listing = "\n".join([
+        "IMPORT 0",
+        "PUSH_INT 1",
+        "PUSH_INT 2",
+        "OP 12",
+        "OP 18",
+        "OP 22",
+        "UNARY_INVERT",
+        "STACK 1",
+        "STACK 3",
+        "CALL_BUILTIN 0 1",
+        "CALL_BUILTIN 17 1",
+        "HALT",
+    ])
+    legend = operator_legend(listing)
+    assert "OP 12 = in" in legend
+    assert "OP 18 = <<" in legend
+    assert "OP 22 = ^" in legend
+    assert "0 = print" in legend
+    assert "17 = math.sqrt" in legend
+    assert "STACK 1 = DUP" in legend
+    assert "STACK 3 = DROP" in legend
+    assert "0 = math" in legend
+    assert "UNARY_INVERT" in legend
+
+
+def test_chat_prompts_use_v1_mnemonics_without_v0_drift():
+    from spacelang.opt_sp.llm_proxy import CHAT_SYSTEM_PROMPTS, _CHAT_INSTRUCTIONS
+
+    assert "LOAD_ARG" not in _CHAT_INSTRUCTIONS
+    assert "CALL_USER" in _CHAT_INSTRUCTIONS
+    assert "CALL_BUILTIN" in _CHAT_INSTRUCTIONS
+    assert "UNARY_INVERT" in _CHAT_INSTRUCTIONS
+    assert "18 = <<" in _CHAT_INSTRUCTIONS
+    editor_prompt = CHAT_SYSTEM_PROMPTS["editor"]
+    assert "LOAD_ARG" not in editor_prompt
+    assert "CALL_USER" in editor_prompt
+    assert "CALL_BUILTIN" in editor_prompt
+
+
+def test_project_documents_deduplicates_readme_case_insensitively():
+    from spacelang.opt_sp.llm_proxy import project_documents
+
+    docs = project_documents()
+    assert docs
+    assert docs.lower().count("### readme.md") <= 1
+    assert "### documentation.md" in docs
+
+
+def test_unwrap_fences_extracts_single_python_block_with_prose():
+    from spacelang.opt_sp.llm_proxy import _unwrap_fences
+
+    wrapped = "Here is the updated Python mirror:\n\n```python\nx = 1\nprint(x)\n```\n\nAll done."
+    assert _unwrap_fences(wrapped) == "x = 1\nprint(x)"
+    # Ambiguous multiple blocks are left untouched.
+    multi = "```python\nx = 1\n```\n```python\nx = 2\n```"
+    assert _unwrap_fences(multi) == multi
+    # Non-Python blocks are not extracted.
+    asm_only = "Assembly:\n```spasm\nPUSH_INT 1\nHALT\n```"
+    assert _unwrap_fences(asm_only) == asm_only
+
+
+def test_llm_client_extracts_upstream_error_message(stub_llm):
+    from spacelang.llm_client import chat
+
+    stub_llm.status_code = 400
+    stub_llm.payload = {"error": {"message": "model 'bad-model' does not exist"}}
+    with pytest.raises(LLMError) as exc:
+        chat(
+            f"http://127.0.0.1:{stub_llm.server_address[1]}/v1",
+            "test-key",
+            "bad-model",
+            [{"role": "user", "content": "hi"}],
+            disable_thinking=False,
+        )
+    assert exc.value.code == "upstream_error"
+    assert "model 'bad-model' does not exist" in exc.value.message
+
+
+def test_llm_client_retries_without_chat_template_kwargs_on_400():
+    from spacelang.llm_client import _NO_TEMPLATE_KWARGS_ENDPOINTS, chat
+
+    class _StrictHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            self.server.requests.append(body)
+            if "chat_template_kwargs" in body:
+                data = json.dumps({"error": {"message": "Unknown field: chat_template_kwargs"}}).encode("utf-8")
+                self.send_response(400)
+            else:
+                data = json.dumps({
+                    "model": "gpt-test",
+                    "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                }).encode("utf-8")
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    strict = ThreadingHTTPServer(("127.0.0.1", 0), _StrictHandler)
+    strict.requests = []
+    thread = threading.Thread(target=strict.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{strict.server_address[1]}/v1"
+    try:
+        first = chat(base_url, "k", "gpt-test", [{"role": "user", "content": "hi"}])
+        assert first["content"] == "ok"
+        assert len(strict.requests) == 2
+        assert "chat_template_kwargs" in strict.requests[0]
+        assert "chat_template_kwargs" not in strict.requests[1]
+
+        # Second call skips chat_template_kwargs immediately via endpoint cache.
+        second = chat(base_url, "k", "gpt-test", [{"role": "user", "content": "hi again"}])
+        assert second["content"] == "ok"
+        assert len(strict.requests) == 3
+        assert "chat_template_kwargs" not in strict.requests[2]
+    finally:
+        strict.shutdown()
+        strict.server_close()
+        _NO_TEMPLATE_KWARGS_ENDPOINTS.discard(base_url.rstrip("/").lower())
+
+
+def test_chat_and_sync_use_independent_gates():
+    sync_entered = threading.Event()
+    release_sync = threading.Event()
+
+    class _SlowSyncHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            is_chat = "SpaceLang assistant" in body["messages"][0]["content"]
+            if not is_chat:
+                sync_entered.set()
+                release_sync.wait(timeout=5)
+                content = PY_SOURCE
+            else:
+                content = "quick chat answer"
+            data = json.dumps({
+                "model": "Socrates",
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                "usage": {},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    slow = ThreadingHTTPServer(("127.0.0.1", 0), _SlowSyncHandler)
+    thread = threading.Thread(target=slow.serve_forever, daemon=True)
+    thread.start()
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        llm=_llm(slow, rate_limit_rpm=100, rate_limit_burst=10),
+    )
+    sync_result = {}
+
+    def _run_sync():
+        sync_result["status"], sync_result["body"] = _post(url, {"py": PY_SOURCE, "spasm": _asm()})
+
+    try:
+        t = threading.Thread(target=_run_sync, daemon=True)
+        t.start()
+        assert sync_entered.wait(timeout=5)
+        # While sync is blocked in-flight, chat succeeds immediately via chat_gate.
+        chat_status, chat_body = _post_chat(url, {"messages": [{"role": "user", "content": "hi"}]})
+        assert chat_status == 200
+        assert chat_body["reply"]["content"] == "quick chat answer"
+        release_sync.set()
+        t.join(timeout=5)
+        assert sync_result.get("status") == 200
+    finally:
+        release_sync.set()
+        httpd.shutdown()
+        httpd.server_close()
+        slow.shutdown()
+        slow.server_close()
+
+
+def test_resolve_config_max_repairs_disable_thinking_and_visualize_route(stub_llm):
+    cfg = resolve_config(
+        None,
+        {"X-LLM-Max-Repairs": "9", "X-LLM-Disable-Thinking": "false"},
+    )
+    assert cfg.max_repairs == 2
+    assert cfg.disable_thinking is False
+    cfg_zero = resolve_config(None, {"X-LLM-Max-Repairs": "-5", "X-LLM-Disable-Thinking": "1"})
+    assert cfg_zero.max_repairs == 0
+    assert cfg_zero.disable_thinking is True
+
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(stub_llm))
+    try:
+        with urlopen(f"{url}/visualize", timeout=10) as response:
+            assert response.status == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

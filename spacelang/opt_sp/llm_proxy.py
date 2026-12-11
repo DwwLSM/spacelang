@@ -19,6 +19,14 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from ..ir import (
+    ArgKind,
+    BINOP_SPECS,
+    BuiltinID,
+    ModuleID,
+    OP,
+    OPCODE_SPECS,
+)
 from ..llm_client import LLMError, chat
 from ..web_bridge import VERIFY_MODES, convert, verify_py
 
@@ -33,6 +41,32 @@ HEADER_MODEL = "X-LLM-Model"
 HEADER_KEY = "X-LLM-Key"
 HEADER_MODE = "X-LLM-Mode"
 HEADER_VERIFY_MODE = "X-LLM-Verify-Mode"
+HEADER_MAX_REPAIRS = "X-LLM-Max-Repairs"
+HEADER_DISABLE_THINKING = "X-LLM-Disable-Thinking"
+MAX_REPAIRS_LIMIT = 2
+
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_int_clamped(value: Any, default: int, lo: int, hi: int) -> int:
+    if value is None:
+        return default
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, parsed))
 
 
 @dataclass(frozen=True)
@@ -48,6 +82,7 @@ class LLMConfig:
     rate_limit_rpm: int = 40
     rate_limit_burst: int = 4
     disable_thinking: bool = True
+    max_repairs: int = 1
 
     def merged(self, overrides: "LLMConfig | Mapping[str, Any] | None") -> "LLMConfig":
         """Return a copy with every non-None override applied."""
@@ -86,6 +121,8 @@ class LLMConfig:
             max_output_tokens=max(256, int(self.max_output_tokens)),
             rate_limit_rpm=max(1, int(self.rate_limit_rpm)),
             rate_limit_burst=max(1, int(self.rate_limit_burst)),
+            disable_thinking=bool(self.disable_thinking),
+            max_repairs=_parse_int_clamped(self.max_repairs, 1, 0, MAX_REPAIRS_LIMIT),
         )
 
 
@@ -139,19 +176,31 @@ def resolve_config(
         api_key=_env("LITELLM_API_KEY", dotenv),
         mode=_env("LITELLM_MODE", dotenv, "manual") or "manual",
         verify_mode=_env("LITELLM_VERIFY_MODE", dotenv, "behavioral") or "behavioral",
+        disable_thinking=_parse_bool(_env("LITELLM_DISABLE_THINKING", dotenv), True),
+        max_repairs=_parse_int_clamped(
+            _env("LITELLM_MAX_REPAIRS", dotenv), 1, 0, MAX_REPAIRS_LIMIT
+        ),
     ).normalised()
     config = config.merged(cli).normalised()
     if headers:
         server_origin = _origin(config.base_url)
         header_base_url = headers.get(HEADER_BASE_URL)
         header_key = headers.get(HEADER_KEY)
-        overrides = {
+        overrides: dict[str, Any] = {
             "base_url": header_base_url,
             "model": headers.get(HEADER_MODEL),
             "api_key": header_key,
             "mode": headers.get(HEADER_MODE),
             "verify_mode": headers.get(HEADER_VERIFY_MODE),
         }
+        if headers.get(HEADER_MAX_REPAIRS) is not None:
+            overrides["max_repairs"] = _parse_int_clamped(
+                headers.get(HEADER_MAX_REPAIRS), config.max_repairs, 0, MAX_REPAIRS_LIMIT
+            )
+        if headers.get(HEADER_DISABLE_THINKING) is not None:
+            overrides["disable_thinking"] = _parse_bool(
+                headers.get(HEADER_DISABLE_THINKING), config.disable_thinking
+            )
         config = config.merged(overrides).normalised()
         # Never forward the server's configured API key to a caller-supplied
         # origin when the request did not also provide its own X-LLM-Key.
@@ -198,39 +247,72 @@ SYSTEM_PROMPT_FULL = (
 
 _ANNOTATION = re.compile(r"\s*; line=\d+ spaces=[0-9,]*$")
 _FENCE = re.compile(r"^\s*```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)\r?\n\s*```\s*$", re.DOTALL)
+_ANY_PYTHON_FENCE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.DOTALL)
 _MAX_DIFF_CHARS = 6000
 
-# Mirrors spacelang/pyfront.py (BinOp.op_map) and csrc/vm.cpp (try_numeric_binary_fast).
-# The assembly only carries the number, so the model needs the legend to know
-# that "OP 2" is a subtraction rather than a guess.
-BINARY_OPERATORS = {
-    1: "+",
-    2: "-",
-    3: "*",
-    4: "/",
-    5: "%",
-    6: "==",
-    7: "<",
-    8: ">",
-    9: "!=",
-    10: "<=",
-    11: ">=",
-    16: "//",
-    17: "**",
-}
+
+def _builtin_display_name(member: BuiltinID) -> str:
+    name = member.name.lower()
+    for prefix in ("math_", "random_", "os_", "re_", "sys_"):
+        if name.startswith(prefix):
+            return f"{prefix[:-1]}.{name[len(prefix):]}"
+    return name
+
+
+# Derived directly from spacelang/ir.py so prompts never drift from the compiler/VM.
+BINARY_OPERATORS: dict[int, str] = {int(spec.op): spec.symbol for spec in BINOP_SPECS}
+BUILTIN_LEGEND: dict[int, str] = {int(member): _builtin_display_name(member) for member in BuiltinID}
+STACK_OP_LEGEND: dict[int, str] = {1: "DUP", 2: "SWAP", 3: "DROP", 4: "OVER", 5: "ROT"}
+MODULE_LEGEND: dict[int, str] = {int(member): member.name.lower() for member in ModuleID}
 
 
 def operator_legend(spasm_src: str, previous_asm: str = "") -> str:
-    """Explain every operator code in the listing, and in the removed side."""
-    codes = sorted({
+    """Explain every OP, CALL_BUILTIN, STACK, IMPORT, and UNARY_INVERT code used."""
+    texts = (spasm_src, previous_asm)
+    lines: list[str] = []
+
+    op_codes = sorted({
         int(code)
-        for text in (spasm_src, previous_asm)
-        for code in re.findall(r"^OP (\d+)", text, re.MULTILINE)
+        for text in texts
+        for code in re.findall(r"^\s*OP\s+(\d+)", text, re.MULTILINE)
     })
-    if not codes:
+    if op_codes:
+        parts = [f"OP {code} = {BINARY_OPERATORS.get(code, 'unknown operator')}" for code in op_codes]
+        lines.append("Operator codes used by this program: " + ", ".join(parts) + ".")
+
+    builtin_ids = sorted({
+        int(code)
+        for text in texts
+        for code in re.findall(r"^\s*CALL_BUILTIN(?:_KW|_EX)?\s+(\d+)", text, re.MULTILINE)
+    })
+    if builtin_ids:
+        parts = [f"{code} = {BUILTIN_LEGEND.get(code, 'unknown builtin')}" for code in builtin_ids]
+        lines.append("Builtin IDs used: " + ", ".join(parts) + ".")
+
+    stack_codes = sorted({
+        int(code)
+        for text in texts
+        for code in re.findall(r"^\s*STACK\s+(\d+)", text, re.MULTILINE)
+    })
+    if stack_codes:
+        parts = [f"STACK {code} = {STACK_OP_LEGEND.get(code, 'unknown stack op')}" for code in stack_codes]
+        lines.append("Stack ops used: " + ", ".join(parts) + ".")
+
+    module_ids = sorted({
+        int(code)
+        for text in texts
+        for code in re.findall(r"^\s*IMPORT\s+(\d+)", text, re.MULTILINE)
+    })
+    if module_ids:
+        parts = [f"{code} = {MODULE_LEGEND.get(code, 'unknown module')}" for code in module_ids]
+        lines.append("Module IDs used: " + ", ".join(parts) + ".")
+
+    if any(re.search(r"^\s*UNARY_INVERT\b", text, re.MULTILINE) for text in texts):
+        lines.append("UNARY_INVERT computes unary bitwise invert (~x).")
+
+    if not lines:
         return ""
-    parts = [f"OP {code} = {BINARY_OPERATORS.get(code, 'unknown operator')}" for code in codes]
-    return "Operator codes used by this program: " + ", ".join(parts) + ".\n\n"
+    return "\n".join(lines) + "\n\n"
 
 
 def _plain_assembly(text: str) -> list[str]:
@@ -255,9 +337,21 @@ def assembly_diff(previous_asm: str, current_asm: str) -> str | None:
 
 
 def _unwrap_fences(text: str) -> str:
-    """Drop a Markdown code fence if the model wrapped the file in one."""
-    match = _FENCE.match(text)
-    return match.group(1) if match else text
+    """Drop a Markdown code fence if the model wrapped the file in one.
+
+    Also extracts a single fenced Python/unlabeled code block when the model
+    adds brief prose before or after it.
+    """
+    matches = list(_ANY_PYTHON_FENCE.finditer(text))
+    if len(matches) != 1:
+        return text
+    match = matches[0]
+    if _FENCE.match(text):
+        return match.group(2)
+    lang = (match.group(1) or "").strip().lower()
+    if lang in ("", "python", "py"):
+        return match.group(2)
+    return text
 
 
 def _previous_assembly(py_src: str) -> str | None:
@@ -467,18 +561,80 @@ MAX_CHAT_MESSAGES = 24
 MAX_CHAT_MESSAGE_CHARS = 4_000
 MAX_CHAT_CHARS = 24_000
 
-_CHAT_INSTRUCTIONS = (
-    "Assembly mnemonics you may use, with their operands: "
-    "PUSH_INT <int>; PUSH_STR <len> <codepoints...>; PUSH_NONE; "
-    "LOAD_GLOBAL <name_id>; STORE_GLOBAL <name_id>; LOAD_LOCAL <slot>; "
-    "STORE_LOCAL <slot>; LOAD_ARG <index>; "
-    "OP <code> (1 = +, 2 = -, 3 = *, 4 = /, 5 = %, 6 = ==, 7 = <, 8 = >, "
-    "9 = !=, 10 = <=, 11 = >=, 16 = //, 17 = **); STACK <code>; "
-    "CALL <func_id> <nargs>; CALL_METHOD <name_id> <nargs>; DEF <func_id> <nargs>; "
-    "GET_ATTR <name_id>; BUILD_LIST <count>; JMP <target>; JZ <target>; JNZ <target>; "
-    "RET; HALT. Use only these; if a program needs one you are unsure of, say so "
-    "instead of inventing it."
-)
+def _opcode_operand_labels(op: OP, kinds: tuple[ArgKind, ...]) -> list[str]:
+    if op == OP.MAKE_CLOSURE:
+        return [
+            "<func_id>",
+            "<nargs>",
+            "<nfree>",
+            "<ndefaults>",
+            "<nkwonly>",
+            "<nkwdefaults>",
+            "<has_varargs_or_0>",
+            "<flags>",
+        ]
+    if op == OP.CALL_OBJ_KW:
+        return ["<npos>", "<nkw>"]
+    if op == OP.CALL_BUILTIN_KW:
+        return ["<builtin_id>", "<npos>", "<nkw>"]
+    if op == OP.TRY:
+        return ["<catch_ip>", "<finally_ip>"]
+    labels: list[str] = []
+    for kind in kinds:
+        if kind == ArgKind.ZIGZAG_INT:
+            labels.append("<int>")
+        elif kind == ArgKind.NAME:
+            labels.append("<name_id>")
+        elif kind == ArgKind.JUMP:
+            labels.append("<target>")
+        elif kind == ArgKind.OPT_JUMP:
+            labels.append("<target_or_0>")
+        elif kind == ArgKind.FUNC:
+            labels.append("<func_id>")
+        elif kind == ArgKind.BUILTIN:
+            labels.append("<builtin_id>")
+        elif kind == ArgKind.BINOP:
+            labels.append("<code>")
+        elif kind == ArgKind.STACKOP:
+            labels.append("<code>")
+        elif kind == ArgKind.MODULE:
+            labels.append("<module_id>")
+        elif kind == ArgKind.FLAGS:
+            labels.append("<flags>")
+        elif kind == ArgKind.STR_PAYLOAD:
+            labels.append("<len> <codepoints...>")
+        elif op in (OP.LOAD_LOCAL, OP.STORE_LOCAL, OP.CELLIFY, OP.LOAD_CELL_REF, OP.LOAD_DEREF):
+            labels.append("<slot>")
+        elif op in (OP.CALL_USER, OP.CALL_BUILTIN, OP.CALL_METHOD, OP.CALL_OBJ, OP.DEF):
+            labels.append("<nargs>")
+        else:
+            labels.append("<count>")
+    return labels
+
+
+def _build_chat_instructions() -> str:
+    op_entries: list[str] = []
+    for spec in OPCODE_SPECS:
+        if spec.op == OP.NOP:
+            continue
+        labels = _opcode_operand_labels(spec.op, spec.arg_kinds)
+        sig = f"{spec.op.name} {' '.join(labels)}" if labels else spec.op.name
+        if spec.op == OP.OP:
+            ops_text = ", ".join(f"{code} = {sym}" for code, sym in BINARY_OPERATORS.items())
+            sig += f" ({ops_text})"
+        elif spec.op == OP.STACK:
+            stack_text = ", ".join(f"{code} = {name}" for code, name in STACK_OP_LEGEND.items())
+            sig += f" ({stack_text})"
+        op_entries.append(sig)
+    return (
+        "Canonical v1 assembly mnemonics you may use, with their operands: "
+        + "; ".join(op_entries)
+        + ". Use only these canonical v1 mnemonics; if a program needs one you are "
+        "unsure of, say so instead of inventing it."
+    )
+
+
+_CHAT_INSTRUCTIONS = _build_chat_instructions()
 
 _CHAT_COMMON = (
     "SpaceLang is a small language whose source file is .sp: token values encoded "
@@ -510,8 +666,10 @@ CHAT_SYSTEM_PROMPTS = {
         "You are the SpaceLang assistant inside the editor. The user is writing one "
         "representation at a time: assembly (.spasm), the Python subset (.py) or the "
         "encoded .sp form. " + _CHAT_COMMON +
-        " Useful facts: the stack machine runs PUSH_INT, PUSH_STR, OP <code> "
-        "(1 = +, 2 = -, 3 = *, 4 = /, 16 = //, 17 = **), CALL, RET and HALT; the "
+        " Useful facts: the stack machine runs v1 instructions such as PUSH_INT, "
+        "PUSH_STR, OP <code> (1..22: arithmetic, comparisons, in/is, and bitwise "
+        "18=<<, 19=>>, 20=&, 21=|, 22=^), UNARY_INVERT (~x), CALL_USER, CALL_BUILTIN, "
+        "RET and HALT; the "
         "operand stack is shown in the trace, so a wrong result is usually a wrong "
         "push order or a wrong OP code. Encoded source is only spaces: it is not meant "
         "to be read by eye."
@@ -579,9 +737,12 @@ def project_documents() -> str:
     for name in PROJECT_DOCUMENTS:
         for root in roots:
             path = root / name
-            if not path.is_file() or str(path) in seen:
+            if not path.is_file():
                 continue
-            seen.add(str(path))
+            canonical = os.path.normcase(str(path.resolve()))
+            if canonical in seen:
+                continue
+            seen.add(canonical)
             found.append(path)
             break
     if not found:
@@ -849,6 +1010,8 @@ def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None
         "model": config.model,
         "mode": config.mode,
         "verify_mode": config.verify_mode,
+        "max_repairs": config.max_repairs,
+        "disable_thinking": config.disable_thinking,
         "key_present": bool(config.api_key),
         "key_source": key_source(config, cli),
         "limits": {
@@ -862,6 +1025,8 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_MODEL",
     "HEADER_VERIFY_MODE",
+    "HEADER_MAX_REPAIRS",
+    "HEADER_DISABLE_THINKING",
     "VERIFY_MODES",
     "LLMConfig",
     "Gate",

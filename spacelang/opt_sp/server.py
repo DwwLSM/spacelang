@@ -80,6 +80,7 @@ _PAGES = {
     "/editor": "editor.html",
     "/index.html": "editor.html",
     "/visualizer": "visualize.html",
+    "/visualize": "visualize.html",
     "/visualize.html": "visualize.html",
     "/studio": "studio.html",
     "/docs": "docs.html",
@@ -163,6 +164,8 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         llm_config: "LLMConfig | dict | None" = None,
         llm_bucket: TokenBucket | None = None,
         llm_gate: Gate | None = None,
+        sync_gate: Gate | None = None,
+        chat_gate: Gate | None = None,
         **kwargs,
     ):
         self.project_root = project_root
@@ -170,7 +173,9 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.stop_token = stop_token
         self.llm_config = llm_config
         self.llm_bucket = llm_bucket or TokenBucket()
-        self.llm_gate = llm_gate or Gate()
+        self.sync_gate = sync_gate or llm_gate or Gate()
+        self.chat_gate = chat_gate or Gate()
+        self.llm_gate = self.sync_gate
         super().__init__(*args, **kwargs)
 
     def log_message(self, format: str, *args) -> None:
@@ -407,7 +412,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 py_src,
                 spasm_src,
                 bucket=self.llm_bucket,
-                gate=self.llm_gate,
+                gate=self.sync_gate,
                 verify_mode=verify_mode,
             )
         except LLMError as error:
@@ -466,7 +471,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 payload.get("page"),
                 payload.get("messages"),
                 bucket=self.llm_bucket,
-                gate=self.llm_gate,
+                gate=self.chat_gate,
             )
         except LLMError as error:
             detail = {"ok": False, "error": error.code}
@@ -765,6 +770,8 @@ def server(
         effective_llm = resolve_config(llm)
     except LLMError:
         effective_llm = LLMConfig()
+    sync_gate = Gate()
+    chat_gate = Gate()
     handler = partial(
         _QuietHandler,
         directory=str(static_dir()),
@@ -773,7 +780,9 @@ def server(
         stop_token=_stop_token,
         llm_config=llm,
         llm_bucket=TokenBucket(effective_llm.rate_limit_rpm, effective_llm.rate_limit_burst),
-        llm_gate=Gate(),
+        llm_gate=sync_gate,
+        sync_gate=sync_gate,
+        chat_gate=chat_gate,
     )
     httpd = _OPTSPHTTPServer((host, port), handler)
     if _ready_file is not None:

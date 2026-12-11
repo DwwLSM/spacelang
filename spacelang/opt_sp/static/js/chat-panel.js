@@ -174,20 +174,42 @@ export function initChatPanel({ root, page, drawer = false }) {
     else setStatus("");
   }
 
+  function apiMessages() {
+    return messages.filter(
+      (message) =>
+        message &&
+        (message.role === "user" || message.role === "assistant") &&
+        typeof message.content === "string" &&
+        message.content.trim(),
+    );
+  }
+
   function persist() {
-    saveHistory(page, messages);
+    saveHistory(page, apiMessages());
   }
 
   function append(message) {
     messages = [...messages, message].slice(-HISTORY_LIMIT);
     const node = messageNode(message);
-    if (messages.length === 1 && log?.querySelector(".chat-empty")) {
+    if (log?.querySelector(".chat-empty")) {
       log.replaceChildren(node);
     } else {
       log?.append(node);
     }
     scrollToEnd();
     persist();
+  }
+
+  function appendError(text) {
+    // Render errors in the DOM without storing them in `messages` or
+    // `localStorage`, so a transient failure never bricks subsequent turns.
+    const node = messageNode({ role: "error", content: text });
+    if (log?.querySelector(".chat-empty")) {
+      log.replaceChildren(node);
+    } else {
+      log?.append(node);
+    }
+    scrollToEnd();
   }
 
   async function ask(text) {
@@ -198,7 +220,7 @@ export function initChatPanel({ root, page, drawer = false }) {
       const response = await fetch("api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...llmHeaders() },
-        body: JSON.stringify({ page, messages: messages.slice(-SEND_HISTORY) }),
+        body: JSON.stringify({ page, messages: apiMessages().slice(-SEND_HISTORY) }),
       });
       const raw = await response.text();
       let payload;
@@ -217,8 +239,8 @@ export function initChatPanel({ root, page, drawer = false }) {
       append(payload.reply);
       if (payload.truncated) setStatus("The answer was cut off at the token limit.", "warn");
     } catch (error) {
-      const text = error.message || String(error);
-      append({ role: "error", content: text });
+      const errText = error.message || String(error);
+      appendError(errText);
       setStatus("");
     } finally {
       setBusy(false);
