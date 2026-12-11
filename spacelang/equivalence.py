@@ -1074,6 +1074,11 @@ class SafeVM(PythonVM):
                 "unsafe_operation",
                 f"builtin {FORBIDDEN_BUILTINS[func_id]!r} is disallowed in sandbox",
             )
+        if func_id in (BuiltinID.GETATTR, BuiltinID.SETATTR):
+            raise SandboxAbort(
+                "unsafe_operation",
+                f"builtin {func_id} is disallowed in sandbox without override",
+            )
         return super()._call_builtin(func_id, args, kwargs)
 
 

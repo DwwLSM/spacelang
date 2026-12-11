@@ -694,13 +694,15 @@ res = (
     assert (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) in recorded_args
 
     # Wrong arity must fall back cleanly and raise identical TypeError on both engines.
-    bad_prog = compile_py("def f(x, y):\n    return x + y\ng = f\ng(1)\n")
+    from spacelang.errors import TypeError as SpaceTypeError
+
+    bad_prog = compile_py("def outer():\n    def f(x, y):\n        return x + y\n    return f\ng = outer()\ng(1)\n")
     errors = []
     for vm_type in (PythonVM, VM):
-        with pytest.raises(SpaceError) as exc:
+        with pytest.raises(SpaceTypeError) as exc:
             vm_type(bad_prog).run()
         errors.append(exc.value)
-    assert type(errors[0]) is type(errors[1])
+    assert type(errors[0]) is type(errors[1]) is SpaceTypeError
     assert errors[0].msg == errors[1].msg
 
     # Legacy closure (CLOSURE_FLAG_LEGACY = 4) also exercises the zero-dict fast path.
@@ -731,23 +733,64 @@ xs = [10, 20, 30]
 ts = (40, 50, 60)
 xs[1] = 25
 xs[-1] = 35
-out = (xs[0], xs[1], xs[-1], ts[0], ts[-1])
+xs[True] = 27
+out = (xs[0], xs[1], xs[-1], xs[False], xs[True], ts[0], ts[-1], ts[False], ts[True])
 """
     program = compile_py(src)
     for vm_type in (PythonVM, VM):
         vm = vm_type(program)
         vm.run()
-        assert vm.globals_["out"] == (10, 25, 35, 40, 60)
+        assert vm.globals_["out"] == (10, 27, 35, 10, 27, 40, 60, 40, 50)
 
-    for bad_src in ("xs = [1, 2]\nxs[5]\n", "xs = [1, 2]\nxs[-5]\n", "xs = [1, 2]\nxs[5] = 9\n", "ts = (1, 2)\nts[5]\n"):
+    # List/tuple subclasses must NOT bypass custom __getitem__/__setitem__.
+    class CustomList(list):
+        def __getitem__(self, idx):
+            return super().__getitem__(idx) * 10
+
+        def __setitem__(self, idx, val):
+            super().__setitem__(idx, val + 1)
+
+    class CustomTuple(tuple):
+        def __getitem__(self, idx):
+            return super().__getitem__(idx) + 100
+
+    sub_prog = compile_py("cl[0] = 5\nres = (cl[0], ct[1])\n")
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(sub_prog)
+        vm.globals_["cl"] = CustomList([1, 2])
+        vm.globals_["ct"] = CustomTuple((3, 4))
+        vm.run()
+        assert vm.globals_["res"] == (60, 104)
+
+    # Exact -len - 1 and INT64_MIN bounds raise identical IndexError without signed overflow.
+    int64_min_expr = "(-9223372036854775807 - 1)"
+    for bad_src in (
+        "xs = [1, 2]\nxs[5]\n",
+        "xs = [1, 2]\nxs[-3]\n",
+        f"xs = [1, 2]\nxs[{int64_min_expr}]\n",
+        "xs = [1, 2]\nxs[5] = 9\n",
+        "xs = [1, 2]\nxs[-3] = 9\n",
+        f"xs = [1, 2]\nxs[{int64_min_expr}] = 9\n",
+        "ts = (1, 2)\nts[5]\n",
+        "ts = (1, 2)\nts[-3]\n",
+        f"ts = (1, 2)\nts[{int64_min_expr}]\n",
+    ):
         bad_prog = compile_py(bad_src)
         errors = []
         for vm_type in (PythonVM, VM):
-            with pytest.raises(SpaceError) as exc:
+            with pytest.raises(SpaceRuntimeError, match="index out of range") as exc:
                 vm_type(bad_prog).run()
             errors.append(exc.value)
         assert type(errors[0]) is type(errors[1])
         assert errors[0].msg == errors[1].msg
+
+    # Sandboxed STORE_INDEX slice growth still triggers resource_limit pre-guard.
+    from spacelang.errors import SandboxAbort
+
+    slice_bomb = compile_py("a = [1, 2]\nfor i in range(25):\n    a[0:0] = a\n")
+    with pytest.raises(SandboxAbort) as exc:
+        VM(slice_bomb).run_sandboxed(max_seq_len=1000)
+    assert exc.value.code == "resource_limit"
 
 
 def test_native_vm_sparse_high_func_and_name_ids_fallback():

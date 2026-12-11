@@ -834,3 +834,75 @@ def test_sandbox_left_shift_guard_and_bitwise_behavioral_equivalence(engine: str
     )
     assert eq_diff["ok"] is False, eq_diff
     assert eq_diff["error"] == "not_equivalent", eq_diff
+
+
+def test_standalone_sandbox_dense_builtin_parity_across_all_call_opcodes() -> None:
+    from spacelang.errors import SandboxAbort
+    from spacelang.equivalence import SafeVM, check_verifiable
+    from spacelang.ir import BuiltinID, Instr, OP, Program
+
+    runners: list[tuple[str, object]] = [
+        ("py", lambda prog: SafeVM(prog, max_steps=200).run()),
+    ]
+    if _cpp_sandbox_available():
+        from spacelang.vm_cpp import VM as NativeVM
+
+        runners.append(("cpp", lambda prog: NativeVM(prog).run_sandboxed(max_steps=200)["result"]))
+
+    # 1. Static check_verifiable still accepts safe getattr/setattr (not in FORBIDDEN_BUILTINS).
+    assert check_verifiable(compile_py("x = getattr('abc', 'upper')\n")).ok is True
+
+    # 2. Standalone mode without overrides: math (17..25) allowed via CALL_BUILTIN & CALL_BUILTIN_EX.
+    math_direct = Program(instrs=[Instr(OP.PUSH_INT, [9]), Instr(OP.CALL_BUILTIN, [int(BuiltinID.MATH_SQRT), 1]), Instr(OP.HALT)])
+    math_ex = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [9]),
+            Instr(OP.BUILD_LIST, [1]),
+            Instr(OP.BUILD_DICT, [0]),
+            Instr(OP.CALL_BUILTIN_EX, [int(BuiltinID.MATH_SQRT)]),
+            Instr(OP.HALT),
+        ]
+    )
+    for name, run_fn in runners:
+        assert run_fn(math_direct) == 3.0, name
+        assert run_fn(math_ex) == 3.0, name
+
+    # 3. Standalone mode without overrides: 10 (open), 11 (getattr), 12 (setattr), and 26..30 blocked
+    #    across CALL_BUILTIN, CALL_BUILTIN_KW, and CALL_BUILTIN_EX on BOTH engines.
+    blocked_ids = (
+        int(BuiltinID.OPEN),
+        int(BuiltinID.GETATTR),
+        int(BuiltinID.SETATTR),
+        int(BuiltinID.RANDOM_RANDOM),
+        int(BuiltinID.RANDOM_RANDINT),
+        int(BuiltinID.OS_SYSTEM),
+        int(BuiltinID.RE_COMPILE),
+        int(BuiltinID.SYS_EXIT),
+    )
+    for bid in blocked_ids:
+        variants = [
+            Program(instrs=[Instr(OP.CALL_BUILTIN, [bid, 0]), Instr(OP.HALT)]),
+            Program(
+                instrs=[
+                    Instr(OP.PUSH_INT, [0]),
+                    Instr(OP.PUSH_INT, [1]),
+                    Instr(OP.CALL_BUILTIN_KW, [bid, 0, 1]),
+                    Instr(OP.HALT),
+                ],
+                names={"k": 0},
+            ),
+            Program(
+                instrs=[
+                    Instr(OP.BUILD_LIST, [0]),
+                    Instr(OP.BUILD_DICT, [0]),
+                    Instr(OP.CALL_BUILTIN_EX, [bid]),
+                    Instr(OP.HALT),
+                ]
+            ),
+        ]
+        for prog in variants:
+            for name, run_fn in runners:
+                with pytest.raises(SandboxAbort) as exc:
+                    run_fn(prog)
+                assert exc.value.code == "unsafe_operation", (name, bid, exc.value)
+
