@@ -913,3 +913,16 @@ def test_pyfront_list_comprehensions_support_nested_generators():
 
 def test_pyfront_chained_comparisons_short_circuit_correctly():
     assert run_source("print(1 < 2 < 3)\nprint(1 < 2 > 3)") == "True\nFalse\n"
+
+
+def test_pyfront_function_without_return_returns_none():
+    source = textwrap.dedent("""
+    def no_return(x):
+        y = x + 1
+
+    def bare_return():
+        return
+
+    print(no_return(5) is None, bare_return() is None)
+    """)
+    assert run_source(source) == "True True\n"

@@ -636,6 +636,51 @@ def _check_method_call(
         if len(receiver) > 0 and tabsize > 0 and len(receiver) * tabsize > max_seq_len:
             raise SandboxAbort("resource_limit", "expandtabs size exceeds sandbox limit")
         return
+    if method_name == "replace" and isinstance(receiver, (str, bytes, bytearray)) and len(positional) >= 2:
+        old_val, new_val = positional[0], positional[1]
+        types_ok = (
+            (isinstance(old_val, str) and isinstance(new_val, str))
+            if isinstance(receiver, str)
+            else (isinstance(old_val, (bytes, bytearray)) and isinstance(new_val, (bytes, bytearray)))
+        )
+        if not types_ok:
+            return
+        count_arg = positional[2] if len(positional) >= 3 else keywords.get("count")
+        has_limit = False
+        limit = 0
+        if count_arg is not None:
+            if not isinstance(count_arg, int):
+                return
+            count_int = int(count_arg)
+            if count_int == 0:
+                return
+            if count_int > 0:
+                has_limit = True
+                limit = count_int
+        recv_len = len(receiver)
+        old_len = len(old_val)
+        new_len = len(new_val)
+        if new_len <= old_len:
+            return
+        delta = new_len - old_len
+        if old_len == 0:
+            reps = recv_len + 1
+            if has_limit and limit < reps:
+                reps = limit
+            if recv_len + reps * delta > max_seq_len:
+                raise SandboxAbort("resource_limit", "replace result exceeds sandbox limit")
+            return
+        upper_reps = recv_len // old_len
+        if has_limit and limit < upper_reps:
+            upper_reps = limit
+        if recv_len + upper_reps * delta <= max_seq_len:
+            return
+        actual_reps = receiver.count(old_val)  # type: ignore[arg-type]
+        if has_limit and limit < actual_reps:
+            actual_reps = limit
+        if recv_len + actual_reps * delta > max_seq_len:
+            raise SandboxAbort("resource_limit", "replace result exceeds sandbox limit")
+        return
     if method_name == "join" and isinstance(receiver, (str, bytes, bytearray)) and positional:
         iterable = positional[0]
         sep_len = len(receiver)
@@ -807,6 +852,57 @@ class SafeVM(PythonVM):
         if self.stack and isinstance(self.stack[-1], types.ModuleType):
             raise SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox")
 
+    def _guard_store_index(self, _instr: Instr) -> None:
+        if len(self.stack) < 3:
+            return
+        key = self.stack[-1]
+        target = self.stack[-2]
+        value = self.stack[-3]
+        self._pending_mutated_receiver = target
+        if isinstance(target, dict):
+            if len(target) >= self._max_seq_len:
+                try:
+                    present = key in target
+                except TypeError:
+                    return
+                if not present:
+                    raise SandboxAbort("resource_limit", "dict length exceeds sandbox limit")
+            return
+        if isinstance(target, (list, bytearray)) and isinstance(key, slice):
+            try:
+                start, stop, step = key.indices(len(target))
+            except ValueError:
+                return
+            slice_len = len(range(start, stop, step))
+            try:
+                val_len = len(value)
+            except TypeError:
+                val_len = None
+            if val_len is not None:
+                if step == 1 and (len(target) - slice_len) + val_len > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "slice assignment exceeds sandbox limit")
+                return
+            if not isinstance(target, list):
+                return
+            try:
+                it = iter(value)
+            except TypeError:
+                return
+            materialized: list[Any] = []
+            if step == 1:
+                budget = max(0, self._max_seq_len - (len(target) - slice_len))
+                for item in it:
+                    if len(materialized) >= budget:
+                        raise SandboxAbort("resource_limit", "slice assignment exceeds sandbox limit")
+                    materialized.append(item)
+            else:
+                cap = slice_len + 1
+                for item in it:
+                    materialized.append(item)
+                    if len(materialized) >= cap:
+                        break
+            self.stack[-3] = materialized
+
     def _guard_call_method(self, instr: Instr) -> None:
         if not instr.args:
             return
@@ -921,6 +1017,7 @@ class SafeVM(PythonVM):
         OP.IMPORT: _guard_import,
         OP.GET_ATTR: _guard_get_attr,
         OP.STORE_ATTR: _guard_store_attr,
+        OP.STORE_INDEX: _guard_store_index,
         OP.CALL_METHOD: _guard_call_method,
         OP.OP: _guard_binary_op,
         OP.CONCAT: _guard_concat,

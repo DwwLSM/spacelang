@@ -668,3 +668,127 @@ def test_sandbox_config_propagates_custom_limits(engine: str) -> None:
     out_steps = backend.run_toplevel(compile_py("x = 0\nfor i in range(10):\n    x = x + i\n"), config=tiny_step_cfg)
     assert out_steps.ok is False
     assert out_steps.abort_code == "step_limit"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_blocks_store_index_slice_and_dict_bombs(engine: str) -> None:
+    backend = select_backend(engine)
+    # Exponential doubling via slice assignment a[0:0] = a.
+    out_slice = backend.run_toplevel(compile_py("a = [1]\nfor i in range(30):\n    a[0:0] = a\n"))
+    assert out_slice.ok is False
+    assert out_slice.abort_code == "resource_limit"
+
+    # Unsized iterator slice assignment (step == 1) via raw GET_ITER -> STORE_INDEX:
+    # range(15) passes safe_range (<= 20), then 15 + 15 > 20 must be caught by STORE_INDEX.
+    unsized_step1 = assemble(
+        "PUSH_INT 15\n"
+        "CALL 8 1\n"
+        "GET_ITER\n"
+        "PUSH_INT 1\n"
+        "BUILD_LIST 1\n"
+        "PUSH_INT 15\n"
+        "OP 3\n"
+        "PUSH_INT 0\n"
+        "PUSH_INT 0\n"
+        "PUSH_NONE\n"
+        "BUILD_SLICE\n"
+        "STORE_INDEX\n"
+        "HALT\n"
+    )
+    out_unsized = backend.run_toplevel(unsized_step1, config=SandboxConfig(max_seq_len=20))
+    assert out_unsized.ok is False
+    assert out_unsized.abort_code == "resource_limit"
+    assert "slice assignment" in (out_unsized.error_msg or "")
+
+    # Benign unsized iterator slice assignment must preserve elements (not exhaust the iterator).
+    unsized_benign = assemble(
+        ".name target=0\n"
+        "PUSH_INT 10\n"
+        "PUSH_INT 20\n"
+        "BUILD_LIST 2\n"
+        "STORE_GLOBAL target\n"
+        "PUSH_INT 3\n"
+        "CALL 8 1\n"
+        "GET_ITER\n"
+        "LOAD_GLOBAL target\n"
+        "PUSH_INT 0\n"
+        "PUSH_INT 0\n"
+        "PUSH_NONE\n"
+        "BUILD_SLICE\n"
+        "STORE_INDEX\n"
+        "LOAD_GLOBAL target\n"
+        "HALT\n"
+    )
+    out_benign = backend.run_toplevel(unsized_benign, config=SandboxConfig(max_seq_len=20))
+    assert out_benign.ok is True, out_benign
+    assert out_benign.return_value == [0, 1, 2, 10, 20]
+
+    # Unsized iterator on extended slice (step != 1) preserves ValueError without unbounded allocation.
+    unsized_step2 = assemble(
+        "PUSH_INT 15\n"
+        "CALL 8 1\n"
+        "GET_ITER\n"
+        "PUSH_INT 1\n"
+        "PUSH_INT 2\n"
+        "PUSH_INT 3\n"
+        "PUSH_INT 4\n"
+        "BUILD_LIST 4\n"
+        "PUSH_NONE\n"
+        "PUSH_NONE\n"
+        "PUSH_INT 2\n"
+        "BUILD_SLICE\n"
+        "STORE_INDEX\n"
+        "HALT\n"
+    )
+    out_ext = backend.run_toplevel(unsized_step2, config=SandboxConfig(max_seq_len=20))
+    assert out_ext.ok is False
+    assert out_ext.abort_code is None
+    assert out_ext.error_type == "RuntimeError"
+
+    # Dict growth via STORE_INDEX respects max_seq_len.
+    out_dict = backend.run_toplevel(
+        compile_py("d = {}\nfor i in range(25):\n    d[i] = i\n"),
+        config=SandboxConfig(max_seq_len=20),
+    )
+    assert out_dict.ok is False
+    assert out_dict.abort_code == "resource_limit"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_str_replace_preguard_blocks_bomb_without_false_rejects(engine: str) -> None:
+    backend = select_backend(engine)
+    for src in (
+        "s = 'a' * 100000\nb = 'b' * 100000\nx = s.replace('a', b)\n",
+        "s = 'a' * 100000\nb = 'b' * 100000\nx = s.replace('a', b, -1)\n",
+        "s = 'a' * 100000\nb = 'b' * 100000\nx = s.replace('', b)\n",
+    ):
+        t0 = time.monotonic()
+        out = backend.run_toplevel(compile_py(src))
+        assert time.monotonic() - t0 < 1.0
+        assert out.ok is False, (engine, src, out)
+        assert out.abort_code == "resource_limit", (engine, src, out)
+
+    # Zero false rejects: pattern absent, count == 0, or small bounded count.
+    for src in (
+        "s = 'a' * 50000\nb = 'b' * 100000\nx = s.replace('z', b)\n",
+        "s = 'a' * 50000\nb = 'b' * 100000\nx = s.replace('a', b, 0)\n",
+        "s = 'a' * 50000\nx = s.replace('a', 'bb', 1)\n",
+    ):
+        out = backend.run_toplevel(compile_py(src))
+        assert out.ok is True, (engine, src, out)
+
+
+@pytest.mark.skipif(not _cpp_sandbox_available(), reason="native _spacelang_cpp sandbox kernel is not built")
+def test_cpp_standalone_sandbox_blocks_getattr_and_setattr_without_overrides() -> None:
+    from spacelang.errors import SandboxAbort
+    from spacelang.vm_cpp import VM as NativeVM
+
+    raw_getattr = assemble('PUSH_INT 1\nPUSH_STR "__class__"\nCALL 11 2\nHALT\n')
+    with pytest.raises(SandboxAbort) as exc1:
+        NativeVM(raw_getattr).run_sandboxed(max_steps=100)
+    assert exc1.value.code == "unsafe_operation"
+
+    raw_setattr = assemble('PUSH_INT 1\nPUSH_STR "x"\nPUSH_INT 2\nCALL 12 3\nHALT\n')
+    with pytest.raises(SandboxAbort) as exc2:
+        NativeVM(raw_setattr).run_sandboxed(max_steps=100)
+    assert exc2.value.code == "unsafe_operation"

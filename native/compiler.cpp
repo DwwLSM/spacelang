@@ -49,13 +49,12 @@ int main(int argc, char** argv) {
         return compiled;
     }
 
-    std::ifstream check(output, std::ios::binary);
-    if (!check) {
-        std::fprintf(stderr, "compiler: %s was not written\n", output.c_str());
-        return 1;
-    }
-    check.close();
     if (compile_only) {
+        std::ifstream check(output, std::ios::binary);
+        if (!check) {
+            std::fprintf(stderr, "compiler: %s was not written\n", output.c_str());
+            return 1;
+        }
         std::printf("wrote %s\n", output.c_str());
         return 0;
     }

@@ -86,7 +86,15 @@ def test_constant_pool_initializes_before_control_flow_can_skip_its_first_use(ca
 
 
 def test_compress_source_factors_large_single_use_integer():
-    for value in (1_000_000, 1_000_000_007, -1_000_000_007, -(1 << 63)):
+    for value in (
+        1_000_000,
+        1_000_000_007,
+        -1_000_000_007,
+        -(1 << 63),
+        400_012,
+        -400_012,
+        3 * 5 * 65_537,
+    ):
         program = Program(
             instrs=[Instr(OP.PUSH_INT, [value]), Instr(OP.HALT)],
             names={},
@@ -109,3 +117,10 @@ def test_compress_source_factors_large_single_use_integer():
             compressed_length = len(encode(optimized))
             canonical_length = 7 + 2 * 1_000_000 + 29 + 4
             assert compressed_length * 50 < canonical_length
+
+
+def test_compress_source_preserves_repeated_integer_with_large_prime_factor(capsys):
+    program = compile_py("print(400012)\nprint(400012)\n")
+    optimized = optimize(program, constant_pool=True, compress_source=True)
+    VM(optimized).run()
+    assert capsys.readouterr().out == "400012\n400012\n"

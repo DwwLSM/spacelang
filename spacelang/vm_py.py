@@ -66,7 +66,6 @@ class VM:
         self.globals_: dict[str, Any] = {}
         self.call_stack: list[Frame] = []
         self.try_stack: list[dict[str, Any]] = []
-        self.with_stack: list[Any] = []
         self.ip = 0
         self.funcs = program.funcs
         self.names = {value: key for key, value in program.names.items()}
@@ -1092,8 +1091,7 @@ class VM:
                 continue
 
             if op == OP.SETUP_WITH:
-                obj = self._pop("context manager")
-                self.with_stack.append(obj)
+                self._pop("context manager")
                 self.ip += 1
                 continue
 

@@ -96,7 +96,6 @@ private:
     std::vector<std::tuple<std::int64_t, std::int64_t, std::int64_t, std::int64_t>> try_table_;
     std::vector<Frame> call_stack_;
     std::vector<TryFrame> try_stack_;
-    std::vector<Value> with_stack_;
     pybind11::dict globals_;
     std::int64_t current_ip_ = 0;
     std::uint64_t last_steps_ = 0;

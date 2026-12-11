@@ -105,6 +105,7 @@ FUNCS = {}
 LOCALS = {}
 GLOBALS = {}
 FUNC_DEPTH = 0
+PARSE_DEF_DEPTH = 0
 LOOPS = []
 
 
@@ -245,7 +246,10 @@ def tokenize_line(text):
                 else:
                     value = value + text[index]
                     index = index + 1
-            index = index + 1
+            if index >= count:
+                fail("unterminated string literal")
+            else:
+                index = index + 1
             tokens.append(["str", value])
         elif is_name_start(character):
             start = index
@@ -418,7 +422,7 @@ def parse_term(tokens, index):
     index = pair[1]
     while index < len(tokens) and tokens[index][0] == "op":
         operator = tokens[index][1]
-        if operator != "*" and operator != "/" and operator != "%" and operator != "//" and operator != "**":
+        if operator != "*" and operator != "/" and operator != "%" and operator != "//":
             break
         pair = parse_unary(tokens, index + 1)
         left = {"k": "bin", "op": operator, "l": left, "r": pair[0]}
@@ -430,8 +434,18 @@ def parse_unary(tokens, index):
     if tok_is(tokens, index, "op", "-"):
         pair = parse_unary(tokens, index + 1)
         return [{"k": "unary", "v": pair[0]}, pair[1]]
+    return parse_power(tokens, index)
+
+
+def parse_power(tokens, index):
     pair = parse_atom(tokens, index)
-    return parse_postfix(pair[0], tokens, pair[1])
+    pair = parse_postfix(pair[0], tokens, pair[1])
+    left = pair[0]
+    index = pair[1]
+    if tok_is(tokens, index, "op", "**"):
+        right_pair = parse_unary(tokens, index + 1)
+        return [{"k": "bin", "op": "**", "l": left, "r": right_pair[0]}, right_pair[1]]
+    return [left, index]
 
 
 def parse_atom(tokens, index):
@@ -518,7 +532,14 @@ def parse_subscript(tokens, index):
             pair = parse_expr(tokens, index)
             upper = pair[0]
             index = pair[1]
-        return [{"k": "slice", "lower": lower, "upper": upper}, index]
+        step = None
+        if tok_is(tokens, index, "op", ":"):
+            index = index + 1
+            if not tok_is(tokens, index, "op", "]"):
+                pair = parse_expr(tokens, index)
+                step = pair[0]
+                index = pair[1]
+        return [{"k": "slice", "lower": lower, "upper": upper, "step": step}, index]
     return [lower, index]
 
 
@@ -643,15 +664,21 @@ def parse_while(lines, position, indent):
     return [{"k": "while", "test": test, "body": body_pair[0]}, body_pair[1]]
 
 
+def skip_indented_block(lines, position, parent_indent):
+    while position < len(lines) and lines[position][0] > parent_indent:
+        position = position + 1
+    return position
+
+
 def parse_for(lines, position, indent):
     tokens = lines[position][1]
     if not tok_is(tokens, 1, "name", ""):
         fail("expected a loop variable after 'for'")
-        return [{"k": "expr", "value": {"k": "num", "v": 0}}, position + 1]
+        return [{"k": "expr", "value": {"k": "num", "v": 0}}, skip_indented_block(lines, position + 1, indent)]
     target = tokens[1][1]
     if not tok_is(tokens, 2, "name", "in"):
         fail("expected 'in' after the loop variable")
-        return [{"k": "expr", "value": {"k": "num", "v": 0}}, position + 1]
+        return [{"k": "expr", "value": {"k": "num", "v": 0}}, skip_indented_block(lines, position + 1, indent)]
     pair = parse_expr(tokens, 3)
     expect_end(tokens, expect_colon(tokens, pair[1]))
     body_pair = parse_block_at(lines, position + 1, indent)
@@ -659,7 +686,8 @@ def parse_for(lines, position, indent):
 
 
 def parse_def(lines, position, indent):
-    if FUNC_DEPTH > 0:
+    global PARSE_DEF_DEPTH
+    if PARSE_DEF_DEPTH > 0:
         fail("nested functions are not supported")
     tokens = lines[position][1]
     name = ""
@@ -669,7 +697,7 @@ def parse_def(lines, position, indent):
         fail("expected a function name after 'def'")
     if not tok_is(tokens, 2, "op", "("):
         fail("expected '(' after the function name")
-        return [{"k": "def", "name": name, "params": [], "body": []}, position + 1]
+        return [{"k": "def", "name": name, "params": [], "body": []}, skip_indented_block(lines, position + 1, indent)]
     params = []
     index = 3
     if not tok_is(tokens, index, "op", ")"):
@@ -688,7 +716,9 @@ def parse_def(lines, position, indent):
     if not tok_is(tokens, index, "op", ")"):
         fail("expected ')' after the parameters")
     expect_end(tokens, expect_colon(tokens, index + 1))
+    PARSE_DEF_DEPTH = PARSE_DEF_DEPTH + 1
     body_pair = parse_block_at(lines, position + 1, indent)
+    PARSE_DEF_DEPTH = PARSE_DEF_DEPTH - 1
     return [{"k": "def", "name": name, "params": params, "body": body_pair[0]}, body_pair[1]]
 
 
@@ -853,7 +883,10 @@ def gen_subscript_index(index_node):
         emit0(OP_PUSH_NONE)
     else:
         gen_expr(index_node["upper"])
-    emit0(OP_PUSH_NONE)
+    if index_node["step"] is None:
+        emit0(OP_PUSH_NONE)
+    else:
+        gen_expr(index_node["step"])
     emit0(OP_BUILD_SLICE)
 
 
@@ -1067,7 +1100,7 @@ def gen_stmt(node):
         return
     if kind == "return":
         if node["value"] is None:
-            emit1(OP_PUSH_INT, 0)
+            emit0(OP_PUSH_NONE)
         else:
             gen_expr(node["value"])
         emit0(OP_RET)
@@ -1107,7 +1140,7 @@ def gen_def(node):
     FUNC_DEPTH = saved_depth + 1
     LOOPS = []
     gen_block(node["body"])
-    emit1(OP_PUSH_INT, 0)
+    emit0(OP_PUSH_NONE)
     emit0(OP_RET)
     LOCALS = saved_locals
     GLOBALS = saved_globals

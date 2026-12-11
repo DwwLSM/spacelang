@@ -1076,8 +1076,7 @@ class PyFront(ast.NodeVisitor):
         self.locals_stack.pop()
         self.function_scope_stack.pop()
         self.loop_stack = enclosing_loops
-        self.funcs[func_id] = (start_ip, len(self.instrs))
-        _emit(self.instrs, OP.PUSH_INT, 0, line=getattr(node, "lineno", 0))
+        _emit(self.instrs, OP.PUSH_NONE, line=getattr(node, "lineno", 0))
         _emit(self.instrs, OP.RET, line=getattr(node, "lineno", 0))
         self.funcs[func_id] = (start_ip, len(self.instrs))
 

@@ -280,9 +280,10 @@ def _compress_source(program: Program) -> Program:
                 factors.append(divisor)
                 remaining //= divisor
             divisor += 1
-        if remaining <= 32767 and remaining > 1:
+        if 1 < remaining <= 32767:
             factors.append(remaining)
-        if len(factors) >= 2:
+            remaining = 1
+        if remaining == 1 and len(factors) >= 2:
             if value < 0:
                 factors[0] = -factors[0]
             replacement = [Instr(OP.PUSH_INT, [factors[0]], line=instr.line)]

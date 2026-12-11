@@ -777,6 +777,102 @@ void check_sandbox_method_call(
         }
         return;
     }
+    if (method_name == "replace"
+        && (PyUnicode_Check(recv) || PyBytes_Check(recv) || PyByteArray_Check(recv))
+        && positional.size() >= 2) {
+        PyObject* old_obj = positional[0].ptr();
+        PyObject* new_obj = positional[1].ptr();
+        const bool str_mode = PyUnicode_Check(recv) != 0;
+        const bool types_ok = str_mode
+            ? (PyUnicode_Check(old_obj) && PyUnicode_Check(new_obj))
+            : ((PyBytes_Check(old_obj) || PyByteArray_Check(old_obj))
+               && (PyBytes_Check(new_obj) || PyByteArray_Check(new_obj)));
+        if (!types_ok) {
+            return;
+        }
+        bool has_limit = false;
+        std::uint64_t limit = 0;
+        PyObject* count_obj = nullptr;
+        if (positional.size() >= 3) {
+            count_obj = positional[2].ptr();
+        } else if (keywords.contains("count")) {
+            count_obj = keywords["count"].ptr();
+        }
+        if (count_obj != nullptr) {
+            if (!PyLong_Check(count_obj)) {
+                return;
+            }
+            int overflow = 0;
+            const long long raw = PyLong_AsLongLongAndOverflow(count_obj, &overflow);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+                return;
+            }
+            if (overflow == 0 && raw == 0) {
+                return;
+            }
+            if (overflow == 0 && raw > 0) {
+                has_limit = true;
+                limit = static_cast<std::uint64_t>(raw);
+            }
+        }
+        const Py_ssize_t recv_len_signed = PyObject_Size(recv);
+        const Py_ssize_t old_len_signed = PyObject_Size(old_obj);
+        const Py_ssize_t new_len_signed = PyObject_Size(new_obj);
+        if (recv_len_signed < 0 || old_len_signed < 0 || new_len_signed < 0) {
+            PyErr_Clear();
+            return;
+        }
+        if (new_len_signed <= old_len_signed) {
+            return;
+        }
+        const std::uint64_t recv_len = static_cast<std::uint64_t>(recv_len_signed);
+        const std::uint64_t old_len = static_cast<std::uint64_t>(old_len_signed);
+        const std::uint64_t delta = static_cast<std::uint64_t>(new_len_signed - old_len_signed);
+        const std::uint64_t cap = static_cast<std::uint64_t>(max_seq_len);
+        const auto exceeds = [&](std::uint64_t reps) -> bool {
+            if (reps == 0) {
+                return recv_len > cap;
+            }
+            return recv_len > cap || reps > (cap - recv_len) / delta;
+        };
+        if (old_len == 0) {
+            std::uint64_t reps = recv_len + 1ULL;
+            if (has_limit && limit < reps) {
+                reps = limit;
+            }
+            if (exceeds(reps)) {
+                throw SandboxAbort("resource_limit", "replace result exceeds sandbox limit");
+            }
+            return;
+        }
+        std::uint64_t upper_reps = recv_len / old_len;
+        if (has_limit && limit < upper_reps) {
+            upper_reps = limit;
+        }
+        if (!exceeds(upper_reps)) {
+            return;
+        }
+        PyObject* count_res = PyObject_CallMethod(recv, "count", "O", old_obj);
+        if (count_res == nullptr) {
+            PyErr_Clear();
+            return;
+        }
+        const long long actual_signed = PyLong_AsLongLong(count_res);
+        Py_DECREF(count_res);
+        if (PyErr_Occurred() || actual_signed < 0) {
+            PyErr_Clear();
+            return;
+        }
+        std::uint64_t reps = static_cast<std::uint64_t>(actual_signed);
+        if (has_limit && limit < reps) {
+            reps = limit;
+        }
+        if (exceeds(reps)) {
+            throw SandboxAbort("resource_limit", "replace result exceeds sandbox limit");
+        }
+        return;
+    }
     if (method_name == "join"
         && (PyUnicode_Check(recv) || PyBytes_Check(recv) || PyByteArray_Check(recv))
         && !positional.empty()) {
@@ -878,6 +974,95 @@ void check_sandbox_method_call(
             throw SandboxAbort("resource_limit", "set length exceeds sandbox limit");
         }
     }
+}
+
+pybind11::object check_sandbox_store_index(
+    const pybind11::object& target,
+    const pybind11::object& key,
+    const pybind11::object& value,
+    std::size_t max_seq_len
+) {
+    PyObject* target_ptr = target.ptr();
+    if (PyDict_Check(target_ptr)) {
+        const Py_ssize_t size = PyDict_Size(target_ptr);
+        if (size >= 0 && static_cast<std::size_t>(size) >= max_seq_len) {
+            const int contains = PyDict_Contains(target_ptr, key.ptr());
+            if (contains < 0) {
+                PyErr_Clear();
+            } else if (contains == 0) {
+                throw SandboxAbort("resource_limit", "dict length exceeds sandbox limit");
+            }
+        }
+        return value;
+    }
+    if ((PyList_Check(target_ptr) || PyByteArray_Check(target_ptr)) && PySlice_Check(key.ptr())) {
+        const Py_ssize_t target_len = PyObject_Size(target_ptr);
+        if (target_len < 0) {
+            PyErr_Clear();
+            return value;
+        }
+        Py_ssize_t start = 0;
+        Py_ssize_t stop = 0;
+        Py_ssize_t step = 0;
+        if (PySlice_Unpack(key.ptr(), &start, &stop, &step) < 0) {
+            PyErr_Clear();
+            return value;
+        }
+        const Py_ssize_t slicelength = PySlice_AdjustIndices(target_len, &start, &stop, step);
+        const Py_ssize_t val_len = PyObject_Size(value.ptr());
+        if (val_len >= 0) {
+            if (step == 1) {
+                const std::size_t base_len = static_cast<std::size_t>(target_len - slicelength);
+                if (base_len + static_cast<std::size_t>(val_len) > max_seq_len) {
+                    throw SandboxAbort("resource_limit", "slice assignment exceeds sandbox limit");
+                }
+            }
+            return value;
+        }
+        PyErr_Clear();
+        if (!PyList_Check(target_ptr)) {
+            return value;
+        }
+        PyObject* iter_raw = PyObject_GetIter(value.ptr());
+        if (iter_raw == nullptr) {
+            PyErr_Clear();
+            return value;
+        }
+        auto iter = pybind11::reinterpret_steal<pybind11::object>(iter_raw);
+        pybind11::list materialized;
+        if (step == 1) {
+            const std::size_t base_len = static_cast<std::size_t>(target_len - slicelength);
+            const std::size_t budget = base_len >= max_seq_len ? 0 : (max_seq_len - base_len);
+            while (true) {
+                PyObject* item = PyIter_Next(iter.ptr());
+                if (item == nullptr) {
+                    if (PyErr_Occurred()) {
+                        throw pybind11::error_already_set();
+                    }
+                    break;
+                }
+                if (static_cast<std::size_t>(PyList_GET_SIZE(materialized.ptr())) >= budget) {
+                    Py_DECREF(item);
+                    throw SandboxAbort("resource_limit", "slice assignment exceeds sandbox limit");
+                }
+                materialized.append(pybind11::reinterpret_steal<pybind11::object>(item));
+            }
+            return materialized;
+        }
+        const std::size_t cap = static_cast<std::size_t>(slicelength) + 1;
+        while (static_cast<std::size_t>(PyList_GET_SIZE(materialized.ptr())) < cap) {
+            PyObject* item = PyIter_Next(iter.ptr());
+            if (item == nullptr) {
+                if (PyErr_Occurred()) {
+                    throw pybind11::error_already_set();
+                }
+                break;
+            }
+            materialized.append(pybind11::reinterpret_steal<pybind11::object>(item));
+        }
+        return materialized;
+    }
+    return value;
 }
 
 struct StepsGuard {
@@ -1230,7 +1415,8 @@ pybind11::object VM::resolve_builtin(std::int64_t func_id, SandboxContext* sandb
         if (found != sandbox->builtin_overrides.end()) {
             return found->second;
         }
-        if (func_id == 10 || func_id == 2000 || func_id == 2001
+        if (func_id == 10 || func_id == 11 || func_id == 12
+            || func_id == 2000 || func_id == 2001
             || func_id == 3000 || func_id == 4000 || func_id == 5000) {
             throw SandboxAbort("unsafe_operation", "builtin " + std::to_string(func_id) + " is disallowed in sandbox");
         }
@@ -1256,7 +1442,6 @@ pybind11::dict VM::run_sandboxed(
     stack_.clear();
     call_stack_.clear();
     try_stack_.clear();
-    with_stack_.clear();
     current_ip_ = 0;
     last_steps_ = 0;
 
@@ -1313,7 +1498,6 @@ pybind11::dict VM::call_function_sandboxed(
     stack_.clear();
     call_stack_.clear();
     try_stack_.clear();
-    with_stack_.clear();
     current_ip_ = found->second.first;
     last_steps_ = 0;
 
@@ -1971,9 +2155,20 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
 #endif
                 const auto key = pop("index key").to_python();
                 const auto object = pop("index object").to_python();
-                const auto value = pop("index value").to_python();
+                auto value = pop("index value").to_python();
+                if constexpr (Sandboxed) {
+                    value = check_sandbox_store_index(object, key, value, sandbox->max_seq_len);
+                }
                 if (PyObject_SetItem(object.ptr(), key.ptr(), value.ptr()) < 0) {
                     throw pybind11::error_already_set();
+                }
+                if constexpr (Sandboxed) {
+                    check_sandbox_pyobj_size(
+                        object.ptr(),
+                        bit_length_name_,
+                        sandbox->max_seq_len,
+                        sandbox->max_int_bits
+                    );
                 }
                 ++ip;
                 break;
@@ -2809,7 +3004,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
 #if defined(__GNUC__) || defined(__clang__)
             op_setup_with:
 #endif
-                with_stack_.push_back(pop("context manager"));
+                (void)pop("context manager");
                 ++ip;
                 break;
             case RAISE: {
