@@ -55,13 +55,16 @@ to explore programming-language construction. It provides:
   self-copy programs.
 - An optional browser visualizer, benchmark, and introduction animation.
 
-The package metadata names the distribution `spacelanguage`, currently at
-version `0.2.5`, and the import package `spacelang`. The project requires Python
+The package metadata names the distribution `spacelanguage` (version defined in
+`pyproject.toml`) and the import package `spacelang`. The project requires Python
 3.10 or later. PyPI provides prebuilt wheels for CPython 3.10–3.14 on x64
 Windows, x86-64 and ARM64 Linux, and universal2 macOS (Intel and Apple Silicon).
 Installing one of these wheels does not require a local compiler. Building the
 native extension from source requires CMake 3.18 or later, a C++17-capable
 compiler, and pybind11 (provided by the package build configuration).
+
+For the legacy `.sp` v0 format (`0.1.0`–`0.2.5`) and its automatic lifting rules
+into canonical v1 Core IR, see [LEGACY_V0.md](LEGACY_V0.md).
 
 The implementation is experimental. The compiler does not accept arbitrary
 Python programs, and the native VM is not a drop-in replacement for the
@@ -280,27 +283,48 @@ Supported values include:
 - F-strings without format specifications; conversions are limited to default,
   `!s`, and `!r`.
 - Conditional expressions (`a if test else b`).
-- Unary plus, unary minus, and `not`.
-- Boolean `and` and `or`.
+- Unary plus (`+x`), unary minus (`-x`), bitwise invert (`~x`), and logical `not`.
+- Boolean `and` and `or` (with short-circuit evaluation).
 - Arithmetic: `+`, `-`, `*`, `/`, `%`, `//`, and `**`.
-- Comparisons: equality and ordering, membership (`in`, `not in`), and
-  identity (`is`, `is not`).
+- Bitwise and set operators: `<<`, `>>`, `&`, `|`, and `^` (plus augmented
+  assignments `<<=`, `>>=`, `&=`, `|=`, and `^=`).
+- Comparisons: equality and ordering (including chained comparisons), membership
+  (`in`, `not in`), and identity (`is`, `is not`).
+- Assignment expressions / walrus operator (`:=`, `ast.NamedExpr`), preserving
+  left-to-right order, short-circuiting (`False and (x := 1)` does not bind `x`),
+  `global`/`nonlocal`/closure cell targets, and PEP 572 comprehension
+  outer-scope binding (rebinding a comprehension iteration variable is rejected
+  with `ParseError`).
+- Anonymous functions (`lambda`, `ast.Lambda`), including default arguments
+  (with enclosing-scope default capture), `*args`/`**kwargs`, nested closures
+  (`lambda x: lambda y: x + y`), and `:=` scoped inside the lambda body.
 - Calls, including supported positional and keyword argument binding, `*args`
   expansion, and `**kwargs` expansion.
 - List, dictionary, and set comprehensions with synchronous iteration,
-  name/unpacking targets, and `if` filters.
+  name/unpacking targets, `if` filters, and PEP 572 walrus expressions.
 
 Supported mutation and assignment includes assignment to names, attributes,
-and indexes; supported augmented assignment; unpacking sequences; and slice
-assignment. Dictionary construction supports mapping unpacking (`**mapping`),
-and dictionary comprehensions can use name or unpacking loop targets.
+and indexes; supported augmented assignment (arithmetic and bitwise); unpacking
+sequences; and slice assignment. Dictionary construction supports mapping
+unpacking (`**mapping`), and dictionary comprehensions can use name or unpacking
+loop targets.
 
 ### Statements and functions
 
 - Expression statements, `pass`, and `return`.
-- `if`/`else`, `while`, and synchronous `for` loops.
+- `if`/`else`, `while`, and synchronous `for` loops (including `else` clauses).
 - `break` and `continue` within supported loops.
-- Top-level and nested `def` functions.
+- Top-level and nested `def` functions, plus first-class top-level function
+  values (`g = f`, `f is f`) and dynamic rebinding/redefinition (`f = 42` or
+  conditional/redefined `def f`).
+- Function decorators (`@dec`, stacked `@a @b`, parameterized `@dec(arg)`, and
+  decorators returning non-callable values such as `@lambda f: 42`) on both
+  module-level and nested functions. Decorators are lowered purely in the
+  frontend (`spacelang/pyfront_desugar.py`) using CPython's evaluation order
+  (top-down decorator evaluation → default arguments → bottom-up wrapper
+  application), and decorated functions bypass static `CALL_USER` dispatch so
+  both external calls and recursive self-calls (such as `@memoize def fib(n)`)
+  invoke the decorated binding.
 - Positional and keyword arguments, positional-only parameters (`/`),
   keyword-only parameters (`*`), default values, `*args`, and `**kwargs`.
 - Captured variables in nested functions and `nonlocal` updates.
@@ -309,50 +333,55 @@ and dictionary comprehensions can use name or unpacking loop targets.
   table described in [Builtins, imports, and safety](#builtins-imports-and-safety).
 
 Default expressions are compiled and evaluated at function definition time;
-for nested functions, defaults are captured when the closure is created.
-Function-local names are determined statically. Argument binding is implemented
-by SpaceLang, not by executing the function body as native Python.
+for nested functions and lambdas, defaults are captured when the closure is
+created. Function-local names are determined statically. Argument binding is
+implemented by SpaceLang, not by executing the function body as native Python.
 
 ### Important unsupported syntax
 
 The current frontend is not full Python. Among the unsupported features are:
 
-- Classes, class definitions, and async functions/syntax.
-- Source-level `try`/`except`/`finally` and exception handling constructs.
-- Generators, `yield`, and asynchronous iteration.
-- Starred unpacking/targets in `for` loops and comprehensions.
+- Classes, class definitions, and async functions/syntax (`async def`, `await`).
+- Structural pattern matching (`match`/`case`).
+- Source-level `try`/`except`/`finally` and `with` statements.
+- Generators, `yield`, generator expressions, and asynchronous iteration.
+- Starred unpacking/targets in assignments, `for` loops, and comprehensions.
 - Set unpacking.
-- Explicit keyword arguments to methods.
+- Explicit keyword arguments to methods (except dynamic call expressions such as
+  chained calls or bound-method calls).
 - F-string format specifications and conversions other than the limited forms
   above.
 
-The IR contains some exception-related operations, but that does not imply
-that the Python frontend compiles Python exception statements. Compilation
-errors are preferable to silently producing a different program.
+The IR contains exception-related operations (`TRY`, `END_TRY`, `RAISE`), but
+that does not imply that the Python frontend compiles Python `try`/`except`
+statements. Compilation errors are preferable to silently producing a different
+program.
 
 ## Assembly language
 
 Assembly is line-oriented, with one mnemonic instruction per line. A typical
-program is:
+canonical v1 program is:
 
 ```text
 PUSH_INT 2
 PUSH_INT 3
 OP 1
-CALL 0 1
+CALL_BUILTIN 0 1
 STACK 3
 HALT
 ```
 
-`CALL 0 1` invokes builtin ID 0 (`print`) with one positional argument.
+`CALL_BUILTIN 0 1` invokes builtin ID 0 (`print`) with one positional argument.
 `STACK 3` drops the return value produced by the builtin. `HALT` ends the
 program.
 
-The assembler supports the mnemonics represented in the instruction table
-below, and supports symbolic labels and name-table directives. `.label` marks
-a jump destination; `.name` associates source-level names with numeric IDs;
-`.enddef` closes a function definition region. These are assembler conveniences
-and do not have opcode IDs.
+The assembler supports the canonical v1 mnemonics in the instruction table
+below, plus legacy v0 aliases (such as `CALL`, `CALL_KW`, `LOAD_ARG`, and the
+five `MAKE_CLOSURE*` variants) lifted via `spacelang/compat_v0.py` (mixing v0
+and v1 mnemonics in the same file is rejected; see [LEGACY_V0.md](LEGACY_V0.md)).
+`.label` marks a jump destination; `.name` associates source-level names with
+numeric IDs; `.enddef` closes a function definition region. These are assembler
+conveniences and do not have opcode IDs.
 
 Jump targets are instruction indices after assembly resolution. Name operands
 refer to the program name table. The precise accepted forms and argument
@@ -360,6 +389,13 @@ validation are implemented by `spacelang/asm.py`; use `assemble()` or the CLI
 instead of assuming that Python syntax can be pasted into assembly.
 
 ## Internal compiler representation
+
+`spacelang/ir.py` acts as the single source of truth for both instructions
+(`OPCODE_SPECS`) and binary operators (`BINOP_SPECS`). Before scope analysis and
+IR emission, `spacelang/pyfront_desugar.py` runs pure-frontend AST desugaring
+(decorators) and PEP 572 static checks so higher-level syntax lowers without
+modifying any VM backend. Legacy v0 `.sp` and `.spasm` inputs are lifted into
+this same Core IR by `spacelang/compat_v0.py` (see [LEGACY_V0.md](LEGACY_V0.md)).
 
 The IR is intentionally small:
 
@@ -458,7 +494,8 @@ marks the optional embedded JSON name-table trailer immediately after `HALT` in
 v1 `.sp` files. Prefix token `55` (`SP_MAGIC_PREFIX = 55`) followed by `1`
 (`SP_FORMAT_VERSION = 1`) is the v1 whitespace-only file header. Legacy v0 files
 (starting directly with a v0 opcode in `0..52` or `54` and using marker `53`)
-are auto-detected by `spacelang/parser.py` and lifted by `spacelang/compat_v0.py`.
+are auto-detected by `spacelang/parser.py` and lifted by `spacelang/compat_v0.py`
+(full v0 specification in [LEGACY_V0.md](LEGACY_V0.md)).
 
 ### Binary operation IDs
 
@@ -526,7 +563,8 @@ operands for each opcode.
 Every canonical v1 `.sp` file begins with the two-token whitespace magic header
 `55, 1` (`SP_MAGIC_PREFIX = 55`, `SP_FORMAT_VERSION = 1`). Files without this
 header are automatically treated as legacy v0 and lifted into v1 Core IR by
-`spacelang/compat_v0.py`.
+`spacelang/compat_v0.py` (see [LEGACY_V0.md](LEGACY_V0.md) for the complete v0
+token layout and migration details).
 
 For example:
 
@@ -656,6 +694,26 @@ The native engine is implemented in `csrc/vm.cpp` and exposed as
 `spacelang.vm_cpp.VM`. It uses pybind11 to exchange Python objects and is built
 through `CMakeLists.txt` and scikit-build-core. GCC and Clang builds use
 computed-goto dispatch; other compilers use a portable switch dispatcher.
+The execution loop is templated on a compile-time `Sandboxed` boolean so normal
+runs pay zero sandbox overhead while sharing one unified opcode implementation
+with `run_sandboxed()` / `call_function_sandboxed()`.
+
+Key stateless performance mechanisms in `csrc/`:
+
+- **Flat 24-byte `Instr`** (`csrc/ir.hpp`) with side-table storage (`extra_args_`)
+  for rare >2-operand instructions (`MAKE_CLOSURE`, `CALL_BUILTIN_KW`).
+- **Load-time `PUSH_STR` constant pool** and **dense 0-based `std::vector` tables**
+  for names, functions, and builtins (capped at 65,536 with sparse map fallback
+  for synthetic high IDs).
+- **PEP 590 Vectorcall** (`PyObject_Vectorcall` / `PyObject_VectorcallMethod`)
+  for `CALL_BUILTIN`, `CALL_METHOD`, and positional `CALL_OBJ`, avoiding bound
+  method and argument tuple allocations.
+- **Direct exact `list`/`tuple` indexing**, zero-refcount `FOR_ITER`, pooled
+  call frames, and a zero-dict/zero-box positional `CALL_OBJ` fast path for
+  `__slots__`-backed `Closure` / `Cell` objects.
+
+See [docs/PERF.md](docs/PERF.md) for recorded `benchmarks/profile_vm.py`
+measurements across optimization passes.
 
 The native engine is the default when it is built:
 
@@ -704,11 +762,23 @@ The VM exposes a selected Python builtin set:
 | 14 | `repr` |
 | 15 | `isinstance` |
 | 16 | `set` |
+| 17 | `math.sqrt` |
+| 18 | `math.sin` |
+| 19 | `math.cos` |
+| 20 | `math.tan` |
+| 21 | `math.floor` |
+| 22 | `math.ceil` |
+| 23 | `math.fabs` |
+| 24 | `math.exp` |
+| 25 | `math.log` |
+| 26 | `random.random` |
+| 27 | `random.randint` |
+| 28 | `os.system` |
+| 29 | `re.compile` |
+| 30 | `sys.exit` |
 
-Additional functions are registered for the fixed modules: `math` includes
-functions such as `sqrt`, `sin`, `cos`, `tan`, `floor`, `ceil`, `fabs`, `exp`,
-and `log`; `random` includes `random` and `randint`; `os` includes `system`;
-`re` includes `compile`; and `sys` includes `exit`.
+In legacy `.sp` v0 files, module builtins `17..30` used sparse IDs (`1000..5000`);
+`spacelang/compat_v0.py` remaps them automatically (see [LEGACY_V0.md](LEGACY_V0.md#5-legacy-v0-module-builtin-id-remapping)).
 
 **This is not a sandbox.** Programs can call `open`, `input`, `os.system`,
 `sys.exit`, and functions or methods available on Python objects. The native
@@ -781,6 +851,9 @@ The package also exports error types: `SpaceError`, `LexError`, `ParseError`,
 | --- | --- | --- |
 | `VM(program)` | `spacelang.vm_py` | Python reference VM. |
 | `VM(program)` | `spacelang.vm_cpp` | Native VM wrapper; requires compiled extension. |
+| `desugar_module(tree)` | `spacelang.pyfront_desugar` | Pure-frontend AST desugaring (`@decorator`) and PEP 572 validation. |
+| `verify_behavioral(want, got, ...)` | `spacelang.equivalence` | Sandboxed differential behavioral equivalence checker (`SafeVM` / C++ kernel). |
+| `lift_v0_program(...)` | `spacelang.compat_v0` | Isolated legacy v0 `.sp`/`.spasm` lifter into v1 Core IR. |
 | `trace_program(source, is_asm=True, is_sp=False)` | `spacelang.web_bridge` | Run source through traced reference VM; returns a JSON-compatible result dictionary. |
 | `TracedVM(program)` | `spacelang.vm_trace` | Reference VM subclass that collects step snapshots. |
 | `server(port=8000, host="127.0.0.1", open_browser=True, blocking=True)` | `spacelang.opt_sp` | Start local static debugger server. |
@@ -1199,8 +1272,11 @@ also kept in `test_spaclang/`.
 | `tests/test_m0.py`, `test_m1.py`, `test_m2.py` | Early IR, VM, assembly, encoding, and control-flow behavior. |
 | `tests/test_vm_py.py` | Python VM execution, calls, locals, collections, and runtime semantics. |
 | `tests/test_vm_cpp.py` | Native VM behavior. |
-| `tests/test_differential.py` | Selected Python/native parity cases. |
-| `tests/test_pyfront.py` | Python-subset compilation and syntax behavior. |
+| `tests/test_differential.py` | Selected Python/native parity cases (including bitwise, walrus, decorators, and lambdas). |
+| `tests/test_equivalence.py` | Sandboxed behavioral equivalence, resource/security guards, and `py`/`cpp` backend parity. |
+| `tests/test_compat_v0.py`, `tests/fixtures/v0/` | Legacy `.sp` v0 & `.spasm` compatibility lifting and frozen v0 regression corpus. |
+| `tests/test_pyfront.py` | Python-subset compilation, AST desugaring, and syntax behavior. |
+| `tests/test_selfhost.py`, `tests/test_native.py`, `tests/test_bootstrap.py` | Self-hosted VM (`sp_vm.sp`), standalone C++ runner (`spvm.cpp`), and 3-stage compiler bootstrap. |
 | `tests/test_peephole.py` | Optimization transformations and behavior. |
 | `tests/test_compress.py` | Gzip byte and file helpers. |
 | `tests/test_main.py` | Command-line behavior and program file handling. |
@@ -1261,19 +1337,21 @@ they are already implemented:
 - Improve diagnostics to identify unsupported syntax and parameter errors with
   precise source spans.
 - Extend native/reference differential tests whenever VM features change.
-- Decide and document whether opcode encoding remains backwards compatible
-  when the instruction set grows.
+- Keep `.sp` wire format evolution explicitly versioned via the `[55, 1]` magic
+  header and isolated entry-point lifters (see [LEGACY_V0.md](LEGACY_V0.md) for
+  how v0 is preserved without complicating VM hot loops).
 - Expand installed-wheel tests to cover user-facing CLI behavior and execution,
   in addition to the current native-extension and OPT_SP asset smoke checks.
 - Document platform/compiler combinations for the C++ extension and benchmark
   reproducibility more fully.
 - Keep the language subset and package maturity clearly stated for users.
 
-When adding an instruction, update the IR enum, encoder validation, parser,
-assembler/disassembler maps, both VMs, frontend lowering if applicable,
-documentation tables, and tests. When adding a Python syntax feature, include
-positive tests, unsupported/invalid cases, and differential tests for the
-native VM where relevant.
+When adding an instruction or binary operator, update the single-source-of-truth
+tables (`OPCODE_SPECS` / `BINOP_SPECS`) in `spacelang/ir.py`, the VM backends,
+documentation tables, and tests. Prefer lowering new Python surface syntax
+purely in `spacelang/pyfront_desugar.py` / `spacelang/pyfront.py` whenever
+existing Core IR instructions suffice, and include positive tests, invalid-input
+cases, differential `py == cpp` tests, and `verify_behavioral` cases.
 
 ## Glossary
 

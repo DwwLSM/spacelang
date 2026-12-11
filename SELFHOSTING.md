@@ -81,7 +81,7 @@ for six lines in `spacelang/main.py` (see [§15](#15-merging-into-your-repositor
         ┌───────────────────────────────┼────────────────────────────────┐
         ▼                               ▼                                ▼
   bootstrap/sp_vm.sp            bootstrap/demos/*.sp            native/spc.sp
-  (interpreter, 2.8 MB)         (test programs)                 (compiler, 2.9 MB)
+  (interpreter, ~535 KB)        (test programs)                 (compiler, ~501 KB)
         │                               │                                │
         │ run                           │ run                            │ embedded in
         ▼                               ▼                                ▼
@@ -624,7 +624,7 @@ Measured on this machine (Windows 11, CPython 3.13, MinGW g++ 8.1):
 | 20,000-iteration arithmetic loop | Python VM | 375 ms |
 | same | `spvm.exe` | 11 ms |
 | `_t1.py` compile+run | `compiler.exe` | ~0.39 s |
-| `native/spc.py` self-compile (5.06 MB artifact) | `compiler.exe` | ~0.8 s |
+| `native/spc.py` self-compile (`~501 KB` v1 artifact) | `compiler.exe` | ~0.8 s |
 | same | `compiler2.exe` | ~0.75 s |
 
 Why:
@@ -635,10 +635,13 @@ Why:
 * `sp_vm.sp` is an execution engine written in `.sp`, interpreted by another
   interpreter: each level costs ~100×.
 
-The 2.8 MB artifact size is not a bug: every user-function call site encodes a
-5-digit function id as that many spaces. The same effect makes the self-compiled
-compiler ~5 MB, and because `.sp` tokenizes by counting spaces, a self-compile
-spends most of its time appending unary-encoded function ids.
+In the original `.sp` v0 format, every user-function call encoded a 5-digit
+`10000+` function ID and every branch encoded an absolute instruction index,
+pushing `bootstrap/sp_vm.sp` to `2.82 MB` and `spc2.sp` to `5.60 MB`. Switching
+to canonical `.sp` v1 (`[55, 1]`, 0-based `CALL_USER`, zig-zag relative jumps)
+cut `sp_vm.sp` to **`534,897` bytes (-81.0%)** and `spc2.sp == spc3.sp` to
+**`501,437` bytes (-91.0%)**; see [LEGACY_V0.md](LEGACY_V0.md) for the v0 format
+comparison.
 
 ---
 

@@ -93,9 +93,12 @@ performance one.
 cannot express (classes, exceptions, generators):
 
 * **Loading** — `read_text` → `tokenize` (space runs become integer tokens) →
-  `decode` (opcode shapes from `ARITY`, zig-zag `PUSH_INT`, `PUSH_STR` payloads,
-  opcode 53 name-table JSON, or the `*.names.json` sidecar the CLI loader also
-  accepts) → `build_funcs` (same DEF-range rule as `spacelang/parser.py`).
+  `decode` (validates the `[55, 1]` v1 header, opcode shapes from `ARITY`,
+  zig-zag `PUSH_INT` and relative jump offsets, `PUSH_STR` payloads, marker 49
+  name-table JSON, or the `*.names.json` sidecar the CLI loader also accepts) →
+  `build_funcs` (same DEF-range rule as `spacelang/parser.py`). Legacy v0 `.sp`
+  files are handled by `spacelang/compat_v0.py` in the Python toolchain; see
+  [../LEGACY_V0.md](../LEGACY_V0.md).
 * **Execution** — an operand stack, a frame stack (locals, initialization
   flags, return ip, closure cells), and closures that bind positional,
   keyword-only, positional-only, `*args` and `**kwargs` parameters.
@@ -114,8 +117,8 @@ cannot express (classes, exceptions, generators):
 
 | Opcodes | Status |
 | --- | --- |
-| `NOP`, `CALL`, `CALL_KW`, `CALL_OBJ`, `CALL_OBJ_KW`, `CALL_OBJ_EX`, `CALL_BUILTIN_EX`, `CALL_METHOD`, `IMPORT`, `OP`, `STACK`, `PUSH_INT`, `PUSH_STR`, `PUSH_NONE`, `LOAD_GLOBAL`, `STORE_GLOBAL`, `LOAD_ARG`, `LOAD_LOCAL`, `STORE_LOCAL`, `LOAD_CELL_REF`, `LOAD_DEREF`, `CELLIFY`, `GET_ATTR`, `STORE_ATTR`, `INDEX`, `STORE_INDEX`, `BUILD_LIST`, `BUILD_TUPLE`, `BUILD_DICT`, `BUILD_SET`, `BUILD_SLICE`, `CONCAT`, `UNPACK_SEQUENCE`, `DEF`, `RET`, `JMP`, `JZ`, `JNZ`, `GET_ITER`, `FOR_ITER`, `HALT`, `MAKE_CLOSURE`, `MAKE_CLOSURE_SIG`, `MAKE_CLOSURE_KWONLY`, `MAKE_CLOSURE_ARGS`, `MAKE_CLOSURE_POSONLY`, `LIST_EXTEND`, `DICT_MERGE`, `DICT_UPDATE` | implemented |
-| `TRY`, `END_TRY`, `RAISE`, `SETUP_WITH` | not implemented — the Python frontend cannot emit them |
+| `NOP`, `PUSH_INT`, `LOAD_LOCAL`, `STORE_LOCAL`, `LOAD_GLOBAL`, `STORE_GLOBAL`, `OP` (`1..22`), `CALL_USER`, `CALL_BUILTIN`, `CALL_METHOD`, `JMP`, `JZ`, `JNZ`, `STACK`, `INDEX`, `PUSH_STR`, `RET`, `DEF`, `PUSH_NONE`, `GET_ATTR`, `STORE_ATTR`, `STORE_INDEX`, `GET_ITER`, `FOR_ITER`, `BUILD_LIST`, `BUILD_TUPLE`, `BUILD_DICT`, `BUILD_SET`, `BUILD_SLICE`, `CONCAT`, `UNPACK_SEQUENCE`, `LIST_EXTEND`, `DICT_MERGE`, `DICT_UPDATE`, `UNARY_INVERT`, `CALL_OBJ`, `CALL_OBJ_KW`, `CALL_OBJ_EX`, `CALL_BUILTIN_KW`, `CALL_BUILTIN_EX`, `MAKE_CLOSURE`, `CELLIFY`, `LOAD_CELL_REF`, `LOAD_DEREF`, `IMPORT`, `HALT` | implemented |
+| `TRY`, `END_TRY`, `RAISE` | not implemented — the Python frontend cannot emit them |
 
 Everything the frontend *can* emit is therefore executable, which is what makes
 the self-application work: `sp_vm.sp` is itself a frontend-generated program.
@@ -140,7 +143,7 @@ each VM consumes one path and forwards the remainder.
 | Path | Purpose |
 | --- | --- |
 | `bootstrap/sp_vm.py` | An optional `.py` frontend implementation of the VM, lowered to `.sp` |
-| `bootstrap/sp_vm.sp` | Compiled artifact — the runnable self-hosted VM (~2.7 MB) |
+| `bootstrap/sp_vm.sp` | Compiled v1 artifact — the runnable self-hosted VM (~535 KB) |
 | `bootstrap/demos/*.py` | Demo targets: `hello`, `fib`, `collections`, `closure` |
 | `bootstrap/demos/*.sp` | Their compiled programs |
 | `bootstrap/bootstrap.py` | `build` / `check` / `run` / `selfhost` / `all` driver |
