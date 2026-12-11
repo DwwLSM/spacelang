@@ -5,26 +5,43 @@ from dataclasses import dataclass, field
 import textwrap
 
 from .errors import ParseError
-from .ir import Instr, OP, Program
+from .ir import (
+    AUGASSIGN_AST_TO_BINOP,
+    BinOp,
+    BuiltinID,
+    COMPARE_AST_TO_BINOP,
+    Instr,
+    ModuleID,
+    OP,
+    Program,
+    USER_FUNC_ID_BASE,
+)
 
 BUILTIN_IDS = {
-    "print": 0,
-    "input": 1,
-    "len": 2,
-    "int": 3,
-    "float": 4,
-    "str": 5,
-    "bool": 6,
-    "abs": 7,
-    "range": 8,
-    "type": 9,
-    "open": 10,
-    "getattr": 11,
-    "setattr": 12,
-    "callable": 13,
-    "repr": 14,
-    "isinstance": 15,
-    "set": 16,
+    "print": int(BuiltinID.PRINT),
+    "input": int(BuiltinID.INPUT),
+    "len": int(BuiltinID.LEN),
+    "int": int(BuiltinID.INT),
+    "float": int(BuiltinID.FLOAT),
+    "str": int(BuiltinID.STR),
+    "bool": int(BuiltinID.BOOL),
+    "abs": int(BuiltinID.ABS),
+    "range": int(BuiltinID.RANGE),
+    "type": int(BuiltinID.TYPE),
+    "open": int(BuiltinID.OPEN),
+    "getattr": int(BuiltinID.GETATTR),
+    "setattr": int(BuiltinID.SETATTR),
+    "callable": int(BuiltinID.CALLABLE),
+    "repr": int(BuiltinID.REPR),
+    "isinstance": int(BuiltinID.ISINSTANCE),
+    "set": int(BuiltinID.SET),
+}
+MODULE_IDS = {
+    "math": int(ModuleID.MATH),
+    "random": int(ModuleID.RANDOM),
+    "os": int(ModuleID.OS),
+    "re": int(ModuleID.RE),
+    "sys": int(ModuleID.SYS),
 }
 
 
@@ -39,11 +56,16 @@ class _LocalNameCollector(ast.NodeVisitor):
         self.nonlocal_names: set[str] = set()
         self.loaded_names: set[str] = set()
         self.nested_functions: list[ast.FunctionDef] = []
+        self._excluded_loads: set[str] = set()
+
+    def _bind(self, name: str) -> None:
+        if name not in self.names:
+            self.names.append(name)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if isinstance(node.ctx, ast.Store) and node.id not in self.names:
-            self.names.append(node.id)
-        elif isinstance(node.ctx, ast.Load):
+        if isinstance(node.ctx, ast.Store):
+            self._bind(node.id)
+        elif isinstance(node.ctx, ast.Load) and node.id not in self._excluded_loads:
             self.loaded_names.add(node.id)
 
     def visit_Global(self, node: ast.Global) -> None:
@@ -52,38 +74,69 @@ class _LocalNameCollector(ast.NodeVisitor):
     def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
         self.nonlocal_names.update(node.names)
 
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            self._bind(alias.asname or alias.name.split(".", 1)[0])
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for alias in node.names:
+            if alias.name != "*":
+                self._bind(alias.asname or alias.name)
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        if node.name not in self.names:
-            self.names.append(node.name)
+        self._bind(node.name)
         self.nested_functions.append(node)
 
+    @staticmethod
+    def _target_names(target: ast.expr) -> set[str]:
+        if isinstance(target, ast.Name):
+            return {target.id}
+        if isinstance(target, (ast.Tuple, ast.List)):
+            out: set[str] = set()
+            for element in target.elts:
+                out.update(_LocalNameCollector._target_names(element))
+            return out
+        return set()
+
+    def _visit_comprehension(
+        self,
+        generators: list[ast.comprehension],
+        body_exprs: list[ast.expr],
+    ) -> None:
+        saved_excluded = self._excluded_loads
+        bound = set(saved_excluded)
+        try:
+            for idx, generator in enumerate(generators):
+                if idx == 0:
+                    self._excluded_loads = saved_excluded
+                else:
+                    self._excluded_loads = bound
+                self.visit(generator.iter)
+                bound = bound | self._target_names(generator.target)
+                self._excluded_loads = bound
+                for condition in generator.ifs:
+                    self.visit(condition)
+            self._excluded_loads = bound
+            for expr in body_exprs:
+                self.visit(expr)
+        finally:
+            self._excluded_loads = saved_excluded
+
     def visit_ListComp(self, node: ast.ListComp) -> None:
-        self.visit(node.elt)
-        for generator in node.generators:
-            self.visit(generator.iter)
-            for condition in generator.ifs:
-                self.visit(condition)
+        self._visit_comprehension(node.generators, [node.elt])
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
-        self.visit(node.key)
-        self.visit(node.value)
-        for generator in node.generators:
-            self.visit(generator.iter)
-            for condition in generator.ifs:
-                self.visit(condition)
+        self._visit_comprehension(node.generators, [node.key, node.value])
 
     def visit_SetComp(self, node: ast.SetComp) -> None:
-        self.visit(node.elt)
-        for generator in node.generators:
-            self.visit(generator.iter)
-            for condition in generator.ifs:
-                self.visit(condition)
+        self._visit_comprehension(node.generators, [node.elt])
 
 
 @dataclass
 class _FunctionScope:
     node: ast.FunctionDef
     local_names: set[str]
+    assigned_names: list[str]
     global_names: set[str]
     nonlocal_names: set[str]
     loaded_names: set[str]
@@ -113,23 +166,63 @@ class _FunctionSignature:
     def parameter_names(self) -> list[str]:
         return [*self.positional_names, *self.keyword_only_names]
 
+    @property
+    def positional_defaults(self) -> list[tuple[str, ast.expr]]:
+        pos_default_names = [name for name in self.positional_names if name in self.defaults]
+        return [(name, self.defaults[name]) for name in pos_default_names]
 
-class PyFront(ast.NodeVisitor):
+    @property
+    def keyword_only_defaults(self) -> list[tuple[str, ast.expr]]:
+        return [(name, self.defaults[name]) for name in self.keyword_only_names if name in self.defaults]
+
+    @property
+    def all_local_parameters(self) -> list[str]:
+        return [
+            *self.parameter_names,
+            *([self.vararg_name] if self.vararg_name else []),
+            *([self.kwarg_name] if self.kwarg_name else []),
+        ]
+
+
+def _extract_signature(
+    node: ast.FunctionDef,
+    default_temps: dict[str, str] | None = None,
+) -> _FunctionSignature:
+    positional_only_names = [arg.arg for arg in node.args.posonlyargs]
+    positional_names = [*positional_only_names, *(arg.arg for arg in node.args.args)]
+    keyword_only_names = [arg.arg for arg in node.args.kwonlyargs]
+    required_count = len(positional_names) - len(node.args.defaults)
+    defaults = dict(zip(positional_names[required_count:], node.args.defaults))
+    defaults.update(
+        (name, default)
+        for name, default in zip(keyword_only_names, node.args.kw_defaults)
+        if default is not None
+    )
+    return _FunctionSignature(
+        positional_names=positional_names,
+        keyword_only_names=keyword_only_names,
+        defaults=defaults,
+        vararg_name=node.args.vararg.arg if node.args.vararg else None,
+        kwarg_name=node.args.kwarg.arg if node.args.kwarg else None,
+        positional_only_count=len(positional_only_names),
+        default_temps=default_temps or {},
+    )
+
+
+class PyFront:
     def __init__(self, filename: str = "<stdin>"):
-        self.filename = filename
+        del filename
         self.instrs: list[Instr] = []
         self.names: dict[str, int] = {}
         self.labels: dict[str, int] = {}
         self.locals_stack: list[dict[str, int]] = [dict()]
-        self.field_slots: dict[str, int] = {}
         self.funcs: dict[int, tuple[int, int]] = {}
         self.function_ids: dict[str, int] = {}
         self.function_signatures: dict[str, _FunctionSignature] = {}
         self.function_nodes: dict[str, ast.FunctionDef] = {}
         self.function_id_by_node: dict[int, int] = {}
         self.function_scopes: dict[int, _FunctionScope] = {}
-        self.next_func_id = 10000
-        self.pending_labels: list[tuple[str, int]] = []
+        self.next_func_id = USER_FUNC_ID_BASE
         self.pending_nested_functions: list[ast.FunctionDef] = []
         self.next_temp_id = 0
         self.source_names: set[str] = set()
@@ -150,14 +243,8 @@ class PyFront(ast.NodeVisitor):
             self.names[name] = key
         return key
 
-    def _symbol(self, name: str) -> str:
-        return name
-
     def _emit_label(self, name: str) -> None:
         self.labels[name] = len(self.instrs)
-
-    def _emit_jump(self, op: OP, label: str) -> None:
-        _emit(self.instrs, op, label)
 
     def _resolve_labels(self) -> None:
         for instr in self.instrs:
@@ -249,13 +336,8 @@ class PyFront(ast.NodeVisitor):
         collector = _LocalNameCollector()
         for stmt in node.body:
             collector.visit(stmt)
-        parameter_names = {
-            arg.arg for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
-        }
-        if node.args.vararg:
-            parameter_names.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            parameter_names.add(node.args.kwarg.arg)
+        sig = _extract_signature(node)
+        parameter_names = set(sig.all_local_parameters)
         conflicting = collector.global_names & collector.nonlocal_names
         if conflicting:
             name = sorted(conflicting)[0]
@@ -266,6 +348,7 @@ class PyFront(ast.NodeVisitor):
         scope = _FunctionScope(
             node=node,
             local_names=local_names,
+            assigned_names=list(collector.names),
             global_names=collector.global_names,
             nonlocal_names=collector.nonlocal_names,
             loaded_names=collector.loaded_names,
@@ -379,16 +462,7 @@ class PyFront(ast.NodeVisitor):
             return
 
         if isinstance(node, ast.AugAssign):
-            op_map = {
-                ast.Add: 1,
-                ast.Sub: 2,
-                ast.Mult: 3,
-                ast.Div: 4,
-                ast.Mod: 5,
-                ast.FloorDiv: 16,
-                ast.Pow: 17,
-            }
-            op = op_map.get(type(node.op))
+            op = AUGASSIGN_AST_TO_BINOP.get(type(node.op))
             if op is None:
                 raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg=f"unsupported augmented assignment op: {type(node.op).__name__}")
             line = getattr(node, "lineno", 0)
@@ -414,7 +488,7 @@ class PyFront(ast.NodeVisitor):
             else:
                 raise ParseError(line=line, ip=0, msg="unsupported augmented assignment target")
             self._compile_expr(node.value)
-            _emit(self.instrs, OP.OP, op, line=getattr(node, "lineno", 0))
+            _emit(self.instrs, OP.OP, int(op), line=getattr(node, "lineno", 0))
             if isinstance(target, ast.Name):
                 self._store_name(target.id, line)
             elif isinstance(target, ast.Attribute):
@@ -434,19 +508,10 @@ class PyFront(ast.NodeVisitor):
         if isinstance(node, ast.BinOp):
             self._compile_expr(node.left)
             self._compile_expr(node.right)
-            op_map = {
-                ast.Add: 1,
-                ast.Sub: 2,
-                ast.Mult: 3,
-                ast.Div: 4,
-                ast.Mod: 5,
-                ast.FloorDiv: 16,
-                ast.Pow: 17,
-            }
-            op = op_map.get(type(node.op))
+            op = AUGASSIGN_AST_TO_BINOP.get(type(node.op))
             if op is None:
                 raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg=f"unsupported binary op: {type(node.op).__name__}")
-            _emit(self.instrs, OP.OP, op, line=getattr(node, "lineno", 0))
+            _emit(self.instrs, OP.OP, int(op), line=getattr(node, "lineno", 0))
             return
 
         if isinstance(node, ast.UnaryOp):
@@ -456,7 +521,7 @@ class PyFront(ast.NodeVisitor):
             elif isinstance(node.op, ast.USub):
                 self._compile_expr(node.operand)
                 _emit(self.instrs, OP.PUSH_INT, -1, line=line)
-                _emit(self.instrs, OP.OP, 3, line=line)
+                _emit(self.instrs, OP.OP, int(BinOp.MUL), line=line)
             elif isinstance(node.op, ast.Not):
                 true_label = f"not_true_{len(self.instrs)}"
                 end_label = f"not_end_{len(self.instrs)}"
@@ -488,18 +553,6 @@ class PyFront(ast.NodeVisitor):
             return
 
         if isinstance(node, ast.Compare):
-            op_map = {
-                ast.Eq: 6,
-                ast.NotEq: 9,
-                ast.Lt: 7,
-                ast.Gt: 8,
-                ast.LtE: 10,
-                ast.GtE: 11,
-                ast.In: 12,
-                ast.NotIn: 13,
-                ast.Is: 14,
-                ast.IsNot: 15,
-            }
             line = getattr(node, "lineno", 0)
             false_label = f"compare_false_{len(self.instrs)}"
             end_label = f"compare_end_{len(self.instrs)}"
@@ -509,7 +562,7 @@ class PyFront(ast.NodeVisitor):
             if left_name is not None:
                 self._store_name(left_name, line)
             for idx, op in enumerate(node.ops):
-                mapped = op_map.get(type(op))
+                mapped = COMPARE_AST_TO_BINOP.get(type(op))
                 if mapped is None:
                     raise ParseError(line=line, ip=0, msg=f"unsupported compare op: {type(op).__name__}")
                 if left_name is not None:
@@ -518,7 +571,7 @@ class PyFront(ast.NodeVisitor):
                 if right_name is not None and idx < len(node.ops) - 1:
                     _emit(self.instrs, OP.STACK, 1, line=line)
                     self._store_name(right_name, line)
-                _emit(self.instrs, OP.OP, mapped, line=line)
+                _emit(self.instrs, OP.OP, int(mapped), line=line)
                 if idx < len(node.ops) - 1:
                     _emit(self.instrs, OP.JZ, false_label, line=line)
                     if left_name is not None and right_name is not None:
@@ -533,20 +586,18 @@ class PyFront(ast.NodeVisitor):
             return
 
         if isinstance(node, ast.Call):
+            line = getattr(node, "lineno", 0)
             if isinstance(node.func, ast.Name):
                 name = node.func.id
                 local_callable = self._is_local_name(name)
                 if name in BUILTIN_IDS and not local_callable:
-                    line = getattr(node, "lineno", 0)
                     if self._has_expanded_arguments(node):
                         self._compile_call_argument_containers(node)
                         _emit(self.instrs, OP.CALL_BUILTIN_EX, BUILTIN_IDS[name], line=line)
                         return
                     if node.keywords:
                         for keyword in node.keywords:
-                            if keyword.arg is None:
-                                raise ParseError(line=line, ip=0, msg="expanded keyword arguments are unsupported")
-                            _emit(self.instrs, OP.PUSH_INT, self._name_id(keyword.arg), line=line)
+                            _emit(self.instrs, OP.PUSH_INT, self._name_id(keyword.arg), line=line)  # type: ignore[arg-type]
                             self._compile_expr(keyword.value)
                         for arg in node.args:
                             self._compile_expr(arg)
@@ -570,62 +621,16 @@ class PyFront(ast.NodeVisitor):
                 if nested_function is not None:
                     self._compile_nested_function_call(node, nested_function)
                     return
-                if self._has_expanded_arguments(node):
-                    self._compile_expr(node.func)
-                    self._compile_call_argument_containers(node)
-                    _emit(self.instrs, OP.CALL_OBJ_EX, line=getattr(node, "lineno", 0))
-                    return
-                self._compile_expr(node.func)
-                for arg in node.args:
-                    self._compile_expr(arg)
-                if node.keywords:
-                    for keyword in node.keywords:
-                        if keyword.arg is None:
-                            raise ParseError(
-                                line=getattr(node, "lineno", 0),
-                                ip=0,
-                                msg="expanded keyword arguments are unsupported",
-                            )
-                        _emit(
-                            self.instrs,
-                            OP.PUSH_INT,
-                            self._name_id(keyword.arg),
-                            line=getattr(node, "lineno", 0),
-                        )
-                        self._compile_expr(keyword.value)
-                    _emit(
-                        self.instrs,
-                        OP.CALL_OBJ_KW,
-                        len(node.args),
-                        len(node.keywords),
-                        line=getattr(node, "lineno", 0),
-                    )
-                else:
-                    _emit(self.instrs, OP.CALL_OBJ, len(node.args), line=getattr(node, "lineno", 0))
+                self._compile_dynamic_call(node, line)
                 return
-            if isinstance(node.func, ast.Attribute):
-                if self._has_expanded_arguments(node):
-                    self._compile_expr(node.func)
-                    self._compile_call_argument_containers(node)
-                    _emit(self.instrs, OP.CALL_OBJ_EX, line=getattr(node, "lineno", 0))
-                    return
-                if node.keywords:
-                    raise ParseError(
-                        line=getattr(node, "lineno", 0),
-                        ip=0,
-                        msg="keyword arguments to methods are unsupported",
-                    )
+            if isinstance(node.func, ast.Attribute) and not node.keywords and not self._has_expanded_arguments(node):
                 self._compile_expr(node.func.value)
                 for arg in node.args:
                     self._compile_expr(arg)
-                _emit(self.instrs, OP.CALL_METHOD, self._name_id(node.func.attr), len(node.args), line=getattr(node, "lineno", 0))
+                _emit(self.instrs, OP.CALL_METHOD, self._name_id(node.func.attr), len(node.args), line=line)
                 return
-            if self._has_expanded_arguments(node):
-                self._compile_expr(node.func)
-                self._compile_call_argument_containers(node)
-                _emit(self.instrs, OP.CALL_OBJ_EX, line=getattr(node, "lineno", 0))
-                return
-            raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg=f"unsupported call target: {ast.dump(node.func)}")
+            self._compile_dynamic_call(node, line)
+            return
 
         if isinstance(node, ast.Attribute):
             self._compile_expr(node.value)
@@ -730,8 +735,7 @@ class PyFront(ast.NodeVisitor):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 module_name = alias.name.split(".", 1)[0]
-                module_ids = {"math": 0, "random": 1, "os": 2, "re": 3, "sys": 4}
-                mid = module_ids.get(module_name)
+                mid = MODULE_IDS.get(module_name)
                 if mid is None:
                     raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg=f"unsupported module: {module_name}")
                 _emit(self.instrs, OP.IMPORT, mid, line=getattr(node, "lineno", 0))
@@ -740,8 +744,7 @@ class PyFront(ast.NodeVisitor):
             return
 
         if isinstance(node, ast.ImportFrom):
-            module_ids = {"math": 0, "random": 1, "os": 2, "re": 3, "sys": 4}
-            mid = module_ids.get(node.module or "") if node.level == 0 else None
+            mid = MODULE_IDS.get(node.module or "") if node.level == 0 else None
             if mid is None:
                 raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg="unsupported import module")
             for alias in node.names:
@@ -971,23 +974,110 @@ class PyFront(ast.NodeVisitor):
             return
         raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg=f"unsupported statement: {type(node).__name__}")
 
+    def _compile_dynamic_call(self, node: ast.Call, line: int) -> None:
+        self._compile_expr(node.func)
+        if self._has_expanded_arguments(node):
+            self._compile_call_argument_containers(node)
+            _emit(self.instrs, OP.CALL_OBJ_EX, line=line)
+            return
+        for arg in node.args:
+            self._compile_expr(arg)
+        if node.keywords:
+            for keyword in node.keywords:
+                _emit(self.instrs, OP.PUSH_INT, self._name_id(keyword.arg), line=line)  # type: ignore[arg-type]
+                self._compile_expr(keyword.value)
+            _emit(self.instrs, OP.CALL_OBJ_KW, len(node.args), len(node.keywords), line=line)
+        else:
+            _emit(self.instrs, OP.CALL_OBJ, len(node.args), line=line)
+
+    def _emit_closure(
+        self,
+        func_id: int,
+        sig: _FunctionSignature,
+        *,
+        cell_count: int,
+        default_temps: dict[str, str] | None,
+        line: int,
+    ) -> None:
+        for name in sig.parameter_names:
+            _emit(self.instrs, OP.PUSH_INT, self._name_id(name), line=line)
+        pos_defaults = sig.positional_defaults
+        kw_defaults = sig.keyword_only_defaults
+        for parameter_name, default in pos_defaults:
+            if default_temps is not None and parameter_name in default_temps:
+                self._load_name(default_temps[parameter_name], line)
+            else:
+                self._compile_expr(default)
+        for parameter_name, default in kw_defaults:
+            _emit(self.instrs, OP.PUSH_INT, self._name_id(parameter_name), line=line)
+            if default_temps is not None and parameter_name in default_temps:
+                self._load_name(default_temps[parameter_name], line)
+            else:
+                self._compile_expr(default)
+        if sig.vararg_name:
+            _emit(self.instrs, OP.PUSH_INT, self._name_id(sig.vararg_name), line=line)
+        if sig.kwarg_name:
+            _emit(self.instrs, OP.PUSH_INT, self._name_id(sig.kwarg_name), line=line)
+        if sig.positional_only_count > 0:
+            _emit(
+                self.instrs,
+                OP.MAKE_CLOSURE_POSONLY,
+                func_id,
+                cell_count,
+                sig.positional_only_count,
+                len(sig.positional_names),
+                len(sig.keyword_only_names),
+                len(pos_defaults),
+                len(kw_defaults),
+                int(sig.vararg_name is not None),
+                int(sig.kwarg_name is not None),
+                line=line,
+            )
+        elif sig.vararg_name or sig.kwarg_name:
+            _emit(
+                self.instrs,
+                OP.MAKE_CLOSURE_ARGS,
+                func_id,
+                cell_count,
+                len(sig.positional_names),
+                len(sig.keyword_only_names),
+                len(pos_defaults),
+                len(kw_defaults),
+                int(sig.vararg_name is not None),
+                int(sig.kwarg_name is not None),
+                line=line,
+            )
+        elif sig.keyword_only_names:
+            _emit(
+                self.instrs,
+                OP.MAKE_CLOSURE_KWONLY,
+                func_id,
+                cell_count,
+                len(sig.positional_names),
+                len(sig.keyword_only_names),
+                len(pos_defaults),
+                len(kw_defaults),
+                line=line,
+            )
+        else:
+            _emit(
+                self.instrs,
+                OP.MAKE_CLOSURE_SIG,
+                func_id,
+                cell_count,
+                len(sig.parameter_names),
+                len(pos_defaults),
+                line=line,
+            )
+
     def _compile_function(self, node: ast.FunctionDef, *, nested: bool = False) -> None:
-        positional_only_names = [arg.arg for arg in node.args.posonlyargs]
-        positional_names = [*positional_only_names, *(arg.arg for arg in node.args.args)]
-        keyword_only_names = [arg.arg for arg in node.args.kwonlyargs]
-        parameter_names = [*positional_names, *keyword_only_names]
-        required_count = len(positional_names) - len(node.args.defaults)
-        defaults = dict(zip(positional_names[required_count:], node.args.defaults))
-        defaults.update(
-            (name, default)
-            for name, default in zip(keyword_only_names, node.args.kw_defaults)
-            if default is not None
-        )
+        line = getattr(node, "lineno", 0)
+        sig = _extract_signature(node)
         if any(
             isinstance(child, (ast.AsyncFunctionDef, ast.ClassDef))
             for child in ast.walk(node)
         ):
-            raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg="async functions and classes are unsupported")
+            raise ParseError(line=line, ip=0, msg="async functions and classes are unsupported")
         func_id = self.function_id_by_node.get(id(node))
         if func_id is None:
             func_id = self._next_func_id()
@@ -996,38 +1086,18 @@ class PyFront(ast.NodeVisitor):
             self.function_ids[node.name] = func_id
             signature = self.function_signatures.get(node.name)
             if signature is None:
-                signature = _FunctionSignature(
-                    positional_names,
-                    keyword_only_names,
-                    defaults,
-                    node.args.vararg.arg if node.args.vararg else None,
-                    node.args.kwarg.arg if node.args.kwarg else None,
-                    len(positional_only_names),
-                    {parameter_name: self._new_temp_name() for parameter_name in defaults},
-                )
-                self.function_signatures[node.name] = signature
-            signature.positional_names = positional_names
-            signature.keyword_only_names = keyword_only_names
-            signature.defaults = defaults
-            signature.vararg_name = node.args.vararg.arg if node.args.vararg else None
-            signature.kwarg_name = node.args.kwarg.arg if node.args.kwarg else None
-            signature.positional_only_count = len(positional_only_names)
-            for parameter_name, default in zip(
-                positional_names[len(positional_names) - len(node.args.defaults):],
-                node.args.defaults,
-            ):
+                sig.default_temps = {parameter_name: self._new_temp_name() for parameter_name in sig.defaults}
+                self.function_signatures[node.name] = sig
+                signature = sig
+            else:
+                sig.default_temps = signature.default_temps
+                self.function_signatures[node.name] = sig
+                signature = sig
+            for parameter_name, default in (*sig.positional_defaults, *sig.keyword_only_defaults):
                 self._compile_expr(default)
-                self._store_name(signature.default_temps[parameter_name], getattr(node, "lineno", 0))
-            for parameter_name, default in zip(keyword_only_names, node.args.kw_defaults):
-                if default is not None:
-                    self._compile_expr(default)
-                    self._store_name(signature.default_temps[parameter_name], getattr(node, "lineno", 0))
-        local_parameter_names = [
-            *parameter_names,
-            *([node.args.vararg.arg] if node.args.vararg else []),
-            *([node.args.kwarg.arg] if node.args.kwarg else []),
-        ]
-        _emit(self.instrs, OP.DEF, func_id, len(local_parameter_names), line=getattr(node, "lineno", 0))
+                self._store_name(signature.default_temps[parameter_name], line)
+        local_parameter_names = sig.all_local_parameters
+        _emit(self.instrs, OP.DEF, func_id, len(local_parameter_names), line=line)
         start_ip = len(self.instrs)
         self.funcs[func_id] = (start_ip, start_ip)
 
@@ -1035,25 +1105,16 @@ class PyFront(ast.NodeVisitor):
         if scope is None:
             scope = self._build_function_scope(node, [])
 
-        local_scope: dict[str, int] = {}
-        for idx, arg in enumerate([*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]):
-            local_scope[arg.arg] = idx
-        if node.args.vararg:
-            local_scope[node.args.vararg.arg] = len(local_scope)
-        if node.args.kwarg:
-            local_scope[node.args.kwarg.arg] = len(local_scope)
-        collector = _LocalNameCollector()
-        for stmt in node.body:
-            collector.visit(stmt)
-        conflicting_globals = set(local_parameter_names) & collector.global_names
+        conflicting_globals = set(local_parameter_names) & scope.global_names
         if conflicting_globals:
             name = sorted(conflicting_globals)[0]
             raise ParseError(
-                line=getattr(node, "lineno", 0),
+                line=line,
                 ip=0,
                 msg=f"parameter {name!r} cannot be declared global",
             )
-        for name in collector.names:
+        local_scope: dict[str, int] = {name: idx for idx, name in enumerate(local_parameter_names)}
+        for name in scope.assigned_names:
             if name in scope.local_names and name not in local_scope:
                 local_scope[name] = len(local_scope)
         for name in scope.free_names:
@@ -1061,7 +1122,7 @@ class PyFront(ast.NodeVisitor):
                 local_scope[name] = len(local_scope)
         enclosing_loops, self.loop_stack = self.loop_stack, []
         self.locals_stack.append(local_scope)
-        self.global_names_stack.append(collector.global_names)
+        self.global_names_stack.append(scope.global_names)
         self.function_scope_stack.append(scope)
 
         for name in sorted(scope.captured_names):
@@ -1076,8 +1137,8 @@ class PyFront(ast.NodeVisitor):
         self.locals_stack.pop()
         self.function_scope_stack.pop()
         self.loop_stack = enclosing_loops
-        _emit(self.instrs, OP.PUSH_NONE, line=getattr(node, "lineno", 0))
-        _emit(self.instrs, OP.RET, line=getattr(node, "lineno", 0))
+        _emit(self.instrs, OP.PUSH_NONE, line=line)
+        _emit(self.instrs, OP.RET, line=line)
         self.funcs[func_id] = (start_ip, len(self.instrs))
 
     def _compile_nested_function(self, node: ast.FunctionDef) -> None:
@@ -1101,77 +1162,11 @@ class PyFront(ast.NodeVisitor):
                     ip=0,
                     msg=f"cannot capture enclosing name {name!r}",
                 )
-        positional_only_names = [arg.arg for arg in node.args.posonlyargs]
-        positional_names = [*positional_only_names, *(arg.arg for arg in node.args.args)]
-        keyword_only_names = [arg.arg for arg in node.args.kwonlyargs]
-        parameter_names = [*positional_names, *keyword_only_names]
-        keyword_only_defaults = [
-            (name, default)
-            for name, default in zip(keyword_only_names, node.args.kw_defaults)
-            if default is not None
-        ]
-        for name in parameter_names:
-            _emit(self.instrs, OP.PUSH_INT, self._name_id(name), line=line)
-        for default in node.args.defaults:
-            self._compile_expr(default)
-        for name, default in keyword_only_defaults:
-            _emit(self.instrs, OP.PUSH_INT, self._name_id(name), line=line)
-            self._compile_expr(default)
-        if positional_only_names:
-            if node.args.vararg:
-                _emit(self.instrs, OP.PUSH_INT, self._name_id(node.args.vararg.arg), line=line)
-            if node.args.kwarg:
-                _emit(self.instrs, OP.PUSH_INT, self._name_id(node.args.kwarg.arg), line=line)
-            closure_op = OP.MAKE_CLOSURE_POSONLY
-            closure_args = (
-                func_id,
-                len(scope.free_names),
-                len(positional_only_names),
-                len(positional_names),
-                len(keyword_only_names),
-                len(node.args.defaults),
-                len(keyword_only_defaults),
-                int(node.args.vararg is not None),
-                int(node.args.kwarg is not None),
-            )
-        elif node.args.vararg or node.args.kwarg:
-            if node.args.vararg:
-                _emit(self.instrs, OP.PUSH_INT, self._name_id(node.args.vararg.arg), line=line)
-            if node.args.kwarg:
-                _emit(self.instrs, OP.PUSH_INT, self._name_id(node.args.kwarg.arg), line=line)
-            closure_op = OP.MAKE_CLOSURE_ARGS
-            closure_args = (
-                func_id,
-                len(scope.free_names),
-                len(positional_names),
-                len(keyword_only_names),
-                len(node.args.defaults),
-                len(keyword_only_defaults),
-                int(node.args.vararg is not None),
-                int(node.args.kwarg is not None),
-            )
-        elif keyword_only_names:
-            closure_op = OP.MAKE_CLOSURE_KWONLY
-            closure_args = (
-                func_id,
-                len(scope.free_names),
-                len(positional_names),
-                len(keyword_only_names),
-                len(node.args.defaults),
-                len(keyword_only_defaults),
-            )
-        else:
-            closure_op = OP.MAKE_CLOSURE_SIG
-            closure_args = (
-                func_id,
-                len(scope.free_names),
-                len(parameter_names),
-                len(node.args.defaults),
-            )
-        _emit(
-            self.instrs,
-            closure_op,
-            *closure_args,
+        self._emit_closure(
+            func_id,
+            _extract_signature(node),
+            cell_count=len(scope.free_names),
+            default_temps=None,
             line=line,
         )
         self._store_name(node.name, line)
@@ -1188,54 +1183,45 @@ class PyFront(ast.NodeVisitor):
             self._compile_call_argument_containers(node)
             _emit(self.instrs, OP.CALL_OBJ_EX, line=line)
             return
-        positional_only_names = [arg.arg for arg in function.args.posonlyargs]
-        positional_names = [*positional_only_names, *(arg.arg for arg in function.args.args)]
-        keyword_only_names = [arg.arg for arg in function.args.kwonlyargs]
-        parameter_names = [*positional_names, *keyword_only_names]
-        required_count = len(positional_names) - len(function.args.defaults)
-        defaults = dict(zip(positional_names[required_count:], function.args.defaults))
-        defaults.update(
-            (name, default)
-            for name, default in zip(keyword_only_names, function.args.kw_defaults)
-            if default is not None
-        )
-        if len(node.args) > len(positional_names) and function.args.vararg is None:
+        sig = _extract_signature(function)
+        positional_names = sig.positional_names
+        parameter_names = sig.parameter_names
+        positional_only_names = set(positional_names[:sig.positional_only_count])
+        if len(node.args) > len(positional_names) and sig.vararg_name is None:
             raise ParseError(line=line, ip=0, msg=f"too many positional arguments for {function.name}")
-        if any(isinstance(arg, ast.Starred) for arg in node.args):
-            raise ParseError(line=line, ip=0, msg="expanded positional arguments are unsupported")
 
         provided_names = set(positional_names[:len(node.args)])
         ordered_names = positional_names[:len(node.args)]
         keyword_names: set[str] = set()
         for keyword in node.keywords:
-            if keyword.arg is None:
-                raise ParseError(line=line, ip=0, msg="expanded keyword arguments are unsupported")
-            if keyword.arg in positional_only_names:
-                if function.args.kwarg is None:
+            kw_arg = keyword.arg
+            assert kw_arg is not None
+            if kw_arg in positional_only_names:
+                if sig.kwarg_name is None:
                     raise ParseError(
                         line=line,
                         ip=0,
-                        msg=f"positional-only argument {keyword.arg!r} passed as a keyword",
+                        msg=f"positional-only argument {kw_arg!r} passed as a keyword",
                     )
-                if keyword.arg in keyword_names:
-                    raise ParseError(line=line, ip=0, msg=f"multiple values for keyword {keyword.arg!r}")
-                keyword_names.add(keyword.arg)
+                if kw_arg in keyword_names:
+                    raise ParseError(line=line, ip=0, msg=f"multiple values for keyword {kw_arg!r}")
+                keyword_names.add(kw_arg)
                 continue
-            if keyword.arg not in parameter_names and function.args.kwarg is None:
+            if kw_arg not in parameter_names and sig.kwarg_name is None:
                 raise ParseError(
                     line=line,
                     ip=0,
-                    msg=f"unexpected keyword argument {keyword.arg!r} for {function.name}",
+                    msg=f"unexpected keyword argument {kw_arg!r} for {function.name}",
                 )
-            if keyword.arg in ordered_names or keyword.arg in keyword_names:
-                raise ParseError(line=line, ip=0, msg=f"multiple values for argument {keyword.arg!r}")
-            keyword_names.add(keyword.arg)
-            ordered_names.append(keyword.arg)
+            if kw_arg in ordered_names or kw_arg in keyword_names:
+                raise ParseError(line=line, ip=0, msg=f"multiple values for argument {kw_arg!r}")
+            keyword_names.add(kw_arg)
+            ordered_names.append(kw_arg)
 
-        provided_names.update(keyword_names - set(positional_only_names))
+        provided_names.update(keyword_names - positional_only_names)
 
         for parameter_name in parameter_names:
-            if parameter_name not in provided_names and parameter_name not in defaults:
+            if parameter_name not in provided_names and parameter_name not in sig.defaults:
                 raise ParseError(
                     line=line,
                     ip=0,
@@ -1245,7 +1231,7 @@ class PyFront(ast.NodeVisitor):
         for argument in node.args:
             self._compile_expr(argument)
         for keyword in node.keywords:
-            _emit(self.instrs, OP.PUSH_INT, self._name_id(keyword.arg), line=line)
+            _emit(self.instrs, OP.PUSH_INT, self._name_id(keyword.arg), line=line)  # type: ignore[arg-type]
             self._compile_expr(keyword.value)
         _emit(self.instrs, OP.CALL_OBJ_KW, len(node.args), len(node.keywords), line=line)
 
@@ -1282,85 +1268,15 @@ class PyFront(ast.NodeVisitor):
             _emit(self.instrs, OP.DICT_MERGE, line=line)
 
     def _compile_function_closure(self, node: ast.FunctionDef, func_id: int, line: int) -> None:
-        positional_only_names = [arg.arg for arg in node.args.posonlyargs]
-        positional_names = [*positional_only_names, *(arg.arg for arg in node.args.args)]
-        keyword_only_names = [arg.arg for arg in node.args.kwonlyargs]
-        parameter_names = [*positional_names, *keyword_only_names]
-        keyword_only_defaults = [
-            (name, default)
-            for name, default in zip(keyword_only_names, node.args.kw_defaults)
-            if default is not None
-        ]
-        for name in parameter_names:
-            _emit(self.instrs, OP.PUSH_INT, self._name_id(name), line=line)
-        default_parameter_names = positional_names[len(positional_names) - len(node.args.defaults):]
         signature = self.function_signatures.get(node.name)
-        for parameter_name, default in zip(default_parameter_names, node.args.defaults):
-            if signature is not None and parameter_name in signature.default_temps:
-                self._load_name(signature.default_temps[parameter_name], line)
-            else:
-                self._compile_expr(default)
-        for name, default in keyword_only_defaults:
-            _emit(self.instrs, OP.PUSH_INT, self._name_id(name), line=line)
-            if signature is not None and name in signature.default_temps:
-                self._load_name(signature.default_temps[name], line)
-            else:
-                self._compile_expr(default)
-        if node.args.vararg:
-            _emit(self.instrs, OP.PUSH_INT, self._name_id(node.args.vararg.arg), line=line)
-        if node.args.kwarg:
-            _emit(self.instrs, OP.PUSH_INT, self._name_id(node.args.kwarg.arg), line=line)
-        if positional_only_names:
-            _emit(
-                self.instrs,
-                OP.MAKE_CLOSURE_POSONLY,
-                func_id,
-                0,
-                len(positional_only_names),
-                len(positional_names),
-                len(keyword_only_names),
-                len(node.args.defaults),
-                len(keyword_only_defaults),
-                int(node.args.vararg is not None),
-                int(node.args.kwarg is not None),
-                line=line,
-            )
-        elif node.args.vararg or node.args.kwarg:
-            _emit(
-                self.instrs,
-                OP.MAKE_CLOSURE_ARGS,
-                func_id,
-                0,
-                len(positional_names),
-                len(keyword_only_names),
-                len(node.args.defaults),
-                len(keyword_only_defaults),
-                int(node.args.vararg is not None),
-                int(node.args.kwarg is not None),
-                line=line,
-            )
-        elif keyword_only_names:
-            _emit(
-                self.instrs,
-                OP.MAKE_CLOSURE_KWONLY,
-                func_id,
-                0,
-                len(positional_names),
-                len(keyword_only_names),
-                len(node.args.defaults),
-                len(keyword_only_defaults),
-                line=line,
-            )
-        else:
-            _emit(
-                self.instrs,
-                OP.MAKE_CLOSURE_SIG,
-                func_id,
-                0,
-                len(parameter_names),
-                len(node.args.defaults),
-                line=line,
-            )
+        sig = signature if signature is not None else _extract_signature(node)
+        self._emit_closure(
+            func_id,
+            sig,
+            cell_count=0,
+            default_temps=sig.default_temps if signature is not None else None,
+            line=line,
+        )
 
     def _compile_user_function_call(self, node: ast.Call, name: str) -> None:
         line = getattr(node, "lineno", 0)
@@ -1371,38 +1287,35 @@ class PyFront(ast.NodeVisitor):
             return
         signature = self.function_signatures[name]
         positional_names = signature.positional_names
-        keyword_only_names = signature.keyword_only_names
         parameter_names = signature.parameter_names
         positional_only_names = set(positional_names[:signature.positional_only_count])
         bound: dict[str, str] = {}
         provided_names = positional_names[:min(len(node.args), len(positional_names))]
         if len(node.args) > len(positional_names) and signature.vararg_name is None:
             raise ParseError(line=line, ip=0, msg=f"too many positional arguments for {name}")
-        if any(isinstance(arg, ast.Starred) for arg in node.args):
-            raise ParseError(line=line, ip=0, msg="expanded positional arguments are unsupported")
 
         keyword_names: set[str] = set()
         for keyword in node.keywords:
-            if keyword.arg is None:
-                raise ParseError(line=line, ip=0, msg="expanded keyword arguments are unsupported")
-            if keyword.arg in positional_only_names:
+            kw_arg = keyword.arg
+            assert kw_arg is not None
+            if kw_arg in positional_only_names:
                 if signature.kwarg_name is None:
                     raise ParseError(
                         line=line,
                         ip=0,
-                        msg=f"positional-only argument {keyword.arg!r} passed as a keyword",
+                        msg=f"positional-only argument {kw_arg!r} passed as a keyword",
                     )
-                if keyword.arg in keyword_names:
-                    raise ParseError(line=line, ip=0, msg=f"multiple values for keyword {keyword.arg!r}")
-                keyword_names.add(keyword.arg)
+                if kw_arg in keyword_names:
+                    raise ParseError(line=line, ip=0, msg=f"multiple values for keyword {kw_arg!r}")
+                keyword_names.add(kw_arg)
                 continue
-            if keyword.arg not in parameter_names and signature.kwarg_name is None:
-                raise ParseError(line=line, ip=0, msg=f"unexpected keyword argument {keyword.arg!r} for {name}")
-            if keyword.arg in provided_names or keyword.arg in keyword_names:
-                raise ParseError(line=line, ip=0, msg=f"multiple values for argument {keyword.arg!r}")
-            keyword_names.add(keyword.arg)
-            if keyword.arg in parameter_names:
-                bound[keyword.arg] = self._new_temp_name()
+            if kw_arg not in parameter_names and signature.kwarg_name is None:
+                raise ParseError(line=line, ip=0, msg=f"unexpected keyword argument {kw_arg!r} for {name}")
+            if kw_arg in provided_names or kw_arg in keyword_names:
+                raise ParseError(line=line, ip=0, msg=f"multiple values for argument {kw_arg!r}")
+            keyword_names.add(kw_arg)
+            if kw_arg in parameter_names:
+                bound[kw_arg] = self._new_temp_name()
 
         for parameter_name, value in zip(provided_names, node.args):
             temp_name = self._new_temp_name()
@@ -1417,25 +1330,26 @@ class PyFront(ast.NodeVisitor):
                 self._store_name(temp_name, line)
                 vararg_temps.append(temp_name)
         for parameter_name in parameter_names:
-            if parameter_name in bound:
+            if parameter_name in bound or parameter_name in signature.defaults:
                 continue
-            elif parameter_name in signature.defaults:
-                continue
-            else:
-                raise ParseError(
-                    line=line,
-                    ip=0,
-                    msg=f"missing required argument {parameter_name!r} for {name}",
-                )
+            raise ParseError(
+                line=line,
+                ip=0,
+                msg=f"missing required argument {parameter_name!r} for {name}",
+            )
         extra_keyword_temps = {
             keyword.arg: self._new_temp_name()
             for keyword in node.keywords
-            if keyword.arg not in parameter_names or keyword.arg in positional_only_names
+            if keyword.arg is not None
+            and (keyword.arg not in parameter_names or keyword.arg in positional_only_names)
         }
         for keyword in node.keywords:
-            temp_name = None if keyword.arg in positional_only_names else bound.get(keyword.arg)
+            kw_arg = keyword.arg
+            assert kw_arg is not None
+            temp_name = None if kw_arg in positional_only_names else bound.get(kw_arg)
             if temp_name is None:
-                temp_name = extra_keyword_temps.get(keyword.arg)
+                temp_name = extra_keyword_temps.get(kw_arg)
+            assert temp_name is not None
             self._compile_expr(keyword.value)
             self._store_name(temp_name, line)
         for parameter_name in parameter_names:
@@ -1452,11 +1366,7 @@ class PyFront(ast.NodeVisitor):
                 _emit(self.instrs, OP.PUSH_STR, len(keyword_name), *map(ord, keyword_name), line=line)
                 self._load_name(temp_name, line)
             _emit(self.instrs, OP.BUILD_DICT, len(extra_keyword_temps), line=line)
-        argument_count = (
-            len(parameter_names)
-            + bool(signature.vararg_name)
-            + bool(signature.kwarg_name)
-        )
+        argument_count = len(signature.all_local_parameters)
         _emit(self.instrs, OP.CALL, self.function_ids[name], argument_count, line=line)
 
     def compile(self) -> Program:
@@ -1476,28 +1386,12 @@ class PyFront(ast.NodeVisitor):
                 assign_function_ids(scope)
                 self.function_ids[stmt.name] = self.function_id_by_node[id(stmt)]
                 self.function_nodes[stmt.name] = stmt
-                positional_only_names = [arg.arg for arg in stmt.args.posonlyargs]
-                positional_names = [*positional_only_names, *(arg.arg for arg in stmt.args.args)]
-                keyword_only_names = [arg.arg for arg in stmt.args.kwonlyargs]
-                required_count = len(positional_names) - len(stmt.args.defaults)
-                defaults = dict(zip(positional_names[required_count:], stmt.args.defaults))
-                defaults.update(
-                    (name, default)
-                    for name, default in zip(keyword_only_names, stmt.args.kw_defaults)
-                    if default is not None
-                )
-                self.function_signatures[stmt.name] = _FunctionSignature(
-                    positional_names,
-                    keyword_only_names,
-                    defaults,
-                    stmt.args.vararg.arg if stmt.args.vararg else None,
-                    stmt.args.kwarg.arg if stmt.args.kwarg else None,
-                    len(positional_only_names),
-                    {
-                        parameter_name: self._new_temp_name()
-                        for parameter_name in defaults
-                    },
-                )
+                sig = _extract_signature(stmt)
+                sig.default_temps = {
+                    parameter_name: self._new_temp_name()
+                    for parameter_name in sig.defaults
+                }
+                self.function_signatures[stmt.name] = sig
         for stmt in self._module.body:
             self._compile_stmt(stmt)
         _emit(self.instrs, OP.HALT)
@@ -1509,21 +1403,16 @@ class PyFront(ast.NodeVisitor):
         self._resolve_labels()
         return Program(instrs=self.instrs, names=self.names, labels=self.labels, funcs=self.funcs, try_table=[])
 
-    def visit_Module(self, node: ast.Module):
+    def compile_module(self, node: ast.Module) -> Program:
         self._module = node
         return self.compile()
-
-    def visit(self, node):
-        if isinstance(node, ast.Module):
-            return self.visit_Module(node)
-        return super().visit(node)
 
 
 def compile_py(src: str, filename: str = "<stdin>") -> Program:
     cleaned = textwrap.dedent(src)
     tree = ast.parse(cleaned, filename=filename)
     front = PyFront(filename)
-    return front.visit(tree)
+    return front.compile_module(tree)
 
 
 __all__ = ["compile_py"]

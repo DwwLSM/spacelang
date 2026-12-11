@@ -1,9 +1,21 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from typing import Callable
 
-from .ir import Instr, OP, Program
+from .ir import BinOp, BuiltinID, FOLDABLE_BINOPS, Instr, OP, Program
+
+_CLOSURE_OPS = frozenset(
+    {
+        OP.MAKE_CLOSURE,
+        OP.MAKE_CLOSURE_SIG,
+        OP.MAKE_CLOSURE_KWONLY,
+        OP.MAKE_CLOSURE_ARGS,
+        OP.MAKE_CLOSURE_POSONLY,
+    }
+)
+_MAX_FOLD_PASSES = 8
+_MAX_FOLD_INT_BITS = 16_384
+_MIN_POOL_INT_ABS = 5
 
 
 def _copy_instruction(instr: Instr) -> Instr:
@@ -28,6 +40,8 @@ def _remap_program(
     program: Program,
     instrs: list[Instr],
     index_map: list[int],
+    *,
+    live_funcs: set[int] | None = None,
 ) -> Program:
     def remap(ip: int) -> int:
         if 0 <= ip < len(index_map):
@@ -50,6 +64,7 @@ def _remap_program(
         funcs={
             func_id: (remap(entry), remap(end))
             for func_id, (entry, end) in program.funcs.items()
+            if live_funcs is None or func_id in live_funcs
         },
         try_table=[
             (
@@ -63,11 +78,12 @@ def _remap_program(
     )
 
 
-def _fold_pass(program: Program) -> Program:
+def _fold_pass_once(program: Program) -> tuple[Program, bool]:
     instrs = program.instrs
     targets = _branch_targets(program)
     output: list[Instr] = []
     index_map = [0] * (len(instrs) + 1)
+    changed = False
     i = 0
     while i < len(instrs):
         index_map[i] = len(output)
@@ -85,28 +101,24 @@ def _fold_pass(program: Program) -> Program:
             left = int(instrs[i].args[0])
             right = int(instrs[i + 1].args[0])
             op_id = int(instrs[i + 2].args[0])
-            operation: Callable[[], int | bool] | None = {
-                1: lambda: left + right,
-                2: lambda: left - right,
-                3: lambda: left * right,
-                5: lambda: left % right,
-                6: lambda: left == right,
-                7: lambda: left < right,
-                8: lambda: left > right,
-                9: lambda: left != right,
-                10: lambda: left <= right,
-                11: lambda: left >= right,
-            }.get(op_id)
-            if operation is not None and not (op_id == 5 and right == 0):
-                value = operation()
+            operation = FOLDABLE_BINOPS.get(op_id)
+            can_fold = operation is not None
+            if op_id in (BinOp.MOD, BinOp.FLOORDIV) and right == 0:
+                can_fold = False
+            if op_id == BinOp.MUL and left != 0 and right != 0:
+                if abs(left).bit_length() + abs(right).bit_length() > _MAX_FOLD_INT_BITS:
+                    can_fold = False
+            if can_fold and operation is not None:
+                value = operation(left, right)
                 if isinstance(value, bool):
                     folded = [
                         Instr(OP.PUSH_INT, [int(value)], line=instrs[i].line),
-                        Instr(OP.CALL, [6, 1], line=instrs[i].line),
+                        Instr(OP.CALL, [int(BuiltinID.BOOL), 1], line=instrs[i].line),
                     ]
-                else:
+                    consumed = 3
+                elif isinstance(value, int) and value.bit_length() <= _MAX_FOLD_INT_BITS:
                     folded = [Instr(OP.PUSH_INT, [value], line=instrs[i].line)]
-                consumed = 3
+                    consumed = 3
 
         if (
             folded is None
@@ -120,7 +132,7 @@ def _fold_pass(program: Program) -> Program:
                 )
                 or (
                     instrs[i + 2].op == OP.OP
-                    and int(instrs[i + 2].args[0]) == 1
+                    and int(instrs[i + 2].args[0]) == BinOp.ADD
                 )
             )
             and i + 1 not in targets
@@ -142,24 +154,41 @@ def _fold_pass(program: Program) -> Program:
         if folded is None:
             output.append(_copy_instruction(instrs[i]))
         else:
+            changed = True
             output.extend(folded)
             for skipped in range(i + 1, i + consumed):
                 index_map[skipped] = index_map[i]
         i += consumed
     index_map[len(instrs)] = len(output)
-    return _remap_program(program, output, index_map)
+    return _remap_program(program, output, index_map), changed
 
 
-def _reachable_instructions(program: Program) -> set[int]:
+def _fold_pass(program: Program) -> Program:
+    current = program
+    for _ in range(_MAX_FOLD_PASSES):
+        current, changed = _fold_pass_once(current)
+        if not changed:
+            break
+    return current
+
+
+def _reachable_instructions(program: Program) -> tuple[set[int], set[int]]:
     count = len(program.instrs)
     if count == 0:
-        return set()
+        return set(), set()
     functions_by_id = program.funcs
-    definition_ips = [
-        ip for ip, instr in enumerate(program.instrs) if instr.op == OP.DEF
-    ]
-    work = deque([0, *definition_ips, *(entry for entry, _ in functions_by_id.values())])
+    work = deque([0])
     reachable: set[int] = set()
+    live_funcs: set[int] = set()
+
+    def mark_function(func_id: int) -> None:
+        if func_id not in functions_by_id:
+            return
+        entry_ip, _ = functions_by_id[func_id]
+        live_funcs.add(func_id)
+        if entry_ip > 0 and OP(program.instrs[entry_ip - 1].op) == OP.DEF:
+            reachable.add(entry_ip - 1)
+        work.append(entry_ip)
 
     while work:
         ip = work.popleft()
@@ -183,19 +212,24 @@ def _reachable_instructions(program: Program) -> set[int]:
                 work.append(int(instr.args[1]))
         if op == OP.DEF:
             func_id = int(instr.args[0])
-            work.append(functions_by_id.get(func_id, (ip + 1, ip + 1))[1])
+            entry_ip, end_ip = functions_by_id.get(func_id, (ip + 1, ip + 1))
+            # Reachable top-level OP.DEF functions stay live as module entrypoints
+            # (for call_function_sandboxed / verify_behavioral).
+            live_funcs.add(func_id)
+            work.append(entry_ip)
+            work.append(end_ip)
             continue
-        if op in {OP.CALL, OP.CALL_KW}:
-            func_id = int(instr.args[0])
-            if func_id in functions_by_id:
-                work.append(functions_by_id[func_id][0])
+        if op in {OP.CALL, OP.CALL_KW} and instr.args:
+            mark_function(int(instr.args[0]))
+        elif op in _CLOSURE_OPS and instr.args:
+            mark_function(int(instr.args[0]))
         work.append(ip + 1)
-    return reachable
+    return reachable, live_funcs
 
 
 def _dead_code_pass(program: Program) -> Program:
-    reachable = _reachable_instructions(program)
-    if len(reachable) == len(program.instrs):
+    reachable, live_funcs = _reachable_instructions(program)
+    if len(reachable) == len(program.instrs) and len(live_funcs) == len(program.funcs):
         return program
 
     index_map = [0] * (len(program.instrs) + 1)
@@ -205,7 +239,7 @@ def _dead_code_pass(program: Program) -> Program:
         if ip in reachable:
             kept.append(_copy_instruction(instr))
     index_map[len(program.instrs)] = len(kept)
-    return _remap_program(program, kept, index_map)
+    return _remap_program(program, kept, index_map, live_funcs=live_funcs)
 
 
 def _constant_pool(program: Program) -> Program:
@@ -214,7 +248,10 @@ def _constant_pool(program: Program) -> Program:
         for instr in program.instrs
         if instr.op == OP.PUSH_INT
     )
-    repeated = {value for value, count in counts.items() if count > 1}
+    repeated = {
+        value for value, count in counts.items()
+        if count > 1 and abs(value) > _MIN_POOL_INT_ABS
+    }
     if not repeated:
         return program
 

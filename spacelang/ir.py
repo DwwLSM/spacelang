@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, field
 from enum import IntEnum
+import operator
+from typing import Any, Callable
+
+
+NAME_TABLE_OPCODE = 53
+USER_FUNC_ID_BASE = 10_000
 
 
 class OP(IntEnum):
@@ -60,9 +67,6 @@ class OP(IntEnum):
     DICT_UPDATE = 50
     BUILD_SET = 51
     BUILD_SLICE = 52
-
-
-USER_FUNC_ID_BASE = 10_000
 
 
 class BinOp(IntEnum):
@@ -127,6 +131,56 @@ class ModuleID(IntEnum):
     SYS = 4
 
 
+@dataclass(frozen=True, slots=True)
+class BinOpSpec:
+    op: BinOp
+    symbol: str
+    ast_type: type[ast.operator | ast.cmpop]
+    py_fn: Callable[[Any, Any], Any]
+    foldable: bool = False
+
+
+BINOP_SPECS: tuple[BinOpSpec, ...] = (
+    BinOpSpec(BinOp.ADD, "+", ast.Add, operator.add, foldable=True),
+    BinOpSpec(BinOp.SUB, "-", ast.Sub, operator.sub, foldable=True),
+    BinOpSpec(BinOp.MUL, "*", ast.Mult, operator.mul, foldable=True),
+    BinOpSpec(BinOp.TRUEDIV, "/", ast.Div, operator.truediv, foldable=False),
+    BinOpSpec(BinOp.MOD, "%", ast.Mod, operator.mod, foldable=True),
+    BinOpSpec(BinOp.EQ, "==", ast.Eq, operator.eq, foldable=True),
+    BinOpSpec(BinOp.LT, "<", ast.Lt, operator.lt, foldable=True),
+    BinOpSpec(BinOp.GT, ">", ast.Gt, operator.gt, foldable=True),
+    BinOpSpec(BinOp.NE, "!=", ast.NotEq, operator.ne, foldable=True),
+    BinOpSpec(BinOp.LE, "<=", ast.LtE, operator.le, foldable=True),
+    BinOpSpec(BinOp.GE, ">=", ast.GtE, operator.ge, foldable=True),
+    BinOpSpec(BinOp.IN, "in", ast.In, lambda left, right: left in right, foldable=False),
+    BinOpSpec(BinOp.NOT_IN, "not in", ast.NotIn, lambda left, right: left not in right, foldable=False),
+    BinOpSpec(BinOp.IS, "is", ast.Is, operator.is_, foldable=False),
+    BinOpSpec(BinOp.IS_NOT, "is not", ast.IsNot, operator.is_not, foldable=False),
+    BinOpSpec(BinOp.FLOORDIV, "//", ast.FloorDiv, operator.floordiv, foldable=True),
+    BinOpSpec(BinOp.POW, "**", ast.Pow, operator.pow, foldable=False),
+)
+
+AST_TO_BINOP: dict[type[ast.operator | ast.cmpop], BinOp] = {
+    spec.ast_type: spec.op for spec in BINOP_SPECS
+}
+AUGASSIGN_AST_TO_BINOP: dict[type[ast.operator], BinOp] = {
+    spec.ast_type: spec.op
+    for spec in BINOP_SPECS
+    if issubclass(spec.ast_type, ast.operator)
+}
+COMPARE_AST_TO_BINOP: dict[type[ast.cmpop], BinOp] = {
+    spec.ast_type: spec.op
+    for spec in BINOP_SPECS
+    if issubclass(spec.ast_type, ast.cmpop)
+}
+BINOP_PY_FN: dict[int, Callable[[Any, Any], Any]] = {
+    int(spec.op): spec.py_fn for spec in BINOP_SPECS
+}
+FOLDABLE_BINOPS: dict[int, Callable[[Any, Any], Any]] = {
+    int(spec.op): spec.py_fn for spec in BINOP_SPECS if spec.foldable
+}
+
+
 @dataclass(slots=True)
 class Instr:
     op: OP | int
@@ -144,9 +198,17 @@ class Program:
 
 
 __all__ = [
+    "NAME_TABLE_OPCODE",
     "USER_FUNC_ID_BASE",
     "OP",
     "BinOp",
+    "BinOpSpec",
+    "BINOP_SPECS",
+    "AST_TO_BINOP",
+    "AUGASSIGN_AST_TO_BINOP",
+    "COMPARE_AST_TO_BINOP",
+    "BINOP_PY_FN",
+    "FOLDABLE_BINOPS",
     "BuiltinID",
     "ModuleID",
     "Instr",

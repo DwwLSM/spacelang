@@ -3,10 +3,8 @@ from __future__ import annotations
 import json
 
 from .errors import ParseError
-from .ir import Instr, OP, Program
+from .ir import Instr, NAME_TABLE_OPCODE, OP, Program
 from .names import NameTable
-
-NAME_TABLE_OPCODE = 53
 
 
 def _decode_zigzag(value: int) -> int:

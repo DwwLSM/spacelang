@@ -124,3 +124,62 @@ def test_compress_source_preserves_repeated_integer_with_large_prime_factor(caps
     optimized = optimize(program, constant_pool=True, compress_source=True)
     VM(optimized).run()
     assert capsys.readouterr().out == "400012\n400012\n"
+
+
+def test_constant_folding_converges_on_chained_expressions():
+    program = compile_py("print(1 + 2 + 3 + 4)\n")
+    optimized = optimize(program, constant_pool=False)
+    assert [(instr.op, instr.args) for instr in optimized.instrs] == [
+        (OP.PUSH_INT, [10]),
+        (OP.CALL, [0, 1]),
+        (OP.STACK, [3]),
+        (OP.HALT, []),
+    ]
+
+
+def test_constant_pool_skips_small_integers():
+    optimized = optimize(compile_py("x = 0 + 1 + 0 + 1\n"))
+    assert not any(name.startswith("__const") for name in optimized.names)
+
+
+def test_dead_code_preserves_uncalled_toplevel_def_and_closures_but_strips_unreachable():
+    # Uncalled top-level function stays live (direct entrypoints / verify_behavioral),
+    # while dead instructions after return inside it are stripped.
+    prog = compile_py(
+        "def helper(x):\n"
+        "    return x + 1\n"
+        "    y = 999\n"
+        "    return y\n"
+        "print(42)\n"
+    )
+    optimized = optimize(prog, constant_pool=False)
+    assert 10000 in optimized.funcs
+    assert not any(instr.op == OP.PUSH_INT and instr.args == [999] for instr in optimized.instrs)
+
+    # Nested closures referenced via MAKE_CLOSURE* remain reachable and executable.
+    closure_prog = compile_py(
+        "def make(a):\n"
+        "    def inner(b):\n"
+        "        return a + b\n"
+        "    return inner\n"
+        "res = make(3)(4)\n"
+    )
+    opt_closure = optimize(closure_prog, constant_pool=False)
+    vm = VM(opt_closure)
+    vm.run()
+    assert vm.globals_["res"] == 7
+
+    # Unreachable OP.DEF after HALT is eliminated.
+    dead_fn_prog = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [7]),
+            Instr(OP.HALT),
+            Instr(OP.DEF, [10000, 0]),
+            Instr(OP.PUSH_INT, [999]),
+            Instr(OP.RET),
+        ],
+        funcs={10000: (3, 5)},
+    )
+    opt_dead = optimize(dead_fn_prog, constant_pool=False)
+    assert 10000 not in opt_dead.funcs
+    assert VM(opt_dead).run() == 7

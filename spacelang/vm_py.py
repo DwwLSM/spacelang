@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins as pybuiltins
 from dataclasses import dataclass, field
+import math
 from typing import Any
 
 from .builtins_py import ALL_BUILTINS
@@ -16,7 +17,7 @@ from .errors import (
     UndefinedModule,
     UndefinedName,
 )
-from .ir import Instr, OP, Program
+from .ir import BINOP_PY_FN, BinOp, Instr, OP, Program
 from .modules import do_import
 
 
@@ -124,10 +125,13 @@ class VM:
     def _identical(left: Any, right: Any) -> bool:
         if left is right:
             return True
-        scalar_types = (bool, int, float, type(None))
-        if type(left) in scalar_types and type(right) is type(left):
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, float):
+            return left == right and math.copysign(1.0, left) == math.copysign(1.0, right)
+        if isinstance(left, (bool, int, type(None))):
             return left == right
-        return left is right
+        return False
 
     def _call_builtin(self, func_id: int, args: list[Any], kwargs: dict[str, Any] | None = None) -> Any:
         func = ALL_BUILTINS.get(func_id)
@@ -486,42 +490,15 @@ class VM:
                 op_id = int(args[0])
                 rhs = self._pop("rhs")
                 lhs = self._pop("lhs")
-                if op_id == 1:
-                    result = lhs + rhs
-                elif op_id == 2:
-                    result = lhs - rhs
-                elif op_id == 3:
-                    result = lhs * rhs
-                elif op_id == 4:
-                    result = lhs / rhs
-                elif op_id == 5:
-                    result = lhs % rhs
-                elif op_id == 16:
-                    result = lhs // rhs
-                elif op_id == 17:
-                    result = lhs ** rhs
-                elif op_id == 6:
-                    result = lhs == rhs
-                elif op_id == 7:
-                    result = lhs < rhs
-                elif op_id == 8:
-                    result = lhs > rhs
-                elif op_id == 9:
-                    result = lhs != rhs
-                elif op_id == 10:
-                    result = lhs <= rhs
-                elif op_id == 11:
-                    result = lhs >= rhs
-                elif op_id == 12:
-                    result = lhs in rhs
-                elif op_id == 13:
-                    result = lhs not in rhs
-                elif op_id == 14:
+                if op_id == BinOp.IS:
                     result = self._identical(lhs, rhs)
-                elif op_id == 15:
+                elif op_id == BinOp.IS_NOT:
                     result = not self._identical(lhs, rhs)
                 else:
-                    raise ParseError(line=0, ip=self.ip, msg=f"unsupported op_id {op_id}")
+                    fn = BINOP_PY_FN.get(op_id)
+                    if fn is None:
+                        raise ParseError(line=0, ip=self.ip, msg=f"unsupported op_id {op_id}")
+                    result = fn(lhs, rhs)
                 self._push(result)
                 self.ip += 1
                 continue
@@ -1100,6 +1077,9 @@ class VM:
                 if not self.call_stack:
                     self._return_value = value
                     break
+                depth = len(self.call_stack)
+                while self.try_stack and self.try_stack[-1]["call_depth"] >= depth:
+                    self.try_stack.pop()
                 frame = self.call_stack.pop()
                 self.ip = frame.return_ip
                 self._push(value)

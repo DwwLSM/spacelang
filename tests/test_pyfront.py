@@ -926,3 +926,66 @@ def test_pyfront_function_without_return_returns_none():
     print(no_return(5) is None, bare_return() is None)
     """)
     assert run_source(source) == "True True\n"
+
+
+def test_pyfront_local_imports_do_not_leak_to_globals():
+    source = textwrap.dedent("""
+    def calc(v):
+        import math as m
+        from math import sqrt as s
+        return m.floor(s(v))
+
+    result = calc(10)
+    """)
+    program = compile_py(source)
+    vm = VM(program)
+    vm.run()
+    assert vm.globals_["result"] == 3
+    assert "m" not in vm.globals_
+    assert "s" not in vm.globals_
+
+
+def test_pyfront_comprehension_target_does_not_falsely_capture_outer_local():
+    source = textwrap.dedent("""
+    def outer():
+        x = 99
+        def inner():
+            return [x for x in range(3)]
+        return inner
+
+    def outer_uses_iter():
+        x = 4
+        def inner():
+            return [x for x in range(x)]
+        return inner
+
+    fn1 = outer()
+    fn2 = outer_uses_iter()
+    print(fn1(), fn2())
+    """)
+    program = compile_py(source)
+    vm = VM(program)
+    # fn1 should have zero captured cells (no false capture of outer x).
+    vm.run()
+    assert len(vm.globals_["fn1"].cells) == 0
+    assert len(vm.globals_["fn2"].cells) == 1
+    assert run_source(source) == "[0, 1, 2] [0, 1, 2, 3]\n"
+
+
+def test_pyfront_supports_chained_calls_and_method_keyword_args():
+    source = textwrap.dedent("""
+    def make_adder(base):
+        def add(x, scale=1):
+            return base + x * scale
+        return add
+
+    print(make_adder(10)(3))
+    print(make_adder(10)(3, scale=2))
+    print("{name:.2f}".format(name=1.5))
+    print(len((1).to_bytes(length=2, byteorder="big")))
+    """)
+    assert run_source(source) == "13\n16\n1.50\n2\n"
+
+
+def test_vm_py_float_zero_identity_distinguishes_negative_zero():
+    assert run_source("a = 0.0\nb = -0.0\nprint(a == b, a is b)\n") == "True False\n"

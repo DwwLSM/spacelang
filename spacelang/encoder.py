@@ -3,12 +3,11 @@ from __future__ import annotations
 import json
 
 from .errors import EncodingError
-from .ir import Instr, OP, Program
+from .ir import Instr, NAME_TABLE_OPCODE, OP, Program
 from .names import NameTable
 
 MAX_LINE = 65535
 MAX_STRING_CHUNK = 1000
-NAME_TABLE_OPCODE = 53
 
 
 def _encode_zigzag(value: int) -> int:
