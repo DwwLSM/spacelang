@@ -101,3 +101,21 @@ def test_self_hosted_vm_runs_a_program_that_uses_sidecar_names(
     reference = cli("run", quine).stdout
     assert reference.startswith("source = ")
     assert cli("run", vm_program, quine).stdout == reference
+
+
+def test_self_hosted_vm_executes_bitwise_and_unary_invert(
+    vm_program: Path, tmp_path: Path
+) -> None:
+    """Depth 1 & depth 2: sp_vm.sp executes OP 18..22 and OP.UNARY_INVERT (54)."""
+    program = compile_source(
+        tmp_path,
+        "bitwise",
+        (
+            "print(1 << 4, 32 >> 2, -8 >> 1, 6 & 3, 6 | 3, 6 ^ 3)\n"
+            "print(~0, ~5, ~(-1), ~2 ** 2)\n"
+        ),
+    )
+    reference = cli("run", program).stdout
+    assert reference == "16 8 -4 2 7 5\n-1 -6 0 -5\n"
+    assert cli("run", vm_program, program).stdout == reference
+    assert cli("run", vm_program, vm_program, program).stdout == reference

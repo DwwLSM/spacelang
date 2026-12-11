@@ -39,7 +39,20 @@ while FILL < len(ASCII):
     CHAR_CODE[ASCII[FILL]] = FILL + 32
     FILL = FILL + 1
 
-BIN_OPS = {"+": 1, "-": 2, "*": 3, "/": 4, "%": 5, "//": 16, "**": 17}
+BIN_OPS = {
+    "+": 1,
+    "-": 2,
+    "*": 3,
+    "/": 4,
+    "%": 5,
+    "//": 16,
+    "**": 17,
+    "<<": 18,
+    ">>": 19,
+    "&": 20,
+    "|": 21,
+    "^": 22,
+}
 CMP_OPS = {
     "==": 6,
     "<": 7,
@@ -63,7 +76,7 @@ BUILTINS = {
     "range": 8,
     "open": 10,
 }
-TWO_CHAR_OPS = ["==", "!=", "<=", ">=", "//", "**"]
+TWO_CHAR_OPS = ["==", "!=", "<=", ">=", "//", "**", "<<", ">>"]
 
 # Opcode constants, for readability where an instruction is not emitted through
 # one of the small helpers below.
@@ -93,6 +106,7 @@ OP_PUSH_NONE = 35
 OP_BUILD_DICT = 44
 OP_BUILD_SLICE = 52
 OP_NAMES = 53
+OP_UNARY_INVERT = 54
 
 # ---------------------------------------------------------------- global state
 INSTR = []
@@ -388,7 +402,7 @@ def compare_op(tokens, index):
 
 
 def parse_comparison(tokens, index):
-    pair = parse_additive(tokens, index)
+    pair = parse_bitor(tokens, index)
     left = pair[0]
     index = pair[1]
     while 1:
@@ -396,8 +410,55 @@ def parse_comparison(tokens, index):
         operator = op_pair[0]
         if operator == "":
             break
-        pair = parse_additive(tokens, op_pair[1])
+        pair = parse_bitor(tokens, op_pair[1])
         left = {"k": "cmp", "op": operator, "l": left, "r": pair[0]}
+        index = pair[1]
+    return [left, index]
+
+
+def parse_bitor(tokens, index):
+    pair = parse_bitxor(tokens, index)
+    left = pair[0]
+    index = pair[1]
+    while tok_is(tokens, index, "op", "|"):
+        pair = parse_bitxor(tokens, index + 1)
+        left = {"k": "bin", "op": "|", "l": left, "r": pair[0]}
+        index = pair[1]
+    return [left, index]
+
+
+def parse_bitxor(tokens, index):
+    pair = parse_bitand(tokens, index)
+    left = pair[0]
+    index = pair[1]
+    while tok_is(tokens, index, "op", "^"):
+        pair = parse_bitand(tokens, index + 1)
+        left = {"k": "bin", "op": "^", "l": left, "r": pair[0]}
+        index = pair[1]
+    return [left, index]
+
+
+def parse_bitand(tokens, index):
+    pair = parse_shift(tokens, index)
+    left = pair[0]
+    index = pair[1]
+    while tok_is(tokens, index, "op", "&"):
+        pair = parse_shift(tokens, index + 1)
+        left = {"k": "bin", "op": "&", "l": left, "r": pair[0]}
+        index = pair[1]
+    return [left, index]
+
+
+def parse_shift(tokens, index):
+    pair = parse_additive(tokens, index)
+    left = pair[0]
+    index = pair[1]
+    while index < len(tokens) and tokens[index][0] == "op":
+        operator = tokens[index][1]
+        if operator != "<<" and operator != ">>":
+            break
+        pair = parse_additive(tokens, index + 1)
+        left = {"k": "bin", "op": operator, "l": left, "r": pair[0]}
         index = pair[1]
     return [left, index]
 
@@ -434,6 +495,11 @@ def parse_unary(tokens, index):
     if tok_is(tokens, index, "op", "-"):
         pair = parse_unary(tokens, index + 1)
         return [{"k": "unary", "v": pair[0]}, pair[1]]
+    if tok_is(tokens, index, "op", "+"):
+        return parse_unary(tokens, index + 1)
+    if tok_is(tokens, index, "op", "~"):
+        pair = parse_unary(tokens, index + 1)
+        return [{"k": "invert", "v": pair[0]}, pair[1]]
     return parse_power(tokens, index)
 
 
@@ -819,8 +885,7 @@ def collect_function_names(statements, names, global_names):
         elif kind == "while":
             collect_function_names(statement["body"], names, global_names)
         elif kind == "global":
-            global_names[statement["names"][0]] = 1
-            name_index = 1
+            name_index = 0
             while name_index < len(statement["names"]):
                 global_names[statement["names"][name_index]] = 1
                 name_index = name_index + 1
@@ -935,6 +1000,10 @@ def gen_expr(node):
         gen_expr(node["v"])
         emit1(OP_PUSH_INT, -1)
         emit1(OP_OP, 3)
+        return
+    if kind == "invert":
+        gen_expr(node["v"])
+        emit0(OP_UNARY_INVERT)
         return
     if kind == "not":
         gen_expr(node["v"])

@@ -513,6 +513,24 @@ def test_native_and_reference_vms_unwind_stale_try_frames_on_early_ret():
         assert vm.globals_ == {"caller_caught": 42}
 
 
+def test_native_and_reference_vms_reject_duplicate_call_kw_keywords():
+    program = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [0]),
+            Instr(OP.PUSH_STR, [1, ord(",")]),
+            Instr(OP.PUSH_INT, [0]),
+            Instr(OP.PUSH_STR, [1, ord("-")]),
+            Instr(OP.PUSH_INT, [1]),
+            Instr(OP.CALL_KW, [0, 1, 2]),
+            Instr(OP.HALT),
+        ],
+        names={"sep": 0},
+    )
+    for vm_type in (PythonVM, VM):
+        with pytest.raises(SpaceError, match="multiple values for keyword 'sep'"):
+            vm_type(program).run()
+
+
 def test_native_vm_preserves_none_in_function_arguments_and_locals():
     program = Program(
         instrs=[

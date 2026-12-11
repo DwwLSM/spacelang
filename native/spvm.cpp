@@ -277,19 +277,36 @@ bool values_equal(const Value& left, const Value& right) {
         case Tag::Float: return left.f == right.f;
         case Tag::Str: return as_str(left).text == as_str(right).text;
         case Tag::List:
-        case Tag::Tuple:
-        case Tag::Set: {
+        case Tag::Tuple: {
             const std::vector<Value>& first = left.tag == Tag::List
-                ? as_list(left).items
-                : (left.tag == Tag::Tuple ? as_tuple(left).items : as_set(left).items);
+                ? as_list(left).items : as_tuple(left).items;
             const std::vector<Value>& second = right.tag == Tag::List
-                ? as_list(right).items
-                : (right.tag == Tag::Tuple ? as_tuple(right).items : as_set(right).items);
+                ? as_list(right).items : as_tuple(right).items;
             if (first.size() != second.size()) {
                 return false;
             }
             for (std::size_t index = 0; index < first.size(); ++index) {
                 if (!values_equal(first[index], second[index])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case Tag::Set: {
+            const std::vector<Value>& first = as_set(left).items;
+            const std::vector<Value>& second = as_set(right).items;
+            if (first.size() != second.size()) {
+                return false;
+            }
+            for (const Value& item : first) {
+                bool found = false;
+                for (const Value& candidate : second) {
+                    if (values_equal(item, candidate)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
                     return false;
                 }
             }
@@ -593,9 +610,10 @@ std::string read_file(const std::string& path) {
 }
 
 // Fixed operand counts; PUSH_INT (7) and PUSH_STR (8) are decoded separately.
-const int kArity[53] = {
+// Slot 53 is reserved for the embedded name-table marker; slot 54 is UNARY_INVERT.
+const int kArity[55] = {
     0, 2, 3, 1, 1, 1, 1, 1, 0, 1, 1, 1, 2, 1, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 0, 2,
-    0, 0, 0, 0, 1, 1, 0, 1, 0, 3, 1, 1, 1, 2, 4, 6, 8, 1, 0, 1, 0, 0, 9, 0, 1, 0,
+    0, 0, 0, 0, 1, 1, 0, 1, 0, 3, 1, 1, 1, 2, 4, 6, 8, 1, 0, 1, 0, 0, 9, 0, 1, 0, 0, 0,
 };
 
 std::vector<long long> tokenize(const std::string& text) {
@@ -735,15 +753,21 @@ Program decode(const std::vector<long long>& tokens) {
             program.names = parse_names(codes);
             break;
         }
-        if (op < 0 || op >= 53) {
+        if (op < 0 || op > 54) {
             throw Error("unknown opcode " + std::to_string(op));
         }
         Instr instr;
         instr.op = static_cast<int>(op);
         if (op == 7) {
+            if (index >= tokens.size()) {
+                throw Error("truncated PUSH_INT instruction");
+            }
             const long long encoded = tokens[index++];
             instr.args.push_back(encoded % 2 == 0 ? encoded / 2 : -(encoded + 1) / 2);
         } else if (op == 8) {
+            if (index >= tokens.size()) {
+                throw Error("truncated PUSH_STR instruction");
+            }
             const long long length = tokens[index++];
             instr.args.push_back(length);
             for (long long offset = 0; offset < length && index < tokens.size(); ++offset) {
@@ -835,6 +859,24 @@ private:
         return values;
     }
 
+    std::map<std::string, Value> pop_keywords(long long count) {
+        std::vector<std::pair<std::string, Value>> items;
+        items.reserve(static_cast<std::size_t>(count));
+        for (long long index = 0; index < count; ++index) {
+            Value value = pop();
+            const long long key_id = pop().i;
+            items.emplace_back(name(key_id), std::move(value));
+        }
+        std::map<std::string, Value> keywords;
+        for (auto it = items.rbegin(); it != items.rend(); ++it) {
+            if (keywords.count(it->first)) {
+                throw Error("multiple values for keyword '" + it->first + "'");
+            }
+            keywords[it->first] = std::move(it->second);
+        }
+        return keywords;
+    }
+
     void push_frame(long long func_id, std::vector<Value> locals, long long return_ip,
                     std::vector<Value> cells);
 
@@ -910,11 +952,28 @@ Value VM::call_builtin(long long func_id, std::vector<Value> args, std::map<std:
                 return make_int(source.b ? 1 : 0);
             }
             if (source.tag == Tag::Str) {
-                const std::string& text = as_str(source).text;
+                const std::string& raw = as_str(source).text;
+                std::size_t start = 0;
+                std::size_t end = raw.size();
+                while (start < end && std::isspace(static_cast<unsigned char>(raw[start]))) {
+                    ++start;
+                }
+                while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+                    --end;
+                }
+                const std::string text = raw.substr(start, end - start);
+                int base = 10;
+                if (args.size() >= 2) {
+                    const long long parsed_base = as_int(args[1]);
+                    if (parsed_base != 0 && (parsed_base < 2 || parsed_base > 36)) {
+                        throw Error("int() base must be >= 2 and <= 36, or 0");
+                    }
+                    base = static_cast<int>(parsed_base);
+                }
                 std::size_t used = 0;
-                const long long value = std::stoll(text, &used, 0);
+                const long long value = std::stoll(text, &used, base);
                 if (used != text.size()) {
-                    throw Error("invalid literal for int(): " + quote_string(text));
+                    throw Error("invalid literal for int(): " + quote_string(raw));
                 }
                 return make_int(value);
             }
@@ -1187,7 +1246,16 @@ Value VM::call_method(const std::string& method, Value receiver, std::vector<Val
             throw Error("value is not in list");
         }
         if (method == "insert") {
-            const long long position = as_int(args.at(0));
+            const long long size = static_cast<long long>(list.items.size());
+            long long position = as_int(args.at(0));
+            if (position < 0) {
+                position += size;
+            }
+            if (position < 0) {
+                position = 0;
+            } else if (position > size) {
+                position = size;
+            }
             list.items.insert(list.items.begin() + position, args.at(1));
             return make_nil();
         }
@@ -1312,13 +1380,30 @@ Value VM::binary(int op, const Value& left, const Value& right) {
         bool found = false;
         switch (right.tag) {
             case Tag::Str:
-                found = to_text(left).find(as_str(right).text) != std::string::npos;
+                if (left.tag != Tag::Str) {
+                    throw Error("'in <string>' requires string as left operand");
+                }
+                found = as_str(right).text.find(as_str(left).text) != std::string::npos;
                 break;
             case Tag::List: for (const Value& item : as_list(right).items) found = found || values_equal(item, left); break;
             case Tag::Tuple: for (const Value& item : as_tuple(right).items) found = found || values_equal(item, left); break;
             case Tag::Dict: found = dict_find(as_dict(right), left) != nullptr; break;
             case Tag::Set: for (const Value& item : as_set(right).items) found = found || values_equal(item, left); break;
-            case Tag::Range: break;
+            case Tag::Range: {
+                if (left.tag == Tag::Int || left.tag == Tag::Bool
+                    || (left.tag == Tag::Float && std::isfinite(left.f) && std::trunc(left.f) == left.f)) {
+                    const long long needle = as_int(left);
+                    const RangeObj& range = as_range(right);
+                    if (range.step > 0) {
+                        found = needle >= range.start && needle < range.stop
+                            && (needle - range.start) % range.step == 0;
+                    } else {
+                        found = needle <= range.start && needle > range.stop
+                            && (range.start - needle) % (-range.step) == 0;
+                    }
+                }
+                break;
+            }
             default: throw Error("'in' is not supported for this value");
         }
         return make_bool(op == 12 ? found : !found);
@@ -1334,11 +1419,81 @@ Value VM::binary(int op, const Value& left, const Value& right) {
         } else if (left.tag == Tag::Int) {
             identical = left.i == right.i;
         } else if (left.tag == Tag::Float) {
-            identical = left.f == right.f;
+            identical = left.f == right.f && std::signbit(left.f) == std::signbit(right.f);
         } else {
             identical = left.obj == right.obj;
         }
         return make_bool(op == 14 ? identical : !identical);
+    }
+    if (op >= 18 && op <= 22) {
+        if (left.tag == Tag::Set && right.tag == Tag::Set && (op == 20 || op == 21 || op == 22)) {
+            const auto contains = [](const std::vector<Value>& items, const Value& needle) {
+                for (const Value& existing : items) {
+                    if (values_equal(existing, needle)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const auto& lhs = as_set(left).items;
+            const auto& rhs = as_set(right).items;
+            Value result = make_set();
+            auto& out = as_set(result).items;
+            if (op == 20) {
+                for (const Value& item : lhs) {
+                    if (contains(rhs, item)) {
+                        out.push_back(item);
+                    }
+                }
+            } else if (op == 21) {
+                out = lhs;
+                for (const Value& item : rhs) {
+                    if (!contains(out, item)) {
+                        out.push_back(item);
+                    }
+                }
+            } else {
+                for (const Value& item : lhs) {
+                    if (!contains(rhs, item)) {
+                        out.push_back(item);
+                    }
+                }
+                for (const Value& item : rhs) {
+                    if (!contains(lhs, item)) {
+                        out.push_back(item);
+                    }
+                }
+            }
+            return result;
+        }
+        if ((left.tag != Tag::Int && left.tag != Tag::Bool)
+            || (right.tag != Tag::Int && right.tag != Tag::Bool)) {
+            throw Error("unsupported operands for bitwise operation");
+        }
+        const long long first = as_int(left);
+        const long long second = as_int(right);
+        switch (op) {
+            case 18:
+                if (second < 0) throw Error("negative shift count");
+                if (first == 0) return make_int(0);
+                if (second >= 64) throw Error("integer shift overflow");
+                return make_int(static_cast<long long>(static_cast<unsigned long long>(first) << second));
+            case 19:
+                if (second < 0) throw Error("negative shift count");
+                if (second >= 64) return make_int(first < 0 ? -1 : 0);
+                return make_int(first < 0 ? ~((~first) >> second) : (first >> second));
+            case 20:
+                if (left.tag == Tag::Bool && right.tag == Tag::Bool) return make_bool(left.b && right.b);
+                return make_int(first & second);
+            case 21:
+                if (left.tag == Tag::Bool && right.tag == Tag::Bool) return make_bool(left.b || right.b);
+                return make_int(first | second);
+            case 22:
+                if (left.tag == Tag::Bool && right.tag == Tag::Bool) return make_bool(left.b != right.b);
+                return make_int(first ^ second);
+            default:
+                break;
+        }
     }
     if (left.tag == Tag::Str && right.tag == Tag::Str) {
         if (op == 1) {
@@ -1764,6 +1919,18 @@ Value VM::run() {
                 }
                 ++ip_;
                 break;
+            case 54: {  // UNARY_INVERT
+                Value operand = pop();
+                if (operand.tag == Tag::Int) {
+                    push(make_int(~operand.i));
+                } else if (operand.tag == Tag::Bool) {
+                    push(make_int(~(operand.b ? 1LL : 0LL)));
+                } else {
+                    throw Error("bad operand type for unary ~");
+                }
+                ++ip_;
+                break;
+            }
             case 6: {  // STACK
                 const long long which = instr.args.at(0);
                 if (which == 1) {
@@ -1821,11 +1988,7 @@ Value VM::run() {
             case 2: {  // CALL_KW (builtins only, like the reference VM)
                 const long long func_id = instr.args.at(0);
                 std::vector<Value> positional = pop_values(instr.args.at(1));
-                std::map<std::string, Value> keywords;
-                for (long long index = 0; index < instr.args.at(2); ++index) {
-                    Value value = pop();
-                    keywords[name(pop().i)] = value;
-                }
+                std::map<std::string, Value> keywords = pop_keywords(instr.args.at(2));
                 if (func_id >= 10000) {
                     throw Error("CALL_KW is not supported for user functions");
                 }
@@ -1846,13 +2009,9 @@ Value VM::run() {
                 }
                 break;
             }
-            case 40: {  // CALL_OBJ_KW
+            case 40: {  // CALL_OBJ_KW (keywords pushed on top of positional args)
+                std::map<std::string, Value> keywords = pop_keywords(instr.args.at(1));
                 std::vector<Value> args = pop_values(instr.args.at(0));
-                std::map<std::string, Value> keywords;
-                for (long long index = 0; index < instr.args.at(1); ++index) {
-                    Value value = pop();
-                    keywords[name(pop().i)] = value;
-                }
                 Value callable = pop();
                 call_value(callable, std::move(args), std::move(keywords));
                 break;
@@ -1948,6 +2107,7 @@ Value VM::run() {
                 std::vector<Value> values = pop_values(instr.args.at(0));
                 if (values.empty()) {
                     push(make_str(""));
+                    ++ip_;
                     break;
                 }
                 const Tag kind = values[0].tag;

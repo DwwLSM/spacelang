@@ -134,7 +134,7 @@ Representing programs or hidden payloads exclusively with whitespace characters 
 
 SpaceLang does not claim novelty for encoding instructions in whitespace; in fact, its unary space-count encoding is deliberately simpler and significantly larger per token than Whitespace's binary `{space, tab}` encoding (for instance, integer literals above `32767` and Unicode characters above `U+FFFF` exceed `MAX_LINE = 65535` unless transformed or avoided). SpaceLang's contribution is the **full systems and developer-tooling pipeline** built around the format:
 
-1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, and `*args`/`**kwargs` into a 53-opcode stack-machine IR, paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
+1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, bitwise operations, and `*args`/`**kwargs` into a 54-opcode stack-machine IR (IDs `0..52` and `54`, with `53` reserved for the embedded name-table trailer), paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
 2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++17 engine (`csrc/`), alongside a standalone Python-free C++17 runner (`native/spvm.cpp`).
 3. **Verified runtime and compiler bootstrapping:** Both a self-hosted interpreter (`bootstrap/sp_vm.sp`, demonstrated to depth 2) and a standalone self-hosting compiler (`native/spc.py` embedded in `compiler.exe`) that reproduces itself to a byte-identical fixed point (`stage2 == stage3`).
 4. **Browser-based visual debugging and verified sync:** The `OPT_SP` web debugger and `/studio` workspace run the reference toolchain in-browser via Pyodide, visualizing stacks, frames, and heap objects step by step and gating optional LLM-assisted Python mirror rewrites behind a two-tier verifier (exact instruction equality first, followed by sandboxed differential behavioral testing on generated inputs).
@@ -429,7 +429,7 @@ authoritative.
 | 25 | `RAISE` | — | Pop and raise an exception through active VM handlers. |
 | 26 | `TRY` | `catch_ip, finally_ip` | Enter a protected region; zero indicates an absent handler. |
 | 27 | `END_TRY` | — | Finish a protected region. |
-| 28 | `SETUP_WITH` | — | Push a value to the VM with-stack; this alone is not Python's full `with` protocol. |
+| 28 | `SETUP_WITH` | — | Pop and discard a context-manager operand; this alone is not Python's full `with` protocol. |
 | 29 | `HALT` | — | Stop; return the top stack value if available. |
 | 30 | `GET_ITER` | — | Replace an iterable with its iterator. |
 | 31 | `FOR_ITER` | `target` | Push the next iterator value, or pop exhausted iterator and jump. |
@@ -454,9 +454,10 @@ authoritative.
 | 50 | `DICT_UPDATE` | — | Pop a mapping and target dictionary, then update the target with mapping values. |
 | 51 | `BUILD_SET` | `count` | Pop values and build a set. |
 | 52 | `BUILD_SLICE` | — | Pop lower, upper, and step values; push a Python slice object. |
+| 54 | `UNARY_INVERT` | — | Pop one value and push its bitwise inversion (`~value`). |
 
 Opcode 53 is **not** an executable instruction. It marks an optional embedded
-JSON name-table trailer after `HALT`.
+JSON name-table trailer after `HALT` (`NAME_TABLE_OPCODE = 53`).
 
 ### Binary operation IDs
 
@@ -482,6 +483,11 @@ The left operand is popped before the right operand is applied as shown.
 | 15 | Non-identity (`left is not right`) |
 | 16 | Floor division (`left // right`) |
 | 17 | Exponentiation (`left ** right`) |
+| 18 | Bitwise left shift (`left << right`) |
+| 19 | Bitwise right shift (`left >> right`) |
+| 20 | Bitwise AND / set intersection (`left & right`) |
+| 21 | Bitwise OR / set union (`left \| right`) |
+| 22 | Bitwise XOR / set symmetric difference (`left ^ right`) |
 
 ### Stack operation IDs
 

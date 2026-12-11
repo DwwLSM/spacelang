@@ -110,6 +110,7 @@ ARITY = {
     50: 0,
     51: 1,
     52: 0,
+    54: 0,
 }
 
 HEX_DIGITS = "0123456789abcdef"
@@ -602,8 +603,6 @@ def call_builtin(func_id, args, keywords):
     if func_id == 14:
         return repr(args[0])
     if func_id == 15:
-        if len(args) >= 3:
-            return isinstance(args[0], args[1])
         return isinstance(args[0], args[1])
     if func_id == 16:
         if len(args) == 0:
@@ -654,6 +653,16 @@ def binary(op_id, left, right):
         return left is right
     if op_id == 15:
         return left is not right
+    if op_id == 18:
+        return left << right
+    if op_id == 19:
+        return left >> right
+    if op_id == 20:
+        return left & right
+    if op_id == 21:
+        return left | right
+    if op_id == 22:
+        return left ^ right
     vm_fail("unsupported binary operation " + str(op_id))
     return None
 
@@ -880,6 +889,11 @@ def run(code, funcs, names, globals_):
             right = stack.pop()
             left = stack.pop()
             stack.append(binary(instruction[1], left, right))
+            ip = ip + 1
+            continue
+
+        if op == 54:
+            stack.append(~stack.pop())
             ip = ip + 1
             continue
 
