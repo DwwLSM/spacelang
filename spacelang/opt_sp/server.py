@@ -201,6 +201,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         project_files_enabled: bool,
         stop_token: str | None,
         allowed_hosts: frozenset[str] = frozenset(),
+        proxy_hosts: frozenset[str] = frozenset(),
         llm_config: "LLMConfig | dict | None" = None,
         llm_bucket: TokenBucket | None = None,
         llm_gate: Gate | None = None,
@@ -212,6 +213,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.project_files_enabled = project_files_enabled
         self.stop_token = stop_token
         self.allowed_hosts = allowed_hosts
+        self.proxy_hosts = proxy_hosts
         self.llm_config = llm_config
         self.llm_bucket = llm_bucket or TokenBucket()
         self.sync_gate = sync_gate or llm_gate or Gate()
@@ -269,8 +271,13 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 self._send_json(403, {"error": "Cross-origin requests are disallowed."})
                 return False
             req_host, req_port = host_info
-            eff_origin_port = origin_port or (443 if parsed_origin.scheme.lower() == "https" else 80)
-            eff_req_port = req_port or (80 if self.server.server_address[1] == 80 else self.server.server_address[1])
+            origin_scheme = parsed_origin.scheme.lower()
+            default_origin_port = 443 if origin_scheme == "https" else 80
+            eff_origin_port = origin_port or default_origin_port
+            if req_host == "localhost" or is_loopback(req_host) or req_host not in self.proxy_hosts:
+                eff_req_port = req_port or self.server.server_address[1]
+            else:
+                eff_req_port = req_port or default_origin_port
             if origin_host != req_host or eff_origin_port != eff_req_port:
                 self._send_json(403, {"error": "Cross-origin requests are disallowed."})
                 return False
@@ -995,10 +1002,13 @@ def server(
     normalized_allowed: set[str] = set()
     if host and host not in ("0.0.0.0", "::"):
         normalized_allowed.add(host.strip().lower().strip("[]"))
+    explicit_proxy_hosts: set[str] = set()
     for item in allowed_hosts or ():
         cleaned = item.strip().lower().strip("[]")
         if cleaned:
             normalized_allowed.add(cleaned)
+            if cleaned != "localhost" and not is_loopback(cleaned):
+                explicit_proxy_hosts.add(cleaned)
     sync_gate = Gate()
     chat_gate = Gate()
     handler = partial(
@@ -1008,6 +1018,7 @@ def server(
         project_files_enabled=allow_project_files,
         stop_token=_stop_token,
         allowed_hosts=frozenset(normalized_allowed),
+        proxy_hosts=frozenset(explicit_proxy_hosts),
         llm_config=llm,
         llm_bucket=TokenBucket(effective_llm.rate_limit_rpm, effective_llm.rate_limit_burst),
         llm_gate=sync_gate,

@@ -241,6 +241,29 @@ def test_batch2_c11_c12_try_finally_def_fallthrough_and_repeated_large_ints():
     assert VM(opt_try).run() == 31
     assert VM(decode(encode(opt_try))).run() == 31
 
+    # R13: Exercise C11 with constant_pool=True so IP 0 actually shifts by prepended initializers.
+    try_shift_instrs = [
+        Instr(OP.PUSH_INT, [77]),
+        Instr(OP.TRY, [0, 4]),      # ip=1: catch=0 (none), finally=4
+        Instr(OP.PUSH_INT, [77]),   # repeated int > 5 triggers constant_pool shifting ip 0 -> 2
+        Instr(OP.END_TRY),
+        Instr(OP.PUSH_INT, [20]),   # ip=4: finally
+        Instr(OP.END_TRY),
+        Instr(OP.OP, [1]),          # 77 + 20 = 97
+        Instr(OP.OP, [1]),          # 77 + 97 = 174
+        Instr(OP.HALT),
+    ]
+    shift_funcs, shift_tries = build_program_tables(try_shift_instrs)
+    opt_shift = optimize(
+        Program(instrs=try_shift_instrs, funcs=shift_funcs, try_table=shift_tries),
+        constant_pool=True,
+    )
+    try_ops = [ins for ins in opt_shift.instrs if ins.op == OP.TRY]
+    assert len(try_ops) == 1 and try_ops[0].args[0] == 0
+    assert opt_shift.try_table[0][0] > 1 and opt_shift.try_table[0][2] == 0
+    assert VM(opt_shift).run() == 174
+    assert VM(decode(encode(opt_shift, include_names=True))).run() == 174
+
     # C12: CALL_USER before DEF fallthrough must NOT drop code after DEF's body.
     def_fallthrough = Program(
         instrs=[

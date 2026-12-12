@@ -182,6 +182,8 @@ def test_assemble_allows_large_push_int_without_wire_roundtrip():
         "line1\r\nline2\tindented",
         "trailing\\",
         'mix "quotes" and \'apostrophes\' ; # ok',
+        "a\x0bb\x0cc\x1cd\x85e\u2028f\u2029g",
+        "\x00null\x7fdel",
     ],
 )
 def test_batch2_asm_disasm_roundtrip_special_strings(text):
@@ -190,6 +192,7 @@ def test_batch2_asm_disasm_roundtrip_special_strings(text):
 
     prog = compile_py(f"x = {text!r}\n")
     asm_text = disasm(prog)
+    assert "\x0b" not in asm_text and "\x0c" not in asm_text and "\u2028" not in asm_text and "\u2029" not in asm_text
     restored = assemble(asm_text)
     vm = VM(restored)
     vm.run()
@@ -199,3 +202,7 @@ def test_batch2_asm_disasm_roundtrip_special_strings(text):
 def test_batch2_asm_rejects_unterminated_string():
     with pytest.raises(ParseError, match="unterminated"):
         assemble('PUSH_STR "unterminated\nHALT\n')
+    with pytest.raises(ParseError, match=r"invalid \\x escape"):
+        assemble('PUSH_STR "\\xZZ"\nHALT\n')
+    with pytest.raises(ParseError, match=r"invalid \\u escape"):
+        assemble('PUSH_STR "\\u12"\nHALT\n')

@@ -136,6 +136,19 @@ class LLMConfig:
         )
 
 
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+})
+_OBFUSCATED_NUMERIC_HOST_RE = re.compile(
+    r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$",
+    re.IGNORECASE,
+)
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+
+
 def _validate_base_url(raw_url: str) -> str:
     """Validate an LLM endpoint URL while keeping localhost/LAN Ollama/LM Studio working."""
     text = raw_url.strip()
@@ -153,14 +166,33 @@ def _validate_base_url(raw_url: str) -> str:
         _ = parsed.port
     except ValueError as error:
         raise LLMError("bad_config", "base URL has an invalid port") from error
+    raw_path = parsed.path or ""
+    if any(seg in (".", "..") for seg in raw_path.split("/")) or _ENCODED_TRAVERSAL_RE.search(raw_path):
+        raise LLMError(
+            "bad_config",
+            "base URL path must not contain dot or encoded traversal segments",
+        )
+    host_lower = parsed.hostname.lower().rstrip(".")
+    if host_lower in _BLOCKED_METADATA_HOSTS:
+        raise LLMError(
+            "bad_config",
+            "cloud metadata hostnames are disallowed for LLM base URLs",
+        )
     try:
         ip = ipaddress.ip_address(parsed.hostname)
     except ValueError:
         ip = None
-    if ip is not None and (ip.is_link_local or ip.is_unspecified):
+    if ip is not None:
+        effective_ip = getattr(ip, "ipv4_mapped", None) or ip
+        if effective_ip.is_link_local or effective_ip.is_unspecified:
+            raise LLMError(
+                "bad_config",
+                "link-local and unspecified IP addresses are disallowed for LLM base URLs",
+            )
+    elif _OBFUSCATED_NUMERIC_HOST_RE.fullmatch(host_lower):
         raise LLMError(
             "bad_config",
-            "link-local and unspecified IP addresses are disallowed for LLM base URLs",
+            "obfuscated numeric IP hostnames are disallowed for LLM base URLs",
         )
     return text.rstrip("/")
 

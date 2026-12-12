@@ -34,36 +34,55 @@ def _as_int(token: str, line: int) -> int:
         raise ParseError(line=line, ip=0, msg=f"invalid integer literal: {token}") from exc
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
 def _parse_string_literal(token: str, line: int) -> list[int]:
     if len(token) < 2 or token[0] != token[-1] or token[0] not in {'"', "'"}:
         raise ParseError(line=line, ip=0, msg=f"invalid string literal: {token}")
     value = token[1:-1]
     out: list[int] = []
-    escaped = False
-    current = []
-    for ch in value:
-        if escaped:
-            if ch == "n":
-                current.append("\n")
-            elif ch == "r":
-                current.append("\r")
-            elif ch == "t":
-                current.append("\t")
-            elif ch == "\\":
-                current.append("\\")
-            elif ch in {'"', "'"}:
-                current.append(ch)
-            else:
-                current.append(ch)
-            escaped = False
-        elif ch == "\\":
-            escaped = True
+    i = 0
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if ch != "\\":
+            out.append(ord(ch))
+            i += 1
+            continue
+        if i + 1 >= n:
+            raise ParseError(line=line, ip=0, msg=f"unterminated escape in string literal: {token}")
+        esc = value[i + 1]
+        if esc == "n":
+            out.append(0x0A)
+            i += 2
+        elif esc == "r":
+            out.append(0x0D)
+            i += 2
+        elif esc == "t":
+            out.append(0x09)
+            i += 2
+        elif esc == "\\":
+            out.append(0x5C)
+            i += 2
+        elif esc in {'"', "'"}:
+            out.append(ord(esc))
+            i += 2
+        elif esc == "x":
+            hex_part = value[i + 2 : i + 4]
+            if len(hex_part) != 2 or not all(c in _HEX_DIGITS for c in hex_part):
+                raise ParseError(line=line, ip=0, msg=f"invalid \\x escape in string literal: {token}")
+            out.append(int(hex_part, 16))
+            i += 4
+        elif esc == "u":
+            hex_part = value[i + 2 : i + 6]
+            if len(hex_part) != 4 or not all(c in _HEX_DIGITS for c in hex_part):
+                raise ParseError(line=line, ip=0, msg=f"invalid \\u escape in string literal: {token}")
+            out.append(int(hex_part, 16))
+            i += 6
         else:
-            current.append(ch)
-    if escaped:
-        raise ParseError(line=line, ip=0, msg=f"unterminated escape in string literal: {token}")
-    for ch in current:
-        out.append(ord(ch))
+            out.append(ord(esc))
+            i += 2
     return out
 
 
@@ -125,7 +144,7 @@ def assemble(src: str) -> Program:
     enddef_markers: list[tuple[int, int]] = []
     saw_v0 = False
     saw_v1 = False
-    lines = src.splitlines()
+    lines = [line[:-1] if line.endswith("\r") else line for line in src.split("\n")]
 
     for line_no, raw in enumerate(lines, start=1):
         tokens = _split_tokens(raw.strip(), line_no)

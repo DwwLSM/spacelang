@@ -209,3 +209,21 @@ def test_batch2_first_difference_labels_and_convert_large_int():
     vm_asm = VM(assemble(res["texts"]["spasm"]))
     vm_asm.run()
     assert vm_asm.globals_["x"] == 100000
+
+    # R7: Large-int fallback does not fold unrelated arithmetic (2 + 3) or inject __const0,
+    # and spasm -> sp conversion also compresses large ints cleanly.
+    res_no_fold = convert("a = 100000\nb = 100000\nc = 2 + 3\n", "py")
+    assert res_no_fold["ok"] is True, res_no_fold
+    assert "__const0" not in res_no_fold["texts"]["spasm"]
+    assert "PUSH_INT 2" in res_no_fold["texts"]["spasm"]
+    assert "PUSH_INT 3" in res_no_fold["texts"]["spasm"]
+
+    res_spasm = convert("PUSH_INT 100000\nHALT\n", "spasm")
+    assert res_spasm["ok"] is True, res_spasm
+    assert VM(decode(res_spasm["texts"]["sp"])).run() == 100000
+
+    # R12: _first_difference / _describe must never dump the full stack_names symbol-table tuple.
+    diff_res = verify_py('print(1, 2, end=",")\n', _asm('print(1, 2, sep=",")\n'), mode="exact")
+    assert diff_res["ok"] is False and diff_res["first"] is not None
+    assert "((" not in diff_res["first"]["want"] and "((" not in diff_res["first"]["got"]
+    assert "sep" in diff_res["first"]["want"] and "end" in diff_res["first"]["got"]

@@ -8,6 +8,7 @@ treated as code.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import socket
@@ -15,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from typing import Any, Iterator
 
 DEFAULT_TIMEOUT = 90.0
@@ -28,10 +30,23 @@ _NO_TEMPLATE_KWARGS_ENDPOINTS: set[str] = set()
 _NO_TEMPLATE_KWARGS_LOCK = threading.Lock()
 
 
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+})
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse HTTP 3xx redirects so API keys and requests never bounce off-origin."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:  # noqa: BLE001
+                pass
         raise LLMError(
             "upstream_error",
             f"upstream returned redirect HTTP {code}, which is disallowed",
@@ -39,7 +54,63 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+def _build_safe_opener() -> urllib.request.OpenerDirector:
+    """Build an OpenerDirector that permits only HTTP/HTTPS and blocks redirects."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        _NoRedirectHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_OPENER = _build_safe_opener()
+
+
+def _is_disallowed_ip(raw_addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw_addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    effective = getattr(ip, "ipv4_mapped", None) or ip
+    return effective.is_link_local or effective.is_unspecified
+
+
+def _validate_connect_url(url: str) -> None:
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise LLMError("bad_config", "base URL must be http:// or https://")
+    if not parsed.hostname:
+        raise LLMError("bad_config", "base URL must include a hostname")
+    host_lower = parsed.hostname.lower().rstrip(".")
+    if host_lower in _BLOCKED_METADATA_HOSTS:
+        raise LLMError("bad_config", "cloud metadata hostnames are disallowed for LLM base URLs")
+    if _is_disallowed_ip(parsed.hostname):
+        raise LLMError(
+            "bad_config",
+            "link-local and unspecified IP addresses are disallowed for LLM base URLs",
+        )
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as error:
+        raise LLMError("bad_config", "base URL has an invalid port") from error
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
+            raise LLMError(
+                "bad_config",
+                "resolved link-local or unspecified IP address is disallowed for LLM base URLs",
+            )
 
 
 class LLMError(Exception):
@@ -148,6 +219,7 @@ def _read_bounded(response: Any, limit: int = _MAX_RESPONSE_BYTES) -> bytes:
 
 
 def _build_chat_request(url: str, api_key: str, payload: dict[str, Any]) -> urllib.request.Request:
+    _validate_connect_url(url)
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),

@@ -360,6 +360,14 @@ def _check_value_size(
             raise SandboxAbort("resource_limit", "container length exceeds sandbox limit")
 
 
+def _max_int_str_digits(base: int, max_int_bits: int) -> int:
+    if base in (0, 2):
+        return max_int_bits + 16
+    if 3 <= base <= 36:
+        return max(64, int(math.ceil(max_int_bits / math.log2(base))) + 16)
+    return max_int_bits + 16
+
+
 def _make_sandbox_builtins(
     *,
     stdin_lines: tuple[str, ...] = (),
@@ -395,8 +403,11 @@ def _make_sandbox_builtins(
         return line
 
     def safe_int(*args: Any, **kwargs: Any) -> int:
-        if args and isinstance(args[0], (str, bytes, bytearray)) and len(args[0]) > 5000:
-            raise SandboxAbort("resource_limit", "int() string input exceeds sandbox limit")
+        if args and isinstance(args[0], (str, bytes, bytearray)):
+            raw_base = args[1] if len(args) >= 2 else kwargs.get("base", 10)
+            if isinstance(raw_base, int):
+                if len(args[0]) > _max_int_str_digits(int(raw_base), max_int_bits):
+                    raise SandboxAbort("resource_limit", "int() string input exceeds sandbox limit")
         result = int(*args, **kwargs)
         _check_value_size(result, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
         return result
@@ -424,7 +435,11 @@ def _make_sandbox_builtins(
 
     def safe_range(*args: Any) -> range:
         result = range(*args)
-        if len(result) > max_seq_len:
+        try:
+            rlen = len(result)
+        except OverflowError as exc:
+            raise SandboxAbort("resource_limit", "range size exceeds sandbox limit") from exc
+        if rlen > max_seq_len:
             raise SandboxAbort("resource_limit", "range size exceeds sandbox limit")
         return result
 
@@ -454,8 +469,8 @@ def _make_sandbox_builtins(
             raise SandboxAbort("unsafe_operation", "setattr attribute name must be a plain str in sandbox")
         if str.startswith(attr, "_"):
             raise SandboxAbort("unsafe_operation", f"setattr on {attr!r} is disallowed in sandbox")
-        if isinstance(obj, (types.ModuleType, type, Closure)):
-            raise SandboxAbort("unsafe_operation", "mutating module/type/closure attributes is disallowed in sandbox")
+        if isinstance(obj, (types.ModuleType, type, Closure, Cell)):
+            raise SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox")
         setattr(obj, attr, value)
 
     def _blocked(name: str) -> Callable[..., Any]:
@@ -733,7 +748,14 @@ def _check_method_call(
                     max_repl = len(val)
             if recv_len * max_repl > max_seq_len:
                 raise SandboxAbort("resource_limit", "translate result exceeds sandbox limit")
-        elif not isinstance(table, (list, tuple, str)):
+        elif type(table) in (list, tuple):
+            max_repl = 1
+            for val in table:
+                if isinstance(val, str) and len(val) > max_repl:
+                    max_repl = len(val)
+            if recv_len * max_repl > max_seq_len:
+                raise SandboxAbort("resource_limit", "translate result exceeds sandbox limit")
+        elif type(table) is not str:
             raise SandboxAbort("unsafe_operation", "custom translate mapping is disallowed in sandbox")
         return
     if (method_name == "extend" and isinstance(receiver, (list, bytearray))) or (
@@ -848,17 +870,20 @@ class SafeVM(PythonVM):
             if positional and not keywords:
                 try:
                     probe = range(*positional)
-                except TypeError:
+                except (TypeError, ValueError):
                     return
-                if len(probe) > self._max_seq_len:
+                try:
+                    rlen = len(probe)
+                except OverflowError as exc:
+                    raise SandboxAbort("resource_limit", "range size exceeds sandbox limit") from exc
+                if rlen > self._max_seq_len:
                     raise SandboxAbort("resource_limit", "range size exceeds sandbox limit")
             return
         if ctor is int:
             if positional and isinstance(positional[0], (str, bytes, bytearray)):
                 base = positional[1] if len(positional) >= 2 else keywords.get("base", 10)
                 if isinstance(base, int):
-                    max_digits = max(64, int(self._max_int_bits * 0.35) + 8)
-                    if len(positional[0]) > max_digits:
+                    if len(positional[0]) > _max_int_str_digits(int(base), self._max_int_bits):
                         raise SandboxAbort("resource_limit", "integer literal exceeds sandbox limit")
             return
         if ctor in (list, tuple, set, frozenset, dict, str):
@@ -948,12 +973,16 @@ class SafeVM(PythonVM):
         if not instr.args:
             return
         self._guard_dunder(instr)
-        if self.stack and isinstance(self.stack[-1], (types.ModuleType, type, Closure)):
-            raise SandboxAbort("unsafe_operation", "mutating module/type/closure attributes is disallowed in sandbox")
+        if self.stack and isinstance(self.stack[-1], (types.ModuleType, type, Closure, Cell)):
+            raise SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox")
 
     def _guard_store_local(self, instr: Instr) -> None:
-        if instr.args and int(instr.args[0]) > DEFAULT_MAX_LOCAL_SLOT:
-            raise SandboxAbort("resource_limit", "local slot index exceeds sandbox limit")
+        if instr.args:
+            slot = int(instr.args[0])
+            if slot < 0:
+                raise SandboxAbort("unsafe_operation", "negative local slot index is disallowed")
+            if slot > DEFAULT_MAX_LOCAL_SLOT:
+                raise SandboxAbort("resource_limit", "local slot index exceeds sandbox limit")
 
     def _guard_store_index(self, _instr: Instr) -> None:
         if len(self.stack) < 3:
@@ -1667,6 +1696,29 @@ def _short_repr(value: Any, limit: int = 80) -> str:
     return text
 
 
+_LEGACY_TEMP_RE = re.compile(r"^__spacelang_temp_\d+$")
+
+
+def _has_legacy_default_temps(program: Program, func_id: int) -> bool:
+    """Detect pre-Batch-2 default-argument temp bindings immediately preceding OP.DEF."""
+    if any(name.startswith("__spacelang_temp_default_") for name in program.names):
+        return False
+    bounds = program.funcs.get(func_id)
+    if bounds is None:
+        return False
+    def_ip = bounds[0] - 1
+    if def_ip <= 0 or def_ip >= len(program.instrs):
+        return False
+    if OP(program.instrs[def_ip].op) != OP.DEF:
+        return False
+    prev = program.instrs[def_ip - 1]
+    if OP(prev.op) != OP.STORE_GLOBAL or not prev.args:
+        return False
+    reverse_names = {int(v): k for k, v in program.names.items()}
+    prev_name = reverse_names.get(int(prev.args[0]), "")
+    return bool(_LEGACY_TEMP_RE.fullmatch(prev_name))
+
+
 def _default_temp_values(globals_dict: dict[str, Any], func_id: int) -> list[Any]:
     prefix = f"__spacelang_temp_default_{func_id}_"
     indexed: list[tuple[int, str, Any]] = []
@@ -1734,7 +1786,7 @@ def _compare_returned_closures(
     if not _values_equal(w_kw_def, g_kw_def):
         return "mismatch", f"<closure kwdefaults={_short_repr(w_kw_def)}>", f"<closure kwdefaults={_short_repr(g_kw_def)}>"
     if depth >= 2:
-        return "limited", None, "nested closure depth exceeded verification limit"
+        return "unverifiable", None, "nested closure depth exceeded verification limit"
 
     probe_inputs = _generate_inputs(w_arity, [], limit=8)
     probes_run = 0
@@ -1830,7 +1882,7 @@ def _compare_returned_closures(
         elif kind == "match":
             saw_match = True
     if probes_run == 0:
-        return "limited", None, "returned closure could not be probed with positional arguments"
+        return "unverifiable", None, "returned closure could not be probed with positional arguments"
     if not saw_match and saw_limited:
         return "both_limited", None, None
     return "match", None, None
@@ -2018,7 +2070,20 @@ def _pair_toplevel_functions(
 
 # --- Deterministic input generator ------------------------------------------
 
-def _typed_key(value: Any, _seen: set[int] | None = None, _depth: int = 0) -> Any:
+_MAX_TYPED_KEY_NODES = 2_000
+
+
+def _typed_key(
+    value: Any,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> Any:
+    if _budget is None:
+        _budget = [_MAX_TYPED_KEY_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        return ("<budget>", type(value).__name__)
     if isinstance(value, float):
         return ("float", "nan" if math.isnan(value) else value)
     if isinstance(value, (int, bool, str, bytes, type(None))):
@@ -2034,20 +2099,20 @@ def _typed_key(value: Any, _seen: set[int] | None = None, _depth: int = 0) -> An
         _seen.add(obj_id)
         try:
             if isinstance(value, tuple):
-                return ("tuple", tuple(_typed_key(item, _seen, _depth + 1) for item in value))
+                return ("tuple", tuple(_typed_key(item, _seen, _depth + 1, _budget) for item in value))
             if isinstance(value, list):
-                return ("list", tuple(_typed_key(item, _seen, _depth + 1) for item in value))
+                return ("list", tuple(_typed_key(item, _seen, _depth + 1, _budget) for item in value))
             if isinstance(value, dict):
                 return (
                     "dict",
                     tuple(
-                        (_typed_key(k, _seen, _depth + 1), _typed_key(v, _seen, _depth + 1))
+                        (_typed_key(k, _seen, _depth + 1, _budget), _typed_key(v, _seen, _depth + 1, _budget))
                         for k, v in value.items()
                     ),
                 )
             return (
                 type(value).__name__,
-                tuple(sorted((_typed_key(item, _seen, _depth + 1) for item in value), key=repr)),
+                tuple(sorted((_typed_key(item, _seen, _depth + 1, _budget) for item in value), key=repr)),
             )
         finally:
             _seen.discard(obj_id)
@@ -2416,7 +2481,11 @@ def _run_behavioral_verification(
         functions_tested.append(label)
         want_defaults = _default_temp_values(want_base_globals, want_fn.func_id)
         got_defaults = _default_temp_values(got_base_globals, got_fn.func_id)
-        if not _values_equal(want_defaults, got_defaults):
+        skip_legacy_default_check = (
+            (not want_defaults and bool(got_defaults) and _has_legacy_default_temps(want_program, want_fn.func_id))
+            or (bool(want_defaults) and not got_defaults and _has_legacy_default_temps(got_program, got_fn.func_id))
+        )
+        if not skip_legacy_default_check and not _values_equal(want_defaults, got_defaults):
             return _fail(
                 "not_equivalent",
                 f"default argument values changed for {label}: expected {_short_repr(want_defaults)}, got {_short_repr(got_defaults)}",
@@ -2496,6 +2565,8 @@ def _run_behavioral_verification(
                     )
                     if closure_status == "impure":
                         return _fail("not_verifiable_impure", got_desc or "unsafe operation disallowed in sandbox")
+                    if closure_status == "unverifiable":
+                        return _fail("not_verifiable", got_desc or "returned closure could not be verified")
                     if closure_status == "limited":
                         return _fail("not_verifiable_timeout", got_desc or "program exceeded sandbox resource limits")
                     equal = closure_status in ("match", "both_limited")
@@ -2665,6 +2736,8 @@ def _run_behavioral_verification(
                     )
                     if closure_status == "impure":
                         return _fail("not_verifiable_impure", got_desc or "unsafe operation disallowed in sandbox")
+                    if closure_status == "unverifiable":
+                        return _fail("not_verifiable", got_desc or "returned closure could not be verified")
                     if closure_status == "limited":
                         return _fail("not_verifiable_timeout", got_desc or "program exceeded sandbox resource limits")
                     equal = closure_status in ("match", "both_limited")

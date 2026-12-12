@@ -534,6 +534,8 @@ class VM:
                 if frame is None:
                     raise UndefinedName(line=0, ip=self.ip, msg="STORE_LOCAL outside function")
                 slot = int(args[0])
+                if slot < 0:
+                    raise UndefinedName(line=instr.line, ip=self.ip, msg=f"invalid local slot {slot}")
                 value = self._pop("local value")
                 while len(frame.locals) <= slot:
                     frame.locals.append(None)
@@ -553,6 +555,8 @@ class VM:
                 if frame is None:
                     raise UndefinedName(line=instr.line, ip=self.ip, msg="CELLIFY outside function")
                 slot = int(args[0])
+                if slot < 0:
+                    raise UndefinedName(line=instr.line, ip=self.ip, msg=f"invalid local slot {slot}")
                 while len(frame.locals) <= slot:
                     frame.locals.append(None)
                     frame.initialized.append(False)
@@ -567,7 +571,7 @@ class VM:
                 if frame is None:
                     raise UndefinedName(line=instr.line, ip=self.ip, msg="LOAD_CELL_REF outside function")
                 slot = int(args[0])
-                if slot >= len(frame.locals) or not isinstance(frame.locals[slot], Cell):
+                if slot < 0 or slot >= len(frame.locals) or not isinstance(frame.locals[slot], Cell):
                     raise UndefinedName(line=instr.line, ip=self.ip, msg=f"local slot {slot} is not a cell")
                 self._push(frame.locals[slot])
                 self.ip += 1
@@ -578,7 +582,7 @@ class VM:
                 if frame is None:
                     raise UndefinedName(line=instr.line, ip=self.ip, msg="LOAD_DEREF outside function")
                 index = int(args[0])
-                if index >= len(frame.closure_cells):
+                if index < 0 or index >= len(frame.closure_cells):
                     raise UndefinedName(line=instr.line, ip=self.ip, msg=f"undefined closure cell {index}")
                 self._push(frame.closure_cells[index])
                 self.ip += 1

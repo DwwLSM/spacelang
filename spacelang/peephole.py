@@ -439,11 +439,12 @@ def _compress_source(program: Program) -> Program:
 def optimize(
     program: Program,
     *,
+    fold: bool = True,
     constant_pool: bool = True,
     dead_code: bool = True,
     compress_source: bool = False,
 ) -> Program:
-    optimized = _fold_pass(program)
+    optimized = _fold_pass(program) if fold else program
     if dead_code:
         optimized = _dead_code_pass(optimized)
     if constant_pool:

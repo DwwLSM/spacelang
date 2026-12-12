@@ -128,14 +128,21 @@ def convert(source: str, src: str) -> dict[str, Any]:
     try:
         if src != "sp":
             # The name table must be embedded, otherwise the assembly loses
-            # every symbol on the way back. Fall back to --compress-source for
-            # Python inputs containing large integer literals (> 32767).
+            # every symbol on the way back. Fall back to integer-only source
+            # compression (without folding/constant-pooling/DCE) when an
+            # integer literal exceeds MAX_LINE.
             try:
                 texts["sp"] = encode(program, include_names=True)
             except EncodingError:
-                if src != "py":
+                if src not in ("py", "spasm"):
                     raise
-                compressed = optimize(program, compress_source=True)
+                compressed = optimize(
+                    program,
+                    fold=False,
+                    constant_pool=False,
+                    dead_code=False,
+                    compress_source=True,
+                )
                 texts["sp"] = encode(compressed, include_names=True)
                 program = compressed
         if src != "spasm":
@@ -161,16 +168,35 @@ def annotate(spasm_src: str) -> dict[str, Any]:
 
 def _describe(entry: tuple[int, tuple]) -> str:
     try:
-        name = OP(entry[0]).name
+        op: OP | None = OP(entry[0])
+        name = op.name
     except ValueError:
+        op = None
         name = str(entry[0])
-    return name if not entry[1] else f"{name} " + " ".join(str(arg) for arg in entry[1])
+    args = entry[1]
+    if op in _STACK_NAME_OPS and args and isinstance(args[-1], tuple):
+        args = args[:-1]
+    return name if not args else f"{name} " + " ".join(str(arg) for arg in args)
 
 
 def _first_difference(want, got) -> dict | None:
     for index, (left, right) in enumerate(zip(want, got)):
         if left != right:
-            return {"index": index, "want": _describe(left), "got": _describe(right)}
+            want_desc = _describe(left)
+            got_desc = _describe(right)
+            if want_desc == got_desc and left[0] == right[0] and left[1] and right[1]:
+                left_names = dict(left[1][-1]) if isinstance(left[1][-1], tuple) else {}
+                right_names = dict(right[1][-1]) if isinstance(right[1][-1], tuple) else {}
+                diff_ids = sorted(
+                    key for key in (set(left_names) | set(right_names))
+                    if left_names.get(key) != right_names.get(key)
+                )[:4]
+                if diff_ids:
+                    w_diff = ", ".join(f"{k}={left_names.get(k)!r}" for k in diff_ids)
+                    g_diff = ", ".join(f"{k}={right_names.get(k)!r}" for k in diff_ids)
+                    want_desc = f"{want_desc} [names: {w_diff}]"
+                    got_desc = f"{got_desc} [names: {g_diff}]"
+            return {"index": index, "want": want_desc, "got": got_desc}
     if len(want) != len(got):
         if len(want) > len(got):
             return {"index": len(got), "want": "assembly continues", "got": "python ends"}

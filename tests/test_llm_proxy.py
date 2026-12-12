@@ -872,13 +872,15 @@ def test_resolve_config_does_not_leak_server_key_to_foreign_base_url():
     sub_path = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/v1/admin"})
     assert sub_path.api_key is None
 
-    # Equivalent canonicalized paths keep the server key (trailing slash, leading //, dot segments).
+    # Equivalent canonicalized paths keep the server key (trailing slash, leading //);
+    # dot-segments (../) are rejected upfront as bad_config (R2).
     trailing = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/v1/"})
     assert trailing.api_key == "server-secret"
     double_slash = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example//v1"})
     assert double_slash.api_key == "server-secret"
-    dot_seg = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/a/../v1"})
-    assert dot_seg.api_key == "server-secret"
+    with pytest.raises(LLMError) as dot_err:
+        resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/a/../v1"})
+    assert dot_err.value.code == "bad_config"
 
 
 def test_resolve_config_verify_mode_precedence(monkeypatch):
@@ -1638,3 +1640,106 @@ def test_batch1_c6_c7_url_validation_redirects_and_dotenv_isolation(tmp_path, mo
     cfg_both = resolve_config()
     assert cfg_both.base_url == "http://127.0.0.1:11434/v1"
     assert cfg_both.api_key == "local-key"
+
+
+def test_batch25_r1_https_reverse_proxy_origin_and_r2_r10_ssrf_hardening():
+    import http.client
+    import urllib.request
+    from spacelang.llm_client import _NoRedirectHandler, _OPENER, chat
+
+    def _send(port: int, path: str, headers: dict[str, str]) -> int:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.putrequest("GET", path, skip_host=True)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status
+        finally:
+            conn.close()
+
+    # R1: HTTPS reverse proxy with --allowed-host accepts matching Origin without :8000 port.
+    httpd, _url = server(
+        port=0,
+        host="127.0.0.1",
+        open_browser=False,
+        blocking=False,
+        allowed_hosts=("proxy.app.github.dev",),
+    )
+    port = httpd.server_address[1]
+    try:
+        assert _send(
+            port,
+            "/api/llm-status",
+            {
+                "Host": "proxy.app.github.dev",
+                "Origin": "https://proxy.app.github.dev",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        ) == 200
+        assert _send(
+            port,
+            "/api/llm-status",
+            {
+                "Host": "proxy.app.github.dev:443",
+                "Origin": "https://proxy.app.github.dev",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        ) == 200
+        assert _send(
+            port,
+            "/api/llm-status",
+            {
+                "Host": "proxy.app.github.dev",
+                "Origin": "https://proxy.app.github.dev:9999",
+            },
+        ) == 403
+        # Direct loopback host still enforces strict local port (https:443 != bound port) -> 403
+        assert _send(
+            port,
+            "/api/llm-status",
+            {
+                "Host": "127.0.0.1",
+                "Origin": "https://127.0.0.1",
+            },
+        ) == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # R2: IPv4-mapped IPv6, decimal/hex/octal IPs, metadata domains, dot/encoded traversal blocked.
+    for bad_url in (
+        "http://[::ffff:169.254.169.254]/v1",
+        "http://[::ffff:0.0.0.0]/v1",
+        "http://2852039166/v1",
+        "http://0xa9fea9fe/v1",
+        "http://0251.0376.0251.0376/v1",
+        "http://metadata.google.internal/v1",
+        "https://trusted.example/litellm/v1/foo/..",
+        "https://trusted.example/litellm/v1/%2e%2e/admin",
+    ):
+        with pytest.raises(LLMError) as exc:
+            resolve_config({"base_url": bad_url})
+        assert exc.value.code == "bad_config", bad_url
+
+    # R10: _OPENER excludes FileHandler / FTPHandler; file:// rejected directly;
+    # and _NoRedirectHandler closes fp before raising.
+    handler_types = tuple(type(h) for h in _OPENER.handlers)
+    assert urllib.request.FileHandler not in handler_types
+    assert urllib.request.FTPHandler not in handler_types
+    with pytest.raises(LLMError) as file_exc:
+        chat("file:///etc/passwd", "k", "m", [{"role": "user", "content": "hi"}])
+    assert file_exc.value.code == "bad_config"
+
+    closed = {"flag": False}
+
+    class _FakeFP:
+        def close(self):
+            closed["flag"] = True
+
+    with pytest.raises(LLMError) as redir_exc:
+        _NoRedirectHandler().redirect_request(None, _FakeFP(), 302, "Found", {}, "http://example.com")
+    assert redir_exc.value.code == "upstream_error"
+    assert closed["flag"] is True

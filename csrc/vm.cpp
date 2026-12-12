@@ -1001,7 +1001,26 @@ void check_sandbox_method_call(
             if (recv_len > 0 && static_cast<std::size_t>(recv_len) > max_seq_len / max_repl) {
                 throw SandboxAbort("resource_limit", "translate result exceeds sandbox limit");
             }
-        } else if (!PyList_Check(table) && !PyTuple_Check(table) && !PyUnicode_Check(table)) {
+        } else if (PyList_CheckExact(table) || PyTuple_CheckExact(table)) {
+            const Py_ssize_t tlen = PyList_CheckExact(table)
+                ? PyList_GET_SIZE(table)
+                : PyTuple_GET_SIZE(table);
+            std::size_t max_repl = 1;
+            for (Py_ssize_t idx = 0; idx < tlen; ++idx) {
+                PyObject* v = PyList_CheckExact(table)
+                    ? PyList_GET_ITEM(table, idx)
+                    : PyTuple_GET_ITEM(table, idx);
+                if (PyUnicode_Check(v)) {
+                    const std::size_t vlen = static_cast<std::size_t>(PyUnicode_GET_LENGTH(v));
+                    if (vlen > max_repl) {
+                        max_repl = vlen;
+                    }
+                }
+            }
+            if (recv_len > 0 && static_cast<std::size_t>(recv_len) > max_seq_len / max_repl) {
+                throw SandboxAbort("resource_limit", "translate result exceeds sandbox limit");
+            }
+        } else if (!PyUnicode_CheckExact(table)) {
             throw SandboxAbort("unsafe_operation", "custom translate mapping is disallowed in sandbox");
         }
         return;
@@ -1080,9 +1099,9 @@ void check_sandbox_type_constructor_call(
         if (!positional.empty()) {
             PyObject* first = positional[0].ptr();
             if (PyLong_Check(first) && !PyBool_Check(first)) {
-                std::uint64_t mag = 0;
+                std::uint64_t pos_val = 0;
                 bool overflowed = false;
-                if (extract_pyobj_int_abs(first, mag, overflowed) && (overflowed || mag > max_seq_len)) {
+                if (extract_pyobj_positive_int(first, pos_val, overflowed) && (overflowed || pos_val > max_seq_len)) {
                     throw SandboxAbort("resource_limit", "bytes allocation exceeds sandbox limit");
                 }
             } else {
@@ -1124,10 +1143,34 @@ void check_sandbox_type_constructor_call(
         if (!positional.empty()) {
             PyObject* first = positional[0].ptr();
             if (PyUnicode_Check(first) || PyBytes_Check(first) || PyByteArray_Check(first)) {
+                long long base = 10;
+                PyObject* base_obj = nullptr;
+                if (positional.size() >= 2) {
+                    base_obj = positional[1].ptr();
+                } else if (keywords != nullptr) {
+                    PyObject* kw_base = PyDict_GetItemString(keywords->ptr(), "base");
+                    if (kw_base != nullptr) {
+                        base_obj = kw_base;
+                    }
+                }
+                if (base_obj != nullptr && PyLong_Check(base_obj)) {
+                    int overflow = 0;
+                    const long long parsed_base = PyLong_AsLongLongAndOverflow(base_obj, &overflow);
+                    if (!PyErr_Occurred() && overflow == 0) {
+                        base = parsed_base;
+                    } else {
+                        PyErr_Clear();
+                    }
+                }
                 const Py_ssize_t slen = PyObject_Size(first);
-                const std::size_t max_digits = std::max<std::size_t>(
-                    64, static_cast<std::size_t>(static_cast<double>(max_int_bits) * 0.35) + 8
-                );
+                std::size_t max_digits = static_cast<std::size_t>(max_int_bits) + 16;
+                if (base >= 3 && base <= 36) {
+                    const double bits_per_digit = std::log2(static_cast<double>(base));
+                    const auto needed = static_cast<std::size_t>(
+                        std::ceil(static_cast<double>(max_int_bits) / bits_per_digit)
+                    );
+                    max_digits = std::max<std::size_t>(64, needed + 16);
+                }
                 if (slen >= 0 && static_cast<std::size_t>(slen) > max_digits) {
                     throw SandboxAbort("resource_limit", "integer literal exceeds sandbox limit");
                 }
@@ -2905,8 +2948,9 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 if constexpr (Sandboxed) {
                     if (PyModule_Check(object.ptr())
                         || PyType_Check(object.ptr())
-                        || reinterpret_cast<PyObject*>(Py_TYPE(object.ptr())) == closure_type_.ptr()) {
-                        throw SandboxAbort("unsafe_operation", "mutating module/type/closure attributes is disallowed in sandbox");
+                        || reinterpret_cast<PyObject*>(Py_TYPE(object.ptr())) == closure_type_.ptr()
+                        || reinterpret_cast<PyObject*>(Py_TYPE(object.ptr())) == cell_type_.ptr()) {
+                        throw SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox");
                     }
                 }
                 if (PyObject_SetAttr(object.ptr(), name_object(instr.arg0), value.ptr()) < 0) {

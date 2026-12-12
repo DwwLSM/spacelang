@@ -7,15 +7,26 @@ OP_NAMES = {op.value: op.name for op in OP}
 
 
 def _string_literal(value: list[int]) -> str:
-    text = "".join(chr(code) for code in value)
-    escaped = (
-        text.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
-    return '"' + escaped + '"'
+    parts: list[str] = ['"']
+    for code in value:
+        if code == 0x5C:
+            parts.append("\\\\")
+        elif code == 0x22:
+            parts.append('\\"')
+        elif code == 0x0A:
+            parts.append("\\n")
+        elif code == 0x0D:
+            parts.append("\\r")
+        elif code == 0x09:
+            parts.append("\\t")
+        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            parts.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029) or 0xD800 <= code <= 0xDFFF:
+            parts.append(f"\\u{code:04x}")
+        else:
+            parts.append(chr(code))
+    parts.append('"')
+    return "".join(parts)
 
 
 def _encoded_values(instr, ip: int = 0) -> list[int]:

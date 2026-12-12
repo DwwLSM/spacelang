@@ -1228,6 +1228,124 @@ def test_batch2_typed_key_cycle_guard_and_comparison_node_budget() -> None:
     rendered = _short_repr(huge)
     assert len(rendered) <= 80 and "..." in rendered
 
+    # R11: 25-level shared-reference binary DAG in _typed_key must hit node budget fast.
+    dag: list = [1, 2]
+    for _ in range(25):
+        dag = [dag, dag]
+    t0 = time.monotonic()
+    dag_key = _typed_key(dag)
+    assert time.monotonic() - t0 < 0.5
+    assert "<budget>" in repr(dag_key)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_batch25_r3_r4_r5_r8_r11_parity_and_compat(engine: str) -> None:
+    from spacelang.equivalence import SandboxConfig, select_backend
+    from spacelang.ir import Instr, OP, Program
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_seq_len=1000, max_int_bits=16_384)
+
+    # R3: str.translate with list/tuple table must be caught by pre-check on both engines.
+    for expr in ("('a' * 500).translate(['b' * 20] * 100)", "('a' * 500).translate(('b' * 20,) * 100)"):
+        out = backend.run_toplevel(compile_py(f"x = {expr}\n"), config=small_cfg)
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, expr, out)
+        assert "translate" in (out.error_msg or "").lower(), (engine, expr, out)
+
+    # R4: range(0, 10**100) and type(range(0))(0, 10**100) -> SandboxAbort(resource_limit) on both engines.
+    for src in ("r = range(0, 10 ** 100)\n", "r = type(range(0))(0, 10 ** 100)\n"):
+        out = backend.run_toplevel(compile_py(src))
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, src, out)
+
+    # R4: range(1, 2, 0) via type(range(0)) raises ValueError cleanly; bytes(-200000) raises ValueError on both.
+    step0 = backend.run_toplevel(compile_py("r = type(range(0))(1, 2, 0)\n"))
+    assert step0.ok is False and step0.abort_code is None and step0.error_cause == "ValueError", (engine, step0)
+    neg_bytes = backend.run_toplevel(compile_py("b = type((0).to_bytes(1, 'big'))(-200000)\n"))
+    assert neg_bytes.ok is False and neg_bytes.abort_code is None and neg_bytes.error_cause == "ValueError", (engine, neg_bytes)
+
+    # R4: Valid 6000-bit binary string succeeds via int() and type(0)() on both engines.
+    bin_ok = backend.run_toplevel(
+        compile_py("a = int('1' * 6000, 2)\nb = type(0)('1' * 6000, 2)\nok = (a == b)\n")
+    )
+    assert bin_ok.ok is True and bin_ok.globals_["ok"] is True, (engine, bin_ok)
+
+    # R8: Mutating Cell attributes inside a closure is blocked on both engines.
+    cell_src = (
+        "def make():\n"
+        "    x = 1\n"
+        "    def inner():\n"
+        "        return x\n"
+        "    return inner\n"
+        "f = make()\n"
+        "f.cells[0].value = 999\n"
+    )
+    cell_out = backend.run_toplevel(compile_py(cell_src))
+    assert cell_out.ok is False and cell_out.abort_code == "unsafe_operation", (engine, cell_out)
+
+    # R5: Pre-Batch-2 legacy __spacelang_temp_0 default temp remains compatible with newly compiled Python,
+    # whereas genuinely adding a default to a no-default function still fails.
+    new_prog = compile_py("def f(a, b=10):\n    return a + b\nres = f(1)\n")
+    legacy_names = {
+        ("__spacelang_temp_99" if k.startswith("__spacelang_temp_default_") else k): v
+        for k, v in new_prog.names.items()
+    }
+    legacy_prog = Program(
+        instrs=list(new_prog.instrs),
+        names=legacy_names,
+        labels=dict(new_prog.labels),
+        funcs=dict(new_prog.funcs),
+        try_table=list(new_prog.try_table),
+    )
+    legacy_res = verify_behavioral(legacy_prog, new_prog, engine=engine)
+    assert legacy_res["ok"] is True, (engine, legacy_res)
+
+    no_default_prog = compile_py("tmp = [i for i in range(3)]\ndef f(a, b):\n    return a + b\nres = f(1, 2)\n")
+    added_default_prog = compile_py("tmp = [i for i in range(3)]\ndef f(a, b=10):\n    return a + b\nres = f(1, 2)\n")
+    added_res = verify_behavioral(no_default_prog, added_default_prog, engine=engine)
+    assert added_res["ok"] is False and added_res["error"] == "not_equivalent", (engine, added_res)
+
+    # R11: Returned kw-only closure and depth >= 2 curried closure report not_verifiable (not timeout).
+    ret_kw_want = compile_py("def make():\n    return lambda *, k: k\n")
+    ret_kw_got = compile_py("def make():\n    return lambda *, k: k + 1\n")
+    ret_kw_res = verify_behavioral(ret_kw_want, ret_kw_got, engine=engine)
+    assert ret_kw_res["ok"] is False and ret_kw_res["error"] == "not_verifiable", (engine, ret_kw_res)
+
+    curry_want = compile_py("def f(a):\n    return lambda b: lambda c: lambda d: a + b + c + d\n")
+    curry_got = compile_py("def f(a):\n    return lambda b: lambda c: lambda d: a + b + c + d + 1\n")
+    curry_res = verify_behavioral(curry_want, curry_got, engine=engine)
+    assert curry_res["ok"] is False and curry_res["error"] == "not_verifiable", (engine, curry_res)
+
+
+def test_batch25_r9_negative_local_and_deref_slots_rejected() -> None:
+    from spacelang.errors import SandboxAbort, UndefinedName
+    from spacelang.equivalence import SafeVM
+    from spacelang.ir import Instr, OP, Program
+    from spacelang.vm_py import VM as PythonVM
+
+    for bad_op, setup in (
+        (Instr(OP.STORE_LOCAL, [-1]), [Instr(OP.PUSH_INT, [99])]),
+        (Instr(OP.CELLIFY, [-1]), []),
+        (Instr(OP.LOAD_CELL_REF, [-1]), []),
+        (Instr(OP.LOAD_DEREF, [-1]), []),
+    ):
+        prog = Program(
+            instrs=[
+                Instr(OP.DEF, [0, 1]),
+                *setup,
+                bad_op,
+                Instr(OP.PUSH_NONE),
+                Instr(OP.RET),
+                Instr(OP.PUSH_INT, [1]),
+                Instr(OP.CALL_USER, [0, 1]),
+                Instr(OP.HALT),
+            ],
+            funcs={0: (1, 4 + len(setup))},
+        )
+        with pytest.raises(UndefinedName):
+            PythonVM(prog).run()
+        with pytest.raises((SandboxAbort, UndefinedName)):
+            SafeVM(prog).run()
+
 
 
 
