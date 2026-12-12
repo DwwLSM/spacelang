@@ -89,6 +89,7 @@ class Frame:
     locals: list[Any] = field(default_factory=list)
     initialized: list[bool] = field(default_factory=list)
     closure_cells: list[Cell] = field(default_factory=list)
+    stack_depth: int = 0
 
 
 class VM:
@@ -145,6 +146,7 @@ class VM:
             locals=list(args),
             initialized=[True] * len(args),
             closure_cells=closure_cells or [],
+            stack_depth=len(self.stack),
         )
         self.call_stack.append(frame)
 
@@ -387,6 +389,8 @@ class VM:
                         msg=str(exc),
                     )
                 )
+                if runtime_exc is not exc:
+                    runtime_exc.__cause__ = exc
                 if not self.try_stack:
                     if runtime_exc is exc:
                         raise
@@ -967,6 +971,8 @@ class VM:
                 while self.try_stack and self.try_stack[-1]["call_depth"] >= depth:
                     self.try_stack.pop()
                 frame = self.call_stack.pop()
+                if len(self.stack) > frame.stack_depth:
+                    del self.stack[frame.stack_depth:]
                 self.ip = frame.return_ip
                 self._push(value)
                 continue

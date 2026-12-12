@@ -8,7 +8,14 @@ OP_NAMES = {op.value: op.name for op in OP}
 
 def _string_literal(value: list[int]) -> str:
     text = "".join(chr(code) for code in value)
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return '"' + escaped + '"'
 
 
 def _encoded_values(instr, ip: int = 0) -> list[int]:

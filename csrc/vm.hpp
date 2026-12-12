@@ -72,6 +72,7 @@ private:
 
     struct Frame {
         std::int64_t return_ip;
+        std::size_t stack_depth = 0;
         std::vector<Value> locals;
         std::vector<bool> initialized;
         // A list of cells, created on demand: most functions never close over
@@ -217,6 +218,7 @@ private:
     Frame make_frame(
         std::int64_t return_ip,
         std::size_t local_count,
+        std::size_t stack_depth,
         pybind11::object cells = pybind11::object()
     );
     void recycle_frame(Frame&& frame);

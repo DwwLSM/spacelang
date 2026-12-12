@@ -1149,4 +1149,85 @@ def test_batch1_cpp_vm_reentrancy_guard() -> None:
     assert caught and "already executing" in caught[0]
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_batch2_equivalence_soundness_mutations_defaults_causes_and_closures(engine: str) -> None:
+    # 1. In-place argument mutation must be detected as not_equivalent.
+    mut_want = "def f(xs):\n    xs.append(1)\n    return 0\n"
+    mut_got = "def f(xs):\n    return 0\n"
+    res_mut = verify_behavioral(compile_py(mut_want), compile_py(mut_got), engine=engine)
+    assert res_mut["ok"] is False and res_mut["error"] == "not_equivalent", (engine, res_mut)
+
+    # 2. Top-level default-argument change must be detected even when function body is unchanged.
+    def_want = "def f(x, y=1):\n    return x + y\n"
+    def_got = "def f(x, y=2):\n    return x + y\n"
+    res_def = verify_behavioral(compile_py(def_want), compile_py(def_got), engine=engine)
+    assert res_def["ok"] is False and res_def["error"] == "not_equivalent", (engine, res_def)
+
+    # Parameter renaming with same default value must still pass.
+    def_rename = "def f(a, b=1):\n    return a + b\n"
+    res_rename = verify_behavioral(compile_py(def_want), compile_py(def_rename), engine=engine)
+    assert res_rename["ok"] is True, (engine, res_rename)
+
+    # 3. Closure default-argument change must be detected.
+    cdef_want = "fn = lambda x, y=1: x + y\n"
+    cdef_got = "fn = lambda x, y=2: x + y\n"
+    res_cdef = verify_behavioral(compile_py(cdef_want), compile_py(cdef_got), engine=engine)
+    assert res_cdef["ok"] is False and res_cdef["error"] == "not_equivalent", (engine, res_cdef)
+
+    # 4. Distinct runtime exception causes (ZeroDivisionError vs KeyError / ValueError) must NOT match.
+    div_zero = "def f(x):\n    if x == 0:\n        return 1 / 0\n    return x\n"
+    key_err = "def f(x):\n    if x == 0:\n        return {}['k']\n    return x\n"
+    unpack_err = "def f(x):\n    if x == 0:\n        a, b = [1]\n        return a\n    return x\n"
+    res_err1 = verify_behavioral(compile_py(div_zero), compile_py(key_err), engine=engine)
+    assert res_err1["ok"] is False and res_err1["error"] == "not_equivalent", (engine, res_err1)
+    res_err2 = verify_behavioral(compile_py(div_zero), compile_py(unpack_err), engine=engine)
+    assert res_err2["ok"] is False and res_err2["error"] == "not_equivalent", (engine, res_err2)
+
+    # 5. Stdout before identical exception must match.
+    out_a = "def f(x):\n    if x == 0:\n        print('a')\n        return 1 / 0\n    return x\n"
+    out_b = "def f(x):\n    if x == 0:\n        print('b')\n        return 1 / 0\n    return x\n"
+    res_out = verify_behavioral(compile_py(out_a), compile_py(out_b), engine=engine)
+    assert res_out["ok"] is False and res_out["error"] == "not_equivalent", (engine, res_out)
+
+    # 6. Required keyword-only closures and depth >= 2 curried closures must fail closed (never ok=True).
+    kw_want = "fn = lambda *, k: k\n"
+    kw_got = "fn = lambda *, k: k + 1\n"
+    res_kw = verify_behavioral(compile_py(kw_want), compile_py(kw_got), engine=engine)
+    assert res_kw["ok"] is False, (engine, res_kw)
+
+    curry_want = "def f(a):\n    return lambda b: lambda c: lambda d: a + b + c + d\n"
+    curry_got = "def f(a):\n    return lambda b: lambda c: lambda d: a + b + c + d + 1\n"
+    res_curry = verify_behavioral(compile_py(curry_want), compile_py(curry_got), engine=engine)
+    assert res_curry["ok"] is False, (engine, res_curry)
+
+    # 7. strict_globals=True catches global divergence even when stdout is non-empty.
+    sg_want = "x = 1\nprint('hi')\n"
+    sg_got = "x = 2\nprint('hi')\n"
+    assert verify_behavioral(compile_py(sg_want), compile_py(sg_got), engine=engine, strict_globals=False)["ok"] is True
+    res_sg = verify_behavioral(compile_py(sg_want), compile_py(sg_got), engine=engine, strict_globals=True)
+    assert res_sg["ok"] is False and res_sg["error"] == "not_equivalent", (engine, res_sg)
+
+
+def test_batch2_typed_key_cycle_guard_and_comparison_node_budget() -> None:
+    from spacelang.equivalence import _ComparisonLimitExceeded, _short_repr, _typed_key
+
+    # Cyclic containers must not crash _typed_key with RecursionError.
+    cyclic: list = []
+    cyclic.append(cyclic)
+    key = _typed_key(cyclic)
+    assert key == ("list", (("<cycle>", "list"),))
+
+    # Structures exceeding the comparison node budget raise _ComparisonLimitExceeded.
+    big1 = list(range(260_000))
+    big2 = list(range(260_000))
+    with pytest.raises(_ComparisonLimitExceeded):
+        _values_equal(big1, big2)
+
+    # _short_repr stays bounded and fast even on huge containers.
+    huge = list(range(100_000))
+    rendered = _short_repr(huge)
+    assert len(rendered) <= 80 and "..." in rendered
+
+
+
 

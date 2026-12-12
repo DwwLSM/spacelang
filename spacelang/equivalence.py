@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 import math
 import random
 import re
+import reprlib
 import string
 import time
 import types
@@ -55,6 +56,20 @@ DEFAULT_MAX_CALL_DEPTH = 256
 DEFAULT_MAX_LOCAL_SLOT = 4_096
 MAX_CASES_PER_FUNCTION = 24
 MAX_RECORDED_CALLS = 64
+_MAX_COMPARE_NODES = 250_000
+_SHORT_REPR = reprlib.Repr()
+_SHORT_REPR.maxlevel = 4
+_SHORT_REPR.maxtuple = 6
+_SHORT_REPR.maxlist = 6
+_SHORT_REPR.maxdict = 6
+_SHORT_REPR.maxset = 6
+_SHORT_REPR.maxfrozenset = 6
+_SHORT_REPR.maxstring = 64
+_SHORT_REPR.maxother = 64
+
+
+class _ComparisonLimitExceeded(Exception):
+    """Raised internally when deep value comparison exceeds its node budget."""
 
 _BLOCKED_TYPE_CONSTRUCTORS = frozenset({
     object,
@@ -218,6 +233,7 @@ class ExecutionOutcome:
     stack: list[Any] = field(default_factory=list)
     globals_: dict[str, Any] = field(default_factory=dict)
     error_type: str | None = None
+    error_cause: str | None = None
     error_msg: str | None = None
     abort_code: str | None = None
     steps: int = 0
@@ -1239,10 +1255,13 @@ class SandboxBackend:
                 steps=get_steps(),
             )
         except Exception as exc:
+            cause = exc.__cause__
+            error_cause = type(cause).__name__ if cause is not None else None
             return ExecutionOutcome(
                 ok=False,
                 stdout=env.stdout(),
                 error_type=type(exc).__name__,
+                error_cause=error_cause,
                 error_msg=str(exc),
                 steps=get_steps(),
             )
@@ -1527,8 +1546,15 @@ def _values_equal(
     _active: set[tuple[int, int]] | None = None,
     _known_equal: set[tuple[int, int]] | None = None,
     _cycle_hit: list[bool] | None = None,
+    _budget: list[int] | None = None,
 ) -> bool:
     """Strict type-aware deep equality (e.g. ``1`` != ``True``, ``1`` != ``1.0``)."""
+    if _budget is None:
+        _budget = [_MAX_COMPARE_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        raise _ComparisonLimitExceeded("value comparison exceeded node budget")
+
     if type(left) is not type(right):
         return False
     if isinstance(left, float):
@@ -1539,9 +1565,9 @@ def _values_equal(
         return (left.start, left.stop, left.step) == (right.start, right.stop, right.step)
     if isinstance(left, slice):
         return (
-            _values_equal(left.start, right.start, _active, _known_equal, _cycle_hit)
-            and _values_equal(left.stop, right.stop, _active, _known_equal, _cycle_hit)
-            and _values_equal(left.step, right.step, _active, _known_equal, _cycle_hit)
+            _values_equal(left.start, right.start, _active, _known_equal, _cycle_hit, _budget)
+            and _values_equal(left.stop, right.stop, _active, _known_equal, _cycle_hit, _budget)
+            and _values_equal(left.step, right.step, _active, _known_equal, _cycle_hit, _budget)
         )
 
     pair = (id(left), id(right))
@@ -1564,7 +1590,7 @@ def _values_equal(
     try:
         if isinstance(left, (list, tuple)):
             result = len(left) == len(right) and all(
-                _values_equal(a, b, _active, _known_equal, _cycle_hit) for a, b in zip(left, right)
+                _values_equal(a, b, _active, _known_equal, _cycle_hit, _budget) for a, b in zip(left, right)
             )
         elif isinstance(left, dict):
             if len(left) == len(right):
@@ -1585,8 +1611,8 @@ def _values_equal(
                             continue
                         rk, rv = right_items[idx]
                         if (
-                            _values_equal(lk, rk, _active, _known_equal, _cycle_hit)
-                            and _values_equal(lv, rv, _active, _known_equal, _cycle_hit)
+                            _values_equal(lk, rk, _active, _known_equal, _cycle_hit, _budget)
+                            and _values_equal(lv, rv, _active, _known_equal, _cycle_hit, _budget)
                         ):
                             used[idx] = True
                             matched = True
@@ -1609,7 +1635,7 @@ def _values_equal(
                         break
                     matched = False
                     for idx in candidates:
-                        if not used[idx] and _values_equal(item, right_list[idx], _active, _known_equal, _cycle_hit):
+                        if not used[idx] and _values_equal(item, right_list[idx], _active, _known_equal, _cycle_hit, _budget):
                             used[idx] = True
                             matched = True
                             break
@@ -1633,12 +1659,40 @@ def _values_equal(
 
 def _short_repr(value: Any, limit: int = 80) -> str:
     try:
-        text = repr(value)
+        text = _SHORT_REPR.repr(value)
     except Exception:
         text = f"<{type(value).__name__}>"
     if len(text) > limit:
         return text[: limit - 3] + "..."
     return text
+
+
+def _default_temp_values(globals_dict: dict[str, Any], func_id: int) -> list[Any]:
+    prefix = f"__spacelang_temp_default_{func_id}_"
+    indexed: list[tuple[int, str, Any]] = []
+    for key, value in globals_dict.items():
+        if not key.startswith(prefix):
+            continue
+        suffix = key[len(prefix):]
+        head = suffix.split("_", 1)[0]
+        if head.isdigit():
+            indexed.append((int(head), key, value))
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    return [value for _, _, value in indexed]
+
+
+def _closure_positional_default_values(closure: Closure) -> list[Any]:
+    if closure.parameter_names is None:
+        return []
+    pos_names = closure.parameter_names[: closure.positional_count]
+    return [closure.defaults[name] for name in pos_names if name in closure.defaults]
+
+
+def _closure_kwonly_defaults(closure: Closure) -> dict[str, Any]:
+    if closure.parameter_names is None:
+        return {}
+    kw_names = closure.parameter_names[closure.positional_count :]
+    return {name: closure.defaults[name] for name in kw_names if name in closure.defaults}
 
 
 _LIMIT_ABORT_CODES = frozenset({"step_limit", "time_limit", "resource_limit", "output_limit"})
@@ -1671,21 +1725,33 @@ def _compare_returned_closures(
     g_arity = _closure_required_arity(got_closure)
     if w_arity != g_arity:
         return "mismatch", f"<closure arity={w_arity}>", f"<closure arity={g_arity}>"
+    w_pos_def = _closure_positional_default_values(want_closure)
+    g_pos_def = _closure_positional_default_values(got_closure)
+    if not _values_equal(w_pos_def, g_pos_def):
+        return "mismatch", f"<closure defaults={_short_repr(w_pos_def)}>", f"<closure defaults={_short_repr(g_pos_def)}>"
+    w_kw_def = _closure_kwonly_defaults(want_closure)
+    g_kw_def = _closure_kwonly_defaults(got_closure)
+    if not _values_equal(w_kw_def, g_kw_def):
+        return "mismatch", f"<closure kwdefaults={_short_repr(w_kw_def)}>", f"<closure kwdefaults={_short_repr(g_kw_def)}>"
     if depth >= 2:
-        return "match", None, None
+        return "limited", None, "nested closure depth exceeded verification limit"
 
     probe_inputs = _generate_inputs(w_arity, [], limit=8)
+    probes_run = 0
     saw_match = False
     saw_limited = False
     for probe_args in probe_inputs:
         if time.monotonic() > deadline:
             return "limited", "time_limit", "behavioral verification exceeded time budget"
-        w_bound = _bind_closure_positional(want_closure, _safe_deepcopy(probe_args))
-        g_bound = _bind_closure_positional(got_closure, _safe_deepcopy(probe_args))
+        w_probe = _safe_deepcopy(probe_args)
+        g_probe = _safe_deepcopy(probe_args)
+        w_bound = _bind_closure_positional(want_closure, w_probe)
+        g_bound = _bind_closure_positional(got_closure, g_probe)
         if w_bound is None and g_bound is None:
             continue
         if w_bound is None or g_bound is None:
             return "mismatch", f"<closure accepts {probe_args!r}>", f"<closure rejects {probe_args!r}>"
+        probes_run += 1
         w_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in want_closure.cells]
         g_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in got_closure.cells]
         w_out = backend.call_function(
@@ -1724,6 +1790,8 @@ def _compare_returned_closures(
         if isinstance(w_out.return_value, Closure) and isinstance(g_out.return_value, Closure) and w_out.ok and g_out.ok:
             if w_out.stdout != g_out.stdout:
                 return "mismatch", f"stdout={_short_repr(w_out.stdout)}", f"stdout={_short_repr(g_out.stdout)}"
+            if not _values_equal(w_probe, g_probe):
+                return "mismatch", f"mutated_args={_short_repr(w_probe)}", f"mutated_args={_short_repr(g_probe)}"
             nested_status, n_want, n_got = _compare_returned_closures(
                 w_out.return_value,
                 g_out.return_value,
@@ -1749,6 +1817,11 @@ def _compare_returned_closures(
             compare_globals=False,
             compare_stack=False,
         )
+        if equal and w_out.ok and g_out.ok and not _values_equal(w_probe, g_probe):
+            equal = False
+            kind = "mismatch"
+            w_desc = f"mutated_args={_short_repr(w_probe)}"
+            g_desc = f"mutated_args={_short_repr(g_probe)}"
         if not equal:
             args_repr = ", ".join(_short_repr(a, 30) for a in probe_args)
             return "mismatch", f"({args_repr}) -> {w_desc}", f"({args_repr}) -> {g_desc}"
@@ -1756,6 +1829,8 @@ def _compare_returned_closures(
             saw_limited = True
         elif kind == "match":
             saw_match = True
+    if probes_run == 0:
+        return "limited", None, "returned closure could not be probed with positional arguments"
     if not saw_match and saw_limited:
         return "both_limited", None, None
     return "match", None, None
@@ -1802,10 +1877,26 @@ def _compare_outcomes(
         return False, "mismatch", want_desc, got_desc
 
     if not want.ok or not got.ok:
-        if not want.ok and not got.ok and want.error_type == got.error_type:
+        if (
+            not want.ok
+            and not got.ok
+            and want.error_type == got.error_type
+            and want.error_cause == got.error_cause
+            and want.stdout == got.stdout
+        ):
             return True, "both_error", None, None
-        want_desc = f"error:{want.error_type}" if not want.ok else _short_repr(want.return_value)
-        got_desc = f"error:{got.error_type}" if not got.ok else _short_repr(got.return_value)
+        if (
+            not want.ok
+            and not got.ok
+            and want.error_type == got.error_type
+            and want.error_cause == got.error_cause
+            and want.stdout != got.stdout
+        ):
+            return False, "mismatch", f"stdout={_short_repr(want.stdout)}", f"stdout={_short_repr(got.stdout)}"
+        want_err = f"{want.error_type}({want.error_cause})" if want.error_cause else str(want.error_type)
+        got_err = f"{got.error_type}({got.error_cause})" if got.error_cause else str(got.error_type)
+        want_desc = f"error:{want_err}" if not want.ok else _short_repr(want.return_value)
+        got_desc = f"error:{got_err}" if not got.ok else _short_repr(got.return_value)
         return False, "mismatch", want_desc, got_desc
 
     if want.stdout != got.stdout:
@@ -1927,20 +2018,40 @@ def _pair_toplevel_functions(
 
 # --- Deterministic input generator ------------------------------------------
 
-def _typed_key(value: Any) -> Any:
+def _typed_key(value: Any, _seen: set[int] | None = None, _depth: int = 0) -> Any:
     if isinstance(value, float):
         return ("float", "nan" if math.isnan(value) else value)
     if isinstance(value, (int, bool, str, bytes, type(None))):
         return (type(value).__name__, value)
-    if isinstance(value, tuple):
-        return ("tuple", tuple(_typed_key(item) for item in value))
-    if isinstance(value, list):
-        return ("list", tuple(_typed_key(item) for item in value))
-    if isinstance(value, dict):
-        return ("dict", tuple((_typed_key(k), _typed_key(v)) for k, v in value.items()))
-    if isinstance(value, set):
-        return ("set", tuple(sorted((_typed_key(item) for item in value), key=repr)))
-    return (type(value).__name__, repr(value))
+    if _depth > 32:
+        return ("<depth>", type(value).__name__)
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
+        return ("<cycle>", type(value).__name__)
+    if isinstance(value, (tuple, list, dict, set, frozenset)):
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, tuple):
+                return ("tuple", tuple(_typed_key(item, _seen, _depth + 1) for item in value))
+            if isinstance(value, list):
+                return ("list", tuple(_typed_key(item, _seen, _depth + 1) for item in value))
+            if isinstance(value, dict):
+                return (
+                    "dict",
+                    tuple(
+                        (_typed_key(k, _seen, _depth + 1), _typed_key(v, _seen, _depth + 1))
+                        for k, v in value.items()
+                    ),
+                )
+            return (
+                type(value).__name__,
+                tuple(sorted((_typed_key(item, _seen, _depth + 1) for item in value), key=repr)),
+            )
+        finally:
+            _seen.discard(obj_id)
+    return (type(value).__name__, _short_repr(value))
 
 
 def _mutate_value(value: Any) -> list[Any]:
@@ -2107,8 +2218,16 @@ def verify_behavioral(
     engine: str = "auto",
     max_steps: int = DEFAULT_MAX_STEPS,
     max_seconds: float = DEFAULT_MAX_SECONDS,
+    strict_globals: bool = False,
 ) -> dict[str, Any]:
-    """Run sandboxed differential behavioral tests comparing two Programs."""
+    """Run sandboxed differential behavioral tests comparing two Programs.
+
+    By default (``strict_globals=False``), module-level public globals are
+    compared when neither program prints to stdout (allowing benign local
+    renames in output-producing scripts while still verifying silent scripts
+    and every function-level global mutation). Set ``strict_globals=True`` to
+    require matching module-level public globals even when stdout is non-empty.
+    """
     want_purity = check_verifiable(want_program)
     if not want_purity.ok:
         return {
@@ -2138,6 +2257,42 @@ def verify_behavioral(
 
     backend = select_backend(engine)
     deadline = time.monotonic() + max_seconds
+    try:
+        return _run_behavioral_verification(
+            want_program,
+            got_program,
+            want_purity=want_purity,
+            got_purity=got_purity,
+            backend=backend,
+            deadline=deadline,
+            max_steps=max_steps,
+            strict_globals=strict_globals,
+        )
+    except _ComparisonLimitExceeded:
+        return {
+            "ok": False,
+            "error": "not_verifiable_timeout",
+            "detail": "value comparison exceeded node budget",
+            "engine": backend.name,
+            "cases_run": 0,
+            "cases_passed": 0,
+            "io_cases": 0,
+            "functions_tested": [],
+            "counterexample": None,
+        }
+
+
+def _run_behavioral_verification(
+    want_program: Program,
+    got_program: Program,
+    *,
+    want_purity: PurityReport,
+    got_purity: PurityReport,
+    backend: CppSandboxBackend | PySandboxBackend,
+    deadline: float,
+    max_steps: int,
+    strict_globals: bool,
+) -> dict[str, Any]:
     cases_run = 0
     cases_passed = 0
     io_cases = 0
@@ -2210,7 +2365,7 @@ def verify_behavioral(
         if uses_input:
             io_cases += 1
 
-        compare_globals = want_out.stdout == "" and got_out.stdout == ""
+        compare_globals = strict_globals or (want_out.stdout == "" and got_out.stdout == "")
         equal, kind, want_desc, got_desc = _compare_outcomes(
             want_out,
             got_out,
@@ -2259,6 +2414,18 @@ def verify_behavioral(
     for want_fn, got_fn in paired_fns:
         label = f"func#{want_fn.func_id}"
         functions_tested.append(label)
+        want_defaults = _default_temp_values(want_base_globals, want_fn.func_id)
+        got_defaults = _default_temp_values(got_base_globals, got_fn.func_id)
+        if not _values_equal(want_defaults, got_defaults):
+            return _fail(
+                "not_equivalent",
+                f"default argument values changed for {label}: expected {_short_repr(want_defaults)}, got {_short_repr(got_defaults)}",
+                counterexample={
+                    "target": label,
+                    "want": f"defaults={_short_repr(want_defaults)}",
+                    "got": f"defaults={_short_repr(got_defaults)}",
+                },
+            )
         inputs = _generate_inputs(
             want_fn.arity,
             observed_by_func.get(want_fn.func_id, []),
@@ -2268,10 +2435,12 @@ def verify_behavioral(
             if time.monotonic() > deadline:
                 timed_out_any = True
                 break
+            want_args = _safe_deepcopy(args)
+            got_args = _safe_deepcopy(args)
             want_out = backend.call_function(
                 want_program,
                 want_fn.func_id,
-                _safe_deepcopy(args),
+                want_args,
                 initial_globals=_snapshot_globals(want_base_globals),
                 max_steps=max_steps,
                 max_seconds=_per_run_seconds(deadline),
@@ -2279,7 +2448,7 @@ def verify_behavioral(
             got_out = backend.call_function(
                 got_program,
                 got_fn.func_id,
-                _safe_deepcopy(args),
+                got_args,
                 initial_globals=_snapshot_globals(got_base_globals),
                 max_steps=max_steps,
                 max_seconds=_per_run_seconds(deadline),
@@ -2309,6 +2478,10 @@ def verify_behavioral(
                     equal, kind = False, "mismatch"
                     want_desc = f"stdout={_short_repr(want_out.stdout)}"
                     got_desc = f"stdout={_short_repr(got_out.stdout)}"
+                elif not _values_equal(want_args, got_args):
+                    equal, kind = False, "mismatch"
+                    want_desc = f"mutated_args={_short_repr(want_args)}"
+                    got_desc = f"mutated_args={_short_repr(got_args)}"
                 else:
                     closure_status, want_desc, got_desc = _compare_returned_closures(
                         want_out.return_value,
@@ -2336,6 +2509,11 @@ def verify_behavioral(
                     want_before_globals=want_base_globals,
                     got_before_globals=got_base_globals,
                 )
+                if equal and want_out.ok and got_out.ok and not _values_equal(want_args, got_args):
+                    equal = False
+                    kind = "mismatch"
+                    want_desc = f"mutated_args={_short_repr(want_args)}"
+                    got_desc = f"mutated_args={_short_repr(got_args)}"
             if not equal:
                 args_repr = ", ".join(_short_repr(a, 40) for a in args)
                 return _fail(
@@ -2386,14 +2564,33 @@ def verify_behavioral(
                 f"callable {name!r} arity changed ({arity} vs {_closure_required_arity(g_closure)})",
                 counterexample={"target": name, "want": f"arity={arity}", "got": f"arity={_closure_required_arity(g_closure)}"},
             )
+        w_pos_def = _closure_positional_default_values(w_closure)
+        g_pos_def = _closure_positional_default_values(g_closure)
+        if not _values_equal(w_pos_def, g_pos_def):
+            return _fail(
+                "not_equivalent",
+                f"callable {name!r} positional defaults changed ({_short_repr(w_pos_def)} vs {_short_repr(g_pos_def)})",
+                counterexample={"target": name, "want": f"defaults={_short_repr(w_pos_def)}", "got": f"defaults={_short_repr(g_pos_def)}"},
+            )
+        w_kw_def = _closure_kwonly_defaults(w_closure)
+        g_kw_def = _closure_kwonly_defaults(g_closure)
+        if not _values_equal(w_kw_def, g_kw_def):
+            return _fail(
+                "not_equivalent",
+                f"callable {name!r} keyword-only defaults changed ({_short_repr(w_kw_def)} vs {_short_repr(g_kw_def)})",
+                counterexample={"target": name, "want": f"kwdefaults={_short_repr(w_kw_def)}", "got": f"kwdefaults={_short_repr(g_kw_def)}"},
+            )
         functions_tested.append(name)
         inputs = _generate_inputs(arity, observed_by_func.get(w_closure.func_id, []))
+        probes_run = 0
         for args in inputs:
             if time.monotonic() > deadline:
                 timed_out_any = True
                 break
-            w_bound = _bind_closure_positional(w_closure, _safe_deepcopy(args))
-            g_bound = _bind_closure_positional(g_closure, _safe_deepcopy(args))
+            w_probe = _safe_deepcopy(args)
+            g_probe = _safe_deepcopy(args)
+            w_bound = _bind_closure_positional(w_closure, w_probe)
+            g_bound = _bind_closure_positional(g_closure, g_probe)
             if w_bound is None and g_bound is None:
                 continue
             if w_bound is None or g_bound is None:
@@ -2402,6 +2599,7 @@ def verify_behavioral(
                     f"callable {name!r} rejected arguments {args!r} inconsistently",
                     counterexample={"target": name, "args": [_short_repr(a, 40) for a in args], "want": str(w_bound is not None), "got": str(g_bound is not None)},
                 )
+            probes_run += 1
             w_snap = _snapshot_globals(want_base_globals)
             g_snap = _snapshot_globals(got_base_globals)
             w_cells = w_snap[name].cells
@@ -2449,6 +2647,10 @@ def verify_behavioral(
                     equal, kind = False, "mismatch"
                     want_desc = f"stdout={_short_repr(want_out.stdout)}"
                     got_desc = f"stdout={_short_repr(got_out.stdout)}"
+                elif not _values_equal(w_probe, g_probe):
+                    equal, kind = False, "mismatch"
+                    want_desc = f"mutated_args={_short_repr(w_probe)}"
+                    got_desc = f"mutated_args={_short_repr(g_probe)}"
                 else:
                     closure_status, want_desc, got_desc = _compare_returned_closures(
                         want_out.return_value,
@@ -2476,6 +2678,11 @@ def verify_behavioral(
                     want_before_globals=want_base_globals,
                     got_before_globals=got_base_globals,
                 )
+                if equal and want_out.ok and got_out.ok and not _values_equal(w_probe, g_probe):
+                    equal = False
+                    kind = "mismatch"
+                    want_desc = f"mutated_args={_short_repr(w_probe)}"
+                    got_desc = f"mutated_args={_short_repr(g_probe)}"
             if not equal:
                 args_repr = ", ".join(_short_repr(a, 40) for a in args)
                 return _fail(
@@ -2495,6 +2702,12 @@ def verify_behavioral(
                 witnesses += 1
             else:
                 cases_passed += 1
+
+        if probes_run == 0:
+            return _fail(
+                "not_verifiable",
+                f"callable {name!r} could not be probed with positional arguments",
+            )
 
     if witnesses == 0:
         return _fail(

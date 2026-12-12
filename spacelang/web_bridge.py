@@ -18,12 +18,15 @@ from .decoder import decode
 from .disasm import disassemble
 from .encoder import encode
 from .equivalence import verify_behavioral
-from .ir import OP
+from .errors import EncodingError
+from .ir import NAME_ARG_OPS, OP
+from .peephole import optimize
 from .pyfront import compile_py
 from .vm_trace import TracedVM
 
 _SOURCE_KINDS = ("py", "spasm", "sp")
 VERIFY_MODES = ("behavioral", "exact")
+_STACK_NAME_OPS = frozenset({OP.CALL_BUILTIN_KW, OP.CALL_OBJ_KW, OP.MAKE_CLOSURE})
 
 
 @dataclass(slots=True)
@@ -76,10 +79,31 @@ def trace_program(
 def canon(program) -> list[tuple[int, tuple]]:
     """Semantic fingerprint of a Program.
 
-    ``Instr.line`` and the Program's name/label/debug tables are deliberately
-    excluded: they legitimately differ between the two front ends.
+    ``Instr.line`` and label tables are excluded, while symbol names referenced
+    directly by ``NAME_ARG_OPS`` or indirectly via stack-carried name IDs
+    (``CALL_BUILTIN_KW``, ``CALL_OBJ_KW``, ``MAKE_CLOSURE``) are preserved so
+    distinct attributes, globals, keyword names, or closure parameter names
+    never collide as exact matches.
     """
-    return [(int(instr.op), tuple(instr.args)) for instr in program.instrs]
+    reverse_names = {int(name_id): name for name, name_id in program.names.items()}
+    stack_names = tuple(sorted(reverse_names.items()))
+    result: list[tuple[int, tuple]] = []
+    for instr in program.instrs:
+        op_int = int(instr.op)
+        try:
+            op = OP(op_int)
+        except ValueError:
+            result.append((op_int, tuple(instr.args)))
+            continue
+        if op in NAME_ARG_OPS and instr.args:
+            name_id = int(instr.args[0])
+            resolved_name = reverse_names.get(name_id, name_id)
+            result.append((op_int, (resolved_name, *instr.args[1:])))
+        elif op in _STACK_NAME_OPS:
+            result.append((op_int, (*instr.args, stack_names)))
+        else:
+            result.append((op_int, tuple(instr.args)))
+    return result
 
 
 def convert(source: str, src: str) -> dict[str, Any]:
@@ -102,12 +126,20 @@ def convert(source: str, src: str) -> dict[str, Any]:
 
     texts: dict[str, str] = {}
     try:
-        if src != "spasm":
-            texts["spasm"] = disassemble(program)
         if src != "sp":
             # The name table must be embedded, otherwise the assembly loses
-            # every symbol on the way back.
-            texts["sp"] = encode(program, include_names=True)
+            # every symbol on the way back. Fall back to --compress-source for
+            # Python inputs containing large integer literals (> 32767).
+            try:
+                texts["sp"] = encode(program, include_names=True)
+            except EncodingError:
+                if src != "py":
+                    raise
+                compressed = optimize(program, compress_source=True)
+                texts["sp"] = encode(compressed, include_names=True)
+                program = compressed
+        if src != "spasm":
+            texts["spasm"] = disassemble(program)
     except Exception:
         return {"ok": False, "texts": {}, "error": traceback.format_exc()}
     return {"ok": True, "texts": texts, "error": None}
@@ -140,8 +172,9 @@ def _first_difference(want, got) -> dict | None:
         if left != right:
             return {"index": index, "want": _describe(left), "got": _describe(right)}
     if len(want) != len(got):
-        longer, shorter = ("assembly", "python") if len(want) > len(got) else ("python", "assembly")
-        return {"index": min(len(want), len(got)), "want": f"{longer} continues", "got": f"{shorter} ends"}
+        if len(want) > len(got):
+            return {"index": len(got), "want": "assembly continues", "got": "python ends"}
+        return {"index": len(want), "want": "assembly ends", "got": "python continues"}
     return None
 
 

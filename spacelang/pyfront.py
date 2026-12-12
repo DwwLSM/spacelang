@@ -378,6 +378,7 @@ class PyFront:
         self.next_func_id = 0
         self.pending_nested_functions: list[ast.FunctionDef | ast.Lambda] = []
         self.next_temp_id = 0
+        self._label_counter = 0
         self.source_names: set[str] = set()
         self.name_overrides: list[dict[str, str]] = []
         self.loop_stack: list[_LoopContext] = []
@@ -395,6 +396,25 @@ class PyFront:
             key = len(self.names)
             self.names[name] = key
         return key
+
+    def _next_label(self, prefix: str) -> str:
+        label = f"{prefix}_{self._label_counter}"
+        self._label_counter += 1
+        return label
+
+    def _new_default_temp_name(self, func_id: int, idx: int) -> str:
+        base = f"__spacelang_temp_default_{func_id}_{idx}"
+        name = base
+        suffix = 0
+        while (
+            name in self.source_names
+            or name in self.names
+            or any(name in scope for scope in self.locals_stack)
+        ):
+            suffix += 1
+            name = f"{base}_{suffix}"
+        self._name_id(name)
+        return name
 
     def _emit_label(self, name: str) -> None:
         self.labels[name] = len(self.instrs)
@@ -624,8 +644,8 @@ class PyFront:
 
         if isinstance(node, ast.IfExp):
             line = getattr(node, "lineno", 0)
-            else_label = f"ifexp_else_{len(self.instrs)}"
-            end_label = f"ifexp_end_{len(self.instrs)}"
+            else_label = self._next_label("ifexp_else")
+            end_label = self._next_label("ifexp_end")
             self._compile_expr(node.test)
             _emit(self.instrs, OP.JZ, else_label, line=line)
             self._compile_expr(node.body)
@@ -708,8 +728,8 @@ class PyFront:
                 self._compile_expr(node.operand)
                 _emit(self.instrs, OP.UNARY_INVERT, line=line)
             elif isinstance(node.op, ast.Not):
-                true_label = f"not_true_{len(self.instrs)}"
-                end_label = f"not_end_{len(self.instrs)}"
+                true_label = self._next_label("not_true")
+                end_label = self._next_label("not_end")
                 self._compile_expr(node.operand)
                 _emit(self.instrs, OP.JZ, true_label, line=line)
                 _emit(self.instrs, OP.PUSH_INT, 0, line=line)
@@ -726,7 +746,7 @@ class PyFront:
             line = getattr(node, "lineno", 0)
             if not isinstance(node.op, (ast.And, ast.Or)):
                 raise ParseError(line=line, ip=0, msg=f"unsupported boolean op: {type(node.op).__name__}")
-            end_label = f"bool_end_{len(self.instrs)}"
+            end_label = self._next_label("bool_end")
             jump_op = OP.JZ if isinstance(node.op, ast.And) else OP.JNZ
             for value in node.values[:-1]:
                 self._compile_expr(value)
@@ -739,8 +759,8 @@ class PyFront:
 
         if isinstance(node, ast.Compare):
             line = getattr(node, "lineno", 0)
-            false_label = f"compare_false_{len(self.instrs)}"
-            end_label = f"compare_end_{len(self.instrs)}"
+            false_label = self._next_label("compare_false")
+            end_label = self._next_label("compare_end")
             left_name = self._new_temp_name() if len(node.ops) > 1 else None
             right_name = self._new_temp_name() if len(node.ops) > 1 else None
             self._compile_expr(node.left)
@@ -880,8 +900,8 @@ class PyFront:
 
         if isinstance(node, ast.If):
             self._compile_expr(node.test)
-            false_label = f"if_false_{len(self.instrs)}"
-            end_label = f"if_end_{len(self.instrs)}"
+            false_label = self._next_label("if_false")
+            end_label = self._next_label("if_end")
             _emit(self.instrs, OP.JZ, false_label, line=getattr(node, "lineno", 0))
             for stmt in node.body:
                 self._compile_stmt(stmt)
@@ -896,9 +916,9 @@ class PyFront:
             return
 
         if isinstance(node, ast.While):
-            loop_label = f"while_loop_{len(self.instrs)}"
-            normal_exit_label = f"while_normal_exit_{len(self.instrs)}"
-            break_label = f"while_break_{len(self.instrs)}"
+            loop_label = self._next_label("while_loop")
+            normal_exit_label = self._next_label("while_normal_exit")
+            break_label = self._next_label("while_break")
             self._emit_label(loop_label)
             self._compile_expr(node.test)
             _emit(self.instrs, OP.JZ, normal_exit_label, line=getattr(node, "lineno", 0))
@@ -941,11 +961,16 @@ class PyFront:
             return
 
         if isinstance(node, ast.Return):
+            line = getattr(node, "lineno", 0)
             if node.value is not None:
                 self._compile_expr(node.value)
             else:
-                _emit(self.instrs, OP.PUSH_NONE, line=getattr(node, "lineno", 0))
-            _emit(self.instrs, OP.RET, line=getattr(node, "lineno", 0))
+                _emit(self.instrs, OP.PUSH_NONE, line=line)
+            iterators_to_drop = sum(1 for loop in self.loop_stack if loop.break_drops_iterator)
+            for _ in range(iterators_to_drop):
+                _emit(self.instrs, OP.STACK, 2, line=line)
+                _emit(self.instrs, OP.STACK, 3, line=line)
+            _emit(self.instrs, OP.RET, line=line)
             return
 
         if isinstance(node, ast.Pass):
@@ -979,9 +1004,9 @@ class PyFront:
         self._compile_expr(node.iter)
         _emit(self.instrs, OP.GET_ITER, line=line)
 
-        loop_label = f"for_loop_{len(self.instrs)}"
-        normal_exit_label = f"for_normal_exit_{len(self.instrs)}"
-        break_label = f"for_break_{len(self.instrs)}"
+        loop_label = self._next_label("for_loop")
+        normal_exit_label = self._next_label("for_normal_exit")
+        break_label = self._next_label("for_break")
         self._emit_label(loop_label)
         _emit(self.instrs, OP.FOR_ITER, normal_exit_label, line=line)
         self._compile_store_target(node.target, line)
@@ -1095,8 +1120,8 @@ class PyFront:
             self._compile_expr(generator.iter)
             _emit(self.instrs, OP.GET_ITER, line=line)
 
-            loop_label = f"comprehension_loop_{len(self.instrs)}"
-            exit_label = f"comprehension_exit_{len(self.instrs)}"
+            loop_label = self._next_label("comprehension_loop")
+            exit_label = self._next_label("comprehension_exit")
             self._emit_label(loop_label)
             _emit(self.instrs, OP.FOR_ITER, exit_label, line=line)
             overrides = {name: self._new_temp_name() for name in target_names(generator.target)}
@@ -1236,9 +1261,14 @@ class PyFront:
         signature = sig
         if not nested:
             assert isinstance(node, ast.FunctionDef)
+            ordered_default_names = [
+                *(parameter_name for parameter_name, _ in sig.positional_defaults),
+                *(parameter_name for parameter_name, _ in sig.keyword_only_defaults),
+            ]
             if node.name in self.rebound_function_names:
                 sig.default_temps = {
-                    parameter_name: self._new_temp_name() for parameter_name in sig.defaults
+                    parameter_name: self._new_default_temp_name(func_id, idx)
+                    for idx, parameter_name in enumerate(ordered_default_names)
                 }
                 signature = sig
             else:
@@ -1246,7 +1276,8 @@ class PyFront:
                 existing_sig = self.function_signatures.get(node.name)
                 if existing_sig is None:
                     sig.default_temps = {
-                        parameter_name: self._new_temp_name() for parameter_name in sig.defaults
+                        parameter_name: self._new_default_temp_name(func_id, idx)
+                        for idx, parameter_name in enumerate(ordered_default_names)
                     }
                     self.function_signatures[node.name] = sig
                     signature = sig
@@ -1636,12 +1667,17 @@ class PyFront:
         for fn_node, _is_conditional in analyzer.toplevel_defs:
             if fn_node.name in self.rebound_function_names:
                 continue
-            self.function_ids[fn_node.name] = self.function_id_by_node[id(fn_node)]
+            func_id = self.function_id_by_node[id(fn_node)]
+            self.function_ids[fn_node.name] = func_id
             self.function_nodes[fn_node.name] = fn_node
             sig = _extract_signature(fn_node)
+            ordered_default_names = [
+                *(parameter_name for parameter_name, _ in sig.positional_defaults),
+                *(parameter_name for parameter_name, _ in sig.keyword_only_defaults),
+            ]
             sig.default_temps = {
-                parameter_name: self._new_temp_name()
-                for parameter_name in sig.defaults
+                parameter_name: self._new_default_temp_name(func_id, idx)
+                for idx, parameter_name in enumerate(ordered_default_names)
             }
             self.function_signatures[fn_node.name] = sig
             if fn_node.name in analyzer.value_loaded_names:

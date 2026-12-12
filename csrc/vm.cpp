@@ -1462,6 +1462,8 @@ void VM::cache_python_objects() {
     for (std::size_t idx = 0; idx < std::size(builtin_names); ++idx) {
         builtins_[idx] = builtins_module.attr(builtin_names[idx]);
     }
+    const auto builtins_py = pybind11::module_::import("spacelang.builtins_py");
+    builtins_[13] = builtins_py.attr("_builtin_callable");
 
     for (std::size_t idx = 0; idx < dense_names_.size(); ++idx) {
         if (dense_name_present_[idx]) {
@@ -1556,9 +1558,11 @@ PyObject* VM::name_object(std::int64_t name_id) const {
 }
 
 VM::Frame VM::make_frame(std::int64_t return_ip, std::size_t local_count,
+                         std::size_t stack_depth,
                          pybind11::object cells) {
     Frame frame;
     frame.return_ip = return_ip;
+    frame.stack_depth = stack_depth;
     if (!locals_pool_.empty()) {
         frame.locals = std::move(locals_pool_.back());
         locals_pool_.pop_back();
@@ -1806,7 +1810,7 @@ pybind11::dict VM::call_function_sandboxed(
 
     const std::size_t arg_count = static_cast<std::size_t>(args.size());
     pybind11::object cells_obj = closure_cells.is_none() ? pybind11::object() : closure_cells;
-    Frame frame = make_frame(halt_ip, arg_count, std::move(cells_obj));
+    Frame frame = make_frame(halt_ip, arg_count, 0, std::move(cells_obj));
     for (std::size_t idx = 0; idx < arg_count; ++idx) {
         frame.locals[idx] = Value::from_python(args[static_cast<pybind11::ssize_t>(idx)]);
     }
@@ -1933,6 +1937,7 @@ bool VM::invoke_callable_object(
             Frame frame = make_frame(
                 ip + 1,
                 positional_values.size(),
+                stack_.size(),
                 closure_field(closure_ptr, ClosureField::Cells)
             );
             for (std::size_t index = 0; index < positional_values.size(); ++index) {
@@ -2029,6 +2034,7 @@ bool VM::invoke_callable_object(
         Frame frame = make_frame(
             ip + 1,
             bound.size() + (has_varargs ? 1 : 0) + (has_kwargs ? 1 : 0),
+            stack_.size(),
             closure_field(closure_ptr, ClosureField::Cells)
         );
         for (std::size_t index = 0; index < bound.size(); ++index) {
@@ -2481,7 +2487,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     raise_space_error("StackUnderflow", "stack underflow while popping function argument");
                 }
                 const std::size_t start = stack_.size() - positional_count;
-                Frame frame = make_frame(ip + 1, positional_count);
+                Frame frame = make_frame(ip + 1, positional_count, start);
                 for (std::size_t index = 0; index < positional_count; ++index) {
                     frame.locals[index] = std::move(stack_[start + index]);
                 }
@@ -2735,7 +2741,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                                     );
                                 }
                                 auto cells = closure_field(closure_ptr, ClosureField::Cells);
-                                Frame frame = make_frame(ip + 1, nargs, std::move(cells));
+                                Frame frame = make_frame(ip + 1, nargs, callable_index, std::move(cells));
                                 for (std::size_t index = 0; index < nargs; ++index) {
                                     frame.locals[index] = std::move(stack_[callable_index + 1 + index]);
                                 }
@@ -2980,23 +2986,20 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                         if (PyErr_Occurred()) {
                             throw pybind11::error_already_set();
                         }
-                        raise_space_error(
-                            "RuntimeError",
-                            "not enough values to unpack (expected " + std::to_string(count)
-                                + ", got " + std::to_string(values.size()) + ")",
-                            instr.line
-                        );
+                        const std::string msg = "not enough values to unpack (expected "
+                            + std::to_string(count) + ", got " + std::to_string(values.size()) + ")";
+                        PyErr_SetString(PyExc_ValueError, msg.c_str());
+                        throw pybind11::error_already_set();
                     }
                     values.push_back(pybind11::reinterpret_steal<pybind11::object>(item));
                 }
                 PyObject* extra = PyIter_Next(owned_iterator.ptr());
                 if (extra != nullptr) {
                     Py_DECREF(extra);
-                    raise_space_error(
-                        "RuntimeError",
-                        "too many values to unpack (expected " + std::to_string(count) + ")",
-                        instr.line
-                    );
+                    const std::string msg = "too many values to unpack (expected "
+                        + std::to_string(count) + ")";
+                    PyErr_SetString(PyExc_ValueError, msg.c_str());
+                    throw pybind11::error_already_set();
                 }
                 if (PyErr_Occurred()) {
                     throw pybind11::error_already_set();
@@ -3485,8 +3488,12 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     try_stack_.pop_back();
                 }
                 const auto return_ip = call_stack_.back().return_ip;
+                const auto return_stack_depth = call_stack_.back().stack_depth;
                 recycle_frame(std::move(call_stack_.back()));
                 call_stack_.pop_back();
+                if (stack_.size() > return_stack_depth) {
+                    stack_.resize(return_stack_depth);
+                }
                 stack_.push_back(std::move(value));
                 ip = return_ip;
                 break;

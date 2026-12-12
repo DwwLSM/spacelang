@@ -207,3 +207,60 @@ def test_constant_folding_bitwise_and_shift_overflow_guards():
     # Negative shift counts are not folded so runtime ValueError is preserved.
     neg_shift = optimize(compile_py("x = 1 << -1\n"), constant_pool=False)
     assert any(instr.op == OP.OP and instr.args == [18] for instr in neg_shift.instrs)
+
+
+def test_batch2_c11_c12_try_finally_def_fallthrough_and_repeated_large_ints():
+    from spacelang.decoder import decode
+    from spacelang.ir import build_program_tables
+
+    # C11: TRY with catch_ip == 0 (finally-only) preserves catch_ip == 0 and post-TRY code,
+    # and round-trips through encode/decode cleanly.
+    try_instrs = [
+        Instr(OP.PUSH_INT, [1]),
+        Instr(OP.TRY, [0, 4]),      # ip=1: catch=0 (none), finally=4
+        Instr(OP.PUSH_INT, [10]),
+        Instr(OP.END_TRY),          # ip=3: end of body -> finally
+        Instr(OP.PUSH_INT, [20]),   # ip=4: finally
+        Instr(OP.END_TRY),          # ip=5: end of finally -> ip=6
+        Instr(OP.OP, [1]),          # ip=6: 10 + 20 = 30
+        Instr(OP.OP, [1]),          # ip=7: 1 + 30 = 31
+        Instr(OP.HALT),
+        # Unreachable dead TRY block after HALT should be pruned along with its try_table entry.
+        Instr(OP.TRY, [12, 0]),
+        Instr(OP.PUSH_INT, [99]),
+        Instr(OP.END_TRY),
+        Instr(OP.PUSH_INT, [88]),
+        Instr(OP.END_TRY),
+    ]
+    funcs, try_table = build_program_tables(try_instrs)
+    try_prog = Program(instrs=try_instrs, funcs=funcs, try_table=try_table)
+    opt_try = optimize(try_prog, constant_pool=False)
+    assert len(opt_try.try_table) == 1
+    assert opt_try.instrs[1].op == OP.TRY
+    assert opt_try.instrs[1].args[0] == 0
+    assert VM(opt_try).run() == 31
+    assert VM(decode(encode(opt_try))).run() == 31
+
+    # C12: CALL_USER before DEF fallthrough must NOT drop code after DEF's body.
+    def_fallthrough = Program(
+        instrs=[
+            Instr(OP.CALL_USER, [0, 0]),
+            Instr(OP.DEF, [0, 0]),
+            Instr(OP.PUSH_INT, [40]),
+            Instr(OP.RET),
+            Instr(OP.PUSH_INT, [2]),
+            Instr(OP.OP, [1]),
+            Instr(OP.HALT),
+        ],
+        funcs={0: (2, 4)},
+    )
+    opt_fall = optimize(def_fallthrough, constant_pool=False)
+    assert VM(opt_fall).run() == 42
+
+    # Repeated integers > 32767 with constant_pool=False must still be compressed by compress_source=True.
+    repeated_big = compile_py("a = 100000\nb = 100000\nresult = a + b\n")
+    opt_big = optimize(repeated_big, constant_pool=False, compress_source=True)
+    sp = encode(opt_big, include_names=True)
+    vm = VM(decode(sp))
+    vm.run()
+    assert vm.globals_["result"] == 200000

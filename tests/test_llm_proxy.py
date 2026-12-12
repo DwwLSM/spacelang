@@ -1588,8 +1588,12 @@ def test_batch1_c6_c7_url_validation_redirects_and_dotenv_isolation(tmp_path, mo
     # C6: HTTP 302 redirect from upstream is refused instead of followed.
     class _RedirectHandler(BaseHTTPRequestHandler):
         def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length > 0:
+                self.rfile.read(length)
             self.send_response(302)
             self.send_header("Location", "http://127.0.0.1:1/steal")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, *args):

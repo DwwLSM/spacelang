@@ -171,3 +171,31 @@ def test_assemble_rejects_mixing_v0_and_v1_mnemonics():
 def test_assemble_allows_large_push_int_without_wire_roundtrip():
     program = assemble("PUSH_INT 100000\nHALT\n")
     assert program.instrs[0].args == [100000]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        'a"b c',
+        "semi;hash#inside",
+        "line1\r\nline2\tindented",
+        "trailing\\",
+        'mix "quotes" and \'apostrophes\' ; # ok',
+    ],
+)
+def test_batch2_asm_disasm_roundtrip_special_strings(text):
+    from spacelang.pyfront import compile_py
+    from spacelang.vm_py import VM
+
+    prog = compile_py(f"x = {text!r}\n")
+    asm_text = disasm(prog)
+    restored = assemble(asm_text)
+    vm = VM(restored)
+    vm.run()
+    assert vm.globals_["x"] == text
+
+
+def test_batch2_asm_rejects_unterminated_string():
+    with pytest.raises(ParseError, match="unterminated"):
+        assemble('PUSH_STR "unterminated\nHALT\n')
