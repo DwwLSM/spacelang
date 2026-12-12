@@ -95,9 +95,8 @@ def test_compiler_compiles_its_own_source(tmp_path: Path) -> None:
     result = _run([str(COMPILER), str(SPC), str(output)])
     assert result.returncode == 0, result.stdout + result.stderr
     assert output.is_file()
-    # A self-compiled compiler is a multi-megabyte .sp artifact (function ids
-    # are encoded unary, so ~5 MB), not a tiny stub.
-    assert output.stat().st_size > 4_000_000
+    # A self-compiled v1 compiler is ~500 KB of whitespace tokens, not a tiny stub.
+    assert output.stat().st_size > 100_000
 
 
 @needs_compiler
@@ -250,3 +249,207 @@ def test_native_spvm_bitwise_and_runtime_fixes(tmp_path: Path) -> None:
     )
     c0_res = _run([str(spvm_exe), str(concat0_sp)])
     assert c0_res.returncode == 0 and c0_res.stdout == "\n", c0_res.stderr
+
+
+def test_spc_for_return_chained_comparison_and_parser_guards(tmp_path: Path) -> None:
+    """Verify native/spc.py handles for-return unwinding, chained comparisons, and malformed headers."""
+    spc_sp = tmp_path / "spc.sp"
+    comp = _run([PYTHON, "-S", "-m", "spacelang.main", "compile-py", str(SPC), str(spc_sp)])
+    assert comp.returncode == 0, comp.stdout + comp.stderr
+
+    src = tmp_path / "prog.py"
+    src.write_text(
+        "CALLS = 0\n"
+        "def bump(x):\n"
+        "    global CALLS\n"
+        "    CALLS = CALLS + 1\n"
+        "    return x\n"
+        "def find_first(xs, target):\n"
+        "    for x in xs:\n"
+        "        for y in [10, 20]:\n"
+        "            if x + y == target:\n"
+        "                return x * 100 + y\n"
+        "    return -1\n"
+        "print(find_first([1, 2, 3], 22) + find_first([1, 2, 3], 13))\n"
+        "print(1 < 2 < 3, 3 > 2 > 1, 1 < 2 > 1, 1 < 3 < 2, 1 == 1 == 1)\n"
+        "print(0 < bump(2) < 5, CALLS)\n"
+        "print(5 < bump(2) < bump(9), CALLS)\n",
+        encoding="utf-8",
+    )
+    out_sp = tmp_path / "prog.sp"
+    res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(spc_sp), str(src), str(out_sp)])
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(out_sp)])
+    assert run_res.returncode == 0, run_res.stdout + run_res.stderr
+    assert run_res.stdout.splitlines() == [
+        "530",
+        "True True True False True",
+        "True 1",
+        "False 2",
+    ]
+
+    bad_else = tmp_path / "bad_else.py"
+    bad_else.write_text("if 1:\n    x = 1\nelse bogus:\n    x = 2\n", encoding="utf-8")
+    bad_out = tmp_path / "bad_else.sp"
+    bad_res = _run([PYTHON, "-S", "-m", "spacelang.main", "run", str(spc_sp), str(bad_else), str(bad_out)])
+    assert "spc:" in bad_res.stdout
+    assert not bad_out.is_file()
+
+
+@needs_cxx
+def test_compiler_propagates_stage1_failure_with_stale_output(tmp_path: Path) -> None:
+    """compiler.exe must fail non-zero and never run a stale .sp when stage-1 compilation fails."""
+    spc1 = tmp_path / "spc1.sp"
+    comp = _run([PYTHON, "-S", "-m", "spacelang.main", "compile-py", str(SPC), str(spc1)])
+    assert comp.returncode == 0, comp.stdout + comp.stderr
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    shutil.copyfile(NATIVE / "compiler.cpp", src_dir / "compiler_main.cpp")
+    shutil.copyfile(NATIVE / "spvm.cpp", src_dir / "spvm.cpp")
+    blob = src_dir / "spc_blob.h"
+    mk = _run([PYTHON, "-S", str(NATIVE / "make_blob.py"), str(spc1), str(blob)])
+    assert mk.returncode == 0, mk.stdout + mk.stderr
+
+    compiler_exe = tmp_path / ("compiler_test.exe" if os.name == "nt" else "compiler_test")
+    build = _run(
+        [CXX, "-O2", "-std=c++17", "-Wall", "-Wextra", str(src_dir / "compiler_main.cpp"), "-o", str(compiler_exe)]
+    )
+    assert build.returncode == 0, build.stdout + build.stderr
+    assert build.stderr.strip() == "", f"unexpected compiler warnings:\n{build.stderr}"
+
+    prog = tmp_path / "stale_case.py"
+    prog.write_text('print("STALE_OUTPUT")\n', encoding="utf-8")
+    ok = _run([str(compiler_exe), str(prog)])
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert ok.stdout.strip() == "STALE_OUTPUT"
+    stale_sp = tmp_path / "stale_case.sp"
+    assert stale_sp.is_file()
+
+    # Overwrite with unsupported syntax while stale_case.sp still exists on disk.
+    prog.write_text("class Unsupported:\n    pass\n", encoding="utf-8")
+    fail_run = _run([str(compiler_exe), str(prog)])
+    assert fail_run.returncode != 0
+    assert "STALE_OUTPUT" not in fail_run.stdout
+    assert "spc:" in fail_run.stdout
+
+    fail_compile_only = _run([str(compiler_exe), str(prog), str(stale_sp)])
+    assert fail_compile_only.returncode != 0
+    assert "spc:" in fail_compile_only.stdout
+
+
+@needs_cxx
+def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
+    """Verify C4 fixes in native/spvm.cpp: UTF-8 codepoint indexing/find, UAF, overflow, and checked casts."""
+    from spacelang.encoder import encode
+    from spacelang.ir import Instr, OP, Program
+    from spacelang.pyfront import compile_py
+
+    spvm_exe = tmp_path / ("spvm_c4.exe" if os.name == "nt" else "spvm_c4")
+    build = _run([CXX, "-O2", "-std=c++17", "-Wall", "-Wextra", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
+    assert build.returncode == 0, build.stdout + build.stderr
+    assert build.stderr.strip() == "", f"unexpected spvm warnings:\n{build.stderr}"
+
+    ok_src = (
+        's = "中"\n'
+        't = "你好a"\n'
+        'print(len(s), len(t), s[0], s[-1], t[1], t[-1], t[::-1])\n'
+        'print("中a".find("a"), "你好世界".find("世界"), "你好世界".find("好", 2))\n'
+        'n = float("nan")\n'
+        'd = {n: 1}\n'
+        'd.update(d)\n'
+        'd2 = {**d, **d}\n'
+        'print(len(d), len(d2))\n'
+        'xs = [10, 20, 30]\n'
+        'big = 1 << 62\n'
+        'print(xs[::big], xs[::-big], xs[-big:big:1])\n'
+        'print(range(5)[-1], range(5)[-5], range(10, 0, -2)[-1], 1e100 in range(5))\n'
+        'def fn():\n'
+        '    return 1\n'
+        'print(callable(range(3)), callable(fn), (1 << 32) ** 1 == (1 << 32))\n'
+    )
+    ok_sp = tmp_path / "ok.sp"
+    ok_sp.write_text(encode(compile_py(ok_src), include_names=True), encoding="utf-8")
+    ok_res = _run([str(spvm_exe), str(ok_sp)])
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+    assert ok_res.stdout.splitlines() == [
+        "1 3 中 中 好 a a好你",
+        "1 2 -1",
+        "2 4",
+        "[10] [30] [10, 20, 30]",
+        "4 0 2 False",
+        "False True True",
+    ]
+
+    # Frame::stack_depth unwinds leaked values left on stack before RET.
+    leak_prog = Program(
+        instrs=[
+            Instr(OP.DEF, [0, 0]),
+            Instr(OP.PUSH_INT, [999]),
+            Instr(OP.PUSH_INT, [7]),
+            Instr(OP.RET),
+            Instr(OP.CALL_USER, [0, 0]),
+            Instr(OP.CALL_USER, [0, 0]),
+            Instr(OP.OP, [1]),
+            Instr(OP.CALL_BUILTIN, [0, 1]),
+            Instr(OP.HALT),
+        ],
+    )
+    leak_sp = tmp_path / "leak.sp"
+    leak_sp.write_text(encode(leak_prog, include_names=True), encoding="utf-8")
+    leak_res = _run([str(spvm_exe), str(leak_sp)])
+    assert leak_res.returncode == 0 and leak_res.stdout.strip() == "14", leak_res.stderr
+
+    # Every error case below must fail cleanly with exit code 1 and "spvm:" on stderr (no crash/UB).
+    error_sources = [
+        ("utf8_oob", 'print("中"[1])\n', "index out of range"),
+        ("range_oob_hi", "print(range(5)[5])\n", "range object index out of range"),
+        ("range_oob_lo", "print(range(5)[-6])\n", "range object index out of range"),
+        ("llong_min_div", "m = -(1 << 62) * 2\nprint(m // -1)\n", "integer overflow"),
+        ("llong_min_abs", "m = -(1 << 62) * 2\nprint(abs(m))\n", "integer overflow"),
+        ("int_nan", 'print(int(float("nan")))\n', "non-finite float"),
+        ("int_inf", 'print(int(float("inf")))\n', "non-finite float"),
+        ("pow_overflow", "print(2 ** 63)\n", "integer overflow"),
+        ("open_non_str", "open(123)\n", "expected str"),
+        ("empty_split", 'print("abc".split(""))\n', "empty separator"),
+        ("bad_format", 'print("{!".format(1))\n', "bad format()"),
+    ]
+    for label, source, expected_msg in error_sources:
+        sp_path = tmp_path / f"{label}.sp"
+        sp_path.write_text(encode(compile_py(source), include_names=True), encoding="utf-8")
+        res = _run([str(spvm_exe), str(sp_path)])
+        assert res.returncode == 1, f"{label}: expected exit 1, got {res.returncode} ({res.stdout!r}, {res.stderr!r})"
+        assert expected_msg in res.stderr, f"{label}: expected {expected_msg!r} in {res.stderr!r}"
+
+    # Hand-crafted invalid bytecode: non-iter FOR_ITER, OOB MAKE_CLOSURE, non-dict CALL_OBJ_EX.
+    crafted_programs = [
+        (
+            "bad_for_iter",
+            Program(instrs=[Instr(OP.PUSH_INT, [1]), Instr(OP.FOR_ITER, [3]), Instr(OP.HALT)]),
+            "expected iterator",
+        ),
+        (
+            "bad_make_closure",
+            Program(instrs=[Instr(OP.MAKE_CLOSURE, [0, 0, 0, 1, 0, 5, 0, 0]), Instr(OP.HALT)]),
+            "positional_defaults exceeds positional_count",
+        ),
+        (
+            "bad_call_obj_ex",
+            Program(
+                instrs=[
+                    Instr(OP.PUSH_INT, [1]),
+                    Instr(OP.BUILD_LIST, [0]),
+                    Instr(OP.PUSH_INT, [42]),
+                    Instr(OP.CALL_OBJ_EX),
+                    Instr(OP.HALT),
+                ]
+            ),
+            "expected dict",
+        ),
+    ]
+    for label, prog, expected_msg in crafted_programs:
+        sp_path = tmp_path / f"{label}.sp"
+        sp_path.write_text(encode(prog, include_names=True), encoding="utf-8")
+        res = _run([str(spvm_exe), str(sp_path)])
+        assert res.returncode == 1, f"{label}: expected exit 1, got {res.returncode} ({res.stderr!r})"
+        assert expected_msg in res.stderr, f"{label}: expected {expected_msg!r} in {res.stderr!r}"

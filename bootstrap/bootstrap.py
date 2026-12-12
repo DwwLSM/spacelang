@@ -89,12 +89,15 @@ def check() -> bool:
         same = (
             hosted.returncode == reference.returncode
             and hosted.stdout == reference.stdout
+            and hosted.stderr == reference.stderr
         )
         if not same:
             ok = False
             print(f"  FAIL {target.name}")
-            print(f"    reference stdout: {reference.stdout!r}")
-            print(f"    hosted    stdout: {hosted.stdout!r}")
+            print(f"    reference rc={reference.returncode} stdout={reference.stdout!r}")
+            print(f"    hosted    rc={hosted.returncode} stdout={hosted.stdout!r}")
+            if reference.stderr:
+                print(f"    reference stderr: {reference.stderr.strip()}")
             if hosted.stderr:
                 print(f"    hosted stderr: {hosted.stderr.strip()}")
         else:
@@ -114,15 +117,20 @@ def selfhost(depth: int, program: Path) -> bool:
     """Run `depth` nested copies of the VM, with `program` as the innermost target."""
     chain = ["sp_vm.sp"] * depth + [str(program)]
     print(f"[selfhost] depth {depth}: " + " -> ".join(Path(part).name for part in chain))
-    expected = cli("run", program).stdout
+    reference = cli("run", program)
+    expected = reference.stdout
     started = time.perf_counter()
     result = cli("run", *(VM_PROGRAM, *(VM_PROGRAM for _ in range(depth - 1)), program), check=False)
     elapsed = time.perf_counter() - started
-    if result.stdout == expected:
+    if (
+        result.returncode == 0
+        and result.stderr == reference.stderr
+        and result.stdout == expected
+    ):
         lines = expected.count("\n")
         print(f"  OK   {elapsed:.2f}s, {lines} output lines, identical to the reference VM")
         return True
-    print(f"  FAIL {elapsed:.2f}s")
+    print(f"  FAIL {elapsed:.2f}s (exit {result.returncode})")
     print(f"    expected: {expected!r}")
     print(f"    actual  : {result.stdout!r}")
     if result.stderr:

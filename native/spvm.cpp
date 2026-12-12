@@ -16,6 +16,7 @@
 // library only, so `g++ -O2 spvm.cpp -o spvm.exe` needs no build system.
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -207,21 +209,82 @@ Value make_range(long long start, long long stop, long long step) {
     return result;
 }
 
-// --------------------------------------------------------------- raw accessors
-StrObj& as_str(const Value& value) { return *static_cast<StrObj*>(value.obj.get()); }
-ListObj& as_list(const Value& value) { return *static_cast<ListObj*>(value.obj.get()); }
-TupleObj& as_tuple(const Value& value) { return *static_cast<TupleObj*>(value.obj.get()); }
-DictObj& as_dict(const Value& value) { return *static_cast<DictObj*>(value.obj.get()); }
-SetObj& as_set(const Value& value) { return *static_cast<SetObj*>(value.obj.get()); }
-FuncObj& as_func(const Value& value) { return *static_cast<FuncObj*>(value.obj.get()); }
-CellObj& as_cell(const Value& value) { return *static_cast<CellObj*>(value.obj.get()); }
-IterObj& as_iter(const Value& value) { return *static_cast<IterObj*>(value.obj.get()); }
-RangeObj& as_range(const Value& value) { return *static_cast<RangeObj*>(value.obj.get()); }
-SliceObj& as_slice(const Value& value) { return *static_cast<SliceObj*>(value.obj.get()); }
-FileObj& as_file(const Value& value) { return *static_cast<FileObj*>(value.obj.get()); }
+// ------------------------------------------------------------ checked accessors
+template <typename T>
+T& require_obj(const Value& value, Tag expected, const char* type_name) {
+    if (value.tag != expected || value.obj == nullptr || value.obj->tag != expected) {
+        throw Error(std::string("expected ") + type_name);
+    }
+    return *static_cast<T*>(value.obj.get());
+}
+
+StrObj& as_str(const Value& value) { return require_obj<StrObj>(value, Tag::Str, "str"); }
+ListObj& as_list(const Value& value) { return require_obj<ListObj>(value, Tag::List, "list"); }
+TupleObj& as_tuple(const Value& value) { return require_obj<TupleObj>(value, Tag::Tuple, "tuple"); }
+DictObj& as_dict(const Value& value) { return require_obj<DictObj>(value, Tag::Dict, "dict"); }
+SetObj& as_set(const Value& value) { return require_obj<SetObj>(value, Tag::Set, "set"); }
+FuncObj& as_func(const Value& value) { return require_obj<FuncObj>(value, Tag::Func, "function"); }
+CellObj& as_cell(const Value& value) { return require_obj<CellObj>(value, Tag::Cell, "cell"); }
+IterObj& as_iter(const Value& value) { return require_obj<IterObj>(value, Tag::Iter, "iterator"); }
+RangeObj& as_range(const Value& value) { return require_obj<RangeObj>(value, Tag::Range, "range"); }
+SliceObj& as_slice(const Value& value) { return require_obj<SliceObj>(value, Tag::Slice, "slice"); }
+FileObj& as_file(const Value& value) { return require_obj<FileObj>(value, Tag::File, "file"); }
+
+long long require_int_id(const Value& value, const char* context) {
+    if (value.tag != Tag::Int) {
+        throw Error(std::string("expected integer name id in ") + context);
+    }
+    return value.i;
+}
+
+long long checked_add(long long left, long long right) {
+    constexpr long long kMax = std::numeric_limits<long long>::max();
+    constexpr long long kMin = std::numeric_limits<long long>::min();
+    if (right > 0 && left > kMax - right) {
+        throw Error("integer overflow");
+    }
+    if (right < 0 && left < kMin - right) {
+        throw Error("integer overflow");
+    }
+    return left + right;
+}
+
+long long checked_sub(long long left, long long right) {
+    constexpr long long kMax = std::numeric_limits<long long>::max();
+    constexpr long long kMin = std::numeric_limits<long long>::min();
+    if (right < 0 && left > kMax + right) {
+        throw Error("integer overflow");
+    }
+    if (right > 0 && left < kMin + right) {
+        throw Error("integer overflow");
+    }
+    return left - right;
+}
+
+long long checked_mul(long long left, long long right) {
+    constexpr long long kMax = std::numeric_limits<long long>::max();
+    constexpr long long kMin = std::numeric_limits<long long>::min();
+    if (left == 0 || right == 0) {
+        return 0;
+    }
+    if ((left == -1 && right == kMin) || (right == -1 && left == kMin)) {
+        throw Error("integer overflow");
+    }
+    if (left > 0) {
+        if (right > 0 && left > kMax / right) throw Error("integer overflow");
+        if (right < 0 && right < kMin / left) throw Error("integer overflow");
+    } else {
+        if (right > 0 && left < kMin / right) throw Error("integer overflow");
+        if (right < 0 && left < kMax / right) throw Error("integer overflow");
+    }
+    return left * right;
+}
 
 // Python's floor division and modulo have the sign of the divisor.
 long long floor_div(long long left, long long right) {
+    if (left == std::numeric_limits<long long>::min() && right == -1) {
+        throw Error("integer overflow");
+    }
     long long quotient = left / right;
     if ((left % right != 0) && ((left < 0) != (right < 0))) {
         --quotient;
@@ -230,6 +293,9 @@ long long floor_div(long long left, long long right) {
 }
 
 long long floor_mod(long long left, long long right) {
+    if (left == std::numeric_limits<long long>::min() && right == -1) {
+        return 0;
+    }
     long long result = left % right;
     if (result != 0 && ((result < 0) != (right < 0))) {
         result += right;
@@ -250,17 +316,127 @@ double as_double(const Value& value) {
     }
 }
 
+long long double_to_int_checked(double value) {
+    if (!std::isfinite(value)) {
+        throw Error("cannot convert non-finite float to int");
+    }
+    const double truncated = std::trunc(value);
+    // -2^63 and +2^63 are exact in IEEE-754 double.
+    constexpr double kMinDouble = -9223372036854775808.0;
+    constexpr double kMaxExclusive = 9223372036854775808.0;
+    if (truncated < kMinDouble || truncated >= kMaxExclusive) {
+        throw Error("float out of 64-bit integer range");
+    }
+    return static_cast<long long>(truncated);
+}
+
 long long as_int(const Value& value) {
     switch (value.tag) {
         case Tag::Int: return value.i;
         case Tag::Bool: return value.b ? 1 : 0;
-        case Tag::Float: return static_cast<long long>(value.f);
+        case Tag::Float: return double_to_int_checked(value.f);
         default: throw Error("expected an integer");
     }
 }
 
+// --------------------------------------------------------------- UTF-8 helpers
+// Byte length is `text.size()`; Python string lengths, indices, slices, and
+// str.find() offsets all operate in Unicode code points.
+std::size_t utf8_char_width(const std::string& text, std::size_t byte_index) {
+    const unsigned char lead = static_cast<unsigned char>(text[byte_index]);
+    std::size_t width = 1;
+    if (lead < 0x80) {
+        width = 1;
+    } else if ((lead & 0xE0) == 0xC0) {
+        width = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+        width = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+        width = 4;
+    }
+    if (byte_index + width > text.size()) {
+        return 1;
+    }
+    for (std::size_t offset = 1; offset < width; ++offset) {
+        if ((static_cast<unsigned char>(text[byte_index + offset]) & 0xC0) != 0x80) {
+            return 1;
+        }
+    }
+    return width;
+}
+
+std::size_t utf8_codepoint_len(const std::string& text) {
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < text.size();) {
+        index += utf8_char_width(text, index);
+        ++count;
+    }
+    return count;
+}
+
+std::string utf8_codepoint_at(const std::string& text, std::size_t cp_index) {
+    std::size_t current = 0;
+    for (std::size_t index = 0; index < text.size();) {
+        const std::size_t width = utf8_char_width(text, index);
+        if (current == cp_index) {
+            return text.substr(index, width);
+        }
+        index += width;
+        ++current;
+    }
+    throw Error("index out of range");
+}
+
+std::size_t utf8_codepoint_to_byte_offset(const std::string& text, std::size_t cp_index) {
+    std::size_t current = 0;
+    std::size_t index = 0;
+    while (index < text.size() && current < cp_index) {
+        index += utf8_char_width(text, index);
+        ++current;
+    }
+    return index;
+}
+
+std::size_t utf8_byte_to_codepoint_index(const std::string& text, std::size_t byte_offset) {
+    const std::size_t limit = std::min(byte_offset, text.size());
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < limit;) {
+        const std::size_t width = utf8_char_width(text, index);
+        if (index + width > limit) {
+            break;
+        }
+        index += width;
+        ++count;
+    }
+    return count;
+}
+
+unsigned long long range_length_u64(const RangeObj& range) {
+    if (range.step > 0) {
+        if (range.stop <= range.start) {
+            return 0;
+        }
+        const unsigned long long span =
+            static_cast<unsigned long long>(range.stop)
+            - static_cast<unsigned long long>(range.start);
+        const unsigned long long step = static_cast<unsigned long long>(range.step);
+        return (span - 1ULL) / step + 1ULL;
+    }
+    if (range.stop >= range.start) {
+        return 0;
+    }
+    const unsigned long long span =
+        static_cast<unsigned long long>(range.start)
+        - static_cast<unsigned long long>(range.stop);
+    const unsigned long long step = 0ULL - static_cast<unsigned long long>(range.step);
+    return (span - 1ULL) / step + 1ULL;
+}
+
 // ------------------------------------------------------------------ comparison
-bool values_equal(const Value& left, const Value& right) {
+bool values_equal(const Value& left, const Value& right, int depth = 0) {
+    if (depth > 64) {
+        throw Error("maximum comparison recursion depth exceeded");
+    }
     if (is_number(left) && is_number(right)) {
         if (left.tag == Tag::Float || right.tag == Tag::Float) {
             return as_double(left) == as_double(right);
@@ -286,7 +462,7 @@ bool values_equal(const Value& left, const Value& right) {
                 return false;
             }
             for (std::size_t index = 0; index < first.size(); ++index) {
-                if (!values_equal(first[index], second[index])) {
+                if (!values_equal(first[index], second[index], depth + 1)) {
                     return false;
                 }
             }
@@ -301,7 +477,7 @@ bool values_equal(const Value& left, const Value& right) {
             for (const Value& item : first) {
                 bool found = false;
                 for (const Value& candidate : second) {
-                    if (values_equal(item, candidate)) {
+                    if (values_equal(item, candidate, depth + 1)) {
                         found = true;
                         break;
                     }
@@ -321,8 +497,8 @@ bool values_equal(const Value& left, const Value& right) {
             for (const auto& item : first.items) {
                 bool found = false;
                 for (const auto& candidate : second.items) {
-                    if (values_equal(item.first, candidate.first)
-                        && values_equal(item.second, candidate.second)) {
+                    if (values_equal(item.first, candidate.first, depth + 1)
+                        && values_equal(item.second, candidate.second, depth + 1)) {
                         found = true;
                         break;
                     }
@@ -368,71 +544,70 @@ bool truthy(const Value& value) {
 
 std::size_t length_of(const Value& value) {
     switch (value.tag) {
-        case Tag::Str: return as_str(value).text.size();
+        case Tag::Str: return utf8_codepoint_len(as_str(value).text);
         case Tag::List: return as_list(value).items.size();
         case Tag::Tuple: return as_tuple(value).items.size();
         case Tag::Dict: return as_dict(value).items.size();
         case Tag::Set: return as_set(value).items.size();
         case Tag::Range: {
-            const RangeObj& range = as_range(value);
-            if (range.step > 0) {
-                return range.stop <= range.start
-                    ? 0
-                    : static_cast<std::size_t>((range.stop - range.start + range.step - 1) / range.step);
+            const unsigned long long count = range_length_u64(as_range(value));
+            if (count > static_cast<unsigned long long>(std::numeric_limits<long long>::max())) {
+                throw Error("range length overflows 64-bit integer");
             }
-            return range.stop >= range.start
-                ? 0
-                : static_cast<std::size_t>((range.start - range.stop - range.step - 1) / -range.step);
+            return static_cast<std::size_t>(count);
         }
         default: throw Error("object has no length");
     }
 }
 
-// Python slice semantics over a materialized sequence.
+// Python slice semantics over a materialized sequence (overflow-safe for extreme steps).
 std::vector<Value> slice_vector(const std::vector<Value>& source, const SliceObj& slice) {
     const long long size = static_cast<long long>(source.size());
     const long long step = slice.step.tag == Tag::Nil ? 1 : as_int(slice.step);
     if (step == 0) {
         throw Error("slice step cannot be zero");
     }
+    const auto clamp_index = [size](long long raw, long long lo, long long hi) -> long long {
+        if (raw < 0) {
+            if (raw < -size) {
+                return lo;
+            }
+            raw += size;
+        }
+        if (raw < lo) return lo;
+        if (raw > hi) return hi;
+        return raw;
+    };
     long long start = 0;
     long long stop = 0;
     if (step > 0) {
-        start = slice.lower.tag == Tag::Nil ? 0 : as_int(slice.lower);
-        if (start < 0) {
-            start += size;
-        }
-        start = std::max(0LL, std::min(start, size));
-        stop = slice.upper.tag == Tag::Nil ? size : as_int(slice.upper);
-        if (stop < 0) {
-            stop += size;
-        }
-        stop = std::max(0LL, std::min(stop, size));
+        start = slice.lower.tag == Tag::Nil ? 0 : clamp_index(as_int(slice.lower), 0LL, size);
+        stop = slice.upper.tag == Tag::Nil ? size : clamp_index(as_int(slice.upper), 0LL, size);
     } else {
-        start = slice.lower.tag == Tag::Nil ? size - 1 : as_int(slice.lower);
-        if (start < 0) {
-            start += size;
-        }
-        start = std::max(-1LL, std::min(start, size - 1));
-        if (slice.upper.tag == Tag::Nil) {
-            stop = -1;
-        } else {
-            stop = as_int(slice.upper);
-            if (stop < 0) {
-                stop += size;
-            }
-            stop = std::max(-1LL, std::min(stop, size - 1));
-        }
+        start = slice.lower.tag == Tag::Nil ? size - 1 : clamp_index(as_int(slice.lower), -1LL, size - 1);
+        stop = slice.upper.tag == Tag::Nil ? -1 : clamp_index(as_int(slice.upper), -1LL, size - 1);
     }
     std::vector<Value> picked;
+    unsigned long long count = 0;
     if (step > 0) {
-        for (long long index = start; index < stop; index += step) {
-            picked.push_back(source[static_cast<std::size_t>(index)]);
+        if (start < stop) {
+            const unsigned long long span =
+                static_cast<unsigned long long>(stop) - static_cast<unsigned long long>(start);
+            count = (span - 1ULL) / static_cast<unsigned long long>(step) + 1ULL;
         }
     } else {
-        for (long long index = start; index > stop; index += step) {
-            picked.push_back(source[static_cast<std::size_t>(index)]);
+        if (start > stop) {
+            const unsigned long long span =
+                static_cast<unsigned long long>(start) - static_cast<unsigned long long>(stop);
+            const unsigned long long ustep = 0ULL - static_cast<unsigned long long>(step);
+            count = (span - 1ULL) / ustep + 1ULL;
         }
+    }
+    picked.reserve(static_cast<std::size_t>(count));
+    for (unsigned long long k = 0; k < count; ++k) {
+        const long long index = static_cast<long long>(
+            static_cast<unsigned long long>(start) + k * static_cast<unsigned long long>(step));
+        picked.push_back(source[static_cast<std::size_t>(index)]);
     }
     return picked;
 }
@@ -485,30 +660,33 @@ std::string format_double(double value) {
     return text;
 }
 
-std::string repr(const Value& value);
+std::string repr(const Value& value, int depth = 0);
 
-std::string repr_items(const std::vector<Value>& items, const char* open, const char* close) {
+std::string repr_items(const std::vector<Value>& items, const char* open, const char* close, int depth) {
     std::string out(open);
     for (std::size_t index = 0; index < items.size(); ++index) {
         if (index != 0) {
             out += ", ";
         }
-        out += repr(items[index]);
+        out += repr(items[index], depth + 1);
     }
     out += close;
     return out;
 }
 
-std::string repr(const Value& value) {
+std::string repr(const Value& value, int depth) {
+    if (depth > 64) {
+        return "...";
+    }
     switch (value.tag) {
         case Tag::Nil: return "None";
         case Tag::Bool: return value.b ? "True" : "False";
         case Tag::Int: return std::to_string(value.i);
         case Tag::Float: return format_double(value.f);
         case Tag::Str: return quote_string(as_str(value).text);
-        case Tag::List: return repr_items(as_list(value).items, "[", "]");
+        case Tag::List: return repr_items(as_list(value).items, "[", "]", depth);
         case Tag::Tuple: {
-            const std::string inner = repr_items(as_tuple(value).items, "(", ")");
+            const std::string inner = repr_items(as_tuple(value).items, "(", ")", depth);
             return as_tuple(value).items.size() == 1 ? inner.substr(0, inner.size() - 1) + ",)" : inner;
         }
         case Tag::Dict: {
@@ -518,7 +696,7 @@ std::string repr(const Value& value) {
                 if (index != 0) {
                     out += ", ";
                 }
-                out += repr(items[index].first) + ": " + repr(items[index].second);
+                out += repr(items[index].first, depth + 1) + ": " + repr(items[index].second, depth + 1);
             }
             out += "}";
             return out;
@@ -527,7 +705,7 @@ std::string repr(const Value& value) {
             if (as_set(value).items.empty()) {
                 return "set()";
             }
-            return repr_items(as_set(value).items, "{", "}");
+            return repr_items(as_set(value).items, "{", "}", depth);
         }
         case Tag::Range: {
             const RangeObj& range = as_range(value);
@@ -551,6 +729,9 @@ std::string to_text(const Value& value) {
 }
 
 void append_utf8(std::string& out, std::uint32_t code) {
+    if (code > 0x10FFFFU) {
+        throw Error("invalid Unicode code point");
+    }
     if (code < 0x80) {
         out += static_cast<char>(code);
     } else if (code < 0x800) {
@@ -764,11 +945,15 @@ Program decode(const std::vector<long long>& tokens) {
         const long long op = tokens[index++];
         if (op == kNameTableMarker) {
             if (index >= tokens.size()) {
-                break;
+                throw Error("truncated name table");
             }
             const long long length = tokens[index++];
+            if (length < 0 || static_cast<std::size_t>(length) > tokens.size() - index) {
+                throw Error("truncated name table");
+            }
             std::vector<long long> codes;
-            for (long long offset = 0; offset < length && index < tokens.size(); ++offset) {
+            codes.reserve(static_cast<std::size_t>(length));
+            for (long long offset = 0; offset < length; ++offset) {
                 codes.push_back(tokens[index++]);
             }
             program.names = parse_names(codes);
@@ -790,8 +975,11 @@ Program decode(const std::vector<long long>& tokens) {
                 throw Error("truncated PUSH_STR instruction");
             }
             const long long length = tokens[index++];
+            if (length < 0 || static_cast<std::size_t>(length) > tokens.size() - index) {
+                throw Error("truncated PUSH_STR instruction");
+            }
             instr.args.push_back(length);
-            for (long long offset = 0; offset < length && index < tokens.size(); ++offset) {
+            for (long long offset = 0; offset < length; ++offset) {
                 instr.args.push_back(tokens[index++]);
             }
         } else if (op == 10 || op == 11 || op == 12 || op == 23) {  // JMP/JZ/JNZ/FOR_ITER
@@ -820,7 +1008,11 @@ Program decode(const std::vector<long long>& tokens) {
                 }
             }
         } else {
-            for (int offset = 0; offset < kArity[op] && index < tokens.size(); ++offset) {
+            const int arity = kArity[op];
+            if (static_cast<std::size_t>(arity) > tokens.size() - index) {
+                throw Error("truncated instruction");
+            }
+            for (int offset = 0; offset < arity; ++offset) {
                 instr.args.push_back(tokens[index++]);
             }
         }
@@ -866,6 +1058,7 @@ Program decode(const std::vector<long long>& tokens) {
 struct Frame {
     long long func_id = 0;
     long long return_ip = 0;
+    std::size_t stack_depth = 0;
     std::vector<Value> locals;
     std::vector<char> initialized;
     std::vector<Value> cells;
@@ -877,6 +1070,10 @@ public:
 
     void set_program_arguments(const std::string& path, const std::vector<std::string>& arguments);
     Value run();
+    bool global_is_nonzero(const std::string& key) const {
+        const auto found = globals_.find(key);
+        return found != globals_.end() && truthy(found->second);
+    }
 
 private:
     Program program_;
@@ -916,11 +1113,14 @@ private:
     }
 
     std::map<std::string, Value> pop_keywords(long long count) {
+        if (count < 0) {
+            throw Error("negative keyword count");
+        }
         std::vector<std::pair<std::string, Value>> items;
         items.reserve(static_cast<std::size_t>(count));
         for (long long index = 0; index < count; ++index) {
             Value value = pop();
-            const long long key_id = pop().i;
+            const long long key_id = require_int_id(pop(), "keyword arguments");
             items.emplace_back(name(key_id), std::move(value));
         }
         std::map<std::string, Value> keywords;
@@ -950,9 +1150,13 @@ private:
 
 void VM::push_frame(long long func_id, std::vector<Value> locals, long long return_ip,
                     std::vector<Value> cells) {
+    if (frames_.size() >= 10000) {
+        throw Error("maximum recursion depth exceeded");
+    }
     Frame frame;
     frame.func_id = func_id;
     frame.return_ip = return_ip;
+    frame.stack_depth = stack_.size();
     frame.locals = std::move(locals);
     frame.initialized.assign(frame.locals.size(), 1);
     frame.cells = std::move(cells);
@@ -1002,7 +1206,7 @@ Value VM::call_builtin(long long func_id, std::vector<Value> args, std::map<std:
                 return source;
             }
             if (source.tag == Tag::Float) {
-                return make_int(static_cast<long long>(source.f));
+                return make_int(double_to_int_checked(source.f));
             }
             if (source.tag == Tag::Bool) {
                 return make_int(source.b ? 1 : 0);
@@ -1046,7 +1250,11 @@ Value VM::call_builtin(long long func_id, std::vector<Value> args, std::map<std:
             return make_bool(truthy(args.at(0)));
         case 7:
             if (args.at(0).tag == Tag::Int || args.at(0).tag == Tag::Bool) {
-                return make_int(std::llabs(as_int(args.at(0))));
+                const long long value = as_int(args.at(0));
+                if (value == std::numeric_limits<long long>::min()) {
+                    throw Error("integer overflow in abs()");
+                }
+                return make_int(std::llabs(value));
             }
             return make_float(std::fabs(as_double(args.at(0))));
         case 8: {  // range
@@ -1113,7 +1321,7 @@ Value VM::call_builtin(long long func_id, std::vector<Value> args, std::map<std:
             return result;
         }
         case 13:
-            return make_bool(args.at(0).tag == Tag::Func || args.at(0).tag == Tag::Range);
+            return make_bool(args.at(0).tag == Tag::Func);
         case 14:
             return make_str(repr(args.at(0)));
         case 16: {  // set
@@ -1187,13 +1395,10 @@ Value VM::call_method(const std::string& method, Value receiver, std::vector<Val
             if (!args.empty()) {
                 separator = as_str(args.at(0)).text;
             }
-            std::vector<Value> parts;
             if (separator.empty()) {
-                for (const char character : text) {
-                    parts.push_back(make_str(std::string(1, character)));
-                }
-                return make_list(parts);
+                throw Error("empty separator");
             }
+            std::vector<Value> parts;
             std::size_t start = 0;
             while (true) {
                 const std::size_t found = text.find(separator, start);
@@ -1205,6 +1410,34 @@ Value VM::call_method(const std::string& method, Value receiver, std::vector<Val
                 start = found + separator.size();
             }
             return make_list(parts);
+        }
+        if (method == "find") {
+            const std::string& needle = as_str(args.at(0)).text;
+            const std::size_t total_cp = utf8_codepoint_len(text);
+            auto clamp_cp = [total_cp](long long raw) -> std::size_t {
+                const long long len = static_cast<long long>(total_cp);
+                if (raw < 0) {
+                    if (raw < -len) {
+                        return 0;
+                    }
+                    raw += len;
+                }
+                if (raw < 0) return 0;
+                if (raw > len) return total_cp;
+                return static_cast<std::size_t>(raw);
+            };
+            const std::size_t start_cp = args.size() >= 2 ? clamp_cp(as_int(args[1])) : 0;
+            const std::size_t end_cp = args.size() >= 3 ? clamp_cp(as_int(args[2])) : total_cp;
+            if (start_cp > end_cp) {
+                return make_int(-1);
+            }
+            const std::size_t start_byte = utf8_codepoint_to_byte_offset(text, start_cp);
+            const std::size_t end_byte = utf8_codepoint_to_byte_offset(text, end_cp);
+            const std::size_t found = text.find(needle, start_byte);
+            if (found == std::string::npos || found + needle.size() > end_byte) {
+                return make_int(-1);
+            }
+            return make_int(static_cast<long long>(utf8_byte_to_codepoint_index(text, found)));
         }
         if (method == "startswith") {
             const std::string& prefix = as_str(args.at(0)).text;
@@ -1246,7 +1479,7 @@ Value VM::call_method(const std::string& method, Value receiver, std::vector<Val
                     ++index;
                 } else if (text[index] == '{' && index + 1 < text.size() && text[index + 1] == '!') {
                     const std::size_t close = text.find('}', index);
-                    if (close == std::string::npos || auto_index >= args.size()) {
+                    if (close == std::string::npos || index + 2 >= close || auto_index >= args.size()) {
                         throw Error("bad format() replacement field");
                     }
                     const char conversion = text[index + 2];
@@ -1340,10 +1573,13 @@ Value VM::call_method(const std::string& method, Value receiver, std::vector<Val
         }
         if (method == "update") {
             Value source = args.at(0);
-            if (source.tag == Tag::Dict) {
-                for (const auto& item : as_dict(source).items) {
-                    dict_set(dict, item.first, item.second);
-                }
+            if (source.tag != Tag::Dict) {
+                throw Error("dict.update() requires a dict");
+            }
+            // Snapshot items to prevent self-aliasing UAF (e.g. NaN keys in d.update(d)).
+            const auto snapshot = as_dict(source).items;
+            for (const auto& item : snapshot) {
+                dict_set(dict, item.first, item.second);
             }
             return make_nil();
         }
@@ -1447,15 +1683,25 @@ Value VM::binary(int op, const Value& left, const Value& right) {
             case Tag::Set: for (const Value& item : as_set(right).items) found = found || values_equal(item, left); break;
             case Tag::Range: {
                 if (left.tag == Tag::Int || left.tag == Tag::Bool
-                    || (left.tag == Tag::Float && std::isfinite(left.f) && std::trunc(left.f) == left.f)) {
+                    || (left.tag == Tag::Float && std::isfinite(left.f) && std::trunc(left.f) == left.f
+                        && left.f >= -9223372036854775808.0 && left.f < 9223372036854775808.0)) {
                     const long long needle = as_int(left);
                     const RangeObj& range = as_range(right);
                     if (range.step > 0) {
-                        found = needle >= range.start && needle < range.stop
-                            && (needle - range.start) % range.step == 0;
+                        if (needle >= range.start && needle < range.stop) {
+                            const unsigned long long diff =
+                                static_cast<unsigned long long>(needle)
+                                - static_cast<unsigned long long>(range.start);
+                            found = diff % static_cast<unsigned long long>(range.step) == 0;
+                        }
                     } else {
-                        found = needle <= range.start && needle > range.stop
-                            && (range.start - needle) % (-range.step) == 0;
+                        if (needle <= range.start && needle > range.stop) {
+                            const unsigned long long diff =
+                                static_cast<unsigned long long>(range.start)
+                                - static_cast<unsigned long long>(needle);
+                            const unsigned long long ustep = 0ULL - static_cast<unsigned long long>(range.step);
+                            found = diff % ustep == 0;
+                        }
                     }
                 }
                 break;
@@ -1561,7 +1807,8 @@ Value VM::binary(int op, const Value& left, const Value& right) {
         merged.insert(merged.end(), as_list(right).items.begin(), as_list(right).items.end());
         return make_list(merged);
     }
-    if ((left.tag == Tag::Str || left.tag == Tag::List) && is_number(right) && op == 3) {
+    if ((left.tag == Tag::Str || left.tag == Tag::List)
+        && (right.tag == Tag::Int || right.tag == Tag::Bool) && op == 3) {
         const long long count = as_int(right);
         if (left.tag == Tag::Str) {
             std::string text;
@@ -1583,9 +1830,9 @@ Value VM::binary(int op, const Value& left, const Value& right) {
         const long long first = left.i;
         const long long second = right.i;
         switch (op) {
-            case 1: return make_int(first + second);
-            case 2: return make_int(first - second);
-            case 3: return make_int(first * second);
+            case 1: return make_int(checked_add(first, second));
+            case 2: return make_int(checked_sub(first, second));
+            case 3: return make_int(checked_mul(first, second));
             case 16:
                 if (second == 0) throw Error("integer division by zero");
                 return make_int(floor_div(first, second));
@@ -1597,12 +1844,19 @@ Value VM::binary(int op, const Value& left, const Value& right) {
                 long long base = first;
                 long long exponent = second;
                 if (exponent < 0) {
+                    if (first == 0) {
+                        throw Error("0.0 cannot be raised to a negative power");
+                    }
                     return make_float(std::pow(static_cast<double>(first), static_cast<double>(second)));
                 }
                 while (exponent > 0) {
-                    if (exponent & 1) result *= base;
-                    base *= base;
+                    if (exponent & 1) {
+                        result = checked_mul(result, base);
+                    }
                     exponent >>= 1;
+                    if (exponent > 0) {
+                        base = checked_mul(base, base);
+                    }
                 }
                 return make_int(result);
             }
@@ -1639,11 +1893,7 @@ Value VM::make_iter(const Value& value) {
         case Tag::Str: {
             const std::string& text = as_str(value).text;
             for (std::size_t index = 0; index < text.size();) {
-                const unsigned char lead = static_cast<unsigned char>(text[index]);
-                std::size_t width = lead < 0x80 ? 1 : (lead < 0xE0 ? 2 : (lead < 0xF0 ? 3 : 4));
-                if (index + width > text.size()) {
-                    width = 1;
-                }
+                const std::size_t width = utf8_char_width(text, index);
                 iterator->items.push_back(make_str(text.substr(index, width)));
                 index += width;
             }
@@ -1653,14 +1903,16 @@ Value VM::make_iter(const Value& value) {
         case Tag::Set: iterator->items = as_set(value).items; break;
         case Tag::Range: {
             const RangeObj& range = as_range(value);
-            if (range.step > 0) {
-                for (long long cursor = range.start; cursor < range.stop; cursor += range.step) {
-                    iterator->items.push_back(make_int(cursor));
-                }
-            } else {
-                for (long long cursor = range.start; cursor > range.stop; cursor += range.step) {
-                    iterator->items.push_back(make_int(cursor));
-                }
+            const unsigned long long count = range_length_u64(range);
+            if (count > 10000000ULL) {
+                throw Error("range too large to iterate");
+            }
+            iterator->items.reserve(static_cast<std::size_t>(count));
+            for (unsigned long long k = 0; k < count; ++k) {
+                const long long item = static_cast<long long>(
+                    static_cast<unsigned long long>(range.start)
+                    + k * static_cast<unsigned long long>(range.step));
+                iterator->items.push_back(make_int(item));
             }
             break;
         }
@@ -1704,8 +1956,8 @@ Value VM::index_value(const Value& container, const Value& key) {
         }
         return container.tag == Tag::Tuple ? make_tuple(picked) : make_list(picked);
     }
-    if (key.tag == Tag::Int) {
-        long long position = key.i;
+    if (key.tag == Tag::Int || key.tag == Tag::Bool) {
+        long long position = as_int(key);
         if (container.tag == Tag::Str || container.tag == Tag::List || container.tag == Tag::Tuple) {
             const long long size = static_cast<long long>(length_of(container));
             if (position < 0) {
@@ -1715,8 +1967,7 @@ Value VM::index_value(const Value& container, const Value& key) {
                 throw Error("index out of range");
             }
             if (container.tag == Tag::Str) {
-                std::vector<Value> characters = as_iter(make_iter(container)).items;
-                return characters[static_cast<std::size_t>(position)];
+                return make_str(utf8_codepoint_at(as_str(container).text, static_cast<std::size_t>(position)));
             }
             return container.tag == Tag::List
                 ? as_list(container).items[static_cast<std::size_t>(position)]
@@ -1724,7 +1975,24 @@ Value VM::index_value(const Value& container, const Value& key) {
         }
         if (container.tag == Tag::Range) {
             const RangeObj& range = as_range(container);
-            return make_int(range.start + position * range.step);
+            const unsigned long long count = range_length_u64(range);
+            unsigned long long idx = 0;
+            if (position < 0) {
+                const unsigned long long neg = 0ULL - static_cast<unsigned long long>(position);
+                if (neg > count) {
+                    throw Error("range object index out of range");
+                }
+                idx = count - neg;
+            } else {
+                idx = static_cast<unsigned long long>(position);
+                if (idx >= count) {
+                    throw Error("range object index out of range");
+                }
+            }
+            const long long item = static_cast<long long>(
+                static_cast<unsigned long long>(range.start)
+                + idx * static_cast<unsigned long long>(range.step));
+            return make_int(item);
         }
     }
     throw Error("unsupported index operation");
@@ -1736,10 +2004,10 @@ void VM::store_index(const Value& container, const Value& key, const Value& valu
         return;
     }
     if (container.tag == Tag::List) {
-        if (key.tag != Tag::Int) {
+        if (key.tag != Tag::Int && key.tag != Tag::Bool) {
             throw Error("list indices must be integers");
         }
-        long long position = key.i;
+        long long position = as_int(key);
         const long long size = static_cast<long long>(as_list(container).items.size());
         if (position < 0) {
             position += size;
@@ -1857,6 +2125,15 @@ Value VM::make_closure(const Instr& instr) {
     const long long keyword_defaults = instr.args.at(6);
     const long long flags = instr.args.at(7);
 
+    if (cell_count < 0 || positional_only_count < 0 || positional_count < 0
+        || keyword_only_count < 0 || positional_defaults < 0 || keyword_defaults < 0
+        || flags < 0) {
+        throw Error("invalid negative closure metadata");
+    }
+    if ((flags & ~(kClosureFlagVarargs | kClosureFlagKwargs | kClosureFlagLegacy)) != 0) {
+        throw Error("invalid closure flags");
+    }
+
     if ((flags & kClosureFlagLegacy) != 0) {
         closure->legacy_arg_count = positional_count;
         closure->cells = pop_values(cell_count);
@@ -1866,25 +2143,36 @@ Value VM::make_closure(const Instr& instr) {
         return result;
     }
 
+    if (positional_only_count > positional_count) {
+        throw Error("positional_only_count exceeds positional_count");
+    }
+    if (positional_defaults > positional_count) {
+        throw Error("positional_defaults exceeds positional_count");
+    }
+    if (keyword_defaults > keyword_only_count) {
+        throw Error("keyword_defaults exceeds keyword_only_count");
+    }
+    const long long total_params = checked_add(positional_count, keyword_only_count);
+
     closure->positional_only_count = positional_only_count;
     const bool has_varargs = (flags & kClosureFlagVarargs) != 0;
     const bool has_kwargs = (flags & kClosureFlagKwargs) != 0;
     if (has_kwargs) {
-        closure->kwarg_name = name(pop().i);
+        closure->kwarg_name = name(require_int_id(pop(), "MAKE_CLOSURE"));
     }
     if (has_varargs) {
-        closure->vararg_name = name(pop().i);
+        closure->vararg_name = name(require_int_id(pop(), "MAKE_CLOSURE"));
     }
     for (long long index = 0; index < keyword_defaults; ++index) {
         Value value = pop();
-        const long long name_id = pop().i;
+        const long long name_id = require_int_id(pop(), "MAKE_CLOSURE");
         closure->defaults[name(name_id)] = value;
     }
     std::vector<Value> defaults = pop_values(positional_defaults);
     std::vector<std::string> parameters;
-    parameters.reserve(static_cast<std::size_t>(positional_count + keyword_only_count));
-    for (long long index = 0; index < positional_count + keyword_only_count; ++index) {
-        parameters.push_back(name(pop().i));
+    parameters.reserve(static_cast<std::size_t>(total_params));
+    for (long long index = 0; index < total_params; ++index) {
+        parameters.push_back(name(require_int_id(pop(), "MAKE_CLOSURE")));
     }
     std::reverse(parameters.begin(), parameters.end());
     closure->params = parameters;
@@ -2039,9 +2327,6 @@ Value VM::run() {
                 Value callable = pop();
                 if (callable.tag == Tag::Func) {
                     call_value(callable, std::move(args), {});
-                } else if (callable.tag == Tag::Range) {
-                    push(callable);
-                    ++ip_;
                 } else {
                     throw Error("value is not callable");
                 }
@@ -2113,7 +2398,11 @@ Value VM::run() {
                 ++ip_;
                 break;
             case 26: {  // BUILD_DICT
-                std::vector<Value> flat = pop_values(instr.args.at(0) * 2);
+                const long long pairs = instr.args.at(0);
+                if (pairs < 0) {
+                    throw Error("negative dict size");
+                }
+                std::vector<Value> flat = pop_values(checked_mul(pairs, 2));
                 Value dict = make_dict();
                 for (std::size_t index = 0; index + 1 < flat.size(); index += 2) {
                     dict_set(as_dict(dict), flat[index], flat[index + 1]);
@@ -2185,7 +2474,11 @@ Value VM::run() {
                     return value;
                 }
                 const long long return_ip = frames_.back().return_ip;
+                const std::size_t return_stack_depth = frames_.back().stack_depth;
                 frames_.pop_back();
+                if (stack_.size() > return_stack_depth) {
+                    stack_.resize(return_stack_depth);
+                }
                 push(value);
                 ip_ = return_ip;
                 break;
@@ -2193,7 +2486,9 @@ Value VM::run() {
             case 2: {  // LOAD_LOCAL
                 if (frames_.empty()) throw Error("LOAD_LOCAL outside function");
                 Frame& frame = frames_.back();
-                const std::size_t slot = static_cast<std::size_t>(instr.args.at(0));
+                const long long raw_slot = instr.args.at(0);
+                if (raw_slot < 0) throw Error("negative local slot");
+                const std::size_t slot = static_cast<std::size_t>(raw_slot);
                 if (slot >= frame.locals.size() || !frame.initialized[slot]) {
                     throw Error("undefined local slot " + std::to_string(slot));
                 }
@@ -2213,7 +2508,9 @@ Value VM::run() {
             case 3: {  // STORE_LOCAL
                 if (frames_.empty()) throw Error("STORE_LOCAL outside function");
                 Frame& frame = frames_.back();
-                const std::size_t slot = static_cast<std::size_t>(instr.args.at(0));
+                const long long raw_slot = instr.args.at(0);
+                if (raw_slot < 0 || raw_slot > 1000000) throw Error("invalid local slot");
+                const std::size_t slot = static_cast<std::size_t>(raw_slot);
                 while (frame.locals.size() <= slot) {
                     frame.locals.push_back(make_nil());
                     frame.initialized.push_back(0);
@@ -2233,7 +2530,9 @@ Value VM::run() {
             case 41: {  // CELLIFY
                 if (frames_.empty()) throw Error("CELLIFY outside function");
                 Frame& frame = frames_.back();
-                const std::size_t slot = static_cast<std::size_t>(instr.args.at(0));
+                const long long raw_slot = instr.args.at(0);
+                if (raw_slot < 0 || raw_slot > 1000000) throw Error("invalid local slot");
+                const std::size_t slot = static_cast<std::size_t>(raw_slot);
                 while (frame.locals.size() <= slot) {
                     frame.locals.push_back(make_nil());
                     frame.initialized.push_back(0);
@@ -2254,7 +2553,9 @@ Value VM::run() {
             case 42: {  // LOAD_CELL_REF
                 if (frames_.empty()) throw Error("LOAD_CELL_REF outside function");
                 Frame& frame = frames_.back();
-                const std::size_t slot = static_cast<std::size_t>(instr.args.at(0));
+                const long long raw_slot = instr.args.at(0);
+                if (raw_slot < 0) throw Error("negative local slot");
+                const std::size_t slot = static_cast<std::size_t>(raw_slot);
                 if (slot >= frame.locals.size() || frame.locals[slot].tag != Tag::Cell) {
                     throw Error("local slot is not a cell");
                 }
@@ -2264,7 +2565,9 @@ Value VM::run() {
             }
             case 43: {  // LOAD_DEREF
                 if (frames_.empty()) throw Error("LOAD_DEREF outside function");
-                const std::size_t index = static_cast<std::size_t>(instr.args.at(0));
+                const long long raw_index = instr.args.at(0);
+                if (raw_index < 0) throw Error("negative closure cell index");
+                const std::size_t index = static_cast<std::size_t>(raw_index);
                 const std::vector<Value>& cells = frames_.back().cells;
                 if (index >= cells.size()) {
                     throw Error("undefined closure cell");
@@ -2321,7 +2624,8 @@ Value VM::run() {
                 Value target = pop();
                 if (target.tag != Tag::Dict) throw Error("DICT_MERGE target must be a dict");
                 if (mapping.tag != Tag::Dict) throw Error("argument after ** must be a mapping");
-                for (const auto& item : as_dict(mapping).items) {
+                const auto snapshot = as_dict(mapping).items;
+                for (const auto& item : snapshot) {
                     if (item.first.tag != Tag::Str) throw Error("keywords must be strings");
                     if (dict_find(as_dict(target), item.first)) {
                         throw Error("duplicate keyword argument");
@@ -2337,7 +2641,8 @@ Value VM::run() {
                 Value target = pop();
                 if (target.tag != Tag::Dict) throw Error("DICT_UPDATE target must be a dict");
                 if (mapping.tag != Tag::Dict) throw Error("argument after ** must be a mapping");
-                for (const auto& item : as_dict(mapping).items) {
+                const auto snapshot = as_dict(mapping).items;
+                for (const auto& item : snapshot) {
                     dict_set(as_dict(target), item.first, item.second);
                 }
                 push(target);
@@ -2369,8 +2674,9 @@ Value VM::run() {
 
 // Shared entry point: decode `text` and run it.  Kept outside the file-reading
 // main so that an embedded build (see native/embed.py) can reuse it verbatim.
-int spvm_run_text(const std::string& text, const std::string& path,
-                  const std::vector<std::string>& arguments) {
+int spvm_run_text_with_error_global(const std::string& text, const std::string& path,
+                                    const std::vector<std::string>& arguments,
+                                    const std::string& error_global) {
     try {
         Program program = decode(tokenize(text));
         if (program.names.empty()) {
@@ -2384,6 +2690,9 @@ int spvm_run_text(const std::string& text, const std::string& path,
         VM vm(std::move(program));
         vm.set_program_arguments(path, arguments);
         vm.run();
+        if (!error_global.empty() && vm.global_is_nonzero(error_global)) {
+            return 1;
+        }
         return 0;
     } catch (const Error& error) {
         std::fprintf(stderr, "spvm: %s\n", error.what());
@@ -2392,6 +2701,11 @@ int spvm_run_text(const std::string& text, const std::string& path,
         std::fprintf(stderr, "spvm: %s\n", error.what());
         return 1;
     }
+}
+
+int spvm_run_text(const std::string& text, const std::string& path,
+                  const std::vector<std::string>& arguments) {
+    return spvm_run_text_with_error_global(text, path, arguments, "");
 }
 
 #ifndef SPVM_NO_MAIN

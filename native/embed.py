@@ -27,16 +27,42 @@ namespace {{
 const unsigned char kProgram[] = {{
 {array}
 }};
+const std::size_t kProgramSize = {size};
 }}  // namespace
 
 int main() {{
-    const std::string text(reinterpret_cast<const char*>(kProgram), sizeof(kProgram));
+    const std::string text(reinterpret_cast<const char*>(kProgram), kProgramSize);
     return spvm_run_text(text, "{name}", {{}});
 }}
 """
 
 
+def escape_cpp_string(value: str) -> str:
+    """Escape a Python string for safe embedding inside a C++ double-quoted literal."""
+    out: list[str] = []
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif 0x20 <= code <= 0x7E:
+            out.append(ch)
+        else:
+            for byte in ch.encode("utf-8"):
+                out.append(f"\\{byte:03o}")
+    return "".join(out)
+
+
 def format_bytes(data: bytes, per_line: int = 20) -> str:
+    if not data:
+        return "    0x00,"
     lines = []
     for start in range(0, len(data), per_line):
         chunk = data[start:start + per_line]
@@ -64,7 +90,11 @@ def main(argv: list[str] | None = None) -> int:
     output = (args.output or args.program.with_suffix(".exe")).resolve()
     generated = output.parent / (output.stem + ".embed.cpp")
     generated.write_text(
-        TEMPLATE.format(array=format_bytes(data), name=args.program.name),
+        TEMPLATE.format(
+            array=format_bytes(data),
+            size=len(data),
+            name=escape_cpp_string(args.program.name),
+        ),
         encoding="utf-8",
     )
 
