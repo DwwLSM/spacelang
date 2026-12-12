@@ -22,22 +22,30 @@ npm ci
 npm run dev
 ```
 
-In Studio, select `SpaceLangIntro` (60 seconds) or `SpaceLangTour56` (56
-seconds). Both are 1080p at 30 fps.
+In Studio, select `SpaceLangMasterpiece` (2m 45s 3D showcase), `SpaceLangIntro`
+(60 seconds), `SpaceLangTour56` (56 seconds), or `SpaceLangSelfHosting` (60
+seconds). All are 1080p at 30 fps.
 
 ## Render
 
 Run from this directory:
 
 ```bash
+npm run render:masterpiece
 npm run render
 npm run render:tour
 ```
 
-The first command writes `out/spacelang-intro-en.mp4`; the second writes
-`out/spacelang-tour-56.mp4`. The introduction includes burned-in subtitles and
-has a matching SRT sidecar at `subtitles/spacelang-intro-en.srt`. To render a
-different format or quality, use Remotion's CLI options, for example:
+`render:masterpiece` writes `out/spacelang-masterpiece-en.mp4` with the
+procedural stereo ambient soundtrack (`public/masterpiece-audio.mp3`, generated
+by `python3 tools/generate_masterpiece_audio.py`), burned-in subtitles, a
+matching SRT sidecar at `subtitles/spacelang-masterpiece-en.srt`, and a
+voiceover script at `recording-script-masterpiece-en.md`. To render silently for
+custom narration, pass `--props='{"withAudio":false}'`.
+
+`render` writes `out/spacelang-intro-en.mp4`; `render:tour` writes
+`out/spacelang-tour-56.mp4`. To render a different format or quality, use
+Remotion's CLI options, for example:
 
 ```bash
 npx remotion render src/index.ts SpaceLangIntro out/preview.mp4 --codec=h264 --crf=23

@@ -27,6 +27,7 @@
     "build": "remotion bundle",
     "render": "remotion render src/index.ts SpaceLangIntro out/spacelang-intro-en.mp4",
     "render:tour": "remotion render src/index.ts SpaceLangTour56 out/spacelang-tour-56.mp4",
+    "render:masterpiece": "remotion render src/index.ts SpaceLangMasterpiece out/spacelang-masterpiece-en.mp4 --codec=h264 --crf=18",
     "upgrade": "remotion upgrade",
     "lint": "eslint src && tsc"
   },
