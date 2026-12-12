@@ -757,3 +757,158 @@ def test_batch1_publish_workflow_downloads_sdist_and_wheels():
     assert 'pattern: "wheels-*"' in wf
     assert "missing sdist" in wf
 
+
+def test_batch4_markdown_no_double_escape_and_no_em_in_href():
+    body, _ = markdown_doc.render_document(
+        "[query](https://example.com/?a=1&b=2) "
+        "[glob](https://example.com/*foo*/**bar**) "
+        "[**bold** *em*](https://example.com/p?x=1&y=2) "
+        "[proto](//evil.example/p)"
+    )
+    assert 'href="https://example.com/?a=1&amp;b=2"' in body
+    assert "&amp;amp;" not in body
+    assert 'href="https://example.com/*foo*/**bar**">glob</a>' in body
+    assert '<a href="https://example.com/p?x=1&amp;y=2"><strong>bold</strong> <em>em</em></a>' in body
+    assert 'href="//evil.example' not in body
+
+
+def test_batch4_ci_and_pyproject_packaging_config():
+    wf = Path(".github/workflows/publish-testpypi.yml").read_text(encoding="utf-8")
+    assert "cibuildwheel" in wf
+    assert "--sdist" in wf
+    assert "manylinux" in wf
+    assert "TEST_PYPI_API_TOKEN" in wf
+
+    pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.5"' in pyproject
+    assert "sdist.exclude = [" in pyproject
+    for pattern in ('"remotion/**"', '"build/**"', '"spacelang/*.pyd"', '"native/*.exe"', '"scene.py"'):
+        assert pattern in pyproject
+
+
+def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkeypatch):
+    import shutil
+
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    spec = importlib.util.spec_from_file_location("_opt_sp_build_static_b4", tools / "build_static.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Build a synthetic copy of STATIC inside tmp_path so we never mutate the checkout.
+    fake_static = tmp_path / "static"
+    shutil.copytree(
+        STATIC_ROOT,
+        fake_static,
+        ignore=shutil.ignore_patterns("pyodide", "spacelang_pkg", "documentation.md"),
+    )
+    pyodide_dir = fake_static / "pyodide"
+    pyodide_dir.mkdir(parents=True)
+    fake_hashes: dict[str, str] = {}
+    for name in mod.PYODIDE_FILES:
+        payload = f"stub-{name}".encode("utf-8")
+        (pyodide_dir / name).write_bytes(payload)
+        fake_hashes[name] = mod._sha256_bytes(payload)
+
+    # Plant a stale excluded file and an unreferenced leftover file before rebuild.
+    stale_dir = fake_static / "spacelang_pkg" / "spacelang"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "llm_client.py").write_text("# stale", encoding="utf-8")
+    (stale_dir / "orphan_old.py").write_text("# orphan", encoding="utf-8")
+
+    monkeypatch.setattr(mod, "STATIC", fake_static)
+    monkeypatch.setattr(mod, "PYODIDE_SHA256", fake_hashes)
+
+    mod._copy_spacelang_modules()
+    mod._copy_documentation()
+    assert mod._check() == 0
+
+    for excluded in mod.PYODIDE_EXCLUDED_MODULES:
+        assert not (stale_dir / excluded).exists(), excluded
+    assert not (stale_dir / "orphan_old.py").exists()
+
+    manifest = json.loads((fake_static / "spacelang_pkg" / "manifest.json").read_text(encoding="utf-8"))
+    assert all(len(entry.get("sha256", "")) == 64 for entry in manifest)
+
+    # Unreferenced stray file causes _check() to fail.
+    (stale_dir / "stray.py").write_text("# stray", encoding="utf-8")
+    assert mod._check() == 1
+    (stale_dir / "stray.py").unlink()
+    assert mod._check() == 0
+
+    # Tampering with a bundled module causes _check() SHA-256 check to fail.
+    ir_copy = stale_dir / "ir.py"
+    original = ir_copy.read_bytes()
+    ir_copy.write_bytes(original + b"\n# tampered\n")
+    assert mod._check() == 1
+    ir_copy.write_bytes(original)
+    assert mod._check() == 0
+
+    # Tampering with a Pyodide asset causes _check() SHA-256 check to fail.
+    (pyodide_dir / "pyodide.js").write_bytes(b"corrupted")
+    assert mod._check() == 1
+
+
+def test_batch4_opt_sp_html_and_js_bug_fixes():
+    import shutil
+
+    settings_menu = (STATIC_ROOT / "partials" / "settings-menu.html").read_text(encoding="utf-8")
+    assert 'id="opt-sp-link"' in settings_menu
+    assert re.search(r'id="opt-sp-link"[^>]*href="/editor"', settings_menu)
+
+    editor_html = (STATIC_ROOT / "editor.html").read_text(encoding="utf-8")
+    assert "CALL_BUILTIN 0 1" in editor_html
+    assert "CALL 0 1" not in editor_html
+    textarea_match = re.search(r'<textarea id="code-editor"[^>]*>(.*?)</textarea>', editor_html, re.S)
+    assert textarea_match is not None
+    traced = trace_program(textarea_match.group(1), is_asm=True)
+    assert traced["ok"] is True
+    assert traced["trace"][-1]["output"] == "5\n"
+
+    visualizer_js = (STATIC_ROOT / "js" / "visualizer.js").read_text(encoding="utf-8")
+    assert "this.liveEditor.value = source;" not in visualizer_js
+
+    app_js = (STATIC_ROOT / "js" / "app.js").read_text(encoding="utf-8")
+    assert "runButton.disabled = false;" in app_js
+
+    kernel_js = (STATIC_ROOT / "js" / "spacelang-kernel.js").read_text(encoding="utf-8")
+    assert "initialization = null;" in kernel_js
+
+    editor_js = (STATIC_ROOT / "js" / "editor.js").read_text(encoding="utf-8")
+    assert "destination === null" in editor_js
+
+    chat_js = (STATIC_ROOT / "js" / "chat-panel.js").read_text(encoding="utf-8")
+    assert "runGen !== generation" in chat_js
+
+    llm_settings_js = (STATIC_ROOT / "js" / "llm-settings.js").read_text(encoding="utf-8")
+    assert "sessionStorage" in llm_settings_js
+
+    node = shutil.which("node")
+    if node:
+        script = (
+            "const makeStore = () => { const m = new Map(); return {"
+            " getItem: (k) => (m.has(k) ? m.get(k) : null),"
+            " setItem: (k, v) => m.set(k, String(v)),"
+            " removeItem: (k) => m.delete(k),"
+            " _map: m }; };"
+            "globalThis.localStorage = makeStore();"
+            "globalThis.sessionStorage = makeStore();"
+            f"const mod = await import({(STATIC_ROOT / 'js' / 'llm-settings.js').as_uri()!r});"
+            "mod.saveLLMSettings({ base_url: 'http://localhost:11434/v1', model: 'm', key: 'sk-secret', mode: 'manual', verify_mode: 'behavioral', max_repairs: 1, disable_thinking: true });"
+            "const rawLocal = localStorage.getItem('opt-sp-llm');"
+            "if (rawLocal.includes('sk-secret')) throw new Error('key leaked to localStorage');"
+            "if (sessionStorage.getItem('opt-sp-llm-key') !== 'sk-secret') throw new Error('key missing from sessionStorage');"
+            "if (mod.loadLLMSettings().key !== 'sk-secret') throw new Error('key not loaded');"
+            "mod.clearLLMSettings();"
+            "if (sessionStorage.getItem('opt-sp-llm-key') !== null) throw new Error('key not cleared');"
+            # Legacy migration from localStorage -> sessionStorage with scrub:
+            "localStorage.setItem('opt-sp-llm', JSON.stringify({ model: 'm', key: 'sk-legacy' }));"
+            "const migrated = mod.loadLLMSettings();"
+            "if (migrated.key !== 'sk-legacy') throw new Error('legacy key not migrated');"
+            "if (localStorage.getItem('opt-sp-llm').includes('sk-legacy')) throw new Error('legacy key not scrubbed');"
+            "if (sessionStorage.getItem('opt-sp-llm-key') !== 'sk-legacy') throw new Error('legacy key missing in sessionStorage');"
+        )
+        res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+
+

@@ -438,7 +438,7 @@ function getCaretRect(mirror, offset) {
 }
 
 function moveText(value, start, end, destination) {
-  if (destination >= start && destination <= end) return null;
+  if (destination === null || (destination >= start && destination <= end)) return null;
   const selectedText = value.slice(start, end);
   const withoutSelection = value.slice(0, start) + value.slice(end);
   const insertion = destination > end ? destination - selectedText.length : destination;
@@ -655,7 +655,7 @@ export function bindDragMove(editor) {
     const destination = insideEditor
       ? caretOffsetAtPoint(editor, currentDrag.mirror, event.clientX, event.clientY)
       : null;
-    const movedText = currentDrag.moved
+    const movedText = currentDrag.moved && destination !== null
       ? moveText(currentDrag.value, currentDrag.start, currentDrag.end, destination)
       : null;
     if (movedText) {

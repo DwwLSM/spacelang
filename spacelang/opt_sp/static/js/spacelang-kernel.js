@@ -36,7 +36,12 @@ export const kernel = {
     if (document.readyState === "loading") {
       throw new Error("Initialize the SpaceLang kernel after the document is ready.");
     }
-    if (!initialization) initialization = initialize();
+    if (!initialization) {
+      initialization = initialize().catch((error) => {
+        initialization = null;
+        throw error;
+      });
+    }
     return initialization;
   },
   async trace(code, mode) {

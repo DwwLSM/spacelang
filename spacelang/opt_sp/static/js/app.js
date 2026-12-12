@@ -504,9 +504,9 @@ if (page === "editor") {
       location.href = "visualize.html";
     } catch (error) {
       const details = error.message || String(error);
-      showError(message, `Pyodide failed to load. Run tools/build_static.py.\n${details}`);
+      showError(message, `Run failed: ${details}`);
       runButton.textContent = "Run";
-      runButton.disabled = true;
+      runButton.disabled = false;
     } finally {
       runButton.classList.remove("loading");
     }

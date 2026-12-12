@@ -157,7 +157,6 @@ export class Visualizer {
       this.liveStatus.textContent = "Preview updated.";
       this.trace = result.trace;
       this.sourceText = source;
-      this.liveEditor.value = source;
       this.panel.setTrace(result.trace, source);
       this.panel.render(this.trace.length - 1);
     } catch (error) {

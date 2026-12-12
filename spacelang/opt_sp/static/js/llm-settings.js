@@ -1,14 +1,15 @@
 /**
  * Per-browser LLM settings.
  *
- * Values live in localStorage and travel as per-request headers, so a user can
- * point the studio at a different model or their own key without restarting the
- * server. Nothing here is persisted server-side.
+ * Non-secret preferences live in localStorage, while API keys are scoped to
+ * sessionStorage so credentials are never persisted across browser sessions.
+ * Values travel as per-request headers and nothing here is persisted server-side.
  */
 
 import { describeError, fetchLlmStatus, testLlmConnection } from "./llm-bridge.js";
 
 const KEY = "opt-sp-llm";
+const SECRET_KEY = "opt-sp-llm-key";
 const MODES = ["manual", "auto", "off"];
 const VERIFY_MODES = ["behavioral", "exact"];
 
@@ -18,11 +19,20 @@ function clampRepairs(value) {
   return Math.max(0, Math.min(2, Math.trunc(num)));
 }
 
+function loadSessionKey() {
+  try {
+    const raw = sessionStorage.getItem(SECRET_KEY);
+    return typeof raw === "string" ? raw : "";
+  } catch {
+    return "";
+  }
+}
+
 export function loadLLMSettings() {
   const fallback = {
     base_url: "",
     model: "",
-    key: "",
+    key: loadSessionKey(),
     mode: "manual",
     verify_mode: "behavioral",
     max_repairs: 1,
@@ -32,10 +42,28 @@ export function loadLLMSettings() {
     const raw = localStorage.getItem(KEY);
     if (!raw) return fallback;
     const value = JSON.parse(raw);
+    let sessionKey = fallback.key;
+    // Migrate and scrub any legacy API key previously stored in localStorage.
+    if (typeof value?.key === "string" && value.key) {
+      if (!sessionKey) {
+        sessionKey = value.key;
+        try {
+          sessionStorage.setItem(SECRET_KEY, sessionKey);
+        } catch {
+          // Ignore storage failures.
+        }
+      }
+      const { key: _legacyKey, ...rest } = value;
+      try {
+        localStorage.setItem(KEY, JSON.stringify(rest));
+      } catch {
+        // Ignore storage failures.
+      }
+    }
     return {
       base_url: typeof value?.base_url === "string" ? value.base_url : "",
       model: typeof value?.model === "string" ? value.model : "",
-      key: typeof value?.key === "string" ? value.key : "",
+      key: sessionKey,
       mode: MODES.includes(value?.mode) ? value.mode : "manual",
       verify_mode: VERIFY_MODES.includes(value?.verify_mode)
         ? value.verify_mode
@@ -49,16 +77,31 @@ export function loadLLMSettings() {
 }
 
 export function saveLLMSettings(settings) {
+  const { key = "", ...prefs } = settings ?? {};
   try {
-    localStorage.setItem(KEY, JSON.stringify(settings));
+    localStorage.setItem(KEY, JSON.stringify(prefs));
   } catch {
     // Settings persistence is a convenience; ignore storage failures.
+  }
+  try {
+    if (typeof key === "string" && key) {
+      sessionStorage.setItem(SECRET_KEY, key);
+    } else {
+      sessionStorage.removeItem(SECRET_KEY);
+    }
+  } catch {
+    // Ignore storage failures.
   }
 }
 
 export function clearLLMSettings() {
   try {
     localStorage.removeItem(KEY);
+  } catch {
+    // Ignore.
+  }
+  try {
+    sessionStorage.removeItem(SECRET_KEY);
   } catch {
     // Ignore.
   }

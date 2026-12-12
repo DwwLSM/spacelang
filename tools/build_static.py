@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -16,13 +17,43 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "spacelang"
 STATIC = PACKAGE / "opt_sp" / "static"
 PYODIDE_VERSION = "0.26.2"
-PYODIDE_FILES = (
-    "pyodide.js",
-    "pyodide.asm.wasm",
-    "pyodide.asm.js",
-    "pyodide-lock.json",
-    "python_stdlib.zip",
+PYODIDE_SHA256 = {
+    "pyodide.js": "037907919d58ac79dbee2eee57e96507b79fad58260ab847dc6200443915c20f",
+    "pyodide.asm.wasm": "8f631d8453672664131b2d4c9c41f3adf5d32e9efda2cb421d3fdf38cab57a21",
+    "pyodide.asm.js": "704e56d209d8b867c8dd42e754a246db0175e448d59a46530803bdddfdfc78e0",
+    "pyodide-lock.json": "0cb7ca8faf9c35af92b4d261996ddd51dd9a6c1074ee59279f1570d67af29644",
+    "python_stdlib.zip": "0dd443755a0244ae3052f2e0834413d68c43f362c651edd47b785ea9d26e4853",
+}
+PYODIDE_FILES = tuple(PYODIDE_SHA256)
+# Server-, CLI-, and native-extension-only modules that are never imported in Pyodide.
+PYODIDE_EXCLUDED_MODULES = frozenset(
+    {
+        "compress.py",
+        "llm_client.py",
+        "main.py",
+        "quine.py",
+        "vm_cpp.py",
+    }
 )
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 def _check() -> int:
@@ -71,7 +102,7 @@ def _check() -> int:
     missing = [path for path in required if not path.is_file() or path.stat().st_size == 0]
     if missing:
         for path in missing:
-            print(f"Missing or empty: {path.relative_to(ROOT)}")
+            print(f"Missing or empty: {_display_path(path)}")
         return 1
     source_document = ROOT / "documentation.md"
     copied_document = STATIC / "documentation.md"
@@ -81,7 +112,14 @@ def _check() -> int:
             "documentation.md; rerun tools/build_static.py."
         )
         return 1
-    manifest = json.loads((STATIC / "spacelang_pkg" / "manifest.json").read_text())
+    for name, expected_hash in PYODIDE_SHA256.items():
+        actual_hash = _sha256_file(STATIC / "pyodide" / name)
+        if actual_hash != expected_hash:
+            print(
+                f"SHA-256 mismatch for pyodide/{name}: expected {expected_hash}, got {actual_hash}"
+            )
+            return 1
+    manifest = json.loads((STATIC / "spacelang_pkg" / "manifest.json").read_text(encoding="utf-8"))
     if not manifest:
         print("SpaceLang module manifest is empty.")
         return 1
@@ -91,11 +129,53 @@ def _check() -> int:
     ):
         print("SpaceLang module manifest URLs must be relative.")
         return 1
+    pkg_dir = STATIC / "spacelang_pkg" / "spacelang"
+    listed_paths: set[Path] = set()
     for entry in manifest:
-        module = STATIC / "spacelang_pkg" / entry["path"]
+        rel_path = entry.get("path", "")
+        module = STATIC / "spacelang_pkg" / rel_path
         if not module.is_file() or module.stat().st_size == 0:
-            print(f"Missing or empty: {module.relative_to(ROOT)}")
+            print(f"Missing or empty: {_display_path(module)}")
             return 1
+        if module.name in PYODIDE_EXCLUDED_MODULES:
+            print(f"Excluded module listed in manifest: {_display_path(module)}")
+            return 1
+        expected_sha = entry.get("sha256")
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            print(f"Missing SHA-256 in manifest for {rel_path}; rerun tools/build_static.py.")
+            return 1
+        actual_sha = _sha256_file(module)
+        if actual_sha != expected_sha:
+            print(f"SHA-256 mismatch for {_display_path(module)}; rerun tools/build_static.py.")
+            return 1
+        if module.name != "__init__.py":
+            live_source = PACKAGE / module.name
+            if not live_source.is_file() or module.read_bytes() != live_source.read_bytes():
+                print(
+                    f"Stale: {_display_path(module)} no longer matches "
+                    f"spacelang/{module.name}; rerun tools/build_static.py."
+                )
+                return 1
+        listed_paths.add(module.resolve())
+    if pkg_dir.is_dir():
+        for existing in sorted(pkg_dir.glob("*.py")):
+            if existing.resolve() not in listed_paths:
+                print(f"Unreferenced module in spacelang_pkg: {_display_path(existing)}")
+                return 1
+    expected_names = {
+        source.name
+        for source in PACKAGE.glob("*.py")
+        if source.name not in PYODIDE_EXCLUDED_MODULES
+    }
+    listed_names = {path.name for path in listed_paths}
+    missing_modules = sorted(expected_names - listed_names)
+    if missing_modules:
+        print(
+            "Missing modules in spacelang_pkg manifest: "
+            + ", ".join(missing_modules)
+            + "; rerun tools/build_static.py."
+        )
+        return 1
     print(f"OPT_SP static files verified ({len(required) + len(manifest)} required files).")
     return 0
 
@@ -107,46 +187,60 @@ def _copy_pyodide_distribution() -> None:
     )
     with tempfile.TemporaryDirectory(prefix="opt-sp-pyodide-") as temp_dir:
         archive_path = Path(temp_dir) / "pyodide.tar.bz2"
+        staged_dir = Path(temp_dir) / "staged"
+        staged_dir.mkdir(parents=True, exist_ok=True)
         print(f"Downloading Pyodide {PYODIDE_VERSION}…")
         urlretrieve(url, archive_path)
-        destination = STATIC / "pyodide"
-        destination.mkdir(parents=True, exist_ok=True)
         found = set()
         with tarfile.open(archive_path, "r:bz2") as archive:
             for member in archive.getmembers():
                 filename = Path(member.name).name
-                if filename not in PYODIDE_FILES or not member.isfile():
+                if filename not in PYODIDE_SHA256 or not member.isfile():
                     continue
                 source = archive.extractfile(member)
                 if source is None:
                     continue
-                (destination / filename).write_bytes(source.read())
+                payload = source.read()
+                actual_hash = _sha256_bytes(payload)
+                expected_hash = PYODIDE_SHA256[filename]
+                if actual_hash != expected_hash:
+                    raise ValueError(
+                        f"SHA-256 mismatch for Pyodide {PYODIDE_VERSION} file {filename}: "
+                        f"expected {expected_hash}, got {actual_hash}"
+                    )
+                (staged_dir / filename).write_bytes(payload)
                 found.add(filename)
         missing = set(PYODIDE_FILES) - found
         if missing:
             raise FileNotFoundError(
                 f"Pyodide {PYODIDE_VERSION} archive is missing: {', '.join(sorted(missing))}"
             )
+        destination = STATIC / "pyodide"
+        destination.mkdir(parents=True, exist_ok=True)
+        for filename in PYODIDE_FILES:
+            shutil.copyfile(staged_dir / filename, destination / filename)
 
 
 def _copy_spacelang_modules() -> None:
     destination = STATIC / "spacelang_pkg" / "spacelang"
+    if destination.is_dir():
+        shutil.rmtree(destination)
     destination.mkdir(parents=True, exist_ok=True)
-    cache = destination / "__pycache__"
-    if cache.is_dir():
-        shutil.rmtree(cache)
     manifest = []
     for source in sorted(PACKAGE.glob("*.py")):
+        if source.name in PYODIDE_EXCLUDED_MODULES:
+            continue
         if source.name == "__init__.py":
-            contents = "__version__ = '0.2.5'\n"
+            raw = b"__version__ = '0.2.5'\n"
         else:
-            contents = source.read_text(encoding="utf-8")
+            raw = source.read_bytes()
         target = destination / source.name
-        target.write_text(contents, encoding="utf-8")
+        target.write_bytes(raw)
         relative = f"spacelang/{source.name}"
         manifest.append({
             "path": relative,
             "url": f"spacelang_pkg/{relative}",
+            "sha256": _sha256_bytes(raw),
         })
     manifest_path = STATIC / "spacelang_pkg" / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
