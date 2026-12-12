@@ -800,7 +800,7 @@ def test_batch4_ci_and_pyproject_packaging_config():
     assert "TEST_PYPI_API_TOKEN" in wf
 
     pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.5"' in pyproject
+    assert 'version = "0.3.0"' in pyproject
     assert "sdist.exclude = [" in pyproject
     for pattern in ('"remotion/**"', '"build/**"', '"spacelang/*.pyd"', '"native/*.exe"', '"scene.py"'):
         assert pattern in pyproject

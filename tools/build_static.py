@@ -231,7 +231,7 @@ def _copy_spacelang_modules() -> None:
         if source.name in PYODIDE_EXCLUDED_MODULES:
             continue
         if source.name == "__init__.py":
-            raw = b"__version__ = '0.2.5'\n"
+            raw = b"__version__ = '0.3.0'\n"
         else:
             raw = source.read_bytes()
         target = destination / source.name

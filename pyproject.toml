@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "spacelanguage"
-version = "0.2.5"
+version = "0.3.0"
 description = "SpaceLang core package"
 readme = "README.md"
 license = { file = "LICENSE" }
