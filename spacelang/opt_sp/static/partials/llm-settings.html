@@ -42,7 +42,7 @@
     </label>
   </fieldset>
   <p id="llm-test-result" class="llm-test-result" role="status" hidden></p>
-  <p class="llm-hint">A key stored here is readable by any script on this page. Use it only for local work; never expose the studio on a network.</p>
+  <p class="llm-hint">API keys stay in <code>sessionStorage</code> for this tab only (never saved to <code>localStorage</code>), but remain readable by scripts on this page. Use only for local work.</p>
   <form method="dialog" class="llm-actions">
     <button id="llm-test" type="button">Test connection</button>
     <button id="llm-clear" type="button">Clear</button>

@@ -127,3 +127,105 @@ def test_self_hosted_vm_executes_bitwise_and_unary_invert(
     assert reference == "16 8 -4 2 7 5\n-1 -6 0 -5\n"
     assert cli("run", vm_program, program).stdout == reference
     assert cli("run", vm_program, vm_program, program).stdout == reference
+
+
+def test_self_hosted_vm_handles_crlf_sp_files(vm_program: Path, tmp_path: Path) -> None:
+    """sp_vm.py/sp_vm.sp tokenize CRLF .sp streams without inflating token lengths."""
+    program = compile_source(tmp_path, "hello_lf", HELLO)
+    lf_text = program.read_text(encoding="utf-8")
+    crlf_text = lf_text.replace("\r\n", "\n").replace("\n", "\r\n")
+    crlf_sp = tmp_path / "hello_crlf.sp"
+    crlf_sp.write_bytes(crlf_text.encode("utf-8"))
+
+    # Verify tokenize() directly with raw \r\n (covers Linux/macOS where text mode keeps \r).
+    ns: dict[str, object] = {"__argv__": ["sp_vm.py"]}
+    source = VM_SOURCE.read_text(encoding="utf-8")
+    # Load helper definitions without triggering top-level main() execution.
+    marker = "\nstatus = main()"
+    assert marker in source
+    exec(compile(source.split(marker)[0], str(VM_SOURCE), "exec"), ns)
+    tokenize_fn = ns["tokenize"]
+    assert callable(tokenize_fn)
+    assert tokenize_fn(crlf_text) == tokenize_fn(lf_text)
+    assert ns["FAILED"] == 0
+
+    assert cli("run", vm_program, crlf_sp).stdout == "Hello, world!\n"
+
+
+def test_self_hosted_vm_exits_nonzero_on_failure(vm_program: Path, tmp_path: Path) -> None:
+    """sp_vm.sp must exit non-zero on invalid .sp headers, characters, or opcodes."""
+    cases = [
+        ("bad_header", "   \n \n"),
+        ("bad_char", " " * 55 + "\n \nabc\n"),
+        ("truncated", " " * 55 + "\n \n \n"),
+        ("bad_opcode", " " * 55 + "\n \n" + " " * 99 + "\n"),
+    ]
+    for label, content in cases:
+        bad_sp = tmp_path / f"{label}.sp"
+        bad_sp.write_bytes(content.encode("utf-8"))
+        for engine in ("py", "auto"):
+            res = subprocess.run(
+                [sys.executable, "-S", "-m", "spacelang.main", "run", "--engine", engine, str(vm_program), str(bad_sp)],
+                cwd=ROOT,
+                env=_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            assert res.returncode != 0, f"{label} ({engine}): expected non-zero exit"
+            assert "sp_vm:" in res.stderr, f"{label} ({engine}): missing sp_vm diagnostic in {res.stderr!r}"
+
+
+def test_self_hosted_vm_unwinds_frame_stack_on_ret(vm_program: Path, tmp_path: Path) -> None:
+    """sp_vm.sp truncates leaked callee stack values back to Frame stack_depth on RET."""
+    from spacelang.encoder import encode
+    from spacelang.ir import Instr, OP, Program
+
+    prog = Program(
+        instrs=[
+            Instr(OP.DEF, [0, 0]),
+            Instr(OP.PUSH_INT, [999]),
+            Instr(OP.PUSH_INT, [7]),
+            Instr(OP.RET),
+            Instr(OP.CALL_USER, [0, 0]),
+            Instr(OP.CALL_USER, [0, 0]),
+            Instr(OP.OP, [1]),
+            Instr(OP.CALL_BUILTIN, [0, 1]),
+            Instr(OP.HALT),
+        ]
+    )
+    leak_sp = tmp_path / "leak.sp"
+    leak_sp.write_text(encode(prog, include_names=True), encoding="utf-8")
+    assert cli("run", vm_program, leak_sp).stdout.strip() == "14"
+
+
+def test_bootstrap_driver_rejects_nonzero_or_stderr_on_selfhost(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """bootstrap/bootstrap.py selfhost() fails if returncode != 0 or stderr is non-empty."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bootstrap_driver", ROOT / "bootstrap" / "bootstrap.py")
+    assert spec is not None and spec.loader is not None
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+
+    dummy_prog = tmp_path / "demo.sp"
+    dummy_prog.write_text("", encoding="utf-8")
+
+    def fake_cli_bad_rc(*args: object, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if len(args) == 2:
+            return subprocess.CompletedProcess(["cli"], 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(["cli"], 1, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(driver, "cli", fake_cli_bad_rc)
+    assert driver.selfhost(2, dummy_prog) is False
+
+    def fake_cli_bad_stderr(*args: object, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if len(args) == 2:
+            return subprocess.CompletedProcess(["cli"], 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(["cli"], 0, stdout="ok\n", stderr="sp_vm: error\n")
+
+    monkeypatch.setattr(driver, "cli", fake_cli_bad_stderr)
+    assert driver.selfhost(2, dummy_prog) is False

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 import math
 import random
 import re
+import reprlib
 import string
 import time
 import types
@@ -51,8 +52,33 @@ DEFAULT_MAX_OUTPUT_CHARS = 65_536
 DEFAULT_MAX_POWER_EXP = 1_000
 DEFAULT_MAX_SEQ_LEN = 100_000
 DEFAULT_MAX_INT_BITS = 16_384
+DEFAULT_MAX_CALL_DEPTH = 256
+DEFAULT_MAX_LOCAL_SLOT = 4_096
 MAX_CASES_PER_FUNCTION = 24
 MAX_RECORDED_CALLS = 64
+_MAX_COMPARE_NODES = 250_000
+_SHORT_REPR = reprlib.Repr()
+_SHORT_REPR.maxlevel = 4
+_SHORT_REPR.maxtuple = 6
+_SHORT_REPR.maxlist = 6
+_SHORT_REPR.maxdict = 6
+_SHORT_REPR.maxset = 6
+_SHORT_REPR.maxfrozenset = 6
+_SHORT_REPR.maxstring = 64
+_SHORT_REPR.maxother = 64
+
+
+class _ComparisonLimitExceeded(Exception):
+    """Raised internally when deep value comparison exceeds its node budget."""
+
+_BLOCKED_TYPE_CONSTRUCTORS = frozenset({
+    object,
+    super,
+    classmethod,
+    staticmethod,
+    property,
+    memoryview,
+})
 
 _POST_CHECK_OPS = POST_CHECK_OPS
 
@@ -207,6 +233,7 @@ class ExecutionOutcome:
     stack: list[Any] = field(default_factory=list)
     globals_: dict[str, Any] = field(default_factory=dict)
     error_type: str | None = None
+    error_cause: str | None = None
     error_msg: str | None = None
     abort_code: str | None = None
     steps: int = 0
@@ -333,6 +360,14 @@ def _check_value_size(
             raise SandboxAbort("resource_limit", "container length exceeds sandbox limit")
 
 
+def _max_int_str_digits(base: int, max_int_bits: int) -> int:
+    if base in (0, 2):
+        return max_int_bits + 16
+    if 3 <= base <= 36:
+        return max(64, int(math.ceil(max_int_bits / math.log2(base))) + 16)
+    return max_int_bits + 16
+
+
 def _make_sandbox_builtins(
     *,
     stdin_lines: tuple[str, ...] = (),
@@ -368,8 +403,11 @@ def _make_sandbox_builtins(
         return line
 
     def safe_int(*args: Any, **kwargs: Any) -> int:
-        if args and isinstance(args[0], (str, bytes, bytearray)) and len(args[0]) > 5000:
-            raise SandboxAbort("resource_limit", "int() string input exceeds sandbox limit")
+        if args and isinstance(args[0], (str, bytes, bytearray)):
+            raw_base = args[1] if len(args) >= 2 else kwargs.get("base", 10)
+            if isinstance(raw_base, int):
+                if len(args[0]) > _max_int_str_digits(int(raw_base), max_int_bits):
+                    raise SandboxAbort("resource_limit", "int() string input exceeds sandbox limit")
         result = int(*args, **kwargs)
         _check_value_size(result, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
         return result
@@ -397,15 +435,28 @@ def _make_sandbox_builtins(
 
     def safe_range(*args: Any) -> range:
         result = range(*args)
-        if len(result) > max_seq_len:
+        try:
+            rlen = len(result)
+        except OverflowError as exc:
+            raise SandboxAbort("resource_limit", "range size exceeds sandbox limit") from exc
+        if rlen > max_seq_len:
             raise SandboxAbort("resource_limit", "range size exceeds sandbox limit")
         return result
 
+    def safe_type(*args: Any) -> type:
+        if len(args) != 1:
+            raise SandboxAbort("unsafe_operation", "3-argument type() is disallowed in sandbox")
+        return type(args[0])
+
     def safe_getattr(obj: Any, attr: Any, *default: Any) -> Any:
-        if isinstance(attr, str) and attr.startswith("_"):
+        if type(attr) is not str:
+            raise SandboxAbort("unsafe_operation", "getattr attribute name must be a plain str in sandbox")
+        if str.startswith(attr, "_"):
             raise SandboxAbort("unsafe_operation", f"getattr on {attr!r} is disallowed in sandbox")
+        if isinstance(obj, type) and attr == "mro":
+            raise SandboxAbort("unsafe_operation", "type.mro access is disallowed in sandbox")
         if attr in ("format", "format_map"):
-            if not isinstance(obj, str):
+            if type(obj) is not str:
                 raise SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox")
             if format_validator is not None:
                 format_validator(obj)
@@ -414,10 +465,12 @@ def _make_sandbox_builtins(
         return getattr(obj, attr, *default)
 
     def safe_setattr(obj: Any, attr: Any, value: Any) -> None:
-        if isinstance(attr, str) and attr.startswith("_"):
+        if type(attr) is not str:
+            raise SandboxAbort("unsafe_operation", "setattr attribute name must be a plain str in sandbox")
+        if str.startswith(attr, "_"):
             raise SandboxAbort("unsafe_operation", f"setattr on {attr!r} is disallowed in sandbox")
-        if isinstance(obj, types.ModuleType):
-            raise SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox")
+        if isinstance(obj, (types.ModuleType, type, Closure, Cell)):
+            raise SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox")
         setattr(obj, attr, value)
 
     def _blocked(name: str) -> Callable[..., Any]:
@@ -433,6 +486,7 @@ def _make_sandbox_builtins(
         BuiltinID.INT: safe_int,
         BuiltinID.STR: safe_str,
         BuiltinID.RANGE: safe_range,
+        BuiltinID.TYPE: safe_type,
         BuiltinID.GETATTR: safe_getattr,
         BuiltinID.SETATTR: safe_setattr,
         BuiltinID.REPR: safe_repr,
@@ -684,15 +738,40 @@ def _check_method_call(
                     if total > max_seq_len:
                         raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
         return
+    if method_name == "translate" and isinstance(receiver, str) and positional:
+        table = positional[0]
+        recv_len = len(receiver)
+        if type(table) is dict:
+            max_repl = 1
+            for val in table.values():
+                if isinstance(val, str) and len(val) > max_repl:
+                    max_repl = len(val)
+            if recv_len * max_repl > max_seq_len:
+                raise SandboxAbort("resource_limit", "translate result exceeds sandbox limit")
+        elif type(table) in (list, tuple):
+            max_repl = 1
+            for val in table:
+                if isinstance(val, str) and len(val) > max_repl:
+                    max_repl = len(val)
+            if recv_len * max_repl > max_seq_len:
+                raise SandboxAbort("resource_limit", "translate result exceeds sandbox limit")
+        elif type(table) is not str:
+            raise SandboxAbort("unsafe_operation", "custom translate mapping is disallowed in sandbox")
+        return
     if (method_name == "extend" and isinstance(receiver, (list, bytearray))) or (
-        method_name == "update" and isinstance(receiver, (dict, set))
+        method_name in ("update", "union") and isinstance(receiver, (dict, set, frozenset))
     ):
-        if positional:
+        total = len(receiver)
+        for arg in positional:
             try:
-                other_len = len(positional[0])
+                other_len = len(arg)
             except TypeError:
-                return
-            if len(receiver) + other_len > max_seq_len:
+                continue
+            total += other_len
+            if total > max_seq_len:
+                raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
+        if keywords and isinstance(receiver, dict):
+            if total + len(keywords) > max_seq_len:
                 raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
         return
     if method_name in ("append", "insert") and isinstance(receiver, (list, bytearray)):
@@ -762,16 +841,74 @@ class SafeVM(PythonVM):
             )
         return super()._do_import(module_id)
 
+    def _check_type_constructor_call(
+        self,
+        ctor: type,
+        positional: list[Any],
+        keywords: dict[str, Any],
+    ) -> None:
+        if ctor is type:
+            if len(positional) != 1 or keywords:
+                raise SandboxAbort("unsafe_operation", "3-argument type() is disallowed in sandbox")
+            return
+        if ctor in _BLOCKED_TYPE_CONSTRUCTORS:
+            raise SandboxAbort("unsafe_operation", f"constructor {ctor.__name__!r} is disallowed in sandbox")
+        if ctor in (bytes, bytearray):
+            if positional:
+                first = positional[0]
+                if isinstance(first, int) and not isinstance(first, bool):
+                    if first > self._max_seq_len:
+                        raise SandboxAbort("resource_limit", "bytes allocation exceeds sandbox limit")
+                else:
+                    try:
+                        if len(first) > self._max_seq_len:
+                            raise SandboxAbort("resource_limit", "bytes allocation exceeds sandbox limit")
+                    except TypeError:
+                        pass
+            return
+        if ctor is range:
+            if positional and not keywords:
+                try:
+                    probe = range(*positional)
+                except (TypeError, ValueError):
+                    return
+                try:
+                    rlen = len(probe)
+                except OverflowError as exc:
+                    raise SandboxAbort("resource_limit", "range size exceeds sandbox limit") from exc
+                if rlen > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "range size exceeds sandbox limit")
+            return
+        if ctor is int:
+            if positional and isinstance(positional[0], (str, bytes, bytearray)):
+                base = positional[1] if len(positional) >= 2 else keywords.get("base", 10)
+                if isinstance(base, int):
+                    if len(positional[0]) > _max_int_str_digits(int(base), self._max_int_bits):
+                        raise SandboxAbort("resource_limit", "integer literal exceeds sandbox limit")
+            return
+        if ctor in (list, tuple, set, frozenset, dict, str):
+            if positional:
+                try:
+                    if len(positional[0]) > self._max_seq_len:
+                        raise SandboxAbort("resource_limit", "container construction exceeds sandbox limit")
+                except TypeError:
+                    pass
+
     def _check_callable_obj(
         self,
         callable_obj: Any,
         positional: list[Any],
         keywords: dict[str, Any],
     ) -> None:
+        if isinstance(callable_obj, type):
+            self._check_type_constructor_call(callable_obj, positional, keywords)
+            return
         if isinstance(callable_obj, types.BuiltinFunctionType):
             self_obj = getattr(callable_obj, "__self__", None)
             mname = getattr(callable_obj, "__name__", None)
             if self_obj is not None and not isinstance(self_obj, types.ModuleType) and isinstance(mname, str):
+                if isinstance(self_obj, type) and mname == "mro":
+                    raise SandboxAbort("unsafe_operation", "type.mro call is disallowed in sandbox")
                 _check_method_call(
                     mname,
                     self_obj,
@@ -785,6 +922,8 @@ class SafeVM(PythonVM):
             objclass = getattr(callable_obj, "__objclass__", None)
             mname = getattr(callable_obj, "__name__", None)
             if isinstance(objclass, type) and isinstance(mname, str):
+                if mname == "mro":
+                    raise SandboxAbort("unsafe_operation", "type.mro call is disallowed in sandbox")
                 _check_method_call(
                     mname,
                     objclass,
@@ -816,21 +955,34 @@ class SafeVM(PythonVM):
         if not instr.args:
             return
         attr_name = self._guard_dunder(instr)
-        if attr_name in ("format", "format_map") and self.stack:
+        if self.stack:
             obj = self.stack[-1]
-            if not isinstance(obj, str):
-                raise SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox")
-            if self._format_validator is not None:
-                self._format_validator(obj)
-            else:
-                raise SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox")
+            if isinstance(obj, type) and (attr_name == "mro" or attr_name.startswith("_")):
+                raise SandboxAbort("unsafe_operation", f"type attribute {attr_name!r} is disallowed in sandbox")
+            if isinstance(obj, types.ModuleType) and attr_name.startswith("_"):
+                raise SandboxAbort("unsafe_operation", f"private module attribute {attr_name!r} is disallowed in sandbox")
+            if attr_name in ("format", "format_map"):
+                if type(obj) is not str:
+                    raise SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox")
+                if self._format_validator is not None:
+                    self._format_validator(obj)
+                else:
+                    raise SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox")
 
     def _guard_store_attr(self, instr: Instr) -> None:
         if not instr.args:
             return
         self._guard_dunder(instr)
-        if self.stack and isinstance(self.stack[-1], types.ModuleType):
-            raise SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox")
+        if self.stack and isinstance(self.stack[-1], (types.ModuleType, type, Closure, Cell)):
+            raise SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox")
+
+    def _guard_store_local(self, instr: Instr) -> None:
+        if instr.args:
+            slot = int(instr.args[0])
+            if slot < 0:
+                raise SandboxAbort("unsafe_operation", "negative local slot index is disallowed")
+            if slot > DEFAULT_MAX_LOCAL_SLOT:
+                raise SandboxAbort("resource_limit", "local slot index exceeds sandbox limit")
 
     def _guard_store_index(self, _instr: Instr) -> None:
         if len(self.stack) < 3:
@@ -891,6 +1043,10 @@ class SafeVM(PythonVM):
             nargs = int(instr.args[1])
             if len(self.stack) >= nargs + 1:
                 receiver = self.stack[-(nargs + 1)]
+                if isinstance(receiver, type) and (attr_name == "mro" or attr_name.startswith("_")):
+                    raise SandboxAbort("unsafe_operation", f"type method {attr_name!r} is disallowed in sandbox")
+                if isinstance(receiver, types.ModuleType) and attr_name.startswith("_"):
+                    raise SandboxAbort("unsafe_operation", f"private module method {attr_name!r} is disallowed in sandbox")
                 positional = self.stack[-nargs:] if nargs > 0 else []
                 _check_method_call(
                     attr_name,
@@ -946,6 +1102,8 @@ class SafeVM(PythonVM):
             raise SandboxAbort("resource_limit", "container literal exceeds sandbox limit")
 
     def _guard_call_user(self, instr: Instr) -> None:
+        if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
+            raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
         if len(instr.args) >= 2 and self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
             func_id = int(instr.args[0])
             nargs = int(instr.args[1])
@@ -961,6 +1119,8 @@ class SafeVM(PythonVM):
             target = self.stack[-(nargs + 1)]
             positional = self.stack[-nargs:] if nargs > 0 else []
             if isinstance(target, Closure):
+                if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
+                    raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
                 if self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
                     self._recorded_calls.append((target.func_id, tuple(positional)))
             else:
@@ -976,7 +1136,10 @@ class SafeVM(PythonVM):
             kw_start = len(self.stack) - 2 * nkw
             pos_start = kw_start - nargs
             target = self.stack[pos_start - 1]
-            if not isinstance(target, Closure):
+            if isinstance(target, Closure):
+                if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
+                    raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
+            else:
                 positional = self.stack[pos_start:kw_start]
                 keywords: dict[str, Any] = {}
                 for idx in range(kw_start, len(self.stack), 2):
@@ -990,13 +1153,18 @@ class SafeVM(PythonVM):
     def _guard_call_obj_ex(self, _instr: Instr) -> None:
         if len(self.stack) >= 3:
             target, positional_obj, keywords_obj = self.stack[-3], self.stack[-2], self.stack[-1]
-            if not isinstance(target, Closure) and isinstance(positional_obj, list) and isinstance(keywords_obj, dict):
+            if isinstance(target, Closure):
+                if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
+                    raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
+            elif isinstance(positional_obj, list) and isinstance(keywords_obj, dict):
                 self._check_callable_obj(target, positional_obj, keywords_obj)
 
     _PRE_STEP_HANDLERS: dict[OP, Callable[[SafeVM, Instr], None]] = {
         OP.IMPORT: _guard_import,
         OP.GET_ATTR: _guard_get_attr,
         OP.STORE_ATTR: _guard_store_attr,
+        OP.STORE_LOCAL: _guard_store_local,
+        OP.CELLIFY: _guard_store_local,
         OP.STORE_INDEX: _guard_store_index,
         OP.CALL_METHOD: _guard_call_method,
         OP.OP: _guard_binary_op,
@@ -1079,6 +1247,12 @@ class SafeVM(PythonVM):
                 "unsafe_operation",
                 f"builtin {func_id} is disallowed in sandbox without override",
             )
+        if func_id == BuiltinID.TYPE:
+            if len(args) != 1 or kwargs:
+                raise SandboxAbort(
+                    "unsafe_operation",
+                    "3-argument type() is disallowed in sandbox",
+                )
         return super()._call_builtin(func_id, args, kwargs)
 
 
@@ -1110,10 +1284,13 @@ class SandboxBackend:
                 steps=get_steps(),
             )
         except Exception as exc:
+            cause = exc.__cause__
+            error_cause = type(cause).__name__ if cause is not None else None
             return ExecutionOutcome(
                 ok=False,
                 stdout=env.stdout(),
                 error_type=type(exc).__name__,
+                error_cause=error_cause,
                 error_msg=str(exc),
                 steps=get_steps(),
             )
@@ -1336,24 +1513,34 @@ def _snapshot_globals(globals_dict: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, types.ModuleType):
             snapshot[key] = value
         elif isinstance(value, Closure):
-            # Clone closure cells so mutations in one test case don't leak to the next.
-            cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in value.cells]
-            snapshot[key] = Closure(
-                value.func_id,
-                cells,
-                value.arg_count if value.parameter_names is None else list(value.parameter_names),
-                _safe_deepcopy(value.defaults),
-                value.positional_count,
-                value.vararg_name,
-                value.kwarg_name,
-                value.positional_only_count,
-            )
+            snapshot[key] = _clone_closure(value)
         else:
             snapshot[key] = _safe_deepcopy(value)
     return snapshot
 
 
+def _clone_closure(value: Closure) -> Closure:
+    cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in value.cells]
+    defaults = {k: _safe_deepcopy(v) for k, v in value.defaults.items()}
+    return Closure(
+        value.func_id,
+        cells,
+        value.arg_count if value.parameter_names is None else tuple(value.parameter_names),
+        defaults,
+        value.positional_count,
+        value.vararg_name,
+        value.kwarg_name,
+        value.positional_only_count,
+    )
+
+
 def _safe_deepcopy(value: Any) -> Any:
+    if isinstance(value, Closure):
+        return _clone_closure(value)
+    if isinstance(value, types.MappingProxyType):
+        return types.MappingProxyType({k: _safe_deepcopy(v) for k, v in value.items()})
+    if isinstance(value, types.ModuleType):
+        return value
     try:
         return copy.deepcopy(value)
     except Exception:
@@ -1388,8 +1575,15 @@ def _values_equal(
     _active: set[tuple[int, int]] | None = None,
     _known_equal: set[tuple[int, int]] | None = None,
     _cycle_hit: list[bool] | None = None,
+    _budget: list[int] | None = None,
 ) -> bool:
     """Strict type-aware deep equality (e.g. ``1`` != ``True``, ``1`` != ``1.0``)."""
+    if _budget is None:
+        _budget = [_MAX_COMPARE_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        raise _ComparisonLimitExceeded("value comparison exceeded node budget")
+
     if type(left) is not type(right):
         return False
     if isinstance(left, float):
@@ -1400,9 +1594,9 @@ def _values_equal(
         return (left.start, left.stop, left.step) == (right.start, right.stop, right.step)
     if isinstance(left, slice):
         return (
-            _values_equal(left.start, right.start, _active, _known_equal, _cycle_hit)
-            and _values_equal(left.stop, right.stop, _active, _known_equal, _cycle_hit)
-            and _values_equal(left.step, right.step, _active, _known_equal, _cycle_hit)
+            _values_equal(left.start, right.start, _active, _known_equal, _cycle_hit, _budget)
+            and _values_equal(left.stop, right.stop, _active, _known_equal, _cycle_hit, _budget)
+            and _values_equal(left.step, right.step, _active, _known_equal, _cycle_hit, _budget)
         )
 
     pair = (id(left), id(right))
@@ -1425,7 +1619,7 @@ def _values_equal(
     try:
         if isinstance(left, (list, tuple)):
             result = len(left) == len(right) and all(
-                _values_equal(a, b, _active, _known_equal, _cycle_hit) for a, b in zip(left, right)
+                _values_equal(a, b, _active, _known_equal, _cycle_hit, _budget) for a, b in zip(left, right)
             )
         elif isinstance(left, dict):
             if len(left) == len(right):
@@ -1446,8 +1640,8 @@ def _values_equal(
                             continue
                         rk, rv = right_items[idx]
                         if (
-                            _values_equal(lk, rk, _active, _known_equal, _cycle_hit)
-                            and _values_equal(lv, rv, _active, _known_equal, _cycle_hit)
+                            _values_equal(lk, rk, _active, _known_equal, _cycle_hit, _budget)
+                            and _values_equal(lv, rv, _active, _known_equal, _cycle_hit, _budget)
                         ):
                             used[idx] = True
                             matched = True
@@ -1470,7 +1664,7 @@ def _values_equal(
                         break
                     matched = False
                     for idx in candidates:
-                        if not used[idx] and _values_equal(item, right_list[idx], _active, _known_equal, _cycle_hit):
+                        if not used[idx] and _values_equal(item, right_list[idx], _active, _known_equal, _cycle_hit, _budget):
                             used[idx] = True
                             matched = True
                             break
@@ -1494,12 +1688,63 @@ def _values_equal(
 
 def _short_repr(value: Any, limit: int = 80) -> str:
     try:
-        text = repr(value)
+        text = _SHORT_REPR.repr(value)
     except Exception:
         text = f"<{type(value).__name__}>"
     if len(text) > limit:
         return text[: limit - 3] + "..."
     return text
+
+
+_LEGACY_TEMP_RE = re.compile(r"^__spacelang_temp_\d+$")
+
+
+def _has_legacy_default_temps(program: Program, func_id: int) -> bool:
+    """Detect pre-Batch-2 default-argument temp bindings immediately preceding OP.DEF."""
+    if any(name.startswith("__spacelang_temp_default_") for name in program.names):
+        return False
+    bounds = program.funcs.get(func_id)
+    if bounds is None:
+        return False
+    def_ip = bounds[0] - 1
+    if def_ip <= 0 or def_ip >= len(program.instrs):
+        return False
+    if OP(program.instrs[def_ip].op) != OP.DEF:
+        return False
+    prev = program.instrs[def_ip - 1]
+    if OP(prev.op) != OP.STORE_GLOBAL or not prev.args:
+        return False
+    reverse_names = {int(v): k for k, v in program.names.items()}
+    prev_name = reverse_names.get(int(prev.args[0]), "")
+    return bool(_LEGACY_TEMP_RE.fullmatch(prev_name))
+
+
+def _default_temp_values(globals_dict: dict[str, Any], func_id: int) -> list[Any]:
+    prefix = f"__spacelang_temp_default_{func_id}_"
+    indexed: list[tuple[int, str, Any]] = []
+    for key, value in globals_dict.items():
+        if not key.startswith(prefix):
+            continue
+        suffix = key[len(prefix):]
+        head = suffix.split("_", 1)[0]
+        if head.isdigit():
+            indexed.append((int(head), key, value))
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    return [value for _, _, value in indexed]
+
+
+def _closure_positional_default_values(closure: Closure) -> list[Any]:
+    if closure.parameter_names is None:
+        return []
+    pos_names = closure.parameter_names[: closure.positional_count]
+    return [closure.defaults[name] for name in pos_names if name in closure.defaults]
+
+
+def _closure_kwonly_defaults(closure: Closure) -> dict[str, Any]:
+    if closure.parameter_names is None:
+        return {}
+    kw_names = closure.parameter_names[closure.positional_count :]
+    return {name: closure.defaults[name] for name in kw_names if name in closure.defaults}
 
 
 _LIMIT_ABORT_CODES = frozenset({"step_limit", "time_limit", "resource_limit", "output_limit"})
@@ -1532,21 +1777,33 @@ def _compare_returned_closures(
     g_arity = _closure_required_arity(got_closure)
     if w_arity != g_arity:
         return "mismatch", f"<closure arity={w_arity}>", f"<closure arity={g_arity}>"
+    w_pos_def = _closure_positional_default_values(want_closure)
+    g_pos_def = _closure_positional_default_values(got_closure)
+    if not _values_equal(w_pos_def, g_pos_def):
+        return "mismatch", f"<closure defaults={_short_repr(w_pos_def)}>", f"<closure defaults={_short_repr(g_pos_def)}>"
+    w_kw_def = _closure_kwonly_defaults(want_closure)
+    g_kw_def = _closure_kwonly_defaults(got_closure)
+    if not _values_equal(w_kw_def, g_kw_def):
+        return "mismatch", f"<closure kwdefaults={_short_repr(w_kw_def)}>", f"<closure kwdefaults={_short_repr(g_kw_def)}>"
     if depth >= 2:
-        return "match", None, None
+        return "unverifiable", None, "nested closure depth exceeded verification limit"
 
     probe_inputs = _generate_inputs(w_arity, [], limit=8)
+    probes_run = 0
     saw_match = False
     saw_limited = False
     for probe_args in probe_inputs:
         if time.monotonic() > deadline:
             return "limited", "time_limit", "behavioral verification exceeded time budget"
-        w_bound = _bind_closure_positional(want_closure, _safe_deepcopy(probe_args))
-        g_bound = _bind_closure_positional(got_closure, _safe_deepcopy(probe_args))
+        w_probe = _safe_deepcopy(probe_args)
+        g_probe = _safe_deepcopy(probe_args)
+        w_bound = _bind_closure_positional(want_closure, w_probe)
+        g_bound = _bind_closure_positional(got_closure, g_probe)
         if w_bound is None and g_bound is None:
             continue
         if w_bound is None or g_bound is None:
             return "mismatch", f"<closure accepts {probe_args!r}>", f"<closure rejects {probe_args!r}>"
+        probes_run += 1
         w_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in want_closure.cells]
         g_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in got_closure.cells]
         w_out = backend.call_function(
@@ -1585,6 +1842,8 @@ def _compare_returned_closures(
         if isinstance(w_out.return_value, Closure) and isinstance(g_out.return_value, Closure) and w_out.ok and g_out.ok:
             if w_out.stdout != g_out.stdout:
                 return "mismatch", f"stdout={_short_repr(w_out.stdout)}", f"stdout={_short_repr(g_out.stdout)}"
+            if not _values_equal(w_probe, g_probe):
+                return "mismatch", f"mutated_args={_short_repr(w_probe)}", f"mutated_args={_short_repr(g_probe)}"
             nested_status, n_want, n_got = _compare_returned_closures(
                 w_out.return_value,
                 g_out.return_value,
@@ -1610,6 +1869,11 @@ def _compare_returned_closures(
             compare_globals=False,
             compare_stack=False,
         )
+        if equal and w_out.ok and g_out.ok and not _values_equal(w_probe, g_probe):
+            equal = False
+            kind = "mismatch"
+            w_desc = f"mutated_args={_short_repr(w_probe)}"
+            g_desc = f"mutated_args={_short_repr(g_probe)}"
         if not equal:
             args_repr = ", ".join(_short_repr(a, 30) for a in probe_args)
             return "mismatch", f"({args_repr}) -> {w_desc}", f"({args_repr}) -> {g_desc}"
@@ -1617,6 +1881,8 @@ def _compare_returned_closures(
             saw_limited = True
         elif kind == "match":
             saw_match = True
+    if probes_run == 0:
+        return "unverifiable", None, "returned closure could not be probed with positional arguments"
     if not saw_match and saw_limited:
         return "both_limited", None, None
     return "match", None, None
@@ -1663,10 +1929,26 @@ def _compare_outcomes(
         return False, "mismatch", want_desc, got_desc
 
     if not want.ok or not got.ok:
-        if not want.ok and not got.ok and want.error_type == got.error_type:
+        if (
+            not want.ok
+            and not got.ok
+            and want.error_type == got.error_type
+            and want.error_cause == got.error_cause
+            and want.stdout == got.stdout
+        ):
             return True, "both_error", None, None
-        want_desc = f"error:{want.error_type}" if not want.ok else _short_repr(want.return_value)
-        got_desc = f"error:{got.error_type}" if not got.ok else _short_repr(got.return_value)
+        if (
+            not want.ok
+            and not got.ok
+            and want.error_type == got.error_type
+            and want.error_cause == got.error_cause
+            and want.stdout != got.stdout
+        ):
+            return False, "mismatch", f"stdout={_short_repr(want.stdout)}", f"stdout={_short_repr(got.stdout)}"
+        want_err = f"{want.error_type}({want.error_cause})" if want.error_cause else str(want.error_type)
+        got_err = f"{got.error_type}({got.error_cause})" if got.error_cause else str(got.error_type)
+        want_desc = f"error:{want_err}" if not want.ok else _short_repr(want.return_value)
+        got_desc = f"error:{got_err}" if not got.ok else _short_repr(got.return_value)
         return False, "mismatch", want_desc, got_desc
 
     if want.stdout != got.stdout:
@@ -1788,20 +2070,53 @@ def _pair_toplevel_functions(
 
 # --- Deterministic input generator ------------------------------------------
 
-def _typed_key(value: Any) -> Any:
+_MAX_TYPED_KEY_NODES = 2_000
+
+
+def _typed_key(
+    value: Any,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> Any:
+    if _budget is None:
+        _budget = [_MAX_TYPED_KEY_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        return ("<budget>", type(value).__name__)
     if isinstance(value, float):
         return ("float", "nan" if math.isnan(value) else value)
     if isinstance(value, (int, bool, str, bytes, type(None))):
         return (type(value).__name__, value)
-    if isinstance(value, tuple):
-        return ("tuple", tuple(_typed_key(item) for item in value))
-    if isinstance(value, list):
-        return ("list", tuple(_typed_key(item) for item in value))
-    if isinstance(value, dict):
-        return ("dict", tuple((_typed_key(k), _typed_key(v)) for k, v in value.items()))
-    if isinstance(value, set):
-        return ("set", tuple(sorted((_typed_key(item) for item in value), key=repr)))
-    return (type(value).__name__, repr(value))
+    if _depth > 32:
+        return ("<depth>", type(value).__name__)
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
+        return ("<cycle>", type(value).__name__)
+    if isinstance(value, (tuple, list, dict, set, frozenset)):
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, tuple):
+                return ("tuple", tuple(_typed_key(item, _seen, _depth + 1, _budget) for item in value))
+            if isinstance(value, list):
+                return ("list", tuple(_typed_key(item, _seen, _depth + 1, _budget) for item in value))
+            if isinstance(value, dict):
+                return (
+                    "dict",
+                    tuple(
+                        (_typed_key(k, _seen, _depth + 1, _budget), _typed_key(v, _seen, _depth + 1, _budget))
+                        for k, v in value.items()
+                    ),
+                )
+            return (
+                type(value).__name__,
+                tuple(sorted((_typed_key(item, _seen, _depth + 1, _budget) for item in value), key=repr)),
+            )
+        finally:
+            _seen.discard(obj_id)
+    return (type(value).__name__, _short_repr(value))
 
 
 def _mutate_value(value: Any) -> list[Any]:
@@ -1968,8 +2283,16 @@ def verify_behavioral(
     engine: str = "auto",
     max_steps: int = DEFAULT_MAX_STEPS,
     max_seconds: float = DEFAULT_MAX_SECONDS,
+    strict_globals: bool = False,
 ) -> dict[str, Any]:
-    """Run sandboxed differential behavioral tests comparing two Programs."""
+    """Run sandboxed differential behavioral tests comparing two Programs.
+
+    By default (``strict_globals=False``), module-level public globals are
+    compared when neither program prints to stdout (allowing benign local
+    renames in output-producing scripts while still verifying silent scripts
+    and every function-level global mutation). Set ``strict_globals=True`` to
+    require matching module-level public globals even when stdout is non-empty.
+    """
     want_purity = check_verifiable(want_program)
     if not want_purity.ok:
         return {
@@ -1999,6 +2322,42 @@ def verify_behavioral(
 
     backend = select_backend(engine)
     deadline = time.monotonic() + max_seconds
+    try:
+        return _run_behavioral_verification(
+            want_program,
+            got_program,
+            want_purity=want_purity,
+            got_purity=got_purity,
+            backend=backend,
+            deadline=deadline,
+            max_steps=max_steps,
+            strict_globals=strict_globals,
+        )
+    except _ComparisonLimitExceeded:
+        return {
+            "ok": False,
+            "error": "not_verifiable_timeout",
+            "detail": "value comparison exceeded node budget",
+            "engine": backend.name,
+            "cases_run": 0,
+            "cases_passed": 0,
+            "io_cases": 0,
+            "functions_tested": [],
+            "counterexample": None,
+        }
+
+
+def _run_behavioral_verification(
+    want_program: Program,
+    got_program: Program,
+    *,
+    want_purity: PurityReport,
+    got_purity: PurityReport,
+    backend: CppSandboxBackend | PySandboxBackend,
+    deadline: float,
+    max_steps: int,
+    strict_globals: bool,
+) -> dict[str, Any]:
     cases_run = 0
     cases_passed = 0
     io_cases = 0
@@ -2071,7 +2430,7 @@ def verify_behavioral(
         if uses_input:
             io_cases += 1
 
-        compare_globals = want_out.stdout == "" and got_out.stdout == ""
+        compare_globals = strict_globals or (want_out.stdout == "" and got_out.stdout == "")
         equal, kind, want_desc, got_desc = _compare_outcomes(
             want_out,
             got_out,
@@ -2120,6 +2479,22 @@ def verify_behavioral(
     for want_fn, got_fn in paired_fns:
         label = f"func#{want_fn.func_id}"
         functions_tested.append(label)
+        want_defaults = _default_temp_values(want_base_globals, want_fn.func_id)
+        got_defaults = _default_temp_values(got_base_globals, got_fn.func_id)
+        skip_legacy_default_check = (
+            (not want_defaults and bool(got_defaults) and _has_legacy_default_temps(want_program, want_fn.func_id))
+            or (bool(want_defaults) and not got_defaults and _has_legacy_default_temps(got_program, got_fn.func_id))
+        )
+        if not skip_legacy_default_check and not _values_equal(want_defaults, got_defaults):
+            return _fail(
+                "not_equivalent",
+                f"default argument values changed for {label}: expected {_short_repr(want_defaults)}, got {_short_repr(got_defaults)}",
+                counterexample={
+                    "target": label,
+                    "want": f"defaults={_short_repr(want_defaults)}",
+                    "got": f"defaults={_short_repr(got_defaults)}",
+                },
+            )
         inputs = _generate_inputs(
             want_fn.arity,
             observed_by_func.get(want_fn.func_id, []),
@@ -2129,10 +2504,12 @@ def verify_behavioral(
             if time.monotonic() > deadline:
                 timed_out_any = True
                 break
+            want_args = _safe_deepcopy(args)
+            got_args = _safe_deepcopy(args)
             want_out = backend.call_function(
                 want_program,
                 want_fn.func_id,
-                _safe_deepcopy(args),
+                want_args,
                 initial_globals=_snapshot_globals(want_base_globals),
                 max_steps=max_steps,
                 max_seconds=_per_run_seconds(deadline),
@@ -2140,7 +2517,7 @@ def verify_behavioral(
             got_out = backend.call_function(
                 got_program,
                 got_fn.func_id,
-                _safe_deepcopy(args),
+                got_args,
                 initial_globals=_snapshot_globals(got_base_globals),
                 max_steps=max_steps,
                 max_seconds=_per_run_seconds(deadline),
@@ -2170,6 +2547,10 @@ def verify_behavioral(
                     equal, kind = False, "mismatch"
                     want_desc = f"stdout={_short_repr(want_out.stdout)}"
                     got_desc = f"stdout={_short_repr(got_out.stdout)}"
+                elif not _values_equal(want_args, got_args):
+                    equal, kind = False, "mismatch"
+                    want_desc = f"mutated_args={_short_repr(want_args)}"
+                    got_desc = f"mutated_args={_short_repr(got_args)}"
                 else:
                     closure_status, want_desc, got_desc = _compare_returned_closures(
                         want_out.return_value,
@@ -2184,6 +2565,8 @@ def verify_behavioral(
                     )
                     if closure_status == "impure":
                         return _fail("not_verifiable_impure", got_desc or "unsafe operation disallowed in sandbox")
+                    if closure_status == "unverifiable":
+                        return _fail("not_verifiable", got_desc or "returned closure could not be verified")
                     if closure_status == "limited":
                         return _fail("not_verifiable_timeout", got_desc or "program exceeded sandbox resource limits")
                     equal = closure_status in ("match", "both_limited")
@@ -2197,6 +2580,11 @@ def verify_behavioral(
                     want_before_globals=want_base_globals,
                     got_before_globals=got_base_globals,
                 )
+                if equal and want_out.ok and got_out.ok and not _values_equal(want_args, got_args):
+                    equal = False
+                    kind = "mismatch"
+                    want_desc = f"mutated_args={_short_repr(want_args)}"
+                    got_desc = f"mutated_args={_short_repr(got_args)}"
             if not equal:
                 args_repr = ", ".join(_short_repr(a, 40) for a in args)
                 return _fail(
@@ -2247,14 +2635,33 @@ def verify_behavioral(
                 f"callable {name!r} arity changed ({arity} vs {_closure_required_arity(g_closure)})",
                 counterexample={"target": name, "want": f"arity={arity}", "got": f"arity={_closure_required_arity(g_closure)}"},
             )
+        w_pos_def = _closure_positional_default_values(w_closure)
+        g_pos_def = _closure_positional_default_values(g_closure)
+        if not _values_equal(w_pos_def, g_pos_def):
+            return _fail(
+                "not_equivalent",
+                f"callable {name!r} positional defaults changed ({_short_repr(w_pos_def)} vs {_short_repr(g_pos_def)})",
+                counterexample={"target": name, "want": f"defaults={_short_repr(w_pos_def)}", "got": f"defaults={_short_repr(g_pos_def)}"},
+            )
+        w_kw_def = _closure_kwonly_defaults(w_closure)
+        g_kw_def = _closure_kwonly_defaults(g_closure)
+        if not _values_equal(w_kw_def, g_kw_def):
+            return _fail(
+                "not_equivalent",
+                f"callable {name!r} keyword-only defaults changed ({_short_repr(w_kw_def)} vs {_short_repr(g_kw_def)})",
+                counterexample={"target": name, "want": f"kwdefaults={_short_repr(w_kw_def)}", "got": f"kwdefaults={_short_repr(g_kw_def)}"},
+            )
         functions_tested.append(name)
         inputs = _generate_inputs(arity, observed_by_func.get(w_closure.func_id, []))
+        probes_run = 0
         for args in inputs:
             if time.monotonic() > deadline:
                 timed_out_any = True
                 break
-            w_bound = _bind_closure_positional(w_closure, _safe_deepcopy(args))
-            g_bound = _bind_closure_positional(g_closure, _safe_deepcopy(args))
+            w_probe = _safe_deepcopy(args)
+            g_probe = _safe_deepcopy(args)
+            w_bound = _bind_closure_positional(w_closure, w_probe)
+            g_bound = _bind_closure_positional(g_closure, g_probe)
             if w_bound is None and g_bound is None:
                 continue
             if w_bound is None or g_bound is None:
@@ -2263,6 +2670,7 @@ def verify_behavioral(
                     f"callable {name!r} rejected arguments {args!r} inconsistently",
                     counterexample={"target": name, "args": [_short_repr(a, 40) for a in args], "want": str(w_bound is not None), "got": str(g_bound is not None)},
                 )
+            probes_run += 1
             w_snap = _snapshot_globals(want_base_globals)
             g_snap = _snapshot_globals(got_base_globals)
             w_cells = w_snap[name].cells
@@ -2310,6 +2718,10 @@ def verify_behavioral(
                     equal, kind = False, "mismatch"
                     want_desc = f"stdout={_short_repr(want_out.stdout)}"
                     got_desc = f"stdout={_short_repr(got_out.stdout)}"
+                elif not _values_equal(w_probe, g_probe):
+                    equal, kind = False, "mismatch"
+                    want_desc = f"mutated_args={_short_repr(w_probe)}"
+                    got_desc = f"mutated_args={_short_repr(g_probe)}"
                 else:
                     closure_status, want_desc, got_desc = _compare_returned_closures(
                         want_out.return_value,
@@ -2324,6 +2736,8 @@ def verify_behavioral(
                     )
                     if closure_status == "impure":
                         return _fail("not_verifiable_impure", got_desc or "unsafe operation disallowed in sandbox")
+                    if closure_status == "unverifiable":
+                        return _fail("not_verifiable", got_desc or "returned closure could not be verified")
                     if closure_status == "limited":
                         return _fail("not_verifiable_timeout", got_desc or "program exceeded sandbox resource limits")
                     equal = closure_status in ("match", "both_limited")
@@ -2337,6 +2751,11 @@ def verify_behavioral(
                     want_before_globals=want_base_globals,
                     got_before_globals=got_base_globals,
                 )
+                if equal and want_out.ok and got_out.ok and not _values_equal(w_probe, g_probe):
+                    equal = False
+                    kind = "mismatch"
+                    want_desc = f"mutated_args={_short_repr(w_probe)}"
+                    got_desc = f"mutated_args={_short_repr(g_probe)}"
             if not equal:
                 args_repr = ", ".join(_short_repr(a, 40) for a in args)
                 return _fail(
@@ -2356,6 +2775,12 @@ def verify_behavioral(
                 witnesses += 1
             else:
                 cases_passed += 1
+
+        if probes_run == 0:
+            return _fail(
+                "not_verifiable",
+                f"callable {name!r} could not be probed with positional arguments",
+            )
 
     if witnesses == 0:
         return _fail(

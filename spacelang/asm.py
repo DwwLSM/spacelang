@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import shlex
 
 from .compat_v0 import (
     V0_ARITY,
@@ -35,32 +34,55 @@ def _as_int(token: str, line: int) -> int:
         raise ParseError(line=line, ip=0, msg=f"invalid integer literal: {token}") from exc
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
 def _parse_string_literal(token: str, line: int) -> list[int]:
     if len(token) < 2 or token[0] != token[-1] or token[0] not in {'"', "'"}:
         raise ParseError(line=line, ip=0, msg=f"invalid string literal: {token}")
     value = token[1:-1]
     out: list[int] = []
-    escaped = False
-    current = []
-    for ch in value:
-        if escaped:
-            if ch == "n":
-                current.append("\n")
-            elif ch == "t":
-                current.append("\t")
-            elif ch == "\\":
-                current.append("\\")
-            elif ch in {'"', "'"}:
-                current.append(ch)
-            else:
-                current.append(ch)
-            escaped = False
-        elif ch == "\\":
-            escaped = True
+    i = 0
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if ch != "\\":
+            out.append(ord(ch))
+            i += 1
+            continue
+        if i + 1 >= n:
+            raise ParseError(line=line, ip=0, msg=f"unterminated escape in string literal: {token}")
+        esc = value[i + 1]
+        if esc == "n":
+            out.append(0x0A)
+            i += 2
+        elif esc == "r":
+            out.append(0x0D)
+            i += 2
+        elif esc == "t":
+            out.append(0x09)
+            i += 2
+        elif esc == "\\":
+            out.append(0x5C)
+            i += 2
+        elif esc in {'"', "'"}:
+            out.append(ord(esc))
+            i += 2
+        elif esc == "x":
+            hex_part = value[i + 2 : i + 4]
+            if len(hex_part) != 2 or not all(c in _HEX_DIGITS for c in hex_part):
+                raise ParseError(line=line, ip=0, msg=f"invalid \\x escape in string literal: {token}")
+            out.append(int(hex_part, 16))
+            i += 4
+        elif esc == "u":
+            hex_part = value[i + 2 : i + 6]
+            if len(hex_part) != 4 or not all(c in _HEX_DIGITS for c in hex_part):
+                raise ParseError(line=line, ip=0, msg=f"invalid \\u escape in string literal: {token}")
+            out.append(int(hex_part, 16))
+            i += 6
         else:
-            current.append(ch)
-    for ch in current:
-        out.append(ord(ch))
+            out.append(ord(esc))
+            i += 2
     return out
 
 
@@ -73,11 +95,41 @@ def _register_name(names: dict[str, int], name: str) -> int:
     return next_id
 
 
-def _split_tokens(text: str) -> list[str]:
-    lexer = shlex.shlex(text, posix=False)
-    lexer.whitespace_split = True
-    lexer.commenters = "#;"
-    return list(lexer)
+def _split_tokens(text: str, line: int = 0) -> list[str]:
+    tokens: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n or text[i] in "#;":
+            break
+        if text[i] in {'"', "'"}:
+            quote = text[i]
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                ch = text[i]
+                if ch == "\\":
+                    if i + 1 >= n:
+                        raise ParseError(line=line, ip=0, msg="unterminated string literal")
+                    i += 2
+                    continue
+                if ch == quote:
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise ParseError(line=line, ip=0, msg="unterminated string literal")
+            tokens.append(text[start:i])
+            continue
+        start = i
+        while i < n and not text[i].isspace() and text[i] not in "#;":
+            i += 1
+        tokens.append(text[start:i])
+    return tokens
 
 
 def _annotated_line(raw: str, fallback: int) -> int:
@@ -92,10 +144,10 @@ def assemble(src: str) -> Program:
     enddef_markers: list[tuple[int, int]] = []
     saw_v0 = False
     saw_v1 = False
-    lines = src.splitlines()
+    lines = [line[:-1] if line.endswith("\r") else line for line in src.split("\n")]
 
     for line_no, raw in enumerate(lines, start=1):
-        tokens = _split_tokens(raw.strip())
+        tokens = _split_tokens(raw.strip(), line_no)
         if not tokens or tokens[0].lower() != ".name":
             continue
         if len(tokens) != 2 or "=" not in tokens[1]:
@@ -113,7 +165,7 @@ def assemble(src: str) -> Program:
         text = raw.strip()
         if not text:
             continue
-        tokens = _split_tokens(text)
+        tokens = _split_tokens(text, line_no)
         if not tokens:
             continue
         directive = tokens[0].lower()
@@ -137,11 +189,13 @@ def assemble(src: str) -> Program:
             raise ParseError(line=line_no, ip=0, msg=f"unknown mnemonic: {mnemonic}")
 
         args: list[int | str] = []
+        has_string_literal = False
         for token in tokens[1:]:
-            if token.startswith(("'", '"')) and token.endswith(("'", '"')):
+            if len(token) >= 2 and token[0] in {"'", '"'} and token[-1] == token[0]:
                 if mnemonic != "PUSH_STR":
                     raise ParseError(line=line_no, ip=0, msg="string literal allowed only for PUSH_STR")
                 args.extend(_parse_string_literal(token, line_no))
+                has_string_literal = True
                 continue
             try:
                 value: int | str = int(token, 0)
@@ -153,7 +207,7 @@ def assemble(src: str) -> Program:
             args.append(value)
 
         if mnemonic == "PUSH_STR":
-            if not args:
+            if not has_string_literal and not args:
                 raise ParseError(line=line_no, ip=0, msg="PUSH_STR requires a string literal")
             args = [len(args), *args]
         elif mnemonic in V0_ONLY_MNEMONICS:

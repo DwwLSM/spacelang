@@ -66,6 +66,25 @@ sdist.include = [
   "MANIFEST.in",
   ".github/workflows/opt-sp-smoke.yml",
 ]
+sdist.exclude = [
+  "remotion/**",
+  "build/**",
+  "dist/**",
+  "wheelhouse/**",
+  "benchmarks/**",
+  "docs/**",
+  "native/*.exe",
+  "native/spvm",
+  "native/compiler",
+  "native/spc_blob.h",
+  "native/spc.sp",
+  "spacelang/*.pyd",
+  "spacelang/*.so",
+  "**/__pycache__/**",
+  "**/*.pyc",
+  ".pytest_cache/**",
+  "scene.py",
+]
 
 [tool.cibuildwheel]
 build = "cp310-* cp311-* cp312-* cp313-* cp314-*"

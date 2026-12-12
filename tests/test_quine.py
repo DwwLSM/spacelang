@@ -212,3 +212,28 @@ def test_in_place_cli_requires_confirmation_and_creates_backup(tmp_path):
     assert quine_main([str(source), "--in-place", "--yes"]) == 0
     assert source.with_name("in_place.py.bak").read_bytes() == original
     assert "from __future__ import annotations" in source.read_text()
+
+
+def test_batch2_c13_quine_preserves_colliding_hook_names(tmp_path):
+    source = tmp_path / "uses_os.sp"
+    destination = tmp_path / "uses_os_q.sp"
+    program = compile_py(
+        "import os\n"
+        "root, ext = os.path.splitext('demo.txt')\n"
+        "print(root, ext)\n"
+    )
+    assert {"os", "path", "splitext"} <= set(program.names)
+    source.write_text(encode(program, include_names=True))
+
+    quine(source, destination)
+
+    transformed = parse(tokenize(destination.read_text()))
+    # Every original name_id must still be present and unchanged.
+    for orig_name, orig_id in program.names.items():
+        assert transformed.names[orig_name] == orig_id
+
+    output = StringIO()
+    with redirect_stdout(output):
+        spacelang_main(["run", str(destination)])
+    assert output.getvalue() == "demo .txt\n"
+    assert (tmp_path / "uses_os_q.copy.sp").read_bytes() == destination.read_bytes()

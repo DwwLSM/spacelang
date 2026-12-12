@@ -289,22 +289,33 @@ def _inline(text: str) -> str:
     return "".join(pieces)
 
 
-def _inline_markup(text: str) -> str:
+def _inline_emphasis(text: str) -> str:
     escaped = html.escape(text, quote=False)
-    escaped = _LINK.sub(_link, escaped)
     escaped = _STRONG.sub(r"<strong>\1</strong>", escaped)
     return _EMPHASIS.sub(r"<em>\1</em>", escaped)
 
 
-def _link(match: "re.Match[str]") -> str:
-    label, target = match.group(1), match.group(2)
-    if not _is_safe_target(target):
-        return match.group(0)
-    return f'<a href="{html.escape(target, quote=True)}">{label}</a>'
+def _inline_markup(text: str) -> str:
+    pieces: list[str] = []
+    position = 0
+    for match in _LINK.finditer(text):
+        pieces.append(_inline_emphasis(text[position:match.start()]))
+        label, target = match.group(1), match.group(2)
+        if _is_safe_target(target):
+            rendered_label = _inline_emphasis(label)
+            safe_href = html.escape(target, quote=True)
+            pieces.append(f'<a href="{safe_href}">{rendered_label}</a>')
+        else:
+            pieces.append(_inline_emphasis(match.group(0)))
+        position = match.end()
+    pieces.append(_inline_emphasis(text[position:]))
+    return "".join(pieces)
 
 
 def _is_safe_target(target: str) -> bool:
     lowered = target.strip().casefold()
+    if lowered.startswith("//"):
+        return False
     if lowered.startswith(("#", "/", "./", "../")):
         return True
     head = lowered.split("/", 1)[0].split("#", 1)[0]

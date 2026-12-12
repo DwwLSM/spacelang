@@ -312,6 +312,7 @@ export function initChatPanel({
   let messages = loadHistory(page);
   let busy = false;
   let activeController = null;
+  let generation = 0;
 
   if (typeof getContext === "function" && contextWrap) {
     contextWrap.hidden = false;
@@ -409,7 +410,7 @@ export function initChatPanel({
     scrollToEnd();
   }
 
-  async function askLegacy(requestBody, signal) {
+  async function askLegacy(requestBody, signal, runGen) {
     const response = await fetch("api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...llmHeaders() },
@@ -417,6 +418,7 @@ export function initChatPanel({
       signal,
     });
     const raw = await response.text();
+    if (runGen !== generation) return;
     let payload;
     try {
       payload = JSON.parse(raw);
@@ -430,12 +432,14 @@ export function initChatPanel({
     if (!response.ok || payload.ok === false) {
       throw new Error(formatErrorPayload(response.status, payload));
     }
+    if (runGen !== generation) return;
     append(payload.reply);
     setStatus(payload.truncated ? "The answer was cut off at the token limit." : "", payload.truncated ? "warn" : "");
   }
 
   async function ask(text) {
     if (busy) return;
+    const runGen = generation;
     append({ role: "user", content: text });
     const controller = new AbortController();
     activeController = controller;
@@ -462,7 +466,7 @@ export function initChatPanel({
       // Check !response.ok BEFORE reading SSE: only 404/405 falls back to /api/chat.
       if (!response.ok) {
         if (response.status === 404 || response.status === 405) {
-          await askLegacy(requestBody, controller.signal);
+          await askLegacy(requestBody, controller.signal, runGen);
           return;
         }
         const raw = await response.text();
@@ -482,12 +486,14 @@ export function initChatPanel({
       const contentType = (response.headers.get("Content-Type") || "").toLowerCase();
       if (!contentType.includes("text/event-stream") || !response.body) {
         const payload = await response.json();
+        if (runGen !== generation) return;
         if (payload.ok === false) throw new Error(formatErrorPayload(response.status, payload));
         append(payload.reply);
         setStatus(payload.truncated ? "The answer was cut off at the token limit." : "", payload.truncated ? "warn" : "");
         return;
       }
 
+      if (runGen !== generation) return;
       // Create a temporary streaming bubble; commit to `messages` only once we
       // have non-empty content or a final `done` frame.
       streamNode = document.createElement("div");
@@ -505,6 +511,7 @@ export function initChatPanel({
       let streamError = null;
 
       const processBlock = (block) => {
+        if (runGen !== generation) return;
         let eventName = "message";
         const dataLines = [];
         for (const line of block.split("\n")) {
@@ -535,6 +542,11 @@ export function initChatPanel({
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
+        if (runGen !== generation) {
+          await reader.cancel();
+          streamNode?.remove();
+          return;
+        }
         buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
         let boundary = buffer.indexOf("\n\n");
         while (boundary !== -1) {
@@ -547,6 +559,10 @@ export function initChatPanel({
           await reader.cancel();
           throw streamError;
         }
+      }
+      if (runGen !== generation) {
+        streamNode?.remove();
+        return;
       }
       if (buffer.trim()) processBlock(buffer);
       if (streamError) throw streamError;
@@ -567,6 +583,10 @@ export function initChatPanel({
         setStatus("");
       }
     } catch (error) {
+      if (runGen !== generation) {
+        streamNode?.remove();
+        return;
+      }
       if (error?.name === "AbortError") {
         if (streamNode && streamedText.trim()) {
           renderRich(streamNode, streamedText, { onApplyCode });
@@ -583,9 +603,11 @@ export function initChatPanel({
         setStatus("");
       }
     } finally {
-      activeController = null;
-      setBusy(false);
-      if (input && !input.disabled) input.focus();
+      if (activeController === controller) {
+        activeController = null;
+        setBusy(false);
+        if (input && !input.disabled) input.focus();
+      }
     }
   }
 
@@ -608,7 +630,10 @@ export function initChatPanel({
   });
 
   clear?.addEventListener("click", () => {
+    generation += 1;
     activeController?.abort();
+    activeController = null;
+    setBusy(false);
     messages = [];
     persist();
     render();

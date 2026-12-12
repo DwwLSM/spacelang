@@ -996,3 +996,356 @@ def test_behavioral_equivalence_for_walrus_decorators_and_lambdas(engine: str) -
     assert eq_mod_dec["ok"] is True, eq_mod_dec
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_batch1_sandbox_escape_type_mro_and_single_step_dos_blocked(engine: str) -> None:
+    from spacelang.equivalence import select_backend
+    from spacelang.ir import Instr, OP, Program
+
+    backend = select_backend(engine)
+
+    # C1: 3-arg type() class creation + str subclass startswith bypass must be blocked.
+    escape_src = (
+        "S = type('S', (type(''),), {'startswith': ''.endswith})\n"
+        "mro = getattr(type(1), S('__mro__'))\n"
+        "res = getattr(mro[1], S('__subclasses__'))()\n"
+    )
+    out = backend.run_toplevel(compile_py(escape_src))
+    assert out.ok is False and out.abort_code == "unsafe_operation", (engine, out)
+
+    # 1-arg type(x) still works.
+    ok_type = backend.run_toplevel(compile_py("x = type(1) == type(2)\n"))
+    assert ok_type.ok is True and ok_type.globals_["x"] is True, (engine, ok_type)
+
+    # type.mro blocked via getattr, GET_ATTR, and CALL_METHOD.
+    for src in (
+        "x = getattr(type(1), 'mro')\n",
+        "x = type(1).mro\n",
+        "x = type(1).mro()\n",
+    ):
+        mro_out = backend.run_toplevel(compile_py(src))
+        assert mro_out.ok is False and mro_out.abort_code == "unsafe_operation", (engine, src, mro_out)
+
+    # type(x)(...) constructor bypasses (bytes/range) blocked before allocation.
+    for src in (
+        "b = type((0).to_bytes(1, 'big'))(100000000)\n",
+        "r = type(range(0))(100000000)\n",
+    ):
+        ctor_out = backend.run_toplevel(compile_py(src))
+        assert ctor_out.ok is False and ctor_out.abort_code == "resource_limit", (engine, src, ctor_out)
+
+    # Surrogate printf width bypass blocked on both engines.
+    surrogate_prog = Program(
+        instrs=[
+            Instr(OP.PUSH_STR, [12, 0xD800, *map(ord, "%100000000s")]),
+            Instr(OP.PUSH_STR, [1, ord("a")]),
+            Instr(OP.OP, [5]),
+            Instr(OP.HALT),
+        ]
+    )
+    surrogate_out = backend.run_toplevel(surrogate_prog)
+    assert surrogate_out.ok is False and surrogate_out.abort_code == "resource_limit", (engine, surrogate_out)
+
+    # str.translate pre-check and variadic set.update pre-check.
+    translate_out = backend.run_toplevel(
+        compile_py("x = ('a' * 1000).translate({97: 'b' * 200})\n"),
+    )
+    assert translate_out.ok is False and translate_out.abort_code == "resource_limit", (engine, translate_out)
+
+    set_upd = backend.run_toplevel(
+        compile_py("s = set()\ns.update(range(60000), range(60000, 120000))\n"),
+        max_steps=50000,
+    )
+    assert set_upd.ok is False and set_upd.abort_code == "resource_limit", (engine, set_upd)
+
+    # Call-stack depth cap and STORE_LOCAL slot cap.
+    rec_out = backend.run_toplevel(
+        compile_py("def f(n):\n    return f(n + 1)\nf(0)\n"),
+    )
+    assert rec_out.ok is False and rec_out.abort_code == "resource_limit", (engine, rec_out)
+
+    big_slot = Program(
+        instrs=[
+            Instr(OP.DEF, [0, 0]),
+            Instr(OP.PUSH_INT, [1]),
+            Instr(OP.STORE_LOCAL, [5000]),
+            Instr(OP.RET),
+            Instr(OP.CALL_USER, [0, 0]),
+            Instr(OP.HALT),
+        ],
+        funcs={0: (1, 4)},
+    )
+    slot_out = backend.run_toplevel(big_slot)
+    assert slot_out.ok is False and slot_out.abort_code == "resource_limit", (engine, slot_out)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_batch1_immutable_closure_and_for_iter_non_iterator_safety(engine: str) -> None:
+    from spacelang.equivalence import select_backend
+    from spacelang.ir import Instr, OP, Program
+
+    backend = select_backend(engine)
+
+    # C2: Mutating Closure.positional_count must be blocked (never heap OOB).
+    mut_src = (
+        "def make():\n"
+        "    def inner(a, b=1):\n"
+        "        return a + b\n"
+        "    return inner\n"
+        "fn = make()\n"
+        "fn.positional_count = 100\n"
+        "res = fn(1, 2)\n"
+    )
+    mut_out = backend.run_toplevel(compile_py(mut_src))
+    assert mut_out.ok is False and mut_out.abort_code == "unsafe_operation", (engine, mut_out)
+
+    # Direct setattr on Closure also raises AttributeError even outside sandbox.
+    from spacelang.vm_py import Closure
+
+    c = Closure(0, [], ["a"], {"a": 1})
+    assert isinstance(c.parameter_names, tuple)
+    assert isinstance(c.cells, tuple)
+    with pytest.raises(AttributeError):
+        c.positional_count = 99
+    with pytest.raises(TypeError):
+        c.defaults["a"] = 2
+
+    # C3: FOR_ITER on non-iterator raises RuntimeError (wrapping TypeError) cleanly instead of segfaulting.
+    bad_iter = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [1]),
+            Instr(OP.FOR_ITER, [2]),
+            Instr(OP.HALT),
+        ]
+    )
+    iter_out = backend.run_toplevel(bad_iter)
+    assert iter_out.ok is False and iter_out.abort_code is None, (engine, iter_out)
+    assert iter_out.error_type == "RuntimeError", (engine, iter_out)
+    assert "not an iterator" in iter_out.error_msg, (engine, iter_out)
+
+
+def test_batch1_cpp_vm_reentrancy_guard() -> None:
+    if not _cpp_sandbox_available():
+        pytest.skip("C++ VM extension unavailable")
+    from spacelang.ir import BuiltinID, Instr, OP, Program
+    from spacelang.vm_cpp import VM as NativeVM
+
+    prog = Program(
+        instrs=[
+            Instr(OP.CALL_BUILTIN, [int(BuiltinID.PRINT), 0]),
+            Instr(OP.HALT),
+        ]
+    )
+    vm = NativeVM(prog)
+    caught: list[str] = []
+
+    def _reenter(*_args):
+        try:
+            vm.run_sandboxed(max_steps=10)
+        except Exception as exc:  # noqa: BLE001
+            caught.append(str(exc))
+        return None
+
+    vm.run_sandboxed(max_steps=50, builtin_overrides={int(BuiltinID.PRINT): _reenter})
+    assert caught and "already executing" in caught[0]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_batch2_equivalence_soundness_mutations_defaults_causes_and_closures(engine: str) -> None:
+    # 1. In-place argument mutation must be detected as not_equivalent.
+    mut_want = "def f(xs):\n    xs.append(1)\n    return 0\n"
+    mut_got = "def f(xs):\n    return 0\n"
+    res_mut = verify_behavioral(compile_py(mut_want), compile_py(mut_got), engine=engine)
+    assert res_mut["ok"] is False and res_mut["error"] == "not_equivalent", (engine, res_mut)
+
+    # 2. Top-level default-argument change must be detected even when function body is unchanged.
+    def_want = "def f(x, y=1):\n    return x + y\n"
+    def_got = "def f(x, y=2):\n    return x + y\n"
+    res_def = verify_behavioral(compile_py(def_want), compile_py(def_got), engine=engine)
+    assert res_def["ok"] is False and res_def["error"] == "not_equivalent", (engine, res_def)
+
+    # Parameter renaming with same default value must still pass.
+    def_rename = "def f(a, b=1):\n    return a + b\n"
+    res_rename = verify_behavioral(compile_py(def_want), compile_py(def_rename), engine=engine)
+    assert res_rename["ok"] is True, (engine, res_rename)
+
+    # 3. Closure default-argument change must be detected.
+    cdef_want = "fn = lambda x, y=1: x + y\n"
+    cdef_got = "fn = lambda x, y=2: x + y\n"
+    res_cdef = verify_behavioral(compile_py(cdef_want), compile_py(cdef_got), engine=engine)
+    assert res_cdef["ok"] is False and res_cdef["error"] == "not_equivalent", (engine, res_cdef)
+
+    # 4. Distinct runtime exception causes (ZeroDivisionError vs KeyError / ValueError) must NOT match.
+    div_zero = "def f(x):\n    if x == 0:\n        return 1 / 0\n    return x\n"
+    key_err = "def f(x):\n    if x == 0:\n        return {}['k']\n    return x\n"
+    unpack_err = "def f(x):\n    if x == 0:\n        a, b = [1]\n        return a\n    return x\n"
+    res_err1 = verify_behavioral(compile_py(div_zero), compile_py(key_err), engine=engine)
+    assert res_err1["ok"] is False and res_err1["error"] == "not_equivalent", (engine, res_err1)
+    res_err2 = verify_behavioral(compile_py(div_zero), compile_py(unpack_err), engine=engine)
+    assert res_err2["ok"] is False and res_err2["error"] == "not_equivalent", (engine, res_err2)
+
+    # 5. Stdout before identical exception must match.
+    out_a = "def f(x):\n    if x == 0:\n        print('a')\n        return 1 / 0\n    return x\n"
+    out_b = "def f(x):\n    if x == 0:\n        print('b')\n        return 1 / 0\n    return x\n"
+    res_out = verify_behavioral(compile_py(out_a), compile_py(out_b), engine=engine)
+    assert res_out["ok"] is False and res_out["error"] == "not_equivalent", (engine, res_out)
+
+    # 6. Required keyword-only closures and depth >= 2 curried closures must fail closed (never ok=True).
+    kw_want = "fn = lambda *, k: k\n"
+    kw_got = "fn = lambda *, k: k + 1\n"
+    res_kw = verify_behavioral(compile_py(kw_want), compile_py(kw_got), engine=engine)
+    assert res_kw["ok"] is False, (engine, res_kw)
+
+    curry_want = "def f(a):\n    return lambda b: lambda c: lambda d: a + b + c + d\n"
+    curry_got = "def f(a):\n    return lambda b: lambda c: lambda d: a + b + c + d + 1\n"
+    res_curry = verify_behavioral(compile_py(curry_want), compile_py(curry_got), engine=engine)
+    assert res_curry["ok"] is False, (engine, res_curry)
+
+    # 7. strict_globals=True catches global divergence even when stdout is non-empty.
+    sg_want = "x = 1\nprint('hi')\n"
+    sg_got = "x = 2\nprint('hi')\n"
+    assert verify_behavioral(compile_py(sg_want), compile_py(sg_got), engine=engine, strict_globals=False)["ok"] is True
+    res_sg = verify_behavioral(compile_py(sg_want), compile_py(sg_got), engine=engine, strict_globals=True)
+    assert res_sg["ok"] is False and res_sg["error"] == "not_equivalent", (engine, res_sg)
+
+
+def test_batch2_typed_key_cycle_guard_and_comparison_node_budget() -> None:
+    from spacelang.equivalence import _ComparisonLimitExceeded, _short_repr, _typed_key
+
+    # Cyclic containers must not crash _typed_key with RecursionError.
+    cyclic: list = []
+    cyclic.append(cyclic)
+    key = _typed_key(cyclic)
+    assert key == ("list", (("<cycle>", "list"),))
+
+    # Structures exceeding the comparison node budget raise _ComparisonLimitExceeded.
+    big1 = list(range(260_000))
+    big2 = list(range(260_000))
+    with pytest.raises(_ComparisonLimitExceeded):
+        _values_equal(big1, big2)
+
+    # _short_repr stays bounded and fast even on huge containers.
+    huge = list(range(100_000))
+    rendered = _short_repr(huge)
+    assert len(rendered) <= 80 and "..." in rendered
+
+    # R11: 25-level shared-reference binary DAG in _typed_key must hit node budget fast.
+    dag: list = [1, 2]
+    for _ in range(25):
+        dag = [dag, dag]
+    t0 = time.monotonic()
+    dag_key = _typed_key(dag)
+    assert time.monotonic() - t0 < 0.5
+    assert "<budget>" in repr(dag_key)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_batch25_r3_r4_r5_r8_r11_parity_and_compat(engine: str) -> None:
+    from spacelang.equivalence import SandboxConfig, select_backend
+    from spacelang.ir import Instr, OP, Program
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_seq_len=1000, max_int_bits=16_384)
+
+    # R3: str.translate with list/tuple table must be caught by pre-check on both engines.
+    for expr in ("('a' * 500).translate(['b' * 20] * 100)", "('a' * 500).translate(('b' * 20,) * 100)"):
+        out = backend.run_toplevel(compile_py(f"x = {expr}\n"), config=small_cfg)
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, expr, out)
+        assert "translate" in (out.error_msg or "").lower(), (engine, expr, out)
+
+    # R4: range(0, 10**100) and type(range(0))(0, 10**100) -> SandboxAbort(resource_limit) on both engines.
+    for src in ("r = range(0, 10 ** 100)\n", "r = type(range(0))(0, 10 ** 100)\n"):
+        out = backend.run_toplevel(compile_py(src))
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, src, out)
+
+    # R4: range(1, 2, 0) via type(range(0)) raises ValueError cleanly; bytes(-200000) raises ValueError on both.
+    step0 = backend.run_toplevel(compile_py("r = type(range(0))(1, 2, 0)\n"))
+    assert step0.ok is False and step0.abort_code is None and step0.error_cause == "ValueError", (engine, step0)
+    neg_bytes = backend.run_toplevel(compile_py("b = type((0).to_bytes(1, 'big'))(-200000)\n"))
+    assert neg_bytes.ok is False and neg_bytes.abort_code is None and neg_bytes.error_cause == "ValueError", (engine, neg_bytes)
+
+    # R4: Valid 6000-bit binary string succeeds via int() and type(0)() on both engines.
+    bin_ok = backend.run_toplevel(
+        compile_py("a = int('1' * 6000, 2)\nb = type(0)('1' * 6000, 2)\nok = (a == b)\n")
+    )
+    assert bin_ok.ok is True and bin_ok.globals_["ok"] is True, (engine, bin_ok)
+
+    # R8: Mutating Cell attributes inside a closure is blocked on both engines.
+    cell_src = (
+        "def make():\n"
+        "    x = 1\n"
+        "    def inner():\n"
+        "        return x\n"
+        "    return inner\n"
+        "f = make()\n"
+        "f.cells[0].value = 999\n"
+    )
+    cell_out = backend.run_toplevel(compile_py(cell_src))
+    assert cell_out.ok is False and cell_out.abort_code == "unsafe_operation", (engine, cell_out)
+
+    # R5: Pre-Batch-2 legacy __spacelang_temp_0 default temp remains compatible with newly compiled Python,
+    # whereas genuinely adding a default to a no-default function still fails.
+    new_prog = compile_py("def f(a, b=10):\n    return a + b\nres = f(1)\n")
+    legacy_names = {
+        ("__spacelang_temp_99" if k.startswith("__spacelang_temp_default_") else k): v
+        for k, v in new_prog.names.items()
+    }
+    legacy_prog = Program(
+        instrs=list(new_prog.instrs),
+        names=legacy_names,
+        labels=dict(new_prog.labels),
+        funcs=dict(new_prog.funcs),
+        try_table=list(new_prog.try_table),
+    )
+    legacy_res = verify_behavioral(legacy_prog, new_prog, engine=engine)
+    assert legacy_res["ok"] is True, (engine, legacy_res)
+
+    no_default_prog = compile_py("tmp = [i for i in range(3)]\ndef f(a, b):\n    return a + b\nres = f(1, 2)\n")
+    added_default_prog = compile_py("tmp = [i for i in range(3)]\ndef f(a, b=10):\n    return a + b\nres = f(1, 2)\n")
+    added_res = verify_behavioral(no_default_prog, added_default_prog, engine=engine)
+    assert added_res["ok"] is False and added_res["error"] == "not_equivalent", (engine, added_res)
+
+    # R11: Returned kw-only closure and depth >= 2 curried closure report not_verifiable (not timeout).
+    ret_kw_want = compile_py("def make():\n    return lambda *, k: k\n")
+    ret_kw_got = compile_py("def make():\n    return lambda *, k: k + 1\n")
+    ret_kw_res = verify_behavioral(ret_kw_want, ret_kw_got, engine=engine)
+    assert ret_kw_res["ok"] is False and ret_kw_res["error"] == "not_verifiable", (engine, ret_kw_res)
+
+    curry_want = compile_py("def f(a):\n    return lambda b: lambda c: lambda d: a + b + c + d\n")
+    curry_got = compile_py("def f(a):\n    return lambda b: lambda c: lambda d: a + b + c + d + 1\n")
+    curry_res = verify_behavioral(curry_want, curry_got, engine=engine)
+    assert curry_res["ok"] is False and curry_res["error"] == "not_verifiable", (engine, curry_res)
+
+
+def test_batch25_r9_negative_local_and_deref_slots_rejected() -> None:
+    from spacelang.errors import SandboxAbort, UndefinedName
+    from spacelang.equivalence import SafeVM
+    from spacelang.ir import Instr, OP, Program
+    from spacelang.vm_py import VM as PythonVM
+
+    for bad_op, setup in (
+        (Instr(OP.STORE_LOCAL, [-1]), [Instr(OP.PUSH_INT, [99])]),
+        (Instr(OP.CELLIFY, [-1]), []),
+        (Instr(OP.LOAD_CELL_REF, [-1]), []),
+        (Instr(OP.LOAD_DEREF, [-1]), []),
+    ):
+        prog = Program(
+            instrs=[
+                Instr(OP.DEF, [0, 1]),
+                *setup,
+                bad_op,
+                Instr(OP.PUSH_NONE),
+                Instr(OP.RET),
+                Instr(OP.PUSH_INT, [1]),
+                Instr(OP.CALL_USER, [0, 1]),
+                Instr(OP.HALT),
+            ],
+            funcs={0: (1, 4 + len(setup))},
+        )
+        with pytest.raises(UndefinedName):
+            PythonVM(prog).run()
+        with pytest.raises((SandboxAbort, UndefinedName)):
+            SafeVM(prog).run()
+
+
+
+

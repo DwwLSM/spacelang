@@ -8,6 +8,14 @@ import sys
 from .ir import BuiltinID
 
 
+def _builtin_callable(obj) -> bool:
+    if callable(obj):
+        return True
+    from .vm_py import Closure
+
+    return isinstance(obj, Closure)
+
+
 def _builtin_names():
     return {
         int(BuiltinID.PRINT): print,
@@ -23,7 +31,7 @@ def _builtin_names():
         int(BuiltinID.OPEN): open,
         int(BuiltinID.GETATTR): getattr,
         int(BuiltinID.SETATTR): setattr,
-        int(BuiltinID.CALLABLE): callable,
+        int(BuiltinID.CALLABLE): _builtin_callable,
         int(BuiltinID.REPR): repr,
         int(BuiltinID.ISINSTANCE): isinstance,
         int(BuiltinID.SET): set,

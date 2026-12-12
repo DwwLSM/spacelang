@@ -8,6 +8,7 @@ treated as code.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import socket
@@ -15,14 +16,101 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from typing import Any, Iterator
 
 DEFAULT_TIMEOUT = 90.0
 _MAX_ERROR_BODY = 4096
 _MAX_ERROR_DETAIL = 240
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_SSE_LINE_BYTES = 256 * 1024
+_MAX_TEMPLATE_CACHE_SIZE = 256
 _WHITESPACE_RUN = re.compile(r"\s+")
 _NO_TEMPLATE_KWARGS_ENDPOINTS: set[str] = set()
 _NO_TEMPLATE_KWARGS_LOCK = threading.Lock()
+
+
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so API keys and requests never bounce off-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:  # noqa: BLE001
+                pass
+        raise LLMError(
+            "upstream_error",
+            f"upstream returned redirect HTTP {code}, which is disallowed",
+            status=code,
+        )
+
+
+def _build_safe_opener() -> urllib.request.OpenerDirector:
+    """Build an OpenerDirector that permits only HTTP/HTTPS and blocks redirects."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        _NoRedirectHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_OPENER = _build_safe_opener()
+
+
+def _is_disallowed_ip(raw_addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw_addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    effective = getattr(ip, "ipv4_mapped", None) or ip
+    return effective.is_link_local or effective.is_unspecified
+
+
+def _validate_connect_url(url: str) -> None:
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise LLMError("bad_config", "base URL must be http:// or https://")
+    if not parsed.hostname:
+        raise LLMError("bad_config", "base URL must include a hostname")
+    host_lower = parsed.hostname.lower().rstrip(".")
+    if host_lower in _BLOCKED_METADATA_HOSTS:
+        raise LLMError("bad_config", "cloud metadata hostnames are disallowed for LLM base URLs")
+    if _is_disallowed_ip(parsed.hostname):
+        raise LLMError(
+            "bad_config",
+            "link-local and unspecified IP addresses are disallowed for LLM base URLs",
+        )
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as error:
+        raise LLMError("bad_config", "base URL has an invalid port") from error
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
+            raise LLMError(
+                "bad_config",
+                "resolved link-local or unspecified IP address is disallowed for LLM base URLs",
+            )
 
 
 class LLMError(Exception):
@@ -118,10 +206,20 @@ def _should_send_template_kwargs(base_url: str, disable_thinking: bool) -> bool:
 def _remember_no_template_kwargs(base_url: str) -> None:
     key = _endpoint_key(base_url)
     with _NO_TEMPLATE_KWARGS_LOCK:
+        if len(_NO_TEMPLATE_KWARGS_ENDPOINTS) >= _MAX_TEMPLATE_CACHE_SIZE:
+            _NO_TEMPLATE_KWARGS_ENDPOINTS.clear()
         _NO_TEMPLATE_KWARGS_ENDPOINTS.add(key)
 
 
+def _read_bounded(response: Any, limit: int = _MAX_RESPONSE_BYTES) -> bytes:
+    data = response.read(limit + 1)
+    if len(data) > limit:
+        raise LLMError("upstream_error", "upstream response exceeded size limit")
+    return data
+
+
 def _build_chat_request(url: str, api_key: str, payload: dict[str, Any]) -> urllib.request.Request:
+    _validate_connect_url(url)
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -167,8 +265,8 @@ def chat(
 
     def _send(req_payload: dict[str, Any]) -> bytes:
         request = _build_chat_request(url, api_key, req_payload)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read()
+        with _OPENER.open(request, timeout=timeout) as response:
+            return _read_bounded(response, _MAX_RESPONSE_BYTES)
 
     try:
         body = _send(payload)
@@ -242,7 +340,7 @@ def _open_response_with_fallback(
 
     def _open(body_payload: dict[str, Any]):
         request = _build_chat_request(url, api_key, body_payload)
-        return urllib.request.urlopen(request, timeout=timeout)
+        return _OPENER.open(request, timeout=timeout)
 
     try:
         return _open(req_payload)
@@ -301,10 +399,12 @@ def chat_stream(
         finish_reason: str | None = None
         usage: dict[str, Any] = {}
         final_model = model
+        stream_deadline = time.monotonic() + max(5.0, float(timeout))
+        total_bytes = 0
         try:
             content_type = (response.headers.get("Content-Type") or "").lower()
             if "application/json" in content_type and "text/event-stream" not in content_type:
-                raw_body = response.read()
+                raw_body = _read_bounded(response, _MAX_RESPONSE_BYTES)
                 try:
                     data = json.loads(raw_body.decode("utf-8"))
                 except (UnicodeError, ValueError) as error:
@@ -322,7 +422,17 @@ def chat_stream(
                     chunks.append(content)
                     yield ("delta", content)
             else:
-                for raw_line in response:
+                while True:
+                    if time.monotonic() > stream_deadline:
+                        raise LLMError("upstream_error", "upstream stream exceeded wall-clock timeout")
+                    raw_line = response.readline(_MAX_SSE_LINE_BYTES + 1)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > _MAX_SSE_LINE_BYTES:
+                        raise LLMError("upstream_error", "upstream SSE line exceeded size limit")
+                    total_bytes += len(raw_line)
+                    if total_bytes > _MAX_RESPONSE_BYTES:
+                        raise LLMError("upstream_error", "upstream stream exceeded size limit")
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
                         continue

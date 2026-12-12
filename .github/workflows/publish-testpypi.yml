@@ -10,6 +10,8 @@ jobs:
   publish:
     name: Build and publish package
     runs-on: ubuntu-latest
+    env:
+      CIBW_ARCHS: x86_64
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -19,28 +21,39 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install test dependencies
-        run: python -m pip install --upgrade pip pytest
+      - name: Install build and test dependencies
+        run: python -m pip install --upgrade pip build cibuildwheel pytest twine
 
       - name: Build OPT_SP static assets
-        run: python tools/build_static.py
+        run: |
+          python tools/build_static.py
+          python tools/build_static.py --check
 
-      - name: Install package and test dependencies
-        run: python -m pip install -e . pytest
+      - name: Install package
+        run: python -m pip install -e .
 
       - name: Run tests
         run: python -m pytest -q
 
-      - name: Build distributions
+      - name: Build sdist and manylinux wheels
         run: |
-          python -m pip install build
-          python -m build
+          python -m build --sdist --outdir dist
+          python -m cibuildwheel --output-dir dist
 
       - name: Validate distributions
         run: |
-          python tools/check_distribution.py dist/*
-          python -m pip install twine
+          python -c "from pathlib import Path; dist = Path('dist'); assert list(dist.glob('*.tar.gz')), 'missing sdist'; wheels = list(dist.glob('*.whl')); assert wheels and all('manylinux' in w.name for w in wheels), f'expected manylinux wheels, got {[w.name for w in wheels]}'"
+          python tools/check_distribution.py dist
           python -m twine check dist/*
+
+      - name: Check TestPyPI publishing secret
+        env:
+          TEST_PYPI_API_TOKEN: ${{ secrets.TEST_PYPI_API_TOKEN }}
+        run: |
+          if [ -z "$TEST_PYPI_API_TOKEN" ]; then
+            echo "::error::Configure the TEST_PYPI_API_TOKEN repository secret before publishing."
+            exit 1
+          fi
 
       - name: Publish distributions to TestPyPI
         uses: pypa/gh-action-pypi-publish@release/v1

@@ -10,6 +10,7 @@ import re
 import sys
 import tokenize
 
+from .compress import unpack_bytes
 from .encoder import encode
 from .errors import EncodingError, ParseError
 from .ir import BuiltinID, Instr, JUMP_OPS, ModuleID, NAME_ARG_OPS, OP, Program
@@ -176,10 +177,7 @@ def _shift_program(program: Program, instruction_offset: int, name_offset: int) 
 
 def _space_quine(src: Path, dst: Path, data: bytes) -> None:
     if src.suffix.lower() == ".spz":
-        try:
-            data = gzip.decompress(data)
-        except (OSError, EOFError) as exc:
-            raise EncodingError(line=0, ip=0, msg=f"invalid gzip SpaceLang source: {exc}") from exc
+        data = unpack_bytes(data)
     try:
         token_stream = tokenize_space(data.decode("ascii"))
         original = parse(token_stream)
@@ -188,14 +186,25 @@ def _space_quine(src: Path, dst: Path, data: bytes) -> None:
 
     referenced_ids = _referenced_name_ids(original)
     source_names = _load_name_table(src, referenced_ids, original.names)
-    name_offset = max(source_names.values(), default=-1) + 1
+    names = dict(source_names)
+    next_name_id = max(names.values(), default=-1) + 1
+    hook_id_map: dict[int, int] = {}
+    for hook_name, hook_local_id in _HOOK_NAME_IDS.items():
+        existing_id = names.get(hook_name)
+        if existing_id is not None:
+            hook_id_map[hook_local_id] = existing_id
+        else:
+            names[hook_name] = next_name_id
+            hook_id_map[hook_local_id] = next_name_id
+            next_name_id += 1
+
     instruction_offset = len(_HOOK_INSTRS)
     shifted_instrs = _shift_program(original, instruction_offset, 0)
     instrs = [
         Instr(
             instr.op,
             [
-                int(arg) + name_offset
+                hook_id_map[int(arg)]
                 if instr.op in NAME_ARG_OPS
                 and index == 0
                 else arg
@@ -206,9 +215,6 @@ def _space_quine(src: Path, dst: Path, data: bytes) -> None:
         for instr in _HOOK_INSTRS
     ]
     instrs.extend(shifted_instrs)
-
-    names = dict(source_names)
-    names.update({name: name_id + name_offset for name, name_id in _HOOK_NAME_IDS.items()})
     labels = {name: ip + instruction_offset for name, ip in original.labels.items()}
     funcs = {
         func_id: (entry_ip + instruction_offset, end_ip + instruction_offset)

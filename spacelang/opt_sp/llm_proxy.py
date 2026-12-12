@@ -15,6 +15,7 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import threading
 import time
@@ -118,13 +119,13 @@ class LLMConfig:
         mode = self.mode if self.mode in MODES else "manual"
         verify_mode = self.verify_mode if self.verify_mode in VERIFY_MODES else "behavioral"
         base_url = (self.base_url or "").strip()
-        if base_url and not base_url.split("://", 1)[0] in ("http", "https"):
-            raise LLMError("bad_config", "base URL must be http:// or https://")
+        if base_url:
+            base_url = _validate_base_url(base_url)
         return replace(
             self,
             mode=mode,
             verify_mode=verify_mode,
-            base_url=base_url.rstrip("/"),
+            base_url=base_url,
             model=(self.model or DEFAULT_MODEL).strip(),
             api_key=(self.api_key or None),
             max_output_tokens=max(256, int(self.max_output_tokens)),
@@ -133,6 +134,67 @@ class LLMConfig:
             disable_thinking=bool(self.disable_thinking),
             max_repairs=_parse_int_clamped(self.max_repairs, 1, 0, MAX_REPAIRS_LIMIT),
         )
+
+
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+})
+_OBFUSCATED_NUMERIC_HOST_RE = re.compile(
+    r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$",
+    re.IGNORECASE,
+)
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+
+
+def _validate_base_url(raw_url: str) -> str:
+    """Validate an LLM endpoint URL while keeping localhost/LAN Ollama/LM Studio working."""
+    text = raw_url.strip()
+    parsed = urlsplit(text)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise LLMError("bad_config", "base URL must be http:// or https://")
+    if not parsed.hostname:
+        raise LLMError("bad_config", "base URL must include a hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise LLMError("bad_config", "base URL must not include embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise LLMError("bad_config", "base URL must not include a query string or fragment")
+    try:
+        _ = parsed.port
+    except ValueError as error:
+        raise LLMError("bad_config", "base URL has an invalid port") from error
+    raw_path = parsed.path or ""
+    if any(seg in (".", "..") for seg in raw_path.split("/")) or _ENCODED_TRAVERSAL_RE.search(raw_path):
+        raise LLMError(
+            "bad_config",
+            "base URL path must not contain dot or encoded traversal segments",
+        )
+    host_lower = parsed.hostname.lower().rstrip(".")
+    if host_lower in _BLOCKED_METADATA_HOSTS:
+        raise LLMError(
+            "bad_config",
+            "cloud metadata hostnames are disallowed for LLM base URLs",
+        )
+    try:
+        ip = ipaddress.ip_address(parsed.hostname)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        effective_ip = getattr(ip, "ipv4_mapped", None) or ip
+        if effective_ip.is_link_local or effective_ip.is_unspecified:
+            raise LLMError(
+                "bad_config",
+                "link-local and unspecified IP addresses are disallowed for LLM base URLs",
+            )
+    elif _OBFUSCATED_NUMERIC_HOST_RE.fullmatch(host_lower):
+        raise LLMError(
+            "bad_config",
+            "obfuscated numeric IP hostnames are disallowed for LLM base URLs",
+        )
+    return text.rstrip("/")
 
 
 def _read_dotenv(root: Path | None = None) -> dict[str, str]:
@@ -173,14 +235,54 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     return (scheme, host, port)
 
 
+def _canonical_endpoint(url: str) -> tuple[str, str, int | None, str]:
+    """Canonical ``(scheme, host, port, normalized_path)`` for exact key isolation.
+
+    Collapses leading ``//`` runs before ``posixpath.normpath`` because POSIX
+    intentionally preserves a leading double slash.
+    """
+    scheme, host, port = _origin(url)
+    raw_path = urlsplit(url.strip()).path or "/"
+    collapsed = re.sub(r"/+", "/", raw_path)
+    norm_path = posixpath.normpath(collapsed)
+    if norm_path in (".", "/"):
+        norm_path = ""
+    else:
+        norm_path = norm_path.rstrip("/")
+    return (scheme, host, port, norm_path)
+
+
+def _cli_has_field(cli: "LLMConfig | Mapping[str, Any] | None", field_name: str) -> bool:
+    if cli is None:
+        return False
+    if isinstance(cli, LLMConfig):
+        val = getattr(cli, field_name)
+        return val is not None and val != getattr(LLMConfig(), field_name)
+    return bool(cli.get(field_name))
+
+
 def resolve_config(
     cli: "LLMConfig | Mapping[str, Any] | None" = None,
     headers: Mapping[str, str] | None = None,
 ) -> LLMConfig:
     """defaults < environment/.env < CLI < per-request headers."""
     dotenv = _read_dotenv()
+    env_base = os.environ.get("LITELLM_BASE_URL")
+    env_key = os.environ.get("LITELLM_API_KEY")
+    cli_has_base = _cli_has_field(cli, "base_url")
+    cli_has_key = _cli_has_field(cli, "api_key")
+
+    # Never allow an untrusted CWD .env/.env.local file to redirect a higher-trust
+    # API key (from os.environ or --llm-api-key-file) to a different base_url.
+    if env_base:
+        initial_base = env_base
+    elif not cli_has_base and (env_key or cli_has_key):
+        initial_base = DEFAULT_BASE_URL
+    else:
+        initial_base = dotenv.get("LITELLM_BASE_URL") or DEFAULT_BASE_URL
+
     config = LLMConfig(
-        base_url=_env("LITELLM_BASE_URL", dotenv, DEFAULT_BASE_URL) or DEFAULT_BASE_URL,
+        base_url=initial_base,
         model=_env("LITELLM_MODEL", dotenv, DEFAULT_MODEL) or DEFAULT_MODEL,
         api_key=_env("LITELLM_API_KEY", dotenv),
         mode=_env("LITELLM_MODE", dotenv, "manual") or "manual",
@@ -192,7 +294,7 @@ def resolve_config(
     ).normalised()
     config = config.merged(cli).normalised()
     if headers:
-        server_origin = _origin(config.base_url)
+        server_endpoint = _canonical_endpoint(config.base_url)
         header_base_url = headers.get(HEADER_BASE_URL)
         header_key = headers.get(HEADER_KEY)
         overrides: dict[str, Any] = {
@@ -211,13 +313,14 @@ def resolve_config(
                 headers.get(HEADER_DISABLE_THINKING), config.disable_thinking
             )
         config = config.merged(overrides).normalised()
-        # Never forward the server's configured API key to a caller-supplied
-        # origin when the request did not also provide its own X-LLM-Key.
+        # Never forward the server's configured API key unless the caller's
+        # X-LLM-Base-URL matches the server's exact canonical endpoint
+        # (scheme, host, port, normalized_path) or the caller supplies X-LLM-Key.
         if (
             header_base_url
             and header_base_url.strip()
             and not (header_key and header_key.strip())
-            and _origin(config.base_url) != server_origin
+            and _canonical_endpoint(config.base_url) != server_endpoint
         ):
             config = replace(config, api_key=None)
     return config

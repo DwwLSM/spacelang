@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> arguments{source, output};
     const std::string compiler_text(
         reinterpret_cast<const char*>(kCompilerBlob), kCompilerBlobSize);
-    const int compiled = spvm_run_text(compiler_text, "spc.sp", arguments);
+    const int compiled = spvm_run_text_with_error_global(compiler_text, "spc.sp", arguments, "BAD");
     if (compiled != 0) {
         std::fprintf(stderr, "compiler: could not compile %s\n", source.c_str());
         return compiled;

@@ -22,3 +22,10 @@ def test_space_roundtrip_through_gzip(tmp_path):
 def test_unpack_rejects_invalid_gzip():
     with pytest.raises(EncodingError):
         unpack_bytes(b"not gzip")
+
+
+def test_batch2_unpack_rejects_gzip_bomb_over_max_bytes():
+    bomb = pack_bytes(b" " * (2 * 1024 * 1024))
+    assert len(bomb) < 10_000
+    with pytest.raises(EncodingError, match="exceeds"):
+        unpack_bytes(bomb, max_bytes=64 * 1024)

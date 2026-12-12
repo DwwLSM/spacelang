@@ -105,10 +105,13 @@ ARITY = {
 }
 
 HEX_DIGITS = "0123456789abcdef"
+FAILED = 0
 
 
 # --- small utilities --------------------------------------------------------
 def vm_fail(message):
+    global FAILED
+    FAILED = 1
     print("sp_vm: " + message, file=sys.stderr)
 
 
@@ -147,6 +150,11 @@ def tokenize(text):
         lines.pop()
     values = []
     for line in lines:
+        if len(line) > 0 and line[-1] == "\r":
+            line = line[0:len(line) - 1]
+        if line.strip(" ") != "":
+            vm_fail("invalid character in .sp file")
+            return []
         values.append(len(line))
     return values
 
@@ -264,9 +272,13 @@ def decode(tokens):
         index = index + 1
         if op == NAME_TABLE_MARKER:
             if index >= count:
+                vm_fail("truncated name table")
                 break
             length = tokens[index]
             index = index + 1
+            if index + length > count:
+                vm_fail("truncated name table")
+                break
             payload = read_payload(tokens, index, length)
             by_name = parse_names(payload[0])
             index = payload[1]
@@ -277,26 +289,33 @@ def decode(tokens):
         instruction = [op]
         if op == 1:
             if index >= count:
+                vm_fail("truncated PUSH_INT instruction")
                 break
             instruction.append(decode_zigzag(tokens[index]))
             index = index + 1
         elif op == 15:
             if index >= count:
+                vm_fail("truncated PUSH_STR instruction")
                 break
             length = tokens[index]
             index = index + 1
+            if index + length > count:
+                vm_fail("truncated PUSH_STR instruction")
+                break
             instruction.append(length)
             stop = index + length
-            while index < stop and index < count:
+            while index < stop:
                 instruction.append(tokens[index])
                 index = index + 1
         elif op == 10 or op == 11 or op == 12 or op == 23:
             if index >= count:
+                vm_fail("truncated jump instruction")
                 break
             instruction.append(ip + decode_zigzag(tokens[index]))
             index = index + 1
         elif op == 45:
             if index + 1 >= count:
+                vm_fail("truncated TRY instruction")
                 break
             raw_catch = tokens[index]
             raw_finally = tokens[index + 1]
@@ -311,8 +330,11 @@ def decode(tokens):
                 instruction.append(ip + decode_zigzag(raw_finally))
         elif op in ARITY:
             wanted = ARITY[op]
+            if index + wanted > count:
+                vm_fail("truncated instruction")
+                break
             offset = 0
-            while offset < wanted and index < count:
+            while offset < wanted:
                 instruction.append(tokens[index])
                 index = index + 1
                 offset = offset + 1
@@ -371,8 +393,14 @@ def collect(stack, count):
     return values
 
 
-def push_frame(frames, func_id, args, return_ip, cells):
-    frame = {"l": args, "n": [1] * len(args), "r": return_ip, "c": cells}
+def push_frame(frames, func_id, args, return_ip, cells, stack_depth):
+    frame = {
+        "l": args,
+        "n": [1] * len(args),
+        "r": return_ip,
+        "c": cells,
+        "s": stack_depth,
+    }
     frames.append(frame)
 
 
@@ -846,7 +874,7 @@ def run(code, funcs, names, globals_):
             frame = frames[len(frames) - 1]
             slot = instruction[1]
             locals_ = frame["l"]
-            if slot < len(locals_) and frame["n"][slot]:
+            if slot >= 0 and slot < len(locals_) and frame["n"][slot]:
                 value = locals_[slot]
                 if is_cell(value):
                     if value[C_READY] == 0:
@@ -863,6 +891,9 @@ def run(code, funcs, names, globals_):
         if op == 3:  # STORE_LOCAL
             frame = frames[len(frames) - 1]
             slot = instruction[1]
+            if slot < 0:
+                vm_fail("negative local slot " + str(slot))
+                return
             value = stack.pop()
             locals_ = frame["l"]
             flags = frame["n"]
@@ -900,7 +931,7 @@ def run(code, funcs, names, globals_):
         if op == 7:  # CALL_USER
             target = instruction[1]
             args = collect(stack, instruction[2])
-            push_frame(frames, target, args, ip + 1, [])
+            push_frame(frames, target, args, ip + 1, [], len(stack))
             ip = funcs[target][0]
             continue
 
@@ -970,6 +1001,9 @@ def run(code, funcs, names, globals_):
             if len(frames) == 0:
                 return
             frame = frames.pop()
+            depth = frame["s"]
+            while len(stack) > depth:
+                stack.pop()
             stack.append(value)
             ip = frame["r"]
             continue
@@ -1127,7 +1161,7 @@ def run(code, funcs, names, globals_):
                 bound = bind_closure(target, args, {})
                 if bound is None:
                     return
-                push_frame(frames, target[K_FUNC], bound, ip + 1, target[K_CELLS])
+                push_frame(frames, target[K_FUNC], bound, ip + 1, target[K_CELLS], len(stack))
                 ip = funcs[target[K_FUNC]][0]
             else:
                 stack.append(target(*args))
@@ -1148,7 +1182,7 @@ def run(code, funcs, names, globals_):
                 bound = bind_closure(target, args, keywords)
                 if bound is None:
                     return
-                push_frame(frames, target[K_FUNC], bound, ip + 1, target[K_CELLS])
+                push_frame(frames, target[K_FUNC], bound, ip + 1, target[K_CELLS], len(stack))
                 ip = funcs[target[K_FUNC]][0]
             else:
                 stack.append(target(*args, **keywords))
@@ -1163,7 +1197,7 @@ def run(code, funcs, names, globals_):
                 bound = bind_closure(target, positional, keywords)
                 if bound is None:
                     return
-                push_frame(frames, target[K_FUNC], bound, ip + 1, target[K_CELLS])
+                push_frame(frames, target[K_FUNC], bound, ip + 1, target[K_CELLS], len(stack))
                 ip = funcs[target[K_FUNC]][0]
             else:
                 stack.append(target(*positional, **keywords))
@@ -1201,6 +1235,9 @@ def run(code, funcs, names, globals_):
         if op == 41:  # CELLIFY
             frame = frames[len(frames) - 1]
             slot = instruction[1]
+            if slot < 0:
+                vm_fail("negative local slot " + str(slot))
+                return
             locals_ = frame["l"]
             flags = frame["n"]
             while len(locals_) <= slot:
@@ -1216,7 +1253,7 @@ def run(code, funcs, names, globals_):
             frame = frames[len(frames) - 1]
             slot = instruction[1]
             locals_ = frame["l"]
-            if slot < len(locals_) and is_cell(locals_[slot]):
+            if slot >= 0 and slot < len(locals_) and is_cell(locals_[slot]):
                 stack.append(locals_[slot])
             else:
                 vm_fail("local slot " + str(slot) + " is not a cell")
@@ -1228,7 +1265,7 @@ def run(code, funcs, names, globals_):
             frame = frames[len(frames) - 1]
             cells = frame["c"]
             index = instruction[1]
-            if index < len(cells):
+            if index >= 0 and index < len(cells):
                 stack.append(cells[index])
             else:
                 vm_fail("undefined closure cell " + str(index))
@@ -1269,13 +1306,19 @@ def load_sidecar_names(path):
 
 
 def main():
+    global FAILED
+    FAILED = 0
     argv = __argv__
     if len(argv) < 2:
         vm_fail("usage: sp_vm.sp TARGET.sp [ARG ...]")
         return 1
     target = argv[1]
     tokens = tokenize(read_text(target))
+    if FAILED != 0:
+        return 1
     decoded = decode(tokens)
+    if FAILED != 0:
+        return 1
     code = decoded[0]
     names = decoded[1]
     if len(names) == 0:
@@ -1292,7 +1335,11 @@ def main():
     state["__argv__"] = inner_argv
     state["__file__"] = target
     run(code, funcs, names, state)
+    if FAILED != 0:
+        return 1
     return 0
 
 
-main()
+status = main()
+if status != 0:
+    sys.exit(status)

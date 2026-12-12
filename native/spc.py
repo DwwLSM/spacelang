@@ -406,17 +406,24 @@ def compare_op(tokens, index):
 
 def parse_comparison(tokens, index):
     pair = parse_bitor(tokens, index)
-    left = pair[0]
+    first = pair[0]
     index = pair[1]
+    ops = []
+    rights = []
     while 1:
         op_pair = compare_op(tokens, index)
         operator = op_pair[0]
         if operator == "":
             break
         pair = parse_bitor(tokens, op_pair[1])
-        left = {"k": "cmp", "op": operator, "l": left, "r": pair[0]}
+        ops.append(operator)
+        rights.append(pair[0])
         index = pair[1]
-    return [left, index]
+    if len(ops) == 0:
+        return [first, index]
+    if len(ops) == 1:
+        return [{"k": "cmp", "op": ops[0], "l": first, "r": rights[0]}, index]
+    return [{"k": "cmp_chain", "first": first, "ops": ops, "rights": rights}, index]
 
 
 def parse_bitor(tokens, index):
@@ -713,6 +720,8 @@ def parse_if(lines, position, indent):
     if position < len(lines) and lines[position][0] == indent:
         head = lines[position][1][0]
         if head[0] == "name" and head[1] == "else":
+            else_tokens = lines[position][1]
+            expect_end(else_tokens, expect_colon(else_tokens, 1))
             else_pair = parse_block_at(lines, position + 1, indent)
             orelse = else_pair[0]
             position = else_pair[1]
@@ -784,6 +793,7 @@ def parse_def(lines, position, indent):
             break
     if not tok_is(tokens, index, "op", ")"):
         fail("expected ')' after the parameters")
+        return [{"k": "def", "name": name, "params": params, "body": []}, skip_indented_block(lines, position + 1, indent)]
     expect_end(tokens, expect_colon(tokens, index + 1))
     PARSE_DEF_DEPTH = PARSE_DEF_DEPTH + 1
     body_pair = parse_block_at(lines, position + 1, indent)
@@ -844,10 +854,10 @@ def parse_statement(lines, position, indent):
         return [{"k": "pass"}, position + 1]
     if head[0] == "name" and head[1] == "else":
         fail("'else' without a matching 'if'")
-        return [{"k": "expr", "value": {"k": "num", "v": 0}}, position + 1]
+        return [{"k": "expr", "value": {"k": "num", "v": 0}}, skip_indented_block(lines, position + 1, indent)]
     if head[0] == "name" and head[1] == "elif":
         fail("'elif' without a matching 'if'")
-        return [{"k": "expr", "value": {"k": "num", "v": 0}}, position + 1]
+        return [{"k": "expr", "value": {"k": "num", "v": 0}}, skip_indented_block(lines, position + 1, indent)]
     pair = parse_expr(tokens, 0)
     if tok_is(tokens, pair[1], "op", "="):
         value_pair = parse_expr(tokens, pair[1] + 1)
@@ -998,6 +1008,31 @@ def gen_expr(node):
         gen_expr(node["l"])
         gen_expr(node["r"])
         emit1(OP_OP, CMP_OPS[node["op"]])
+        return
+    if kind == "cmp_chain":
+        ops = node["ops"]
+        rights = node["rights"]
+        fail_label = new_label()
+        end_label = new_label()
+        gen_expr(node["first"])
+        index = 0
+        last = len(ops) - 1
+        while index < last:
+            gen_expr(rights[index])
+            emit1(OP_STACK, 1)
+            emit1(OP_STACK, 5)
+            emit1(OP_STACK, 2)
+            emit1(OP_OP, CMP_OPS[ops[index]])
+            jump_to(OP_JZ, fail_label)
+            index = index + 1
+        gen_expr(rights[last])
+        emit1(OP_OP, CMP_OPS[ops[last]])
+        jump_to(OP_JMP, end_label)
+        place(fail_label)
+        emit1(OP_STACK, 3)
+        emit1(OP_PUSH_INT, 0)
+        emit2(OP_CALL_BUILTIN, BUILTINS["bool"], 1)
+        place(end_label)
         return
     if kind == "unary":
         gen_expr(node["v"])
@@ -1175,6 +1210,12 @@ def gen_stmt(node):
             emit0(OP_PUSH_NONE)
         else:
             gen_expr(node["value"])
+        loop_index = len(LOOPS) - 1
+        while loop_index >= 0:
+            if LOOPS[loop_index][2] == 1:
+                emit1(OP_STACK, 2)
+                emit1(OP_STACK, 3)
+            loop_index = loop_index - 1
         emit0(OP_RET)
         return
     if kind == "break":
@@ -1284,7 +1325,7 @@ def encode():
 def main():
     argv = __argv__
     if len(argv) < 2:
-        print("spc: usage: spc SOURCE.py [OUTPUT.sp]")
+        fail("usage: spc SOURCE.py [OUTPUT.sp]")
         return 1
     source = argv[1]
     output = "spc_out.sp"
@@ -1300,7 +1341,10 @@ def main():
     patch()
     if BAD != 0:
         return 1
-    write_text(output, encode())
+    encoded = encode()
+    if BAD != 0:
+        return 1
+    write_text(output, encoded)
     return 0
 
 

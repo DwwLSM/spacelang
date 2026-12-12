@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import operator
+import types
 from typing import Any
 
 from .builtins_py import ALL_BUILTINS
@@ -53,23 +54,32 @@ class Closure:
     def __init__(
         self,
         func_id: int,
-        cells: list[Cell],
-        parameter_names: list[str] | int,
-        defaults: dict[str, Any] | None = None,
+        cells: list[Cell] | tuple[Cell, ...],
+        parameter_names: list[str] | tuple[str, ...] | int,
+        defaults: dict[str, Any] | types.MappingProxyType | None = None,
         positional_count: int | None = None,
         vararg_name: str | None = None,
         kwarg_name: str | None = None,
         positional_only_count: int = 0,
     ):
-        self.func_id = func_id
-        self.cells = cells
-        self.arg_count = parameter_names if isinstance(parameter_names, int) else len(parameter_names)
-        self.parameter_names = None if isinstance(parameter_names, int) else parameter_names
-        self.defaults = defaults or {}
-        self.positional_count = self.arg_count if positional_count is None else positional_count
-        self.vararg_name = vararg_name
-        self.kwarg_name = kwarg_name
-        self.positional_only_count = positional_only_count
+        arg_count = parameter_names if isinstance(parameter_names, int) else len(parameter_names)
+        stored_params = None if isinstance(parameter_names, int) else tuple(parameter_names)
+        stored_pos = arg_count if positional_count is None else int(positional_count)
+        object.__setattr__(self, "func_id", int(func_id))
+        object.__setattr__(self, "cells", tuple(cells))
+        object.__setattr__(self, "arg_count", int(arg_count))
+        object.__setattr__(self, "parameter_names", stored_params)
+        object.__setattr__(self, "defaults", types.MappingProxyType(dict(defaults or {})))
+        object.__setattr__(self, "positional_count", stored_pos)
+        object.__setattr__(self, "vararg_name", vararg_name)
+        object.__setattr__(self, "kwarg_name", kwarg_name)
+        object.__setattr__(self, "positional_only_count", int(positional_only_count))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"Closure attribute {name!r} is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"Closure attribute {name!r} is read-only")
 
 
 @dataclass
@@ -79,6 +89,7 @@ class Frame:
     locals: list[Any] = field(default_factory=list)
     initialized: list[bool] = field(default_factory=list)
     closure_cells: list[Cell] = field(default_factory=list)
+    stack_depth: int = 0
 
 
 class VM:
@@ -135,6 +146,7 @@ class VM:
             locals=list(args),
             initialized=[True] * len(args),
             closure_cells=closure_cells or [],
+            stack_depth=len(self.stack),
         )
         self.call_stack.append(frame)
 
@@ -377,6 +389,8 @@ class VM:
                         msg=str(exc),
                     )
                 )
+                if runtime_exc is not exc:
+                    runtime_exc.__cause__ = exc
                 if not self.try_stack:
                     if runtime_exc is exc:
                         raise
@@ -520,6 +534,8 @@ class VM:
                 if frame is None:
                     raise UndefinedName(line=0, ip=self.ip, msg="STORE_LOCAL outside function")
                 slot = int(args[0])
+                if slot < 0:
+                    raise UndefinedName(line=instr.line, ip=self.ip, msg=f"invalid local slot {slot}")
                 value = self._pop("local value")
                 while len(frame.locals) <= slot:
                     frame.locals.append(None)
@@ -539,6 +555,8 @@ class VM:
                 if frame is None:
                     raise UndefinedName(line=instr.line, ip=self.ip, msg="CELLIFY outside function")
                 slot = int(args[0])
+                if slot < 0:
+                    raise UndefinedName(line=instr.line, ip=self.ip, msg=f"invalid local slot {slot}")
                 while len(frame.locals) <= slot:
                     frame.locals.append(None)
                     frame.initialized.append(False)
@@ -553,7 +571,7 @@ class VM:
                 if frame is None:
                     raise UndefinedName(line=instr.line, ip=self.ip, msg="LOAD_CELL_REF outside function")
                 slot = int(args[0])
-                if slot >= len(frame.locals) or not isinstance(frame.locals[slot], Cell):
+                if slot < 0 or slot >= len(frame.locals) or not isinstance(frame.locals[slot], Cell):
                     raise UndefinedName(line=instr.line, ip=self.ip, msg=f"local slot {slot} is not a cell")
                 self._push(frame.locals[slot])
                 self.ip += 1
@@ -564,7 +582,7 @@ class VM:
                 if frame is None:
                     raise UndefinedName(line=instr.line, ip=self.ip, msg="LOAD_DEREF outside function")
                 index = int(args[0])
-                if index >= len(frame.closure_cells):
+                if index < 0 or index >= len(frame.closure_cells):
                     raise UndefinedName(line=instr.line, ip=self.ip, msg=f"undefined closure cell {index}")
                 self._push(frame.closure_cells[index])
                 self.ip += 1
@@ -957,6 +975,8 @@ class VM:
                 while self.try_stack and self.try_stack[-1]["call_depth"] >= depth:
                     self.try_stack.pop()
                 frame = self.call_stack.pop()
+                if len(self.stack) > frame.stack_depth:
+                    del self.stack[frame.stack_depth:]
                 self.ip = frame.return_ip
                 self._push(value)
                 continue

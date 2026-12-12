@@ -375,3 +375,94 @@ def test_python_and_cpp_engines_match_walrus_decorators_and_lambdas(source):
     assert outputs[0] == outputs[1]
     assert outputs[0] != ""
 
+
+def test_batch2_c9_for_return_unwinds_iterators_and_frame_stack():
+    from spacelang.ir import Instr, Program
+
+    source = (
+        "def find_first(items, target):\n"
+        "    for x in items:\n"
+        "        if x == target:\n"
+        "            return x * 10\n"
+        "    return -1\n"
+        "def find_pair(rows, target):\n"
+        "    for row in rows:\n"
+        "        for cell in row:\n"
+        "            if cell == target:\n"
+        "                return cell + 100\n"
+        "    return -1\n"
+        "out = []\n"
+        "for k in [1, 2, 3, 4]:\n"
+        "    out.append(find_first([1, 2, 3], k))\n"
+        "    out.append(find_pair([[1, 2], [3, 4]], k))\n"
+        "print(out)\n"
+    )
+    program = compile_py(source)
+    expected = "[10, 101, 20, 102, 30, 103, -1, 104]\n"
+    for vm_type in (PythonVM, CppVM):
+        buf = StringIO()
+        with redirect_stdout(buf):
+            vm = vm_type(program)
+            vm.run()
+        assert buf.getvalue() == expected
+        assert vm.stack == []
+
+    # Hand-crafted bytecode where callee leaks extra values on operand stack before RET.
+    leaking = Program(
+        instrs=[
+            Instr(OP.DEF, [0, 0]),
+            Instr(OP.PUSH_INT, [999]),
+            Instr(OP.PUSH_INT, [888]),
+            Instr(OP.PUSH_INT, [42]),
+            Instr(OP.RET),
+            Instr(OP.PUSH_INT, [7]),
+            Instr(OP.CALL_USER, [0, 0]),
+            Instr(OP.OP, [1]),
+            Instr(OP.HALT),
+        ],
+        funcs={0: (1, 5)},
+    )
+    for vm_type in (PythonVM, CppVM):
+        vm = vm_type(leaking)
+        assert vm.run() == 49
+        assert vm.stack == []
+
+
+def test_batch2_c10_monotonic_labels_nested_not_bool_ternary_compare():
+    source = (
+        "a = not (not 0)\n"
+        "b = not (not 5)\n"
+        "c = (0 and 1) or 2\n"
+        "d = (1 or 0) and 3\n"
+        "e = (10 if (0 if 0 else 1) else 20)\n"
+        "f = (1 < 2 < 3)\n"
+        "g = (1 < 3 < 2)\n"
+        "h = not (not (not False))\n"
+        "print(a, b, c, d, e, f, g, h)\n"
+    )
+    program = compile_py(source)
+    for vm_type in (PythonVM, CppVM):
+        buf = StringIO()
+        with redirect_stdout(buf):
+            vm_type(program).run()
+        assert buf.getvalue() == "False True 2 3 10 True False True\n"
+
+
+def test_batch2_callable_builtin_on_closures_and_lambdas():
+    source = (
+        "def make():\n"
+        "    def inner(x):\n"
+        "        return x + 1\n"
+        "    return inner\n"
+        "fn = make()\n"
+        "lam = lambda y: y * 2\n"
+        "print(callable(fn), callable(lam), callable('hi'.upper), callable(42))\n"
+    )
+    program = compile_py(source)
+    for vm_type in (PythonVM, CppVM):
+        buf = StringIO()
+        with redirect_stdout(buf):
+            vm_type(program).run()
+        assert buf.getvalue() == "True True True False\n"
+
+

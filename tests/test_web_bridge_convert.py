@@ -163,3 +163,67 @@ def test_trace_program_still_works():
 def test_every_source_kind_is_accepted(kind):
     source = {"py": PY_SOURCE, "spasm": _asm(), "sp": convert(PY_SOURCE, "py")["texts"]["sp"]}[kind]
     assert convert(source, kind)["ok"] is True
+
+
+def test_batch2_c8_canon_and_verify_py_preserve_names_and_stack_names():
+    from spacelang.pyfront import compile_py
+
+    # Attribute name difference: math.cos(0) vs math.sin(0)
+    cos_src = "import math\nprint(math.cos(0))\n"
+    sin_src = "import math\nprint(math.sin(0))\n"
+    assert canon(compile_py(cos_src)) != canon(compile_py(sin_src))
+    for mode in ("exact", "behavioral"):
+        res = verify_py(sin_src, _asm(cos_src), mode=mode)
+        assert res["ok"] is False and res["error"] == "not_equivalent", (mode, res)
+
+    # Stack-carried keyword name difference: sep vs end
+    sep_src = 'print(1, 2, sep=",")\n'
+    end_src = 'print(1, 2, end=",")\n'
+    assert canon(compile_py(sep_src)) != canon(compile_py(end_src))
+    for mode in ("exact", "behavioral"):
+        res = verify_py(end_src, _asm(sep_src), mode=mode)
+        assert res["ok"] is False and res["error"] == "not_equivalent", (mode, res)
+
+    # Stack-carried closure parameter name difference: lambda a vs lambda b
+    lam_a = "fn = lambda a: a\n"
+    lam_b = "fn = lambda b: b\n"
+    assert canon(compile_py(lam_a)) != canon(compile_py(lam_b))
+    res_exact = verify_py(lam_b, _asm(lam_a), mode="exact")
+    assert res_exact["ok"] is False and res_exact["error"] == "not_equivalent"
+
+
+def test_batch2_first_difference_labels_and_convert_large_int():
+    from spacelang.vm_py import VM
+    from spacelang.web_bridge import _first_difference
+
+    diff_longer_got = _first_difference([(0, ())], [(0, ()), (1, (2,))])
+    assert diff_longer_got == {"index": 1, "want": "assembly ends", "got": "python continues"}
+    diff_longer_want = _first_difference([(0, ()), (1, (2,))], [(0, ())])
+    assert diff_longer_want == {"index": 1, "want": "assembly continues", "got": "python ends"}
+
+    res = convert("x = 100000\n", "py")
+    assert res["ok"] is True, res
+    vm = VM(decode(res["texts"]["sp"]))
+    vm.run()
+    assert vm.globals_["x"] == 100000
+    vm_asm = VM(assemble(res["texts"]["spasm"]))
+    vm_asm.run()
+    assert vm_asm.globals_["x"] == 100000
+
+    # R7: Large-int fallback does not fold unrelated arithmetic (2 + 3) or inject __const0,
+    # and spasm -> sp conversion also compresses large ints cleanly.
+    res_no_fold = convert("a = 100000\nb = 100000\nc = 2 + 3\n", "py")
+    assert res_no_fold["ok"] is True, res_no_fold
+    assert "__const0" not in res_no_fold["texts"]["spasm"]
+    assert "PUSH_INT 2" in res_no_fold["texts"]["spasm"]
+    assert "PUSH_INT 3" in res_no_fold["texts"]["spasm"]
+
+    res_spasm = convert("PUSH_INT 100000\nHALT\n", "spasm")
+    assert res_spasm["ok"] is True, res_spasm
+    assert VM(decode(res_spasm["texts"]["sp"])).run() == 100000
+
+    # R12: _first_difference / _describe must never dump the full stack_names symbol-table tuple.
+    diff_res = verify_py('print(1, 2, end=",")\n', _asm('print(1, 2, sep=",")\n'), mode="exact")
+    assert diff_res["ok"] is False and diff_res["first"] is not None
+    assert "((" not in diff_res["first"]["want"] and "((" not in diff_res["first"]["got"]
+    assert "sep" in diff_res["first"]["want"] and "end" in diff_res["first"]["got"]

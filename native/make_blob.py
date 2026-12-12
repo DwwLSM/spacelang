@@ -25,11 +25,14 @@ def main(argv: list[str] | None = None) -> int:
     for start in range(0, len(data), 20):
         chunk = data[start:start + 20]
         rows.append("    " + ", ".join(f"0x{byte:02x}" for byte in chunk) + ",")
+    if not rows:
+        rows.append("    0x00,")
+    safe_name = args.program.name.replace("\r", " ").replace("\n", " ")
     args.header.write_text(
         "// Generated from {name} by native/make_blob.py -- do not edit.\n"
         "static const unsigned char kCompilerBlob[] = {{\n{rows}\n}};\n"
-        "static const unsigned long kCompilerBlobSize = sizeof(kCompilerBlob);\n".format(
-            name=args.program.name, rows="\n".join(rows)
+        "static const unsigned long kCompilerBlobSize = {size}UL;\n".format(
+            name=safe_name, rows="\n".join(rows), size=len(data)
         ),
         encoding="utf-8",
     )

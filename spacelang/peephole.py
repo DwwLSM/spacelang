@@ -23,9 +23,16 @@ def _branch_targets(program: Program) -> set[int]:
     }
     for instr in program.instrs:
         if instr.op == OP.TRY and instr.args:
-            targets.add(int(instr.args[0]))
+            if int(instr.args[0]) != 0:
+                targets.add(int(instr.args[0]))
             if len(instr.args) > 1 and int(instr.args[1]) != 0:
                 targets.add(int(instr.args[1]))
+    for _try_ip, end_ip, catch_ip, finally_ip in program.try_table:
+        targets.add(int(end_ip))
+        if catch_ip:
+            targets.add(int(catch_ip))
+        if finally_ip:
+            targets.add(int(finally_ip))
     return targets
 
 
@@ -35,6 +42,7 @@ def _remap_program(
     index_map: list[int],
     *,
     live_funcs: set[int] | None = None,
+    live_ips: set[int] | None = None,
 ) -> Program:
     def remap(ip: int) -> int:
         if 0 <= ip < len(index_map):
@@ -47,7 +55,8 @@ def _remap_program(
         if instr.op in JUMP_OPS and instr.args:
             instr.args[0] = remap(int(instr.args[0]))
         elif instr.op == OP.TRY:
-            instr.args[0] = remap(int(instr.args[0]))
+            if int(instr.args[0]) != 0:
+                instr.args[0] = remap(int(instr.args[0]))
             if int(instr.args[1]) != 0:
                 instr.args[1] = remap(int(instr.args[1]))
     return Program(
@@ -63,10 +72,11 @@ def _remap_program(
             (
                 remap(try_ip),
                 remap(end_ip),
-                remap(catch_ip),
+                remap(catch_ip) if catch_ip else 0,
                 remap(finally_ip) if finally_ip else 0,
             )
             for try_ip, end_ip, catch_ip, finally_ip in program.try_table
+            if live_ips is None or try_ip in live_ips
         ],
     )
 
@@ -187,13 +197,41 @@ def _fold_pass(program: Program) -> Program:
     return current
 
 
+def _match_try_end_ops(program: Program) -> tuple[dict[int, list[int]], dict[int, tuple[int, int]]]:
+    """Map each TRY ip to its matching END_TRY ips, and each END_TRY ip to (end_ip, finally_ip)."""
+    try_end_ops: dict[int, list[int]] = {}
+    end_try_targets: dict[int, tuple[int, int]] = {}
+    try_meta = {try_ip: (end_ip, finally_ip) for try_ip, end_ip, _, finally_ip in program.try_table}
+    pending: list[list[int]] = []
+    for idx, instr in enumerate(program.instrs):
+        op = OP(instr.op)
+        if op == OP.TRY:
+            catch_ip = int(instr.args[0]) if instr.args else 0
+            finally_ip = int(instr.args[1]) if len(instr.args) > 1 else 0
+            expected = 1 + int(catch_ip != 0) + int(finally_ip != 0)
+            pending.append([idx, expected, finally_ip])
+            try_end_ops[idx] = []
+        elif op == OP.END_TRY and pending:
+            active = pending[-1]
+            try_ip = active[0]
+            try_end_ops[try_ip].append(idx)
+            end_ip, finally_ip = try_meta.get(try_ip, (idx + 1, active[2]))
+            end_try_targets[idx] = (end_ip, finally_ip)
+            active[1] -= 1
+            if active[1] == 0:
+                pending.pop()
+    return try_end_ops, end_try_targets
+
+
 def _reachable_instructions(program: Program) -> tuple[set[int], set[int]]:
     count = len(program.instrs)
     if count == 0:
         return set(), set()
     functions_by_id = program.funcs
+    try_end_ops, end_try_targets = _match_try_end_ops(program)
     work = deque([0])
-    reachable: set[int] = set()
+    visited: set[int] = set()
+    kept_structural: set[int] = set()
     live_funcs: set[int] = set()
 
     def mark_function(func_id: int) -> None:
@@ -202,14 +240,14 @@ def _reachable_instructions(program: Program) -> tuple[set[int], set[int]]:
         entry_ip, _ = functions_by_id[func_id]
         live_funcs.add(func_id)
         if entry_ip > 0 and OP(program.instrs[entry_ip - 1].op) == OP.DEF:
-            reachable.add(entry_ip - 1)
+            kept_structural.add(entry_ip - 1)
         work.append(entry_ip)
 
     while work:
         ip = work.popleft()
-        if ip < 0 or ip >= count or ip in reachable:
+        if ip < 0 or ip >= count or ip in visited:
             continue
-        reachable.add(ip)
+        visited.add(ip)
         instr = program.instrs[ip]
         op = OP(instr.op)
         if op == OP.HALT or op == OP.RET:
@@ -222,9 +260,21 @@ def _reachable_instructions(program: Program) -> tuple[set[int], set[int]]:
             work.append(ip + 1)
             continue
         if op == OP.TRY:
-            work.append(int(instr.args[0]))
-            if int(instr.args[1]) != 0:
+            if int(instr.args[0]) != 0:
+                work.append(int(instr.args[0]))
+            if len(instr.args) > 1 and int(instr.args[1]) != 0:
                 work.append(int(instr.args[1]))
+            # Preserve all structurally matched END_TRY markers for live TRY
+            # blocks so re-encoding/parsing preserves TRY/END_TRY pairing.
+            kept_structural.update(try_end_ops.get(ip, ()))
+        if op == OP.END_TRY:
+            target_info = end_try_targets.get(ip)
+            if target_info is not None:
+                end_ip, finally_ip = target_info
+                work.append(end_ip)
+                if finally_ip != 0:
+                    work.append(finally_ip)
+                continue
         if op == OP.DEF:
             func_id = int(instr.args[0])
             entry_ip, end_ip = functions_by_id.get(func_id, (ip + 1, ip + 1))
@@ -239,12 +289,17 @@ def _reachable_instructions(program: Program) -> tuple[set[int], set[int]]:
         elif op == OP.MAKE_CLOSURE and instr.args:
             mark_function(int(instr.args[0]))
         work.append(ip + 1)
-    return reachable, live_funcs
+    return visited | kept_structural, live_funcs
 
 
 def _dead_code_pass(program: Program) -> Program:
     reachable, live_funcs = _reachable_instructions(program)
-    if len(reachable) == len(program.instrs) and len(live_funcs) == len(program.funcs):
+    live_try_count = sum(1 for try_ip, _, _, _ in program.try_table if try_ip in reachable)
+    if (
+        len(reachable) == len(program.instrs)
+        and len(live_funcs) == len(program.funcs)
+        and live_try_count == len(program.try_table)
+    ):
         return program
 
     index_map = [0] * (len(program.instrs) + 1)
@@ -254,7 +309,7 @@ def _dead_code_pass(program: Program) -> Program:
         if ip in reachable:
             kept.append(_copy_instruction(instr))
     index_map[len(program.instrs)] = len(kept)
-    return _remap_program(program, kept, index_map, live_funcs=live_funcs)
+    return _remap_program(program, kept, index_map, live_funcs=live_funcs, live_ips=reachable)
 
 
 def _constant_pool(program: Program) -> Program:
@@ -322,7 +377,7 @@ def _compress_source(program: Program) -> Program:
         if instr.op != OP.PUSH_INT:
             continue
         value = int(instr.args[0])
-        if abs(value) <= 1000 or counts[value] != 1:
+        if abs(value) <= 1000 or (abs(value) <= 32767 and counts[value] != 1):
             continue
         remaining = abs(value)
         factors: list[int] = []
@@ -384,11 +439,12 @@ def _compress_source(program: Program) -> Program:
 def optimize(
     program: Program,
     *,
+    fold: bool = True,
     constant_pool: bool = True,
     dead_code: bool = True,
     compress_source: bool = False,
 ) -> Program:
-    optimized = _fold_pass(program)
+    optimized = _fold_pass(program) if fold else program
     if dead_code:
         optimized = _dead_code_pass(optimized)
     if constant_pool:

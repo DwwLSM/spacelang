@@ -175,3 +175,50 @@ def test_compiler_rejects_unsupported_syntax(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "spc:" in result.stdout
     assert not (tmp_path / "bad.sp").is_file()
+
+
+def test_embed_escapes_cpp_string_literals() -> None:
+    """embed.escape_cpp_string neutralizes quotes, backslashes, newlines, and non-ASCII."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("native_embed", NATIVE / "embed.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    escaped = mod.escape_cpp_string('evil"); system("id"); //\\\n中.sp')
+    assert '\\"' in escaped
+    assert "\\\\" in escaped
+    assert "\\n" in escaped
+    assert "\n" not in escaped
+    assert '"' not in escaped.replace('\\"', "")
+    assert mod.format_bytes(b"") == "    0x00,"
+
+
+@pytest.mark.skipif(
+    shutil.which(os.environ.get("CXX") or "g++") is None,
+    reason="needs a C++ compiler to build an embedded executable",
+)
+def test_embed_handles_empty_program_and_tricky_filename(tmp_path: Path) -> None:
+    """embed.py builds valid C++ for empty .sp files and filenames with spaces/quotes."""
+    cxx = os.environ.get("CXX") or "g++"
+    empty_sp = tmp_path / "o'empty demo.sp"
+    empty_sp.write_bytes(b"")
+    output = tmp_path / ("empty_demo.exe" if os.name == "nt" else "empty_demo")
+    subprocess.run(
+        [
+            sys.executable,
+            str(NATIVE / "embed.py"),
+            str(empty_sp),
+            "-o",
+            str(output),
+            "--no-static",
+            "--compiler",
+            cxx,
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+    )
+    res = subprocess.run([str(output)], capture_output=True, text=True, check=True)
+    assert res.stdout == ""
