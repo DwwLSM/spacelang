@@ -245,6 +245,26 @@ def test_editor_offers_a_new_file_dialog():
     assert 'id="new-file-open"' in page
 
 
+def test_editor_offers_and_serves_encoded_fibonacci_example():
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    try:
+        with urlopen(f"{url}/editor") as response:
+            page = response.read().decode("utf-8")
+        with urlopen(f"{url}/examples/fibonacci.sp") as response:
+            source = response.read().decode("utf-8")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert '<option value="fibonacci">Encoded: Fibonacci</option>' in page
+    result = trace_program(source, is_sp=True)
+    assert result["ok"] is True
+    output = result["trace"][-1]["output"]
+    assert [line for line in output.splitlines() if line.isdigit()] == [
+        "0", "1", "1", "2", "3", "5",
+    ]
+
+
 def test_legacy_index_alias_serves_the_editor():
     httpd, url = server(open_browser=False, blocking=False, port=0)
     try:

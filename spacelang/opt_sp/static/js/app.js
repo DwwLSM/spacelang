@@ -399,29 +399,40 @@ if (page === "editor") {
       localFileInput.value = "";
     }
   });
-  document.querySelector("#example-select").addEventListener("change", (event) => {
-    if (event.target.value === "asm") {
-      editor.value = "PUSH_INT 2\nPUSH_INT 3\nOP 1\nHALT";
-      resetUndoHistory();
-      projectFilePath = null;
-      localFileHandle = null;
-      localFileHandleId = null;
-      localFileName = null;
-      updateFileButtonLabel();
-      updateFileActions();
-      suggestedFilename = "example.spasm";
-      setSourceMode("asm");
-    } else if (event.target.value === "python") {
-      editor.value = "answer = 2 + 3\nprint(answer)";
-      resetUndoHistory();
-      projectFilePath = null;
-      localFileHandle = null;
-      localFileHandleId = null;
-      localFileName = null;
-      updateFileButtonLabel();
-      updateFileActions();
-      suggestedFilename = "example.py";
-      setSourceMode("python");
+  function applyExample(code, mode, filename) {
+    editor.value = code;
+    resetUndoHistory();
+    projectFilePath = null;
+    localFileHandle = null;
+    localFileHandleId = null;
+    localFileName = null;
+    suggestedFilename = filename;
+    setSourceMode(mode);
+    updateFileButtonLabel();
+    updateFileActions();
+    updateEditorPlaceholder();
+    scheduleWorkspaceSave();
+    message.replaceChildren();
+  }
+
+  document.querySelector("#example-select").addEventListener("change", async (event) => {
+    const example = event.target.value;
+    try {
+      if (example === "asm") {
+        applyExample("PUSH_INT 2\nPUSH_INT 3\nOP 1\nHALT", "asm", "example.spasm");
+      } else if (example === "python") {
+        applyExample("answer = 2 + 3\nprint(answer)", "python", "example.py");
+      } else if (example === "fibonacci") {
+        const response = await fetch("/examples/fibonacci.sp");
+        if (!response.ok) {
+          throw new Error(`Request failed (${response.status}).`);
+        }
+        applyExample(await response.text(), "sp", "fibonacci.sp");
+      }
+    } catch (error) {
+      showError(message, `Could not load the selected example: ${error.message || String(error)}`);
+    } finally {
+      event.target.value = "";
     }
   });
   downloadButton.addEventListener("click", () => {
