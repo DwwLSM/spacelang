@@ -996,3 +996,157 @@ def test_behavioral_equivalence_for_walrus_decorators_and_lambdas(engine: str) -
     assert eq_mod_dec["ok"] is True, eq_mod_dec
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_batch1_sandbox_escape_type_mro_and_single_step_dos_blocked(engine: str) -> None:
+    from spacelang.equivalence import select_backend
+    from spacelang.ir import Instr, OP, Program
+
+    backend = select_backend(engine)
+
+    # C1: 3-arg type() class creation + str subclass startswith bypass must be blocked.
+    escape_src = (
+        "S = type('S', (type(''),), {'startswith': ''.endswith})\n"
+        "mro = getattr(type(1), S('__mro__'))\n"
+        "res = getattr(mro[1], S('__subclasses__'))()\n"
+    )
+    out = backend.run_toplevel(compile_py(escape_src))
+    assert out.ok is False and out.abort_code == "unsafe_operation", (engine, out)
+
+    # 1-arg type(x) still works.
+    ok_type = backend.run_toplevel(compile_py("x = type(1) == type(2)\n"))
+    assert ok_type.ok is True and ok_type.globals_["x"] is True, (engine, ok_type)
+
+    # type.mro blocked via getattr, GET_ATTR, and CALL_METHOD.
+    for src in (
+        "x = getattr(type(1), 'mro')\n",
+        "x = type(1).mro\n",
+        "x = type(1).mro()\n",
+    ):
+        mro_out = backend.run_toplevel(compile_py(src))
+        assert mro_out.ok is False and mro_out.abort_code == "unsafe_operation", (engine, src, mro_out)
+
+    # type(x)(...) constructor bypasses (bytes/range) blocked before allocation.
+    for src in (
+        "b = type((0).to_bytes(1, 'big'))(100000000)\n",
+        "r = type(range(0))(100000000)\n",
+    ):
+        ctor_out = backend.run_toplevel(compile_py(src))
+        assert ctor_out.ok is False and ctor_out.abort_code == "resource_limit", (engine, src, ctor_out)
+
+    # Surrogate printf width bypass blocked on both engines.
+    surrogate_prog = Program(
+        instrs=[
+            Instr(OP.PUSH_STR, [12, 0xD800, *map(ord, "%100000000s")]),
+            Instr(OP.PUSH_STR, [1, ord("a")]),
+            Instr(OP.OP, [5]),
+            Instr(OP.HALT),
+        ]
+    )
+    surrogate_out = backend.run_toplevel(surrogate_prog)
+    assert surrogate_out.ok is False and surrogate_out.abort_code == "resource_limit", (engine, surrogate_out)
+
+    # str.translate pre-check and variadic set.update pre-check.
+    translate_out = backend.run_toplevel(
+        compile_py("x = ('a' * 1000).translate({97: 'b' * 200})\n"),
+    )
+    assert translate_out.ok is False and translate_out.abort_code == "resource_limit", (engine, translate_out)
+
+    set_upd = backend.run_toplevel(
+        compile_py("s = set()\ns.update(range(60000), range(60000, 120000))\n"),
+        max_steps=50000,
+    )
+    assert set_upd.ok is False and set_upd.abort_code == "resource_limit", (engine, set_upd)
+
+    # Call-stack depth cap and STORE_LOCAL slot cap.
+    rec_out = backend.run_toplevel(
+        compile_py("def f(n):\n    return f(n + 1)\nf(0)\n"),
+    )
+    assert rec_out.ok is False and rec_out.abort_code == "resource_limit", (engine, rec_out)
+
+    big_slot = Program(
+        instrs=[
+            Instr(OP.DEF, [0, 0]),
+            Instr(OP.PUSH_INT, [1]),
+            Instr(OP.STORE_LOCAL, [5000]),
+            Instr(OP.RET),
+            Instr(OP.CALL_USER, [0, 0]),
+            Instr(OP.HALT),
+        ],
+        funcs={0: (1, 4)},
+    )
+    slot_out = backend.run_toplevel(big_slot)
+    assert slot_out.ok is False and slot_out.abort_code == "resource_limit", (engine, slot_out)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_batch1_immutable_closure_and_for_iter_non_iterator_safety(engine: str) -> None:
+    from spacelang.equivalence import select_backend
+    from spacelang.ir import Instr, OP, Program
+
+    backend = select_backend(engine)
+
+    # C2: Mutating Closure.positional_count must be blocked (never heap OOB).
+    mut_src = (
+        "def make():\n"
+        "    def inner(a, b=1):\n"
+        "        return a + b\n"
+        "    return inner\n"
+        "fn = make()\n"
+        "fn.positional_count = 100\n"
+        "res = fn(1, 2)\n"
+    )
+    mut_out = backend.run_toplevel(compile_py(mut_src))
+    assert mut_out.ok is False and mut_out.abort_code == "unsafe_operation", (engine, mut_out)
+
+    # Direct setattr on Closure also raises AttributeError even outside sandbox.
+    from spacelang.vm_py import Closure
+
+    c = Closure(0, [], ["a"], {"a": 1})
+    assert isinstance(c.parameter_names, tuple)
+    assert isinstance(c.cells, tuple)
+    with pytest.raises(AttributeError):
+        c.positional_count = 99
+    with pytest.raises(TypeError):
+        c.defaults["a"] = 2
+
+    # C3: FOR_ITER on non-iterator raises RuntimeError (wrapping TypeError) cleanly instead of segfaulting.
+    bad_iter = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [1]),
+            Instr(OP.FOR_ITER, [2]),
+            Instr(OP.HALT),
+        ]
+    )
+    iter_out = backend.run_toplevel(bad_iter)
+    assert iter_out.ok is False and iter_out.abort_code is None, (engine, iter_out)
+    assert iter_out.error_type == "RuntimeError", (engine, iter_out)
+    assert "not an iterator" in iter_out.error_msg, (engine, iter_out)
+
+
+def test_batch1_cpp_vm_reentrancy_guard() -> None:
+    if not _cpp_sandbox_available():
+        pytest.skip("C++ VM extension unavailable")
+    from spacelang.ir import BuiltinID, Instr, OP, Program
+    from spacelang.vm_cpp import VM as NativeVM
+
+    prog = Program(
+        instrs=[
+            Instr(OP.CALL_BUILTIN, [int(BuiltinID.PRINT), 0]),
+            Instr(OP.HALT),
+        ]
+    )
+    vm = NativeVM(prog)
+    caught: list[str] = []
+
+    def _reenter(*_args):
+        try:
+            vm.run_sandboxed(max_steps=10)
+        except Exception as exc:  # noqa: BLE001
+            caught.append(str(exc))
+        return None
+
+    vm.run_sandboxed(max_steps=50, builtin_overrides={int(BuiltinID.PRINT): _reenter})
+    assert caught and "already executing" in caught[0]
+
+
+

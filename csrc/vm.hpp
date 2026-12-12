@@ -112,6 +112,7 @@ private:
     pybind11::dict globals_;
     std::int64_t current_ip_ = 0;
     std::uint64_t last_steps_ = 0;
+    bool running_ = false;
 
     // Python objects the instruction handlers need. Resolved once in the
     // constructor and held via RAII pybind11::object handles so partial
@@ -156,6 +157,8 @@ private:
         std::uint64_t max_power_exp = 1000;
         std::size_t max_seq_len = 100000;
         std::uint64_t max_int_bits = 16384;
+        std::size_t max_call_depth = 256;
+        std::size_t max_local_slot = 4096;
         bool has_deadline = false;
         std::chrono::steady_clock::time_point deadline;
         std::unordered_map<std::int64_t, pybind11::object> builtin_overrides;

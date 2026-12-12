@@ -708,3 +708,52 @@ def test_server_overwrites_project_file_atomically(tmp_path, monkeypatch):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_batch1_project_file_endpoints_block_hidden_and_ignored_dirs(tmp_path, monkeypatch):
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "secret.py").write_text("secret = 1\n", encoding="utf-8")
+    (tmp_path / ".dot.py").write_text("secret = 2\n", encoding="utf-8")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "sitecustomize.py").write_text("pass\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    try:
+        # Security headers present on HTML pages.
+        with urlopen(f"{url}/editor") as resp:
+            assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+            assert resp.headers.get("X-Frame-Options") == "DENY"
+            assert "default-src 'self'" in (resp.headers.get("Content-Security-Policy") or "")
+
+        # Reading hidden/ignored files is blocked with 403.
+        for bad_path in (".hidden/secret.py", ".dot.py", ".venv/sitecustomize.py"):
+            with pytest.raises(HTTPError) as err:
+                urlopen(f"{url}/api/file?path={bad_path}")
+            assert err.value.code == 403, bad_path
+
+        # Overwriting or creating inside ignored/hidden dirs is blocked with 403.
+        for endpoint, payload in (
+            ("/api/file", {"path": ".hidden/secret.py", "code": "x = 1"}),
+            ("/api/file/new", {"path": ".venv/pwn.py", "code": "x = 1"}),
+        ):
+            req = Request(
+                f"{url}{endpoint}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as err:
+                urlopen(req)
+            assert err.value.code == 403, (endpoint, payload)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_batch1_publish_workflow_downloads_sdist_and_wheels():
+    wf = Path(".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
+    assert "name: source-distribution" in wf
+    assert 'pattern: "wheels-*"' in wf
+    assert "missing sdist" in wf
+

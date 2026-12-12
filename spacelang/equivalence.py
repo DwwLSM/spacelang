@@ -51,8 +51,19 @@ DEFAULT_MAX_OUTPUT_CHARS = 65_536
 DEFAULT_MAX_POWER_EXP = 1_000
 DEFAULT_MAX_SEQ_LEN = 100_000
 DEFAULT_MAX_INT_BITS = 16_384
+DEFAULT_MAX_CALL_DEPTH = 256
+DEFAULT_MAX_LOCAL_SLOT = 4_096
 MAX_CASES_PER_FUNCTION = 24
 MAX_RECORDED_CALLS = 64
+
+_BLOCKED_TYPE_CONSTRUCTORS = frozenset({
+    object,
+    super,
+    classmethod,
+    staticmethod,
+    property,
+    memoryview,
+})
 
 _POST_CHECK_OPS = POST_CHECK_OPS
 
@@ -401,11 +412,20 @@ def _make_sandbox_builtins(
             raise SandboxAbort("resource_limit", "range size exceeds sandbox limit")
         return result
 
+    def safe_type(*args: Any) -> type:
+        if len(args) != 1:
+            raise SandboxAbort("unsafe_operation", "3-argument type() is disallowed in sandbox")
+        return type(args[0])
+
     def safe_getattr(obj: Any, attr: Any, *default: Any) -> Any:
-        if isinstance(attr, str) and attr.startswith("_"):
+        if type(attr) is not str:
+            raise SandboxAbort("unsafe_operation", "getattr attribute name must be a plain str in sandbox")
+        if str.startswith(attr, "_"):
             raise SandboxAbort("unsafe_operation", f"getattr on {attr!r} is disallowed in sandbox")
+        if isinstance(obj, type) and attr == "mro":
+            raise SandboxAbort("unsafe_operation", "type.mro access is disallowed in sandbox")
         if attr in ("format", "format_map"):
-            if not isinstance(obj, str):
+            if type(obj) is not str:
                 raise SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox")
             if format_validator is not None:
                 format_validator(obj)
@@ -414,10 +434,12 @@ def _make_sandbox_builtins(
         return getattr(obj, attr, *default)
 
     def safe_setattr(obj: Any, attr: Any, value: Any) -> None:
-        if isinstance(attr, str) and attr.startswith("_"):
+        if type(attr) is not str:
+            raise SandboxAbort("unsafe_operation", "setattr attribute name must be a plain str in sandbox")
+        if str.startswith(attr, "_"):
             raise SandboxAbort("unsafe_operation", f"setattr on {attr!r} is disallowed in sandbox")
-        if isinstance(obj, types.ModuleType):
-            raise SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox")
+        if isinstance(obj, (types.ModuleType, type, Closure)):
+            raise SandboxAbort("unsafe_operation", "mutating module/type/closure attributes is disallowed in sandbox")
         setattr(obj, attr, value)
 
     def _blocked(name: str) -> Callable[..., Any]:
@@ -433,6 +455,7 @@ def _make_sandbox_builtins(
         BuiltinID.INT: safe_int,
         BuiltinID.STR: safe_str,
         BuiltinID.RANGE: safe_range,
+        BuiltinID.TYPE: safe_type,
         BuiltinID.GETATTR: safe_getattr,
         BuiltinID.SETATTR: safe_setattr,
         BuiltinID.REPR: safe_repr,
@@ -684,15 +707,33 @@ def _check_method_call(
                     if total > max_seq_len:
                         raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
         return
+    if method_name == "translate" and isinstance(receiver, str) and positional:
+        table = positional[0]
+        recv_len = len(receiver)
+        if type(table) is dict:
+            max_repl = 1
+            for val in table.values():
+                if isinstance(val, str) and len(val) > max_repl:
+                    max_repl = len(val)
+            if recv_len * max_repl > max_seq_len:
+                raise SandboxAbort("resource_limit", "translate result exceeds sandbox limit")
+        elif not isinstance(table, (list, tuple, str)):
+            raise SandboxAbort("unsafe_operation", "custom translate mapping is disallowed in sandbox")
+        return
     if (method_name == "extend" and isinstance(receiver, (list, bytearray))) or (
-        method_name == "update" and isinstance(receiver, (dict, set))
+        method_name in ("update", "union") and isinstance(receiver, (dict, set, frozenset))
     ):
-        if positional:
+        total = len(receiver)
+        for arg in positional:
             try:
-                other_len = len(positional[0])
+                other_len = len(arg)
             except TypeError:
-                return
-            if len(receiver) + other_len > max_seq_len:
+                continue
+            total += other_len
+            if total > max_seq_len:
+                raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
+        if keywords and isinstance(receiver, dict):
+            if total + len(keywords) > max_seq_len:
                 raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
         return
     if method_name in ("append", "insert") and isinstance(receiver, (list, bytearray)):
@@ -762,16 +803,71 @@ class SafeVM(PythonVM):
             )
         return super()._do_import(module_id)
 
+    def _check_type_constructor_call(
+        self,
+        ctor: type,
+        positional: list[Any],
+        keywords: dict[str, Any],
+    ) -> None:
+        if ctor is type:
+            if len(positional) != 1 or keywords:
+                raise SandboxAbort("unsafe_operation", "3-argument type() is disallowed in sandbox")
+            return
+        if ctor in _BLOCKED_TYPE_CONSTRUCTORS:
+            raise SandboxAbort("unsafe_operation", f"constructor {ctor.__name__!r} is disallowed in sandbox")
+        if ctor in (bytes, bytearray):
+            if positional:
+                first = positional[0]
+                if isinstance(first, int) and not isinstance(first, bool):
+                    if first > self._max_seq_len:
+                        raise SandboxAbort("resource_limit", "bytes allocation exceeds sandbox limit")
+                else:
+                    try:
+                        if len(first) > self._max_seq_len:
+                            raise SandboxAbort("resource_limit", "bytes allocation exceeds sandbox limit")
+                    except TypeError:
+                        pass
+            return
+        if ctor is range:
+            if positional and not keywords:
+                try:
+                    probe = range(*positional)
+                except TypeError:
+                    return
+                if len(probe) > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "range size exceeds sandbox limit")
+            return
+        if ctor is int:
+            if positional and isinstance(positional[0], (str, bytes, bytearray)):
+                base = positional[1] if len(positional) >= 2 else keywords.get("base", 10)
+                if isinstance(base, int):
+                    max_digits = max(64, int(self._max_int_bits * 0.35) + 8)
+                    if len(positional[0]) > max_digits:
+                        raise SandboxAbort("resource_limit", "integer literal exceeds sandbox limit")
+            return
+        if ctor in (list, tuple, set, frozenset, dict, str):
+            if positional:
+                try:
+                    if len(positional[0]) > self._max_seq_len:
+                        raise SandboxAbort("resource_limit", "container construction exceeds sandbox limit")
+                except TypeError:
+                    pass
+
     def _check_callable_obj(
         self,
         callable_obj: Any,
         positional: list[Any],
         keywords: dict[str, Any],
     ) -> None:
+        if isinstance(callable_obj, type):
+            self._check_type_constructor_call(callable_obj, positional, keywords)
+            return
         if isinstance(callable_obj, types.BuiltinFunctionType):
             self_obj = getattr(callable_obj, "__self__", None)
             mname = getattr(callable_obj, "__name__", None)
             if self_obj is not None and not isinstance(self_obj, types.ModuleType) and isinstance(mname, str):
+                if isinstance(self_obj, type) and mname == "mro":
+                    raise SandboxAbort("unsafe_operation", "type.mro call is disallowed in sandbox")
                 _check_method_call(
                     mname,
                     self_obj,
@@ -785,6 +881,8 @@ class SafeVM(PythonVM):
             objclass = getattr(callable_obj, "__objclass__", None)
             mname = getattr(callable_obj, "__name__", None)
             if isinstance(objclass, type) and isinstance(mname, str):
+                if mname == "mro":
+                    raise SandboxAbort("unsafe_operation", "type.mro call is disallowed in sandbox")
                 _check_method_call(
                     mname,
                     objclass,
@@ -816,21 +914,30 @@ class SafeVM(PythonVM):
         if not instr.args:
             return
         attr_name = self._guard_dunder(instr)
-        if attr_name in ("format", "format_map") and self.stack:
+        if self.stack:
             obj = self.stack[-1]
-            if not isinstance(obj, str):
-                raise SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox")
-            if self._format_validator is not None:
-                self._format_validator(obj)
-            else:
-                raise SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox")
+            if isinstance(obj, type) and (attr_name == "mro" or attr_name.startswith("_")):
+                raise SandboxAbort("unsafe_operation", f"type attribute {attr_name!r} is disallowed in sandbox")
+            if isinstance(obj, types.ModuleType) and attr_name.startswith("_"):
+                raise SandboxAbort("unsafe_operation", f"private module attribute {attr_name!r} is disallowed in sandbox")
+            if attr_name in ("format", "format_map"):
+                if type(obj) is not str:
+                    raise SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox")
+                if self._format_validator is not None:
+                    self._format_validator(obj)
+                else:
+                    raise SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox")
 
     def _guard_store_attr(self, instr: Instr) -> None:
         if not instr.args:
             return
         self._guard_dunder(instr)
-        if self.stack and isinstance(self.stack[-1], types.ModuleType):
-            raise SandboxAbort("unsafe_operation", "mutating module attributes is disallowed in sandbox")
+        if self.stack and isinstance(self.stack[-1], (types.ModuleType, type, Closure)):
+            raise SandboxAbort("unsafe_operation", "mutating module/type/closure attributes is disallowed in sandbox")
+
+    def _guard_store_local(self, instr: Instr) -> None:
+        if instr.args and int(instr.args[0]) > DEFAULT_MAX_LOCAL_SLOT:
+            raise SandboxAbort("resource_limit", "local slot index exceeds sandbox limit")
 
     def _guard_store_index(self, _instr: Instr) -> None:
         if len(self.stack) < 3:
@@ -891,6 +998,10 @@ class SafeVM(PythonVM):
             nargs = int(instr.args[1])
             if len(self.stack) >= nargs + 1:
                 receiver = self.stack[-(nargs + 1)]
+                if isinstance(receiver, type) and (attr_name == "mro" or attr_name.startswith("_")):
+                    raise SandboxAbort("unsafe_operation", f"type method {attr_name!r} is disallowed in sandbox")
+                if isinstance(receiver, types.ModuleType) and attr_name.startswith("_"):
+                    raise SandboxAbort("unsafe_operation", f"private module method {attr_name!r} is disallowed in sandbox")
                 positional = self.stack[-nargs:] if nargs > 0 else []
                 _check_method_call(
                     attr_name,
@@ -946,6 +1057,8 @@ class SafeVM(PythonVM):
             raise SandboxAbort("resource_limit", "container literal exceeds sandbox limit")
 
     def _guard_call_user(self, instr: Instr) -> None:
+        if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
+            raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
         if len(instr.args) >= 2 and self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
             func_id = int(instr.args[0])
             nargs = int(instr.args[1])
@@ -961,6 +1074,8 @@ class SafeVM(PythonVM):
             target = self.stack[-(nargs + 1)]
             positional = self.stack[-nargs:] if nargs > 0 else []
             if isinstance(target, Closure):
+                if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
+                    raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
                 if self._record_calls and len(self._recorded_calls) < MAX_RECORDED_CALLS:
                     self._recorded_calls.append((target.func_id, tuple(positional)))
             else:
@@ -976,7 +1091,10 @@ class SafeVM(PythonVM):
             kw_start = len(self.stack) - 2 * nkw
             pos_start = kw_start - nargs
             target = self.stack[pos_start - 1]
-            if not isinstance(target, Closure):
+            if isinstance(target, Closure):
+                if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
+                    raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
+            else:
                 positional = self.stack[pos_start:kw_start]
                 keywords: dict[str, Any] = {}
                 for idx in range(kw_start, len(self.stack), 2):
@@ -990,13 +1108,18 @@ class SafeVM(PythonVM):
     def _guard_call_obj_ex(self, _instr: Instr) -> None:
         if len(self.stack) >= 3:
             target, positional_obj, keywords_obj = self.stack[-3], self.stack[-2], self.stack[-1]
-            if not isinstance(target, Closure) and isinstance(positional_obj, list) and isinstance(keywords_obj, dict):
+            if isinstance(target, Closure):
+                if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
+                    raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
+            elif isinstance(positional_obj, list) and isinstance(keywords_obj, dict):
                 self._check_callable_obj(target, positional_obj, keywords_obj)
 
     _PRE_STEP_HANDLERS: dict[OP, Callable[[SafeVM, Instr], None]] = {
         OP.IMPORT: _guard_import,
         OP.GET_ATTR: _guard_get_attr,
         OP.STORE_ATTR: _guard_store_attr,
+        OP.STORE_LOCAL: _guard_store_local,
+        OP.CELLIFY: _guard_store_local,
         OP.STORE_INDEX: _guard_store_index,
         OP.CALL_METHOD: _guard_call_method,
         OP.OP: _guard_binary_op,
@@ -1079,6 +1202,12 @@ class SafeVM(PythonVM):
                 "unsafe_operation",
                 f"builtin {func_id} is disallowed in sandbox without override",
             )
+        if func_id == BuiltinID.TYPE:
+            if len(args) != 1 or kwargs:
+                raise SandboxAbort(
+                    "unsafe_operation",
+                    "3-argument type() is disallowed in sandbox",
+                )
         return super()._call_builtin(func_id, args, kwargs)
 
 
@@ -1336,24 +1465,34 @@ def _snapshot_globals(globals_dict: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, types.ModuleType):
             snapshot[key] = value
         elif isinstance(value, Closure):
-            # Clone closure cells so mutations in one test case don't leak to the next.
-            cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in value.cells]
-            snapshot[key] = Closure(
-                value.func_id,
-                cells,
-                value.arg_count if value.parameter_names is None else list(value.parameter_names),
-                _safe_deepcopy(value.defaults),
-                value.positional_count,
-                value.vararg_name,
-                value.kwarg_name,
-                value.positional_only_count,
-            )
+            snapshot[key] = _clone_closure(value)
         else:
             snapshot[key] = _safe_deepcopy(value)
     return snapshot
 
 
+def _clone_closure(value: Closure) -> Closure:
+    cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in value.cells]
+    defaults = {k: _safe_deepcopy(v) for k, v in value.defaults.items()}
+    return Closure(
+        value.func_id,
+        cells,
+        value.arg_count if value.parameter_names is None else tuple(value.parameter_names),
+        defaults,
+        value.positional_count,
+        value.vararg_name,
+        value.kwarg_name,
+        value.positional_only_count,
+    )
+
+
 def _safe_deepcopy(value: Any) -> Any:
+    if isinstance(value, Closure):
+        return _clone_closure(value)
+    if isinstance(value, types.MappingProxyType):
+        return types.MappingProxyType({k: _safe_deepcopy(v) for k, v in value.items()})
+    if isinstance(value, types.ModuleType):
+        return value
     try:
         return copy.deepcopy(value)
     except Exception:

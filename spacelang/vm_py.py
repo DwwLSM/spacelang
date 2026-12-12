@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import operator
+import types
 from typing import Any
 
 from .builtins_py import ALL_BUILTINS
@@ -53,23 +54,32 @@ class Closure:
     def __init__(
         self,
         func_id: int,
-        cells: list[Cell],
-        parameter_names: list[str] | int,
-        defaults: dict[str, Any] | None = None,
+        cells: list[Cell] | tuple[Cell, ...],
+        parameter_names: list[str] | tuple[str, ...] | int,
+        defaults: dict[str, Any] | types.MappingProxyType | None = None,
         positional_count: int | None = None,
         vararg_name: str | None = None,
         kwarg_name: str | None = None,
         positional_only_count: int = 0,
     ):
-        self.func_id = func_id
-        self.cells = cells
-        self.arg_count = parameter_names if isinstance(parameter_names, int) else len(parameter_names)
-        self.parameter_names = None if isinstance(parameter_names, int) else parameter_names
-        self.defaults = defaults or {}
-        self.positional_count = self.arg_count if positional_count is None else positional_count
-        self.vararg_name = vararg_name
-        self.kwarg_name = kwarg_name
-        self.positional_only_count = positional_only_count
+        arg_count = parameter_names if isinstance(parameter_names, int) else len(parameter_names)
+        stored_params = None if isinstance(parameter_names, int) else tuple(parameter_names)
+        stored_pos = arg_count if positional_count is None else int(positional_count)
+        object.__setattr__(self, "func_id", int(func_id))
+        object.__setattr__(self, "cells", tuple(cells))
+        object.__setattr__(self, "arg_count", int(arg_count))
+        object.__setattr__(self, "parameter_names", stored_params)
+        object.__setattr__(self, "defaults", types.MappingProxyType(dict(defaults or {})))
+        object.__setattr__(self, "positional_count", stored_pos)
+        object.__setattr__(self, "vararg_name", vararg_name)
+        object.__setattr__(self, "kwarg_name", kwarg_name)
+        object.__setattr__(self, "positional_only_count", int(positional_only_count))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"Closure attribute {name!r} is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"Closure attribute {name!r} is read-only")
 
 
 @dataclass

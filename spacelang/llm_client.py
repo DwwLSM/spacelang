@@ -20,9 +20,26 @@ from typing import Any, Iterator
 DEFAULT_TIMEOUT = 90.0
 _MAX_ERROR_BODY = 4096
 _MAX_ERROR_DETAIL = 240
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_SSE_LINE_BYTES = 256 * 1024
+_MAX_TEMPLATE_CACHE_SIZE = 256
 _WHITESPACE_RUN = re.compile(r"\s+")
 _NO_TEMPLATE_KWARGS_ENDPOINTS: set[str] = set()
 _NO_TEMPLATE_KWARGS_LOCK = threading.Lock()
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so API keys and requests never bounce off-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        raise LLMError(
+            "upstream_error",
+            f"upstream returned redirect HTTP {code}, which is disallowed",
+            status=code,
+        )
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 class LLMError(Exception):
@@ -118,7 +135,16 @@ def _should_send_template_kwargs(base_url: str, disable_thinking: bool) -> bool:
 def _remember_no_template_kwargs(base_url: str) -> None:
     key = _endpoint_key(base_url)
     with _NO_TEMPLATE_KWARGS_LOCK:
+        if len(_NO_TEMPLATE_KWARGS_ENDPOINTS) >= _MAX_TEMPLATE_CACHE_SIZE:
+            _NO_TEMPLATE_KWARGS_ENDPOINTS.clear()
         _NO_TEMPLATE_KWARGS_ENDPOINTS.add(key)
+
+
+def _read_bounded(response: Any, limit: int = _MAX_RESPONSE_BYTES) -> bytes:
+    data = response.read(limit + 1)
+    if len(data) > limit:
+        raise LLMError("upstream_error", "upstream response exceeded size limit")
+    return data
 
 
 def _build_chat_request(url: str, api_key: str, payload: dict[str, Any]) -> urllib.request.Request:
@@ -167,8 +193,8 @@ def chat(
 
     def _send(req_payload: dict[str, Any]) -> bytes:
         request = _build_chat_request(url, api_key, req_payload)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read()
+        with _OPENER.open(request, timeout=timeout) as response:
+            return _read_bounded(response, _MAX_RESPONSE_BYTES)
 
     try:
         body = _send(payload)
@@ -242,7 +268,7 @@ def _open_response_with_fallback(
 
     def _open(body_payload: dict[str, Any]):
         request = _build_chat_request(url, api_key, body_payload)
-        return urllib.request.urlopen(request, timeout=timeout)
+        return _OPENER.open(request, timeout=timeout)
 
     try:
         return _open(req_payload)
@@ -301,10 +327,12 @@ def chat_stream(
         finish_reason: str | None = None
         usage: dict[str, Any] = {}
         final_model = model
+        stream_deadline = time.monotonic() + max(5.0, float(timeout))
+        total_bytes = 0
         try:
             content_type = (response.headers.get("Content-Type") or "").lower()
             if "application/json" in content_type and "text/event-stream" not in content_type:
-                raw_body = response.read()
+                raw_body = _read_bounded(response, _MAX_RESPONSE_BYTES)
                 try:
                     data = json.loads(raw_body.decode("utf-8"))
                 except (UnicodeError, ValueError) as error:
@@ -322,7 +350,17 @@ def chat_stream(
                     chunks.append(content)
                     yield ("delta", content)
             else:
-                for raw_line in response:
+                while True:
+                    if time.monotonic() > stream_deadline:
+                        raise LLMError("upstream_error", "upstream stream exceeded wall-clock timeout")
+                    raw_line = response.readline(_MAX_SSE_LINE_BYTES + 1)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > _MAX_SSE_LINE_BYTES:
+                        raise LLMError("upstream_error", "upstream SSE line exceeded size limit")
+                    total_bytes += len(raw_line)
+                    if total_bytes > _MAX_RESPONSE_BYTES:
+                        raise LLMError("upstream_error", "upstream stream exceeded size limit")
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
                         continue

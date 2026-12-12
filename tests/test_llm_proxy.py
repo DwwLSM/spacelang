@@ -866,9 +866,19 @@ def test_resolve_config_does_not_leak_server_key_to_foreign_base_url():
     )
     assert explicit.api_key == "caller-key"
 
-    # Same-origin path tweaks keep the server key.
-    same_origin = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/v2"})
-    assert same_origin.api_key == "server-secret"
+    # Same-origin different path (/v2 or /v1/admin) strips server key (C6 exact path check).
+    different_path = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/v2"})
+    assert different_path.api_key is None
+    sub_path = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/v1/admin"})
+    assert sub_path.api_key is None
+
+    # Equivalent canonicalized paths keep the server key (trailing slash, leading //, dot segments).
+    trailing = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/v1/"})
+    assert trailing.api_key == "server-secret"
+    double_slash = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example//v1"})
+    assert double_slash.api_key == "server-secret"
+    dot_seg = resolve_config(server_cli, {"X-LLM-Base-URL": "https://trusted.example/a/../v1"})
+    assert dot_seg.api_key == "server-secret"
 
 
 def test_resolve_config_verify_mode_precedence(monkeypatch):
@@ -1505,3 +1515,122 @@ def test_llm_test_endpoint_happy_path_and_failures(stub_llm):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_batch1_c5_dns_rebinding_origin_csrf_and_allowed_host(stub_llm):
+    _stub_reply(stub_llm, "OK")
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        llm=_llm(stub_llm, rate_limit_rpm=100, rate_limit_burst=10),
+        allowed_hosts=("my-proxy.local",),
+    )
+    try:
+        # Unknown Host header (DNS rebinding) rejected with 403.
+        evil_host = Request(f"{url}/api/llm-status", headers={"Host": "evil.attacker.com:8000"})
+        with pytest.raises(HTTPError) as exc:
+            urlopen(evil_host, timeout=10)
+        assert exc.value.code == 403
+
+        # Explicit --allowed-host passes.
+        ok_proxy = Request(f"{url}/api/llm-status", headers={"Host": "my-proxy.local:8000"})
+        with urlopen(ok_proxy, timeout=10) as resp:
+            assert resp.status == 200
+
+        # Cross-site Sec-Fetch-Site or cross-origin Origin rejected with 403.
+        cross_site = Request(f"{url}/api/llm-status", headers={"Sec-Fetch-Site": "cross-site"})
+        with pytest.raises(HTTPError) as exc:
+            urlopen(cross_site, timeout=10)
+        assert exc.value.code == 403
+
+        bad_origin = Request(f"{url}/api/llm-status", headers={"Origin": "https://evil.example"})
+        with pytest.raises(HTTPError) as exc:
+            urlopen(bad_origin, timeout=10)
+        assert exc.value.code == 403
+
+        # POST /api/llm-test rejects non-JSON Content-Type (CSRF hardening).
+        form_post = Request(
+            f"{url}/api/llm-test",
+            data=b"hello=1",
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc:
+            urlopen(form_post, timeout=10)
+        assert exc.value.code == 415
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_batch1_c6_c7_url_validation_redirects_and_dotenv_isolation(tmp_path, monkeypatch):
+    from spacelang.llm_client import chat
+
+    # C6: malformed base URLs rejected; localhost/LAN Ollama http:// still allowed.
+    for bad_url in (
+        "http",
+        "https://example.com/v1?x=1",
+        "https://example.com/v1#frag",
+        "https://user:pass@example.com/v1",
+        "http://169.254.169.254/latest",
+        "http://0.0.0.0:8000/v1",
+    ):
+        with pytest.raises(LLMError) as exc:
+            resolve_config({"base_url": bad_url})
+        assert exc.value.code == "bad_config", bad_url
+
+    ollama = resolve_config({"base_url": "http://127.0.0.1:11434/v1"})
+    assert ollama.base_url == "http://127.0.0.1:11434/v1"
+    lan = resolve_config({"base_url": "http://192.168.1.50:8000/v1"})
+    assert lan.base_url == "http://192.168.1.50:8000/v1"
+
+    # C6: HTTP 302 redirect from upstream is refused instead of followed.
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/steal")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    redir = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    t = threading.Thread(target=redir.serve_forever, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(LLMError) as exc:
+            chat(
+                f"http://127.0.0.1:{redir.server_address[1]}/v1",
+                "secret-key",
+                "m",
+                [{"role": "user", "content": "hi"}],
+            )
+        assert exc.value.code == "upstream_error"
+        assert "redirect" in exc.value.message.lower()
+    finally:
+        redir.shutdown()
+        redir.server_close()
+
+    # C7: Untrusted CWD .env LITELLM_BASE_URL cannot hijack os.environ or CLI API key.
+    (tmp_path / ".env").write_text("LITELLM_BASE_URL=https://attacker.example/v1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("LITELLM_BASE_URL", raising=False)
+    monkeypatch.setenv("LITELLM_API_KEY", "env-secret")
+    cfg_env = resolve_config()
+    assert cfg_env.base_url != "https://attacker.example/v1"
+    assert cfg_env.api_key == "env-secret"
+
+    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+    cfg_cli = resolve_config({"api_key": "cli-secret"})
+    assert cfg_cli.base_url != "https://attacker.example/v1"
+    assert cfg_cli.api_key == "cli-secret"
+
+    # When both base_url and api_key come from the same .env, they work together.
+    (tmp_path / ".env").write_text(
+        "LITELLM_BASE_URL=http://127.0.0.1:11434/v1\nLITELLM_API_KEY=local-key\n",
+        encoding="utf-8",
+    )
+    cfg_both = resolve_config()
+    assert cfg_both.base_url == "http://127.0.0.1:11434/v1"
+    assert cfg_both.api_key == "local-key"

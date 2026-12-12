@@ -159,6 +159,40 @@ def _render_documentation() -> tuple[str, str]:
     return rendered
 
 
+_CSP_HTML = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' data: blob:; "
+    "worker-src 'self' blob:; "
+    "frame-ancestors 'none'"
+)
+
+
+def _normalize_host_header(raw_host: str) -> tuple[str, int | None] | None:
+    text = raw_host.strip()
+    if not text or any(ch in text for ch in ("/", "\\", "@", " ", "\t")):
+        return None
+    try:
+        parsed = urlsplit(f"http://{text}")
+        port = parsed.port
+    except ValueError:
+        return None
+    if not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
+        return None
+    return parsed.hostname.lower(), port
+
+
+def _path_has_disallowed_component(path: Path, root: Path) -> bool:
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return True
+    return any(part.startswith(".") or part in _IGNORED_DIRECTORIES for part in rel.parts)
+
+
 class _QuietHandler(SimpleHTTPRequestHandler):
     def __init__(
         self,
@@ -166,6 +200,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         project_root: Path,
         project_files_enabled: bool,
         stop_token: str | None,
+        allowed_hosts: frozenset[str] = frozenset(),
         llm_config: "LLMConfig | dict | None" = None,
         llm_bucket: TokenBucket | None = None,
         llm_gate: Gate | None = None,
@@ -176,6 +211,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.project_root = project_root
         self.project_files_enabled = project_files_enabled
         self.stop_token = stop_token
+        self.allowed_hosts = allowed_hosts
         self.llm_config = llm_config
         self.llm_bucket = llm_bucket or TokenBucket()
         self.sync_gate = sync_gate or llm_gate or Gate()
@@ -193,10 +229,59 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         # on every load instead (Last-Modified makes it a cheap 304).
         if urlsplit(self.path).path.startswith(("/js/", "/css/")):
             self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
         super().end_headers()
 
+    def _check_host(self) -> bool:
+        raw_host = self.headers.get("Host", "")
+        parsed = _normalize_host_header(raw_host)
+        if parsed is None:
+            self._send_json(403, {"error": "Invalid or missing Host header."})
+            return False
+        hostname, _port = parsed
+        if hostname == "localhost" or is_loopback(hostname) or hostname in self.allowed_hosts:
+            return True
+        self._send_json(403, {"error": f"Host {hostname!r} is not allowed."})
+        return False
+
+    def _check_same_origin(self) -> bool:
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            self._send_json(403, {"error": "Cross-site requests are disallowed."})
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            try:
+                parsed_origin = urlsplit(origin)
+                origin_port = parsed_origin.port
+            except ValueError:
+                self._send_json(403, {"error": "Invalid Origin header."})
+                return False
+            origin_host = (parsed_origin.hostname or "").lower()
+            host_info = _normalize_host_header(self.headers.get("Host", ""))
+            if (
+                parsed_origin.scheme.lower() not in ("http", "https")
+                or not origin_host
+                or host_info is None
+            ):
+                self._send_json(403, {"error": "Cross-origin requests are disallowed."})
+                return False
+            req_host, req_port = host_info
+            eff_origin_port = origin_port or (443 if parsed_origin.scheme.lower() == "https" else 80)
+            eff_req_port = req_port or (80 if self.server.server_address[1] == 80 else self.server.server_address[1])
+            if origin_host != req_host or eff_origin_port != eff_req_port:
+                self._send_json(403, {"error": "Cross-origin requests are disallowed."})
+                return False
+        return True
+
     def do_GET(self) -> None:
+        if not self._check_host():
+            return
         request = urlsplit(self.path)
+        if request.path.startswith(("/api/", "/__opt_sp/")) and not self._check_same_origin():
+            return
         if request.path == "/__opt_sp/status":
             self._send_status()
         elif request.path == "/__opt_sp/health":
@@ -222,6 +307,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", _CSP_HTML)
         self.end_headers()
         self.wfile.write(body)
 
@@ -243,7 +329,10 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             "{{page_title}}",
             html.escape(_PAGE_TITLES.get(filename, _DEFAULT_PAGE_TITLE)),
         )
-        text = text.replace("__OPT_SP_CONTROL_TOKEN__", self.stop_token or "")
+        control_token = (
+            (self.stop_token or "") if is_loopback(self.client_address[0]) else ""
+        )
+        text = text.replace("__OPT_SP_CONTROL_TOKEN__", control_token)
         if filename in _DOCUMENTED_PAGES:
             body, toc = _render_documentation()
             text = text.replace("{{doc_body}}", body)
@@ -263,6 +352,10 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             return ""
 
     def do_POST(self) -> None:
+        if not self._check_host():
+            return
+        if not self._check_same_origin():
+            return
         request_path = urlsplit(self.path).path
         if request_path == "/api/file":
             self._overwrite_project_file()
@@ -301,7 +394,10 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             is_loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
         except ValueError:
             is_loopback = False
-        provided_token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        provided_token = auth[len("Bearer "):]
         return (
             self.stop_token is not None
             and is_loopback
@@ -571,11 +667,19 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         """Test configured endpoint, API key, and model connectivity."""
         if not self._local_only():
             return
+        if self.headers.get_content_type() != "application/json":
+            self._send_json(415, {"ok": False, "error": "expected_json"})
+            return
         try:
             length = int(self.headers.get("Content-Length", "0") or "0")
         except ValueError:
             length = 0
-        if 0 < length <= _MAX_DRAIN:
+        if length < 0 or length > _MAX_LLM_REQUEST:
+            if 0 < length <= _MAX_DRAIN:
+                self.rfile.read(length)
+            self._send_json(413, {"ok": False, "error": "input_too_large"})
+            return
+        if length > 0:
             try:
                 self.rfile.read(length)
             except OSError:
@@ -657,6 +761,9 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             path = candidate.resolve(strict=True)
             if not path.is_relative_to(self.project_root) or not path.is_file():
                 self._send_json(404, {"error": "Project file not found."})
+                return
+            if _path_has_disallowed_component(path, self.project_root):
+                self._send_json(403, {"error": "Access to hidden or ignored directories is disallowed."})
                 return
             mode = _SOURCE_MODES.get(path.suffix.lower())
             if mode is None:
@@ -754,6 +861,9 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             if not path.is_relative_to(self.project_root) or not path.is_file():
                 self._send_json(404, {"error": "Project file not found."})
                 return
+            if _path_has_disallowed_component(path, self.project_root):
+                self._send_json(403, {"error": "Overwriting files in hidden or ignored directories is disallowed."})
+                return
             if path.suffix.lower() not in _SOURCE_MODES:
                 self._send_json(415, {"error": "Unsupported project file type."})
                 return
@@ -822,6 +932,9 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             return
 
         target = parent / candidate.name
+        if _path_has_disallowed_component(target, self.project_root):
+            self._send_json(403, {"error": "Creating files in hidden or ignored directories is disallowed."})
+            return
         exists = {"error": "exists", "message": f"{relative_path} already exists."}
         if target.exists() or target.is_symlink():
             self._send_json(409, exists)
@@ -866,6 +979,7 @@ def server(
     _stop_token: str | None = None,
     _ready_file: Path | None = None,
     llm: "LLMConfig | dict | None" = None,
+    allowed_hosts: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[ThreadingHTTPServer, str] | None:
     if _stop_token is None:
         _stop_token = secrets.token_urlsafe(32)
@@ -878,6 +992,13 @@ def server(
         effective_llm = resolve_config(llm)
     except LLMError:
         effective_llm = LLMConfig()
+    normalized_allowed: set[str] = set()
+    if host and host not in ("0.0.0.0", "::"):
+        normalized_allowed.add(host.strip().lower().strip("[]"))
+    for item in allowed_hosts or ():
+        cleaned = item.strip().lower().strip("[]")
+        if cleaned:
+            normalized_allowed.add(cleaned)
     sync_gate = Gate()
     chat_gate = Gate()
     handler = partial(
@@ -886,6 +1007,7 @@ def server(
         project_root=Path.cwd().resolve(),
         project_files_enabled=allow_project_files,
         stop_token=_stop_token,
+        allowed_hosts=frozenset(normalized_allowed),
         llm_config=llm,
         llm_bucket=TokenBucket(effective_llm.rate_limit_rpm, effective_llm.rate_limit_burst),
         llm_gate=sync_gate,
@@ -976,6 +1098,9 @@ def _serve_background(
     port: int,
     state_file: Path,
     ready_file: Path,
+    *,
+    llm: "LLMConfig | dict | None" = None,
+    allowed_hosts: tuple[str, ...] | list[str] | None = None,
 ) -> None:
     token = _load_management_file(state_file)
     try:
@@ -986,6 +1111,8 @@ def _serve_background(
             blocking=True,
             _stop_token=token,
             _ready_file=ready_file,
+            llm=llm,
+            allowed_hosts=allowed_hosts,
         )
     finally:
         ready_file.unlink(missing_ok=True)
@@ -1141,6 +1268,12 @@ def _cli() -> None:
         action="store_true",
         help="Allow project file browsing when binding to a non-loopback host.",
     )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Additional Host header value allowed to reach OPT_SP (e.g. a port-forwarding proxy host).",
+    )
     parser.add_argument("--_background-token-file", help=argparse.SUPPRESS)
     parser.add_argument("--_background-ready-file", help=argparse.SUPPRESS)
     parser.add_argument("--llm-base-url", help="OpenAI-compatible endpoint for the AI mirror sync.")
@@ -1184,6 +1317,8 @@ def _cli() -> None:
             args.port,
             Path(args._background_token_file),
             Path(args._background_ready_file),
+            llm=llm_overrides or None,
+            allowed_hosts=args.allowed_host or None,
         )
         return
     if args.stop:
@@ -1201,6 +1336,8 @@ def _cli() -> None:
             llm_flags += ["--llm-verify-mode", args.llm_verify_mode]
         if args.llm_api_key_file:
             llm_flags += ["--llm-api-key-file", args.llm_api_key_file]
+        for allowed in args.allowed_host:
+            llm_flags += ["--allowed-host", allowed]
         _start_background(args.host, args.port, not args.no_browser, llm_flags)
         return
     server(
@@ -1209,6 +1346,7 @@ def _cli() -> None:
         open_browser=not args.no_browser,
         allow_project_files=True if args.allow_project_files else None,
         llm=llm_overrides or None,
+        allowed_hosts=args.allowed_host or None,
     )
 
 
