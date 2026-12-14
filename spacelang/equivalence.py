@@ -851,7 +851,7 @@ def _check_method_call(
             raise SandboxAbort("unsafe_operation", "custom translate mapping is disallowed in sandbox")
         return
     if (method_name == "extend" and isinstance(receiver, (list, bytearray))) or (
-        method_name in ("update", "union", "symmetric_difference_update")
+        method_name in ("update", "union", "symmetric_difference", "symmetric_difference_update")
         and isinstance(receiver, (dict, set, frozenset))
     ):
         total = len(receiver)

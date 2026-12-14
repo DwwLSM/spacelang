@@ -282,6 +282,8 @@ def test_cli_trace_sandbox_default_allow_unsafe_and_json_hardening(tmp_path: Pat
     assert len(wb["trace"]) == 30
 
     # 6. SafeTracedVM bounds _safe_repr length and caps heap snapshot at 256 objects.
+    from spacelang.equivalence import SandboxConfig
+    from spacelang.errors import SandboxAbort
     from spacelang.pyfront import compile_py
 
     big_heap = compile_py("xs = [[i] for i in range(400)]\ns = 'a' * 500\n")
@@ -290,3 +292,15 @@ def test_cli_trace_sandbox_default_allow_unsafe_and_json_hardening(tmp_path: Pat
     last = tvm.get_trace()[-1]
     assert len(last["heap"]) <= 256
     assert len(last["globals"]["s"]["repr"]) <= 220
+
+    # 7. SafeTracedVM honors an explicit SandboxConfig.max_steps when max_steps is None.
+    inf_compiled = compile_py("while True:\n    x = 1\n")
+    tvm_cfg = SafeTracedVM(
+        inf_compiled,
+        max_steps=None,
+        config=SandboxConfig(max_steps=25, max_seconds=0.0),
+    )
+    with pytest.raises(SandboxAbort) as abort_exc:
+        tvm_cfg.run()
+    assert abort_exc.value.code == "step_limit"
+    assert len(tvm_cfg.get_trace()) <= 25

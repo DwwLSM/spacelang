@@ -329,21 +329,21 @@ class _CppEmitter:
                 self.emit(f"    g_{gid}_init = false;")
             self.emit("}")
             self.emit("static PyObject* sp_export_globals() {")
-            self.emit("    PyObject* dict = PyDict_New();")
-            self.emit("    if (!dict) return nullptr;")
+            self.emit("    sp::PyRef dict(PyDict_New());")
+            self.emit("    if (!dict.ptr) return nullptr;")
             for gid in sorted_gids:
                 gname = self.module.id_to_name.get(gid, f"g_{gid}")
                 gty = self.mtypes.global_types.get(gid, ValType.ANY)
                 self.emit(f"    if (g_{gid}_init) {{")
                 self.emit(f"        const std::string gkey_s = {_cpp_str_literal(gname)};")
                 self.emit("        sp::PyRef gkey(PyUnicode_FromStringAndSize(gkey_s.data(), static_cast<Py_ssize_t>(gkey_s.size())));")
-                self.emit("        if (!gkey.ptr) { Py_DECREF(dict); return nullptr; }")
+                self.emit("        if (!gkey.ptr) return nullptr;")
                 self.emit(f"        sp::PyRef val({_box_expr(f'g_{gid}', gty)}.to_python_new_ref());")
-                self.emit("        if (PyDict_SetItem(dict, gkey.ptr, val.ptr) < 0) {")
-                self.emit("            Py_DECREF(dict); return nullptr;")
+                self.emit("        if (PyDict_SetItem(dict.ptr, gkey.ptr, val.ptr) < 0) {")
+                self.emit("            return nullptr;")
                 self.emit("        }")
                 self.emit("    }")
-            self.emit("    return dict;")
+            self.emit("    return dict.release();")
             self.emit("}")
             self.emit("static void sp_sync_globals_from_dict(PyObject* dict) {")
             self.emit("    (void)dict;")
@@ -620,8 +620,9 @@ class _CppEmitter:
                 self.emit(f"L_try_done_{rid}: ;")
 
             self.emit(f"{indent}}}")
-            self.emit(f"{indent}{self._mark_goto(f'L_bb{reg.end_block_id}')}")
-            jumped_blocks.add(reg.end_block_id)
+            if reg.end_block_id >= 0:
+                self.emit(f"{indent}{self._mark_goto(f'L_bb{reg.end_block_id}')}")
+                jumped_blocks.add(reg.end_block_id)
 
         all_reachable = [
             blk.block_id
@@ -630,7 +631,8 @@ class _CppEmitter:
         ]
         # Ensure end_block_ids of all try regions have labels.
         for r in fn.try_regions:
-            jumped_blocks.add(r.end_block_id)
+            if r.end_block_id >= 0:
+                jumped_blocks.add(r.end_block_id)
         emit_block_subset(all_reachable, None, "top", "    ")
 
     def _emit_ops_list(

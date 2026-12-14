@@ -317,7 +317,10 @@ def test_aot_standalone_hardening_edge_cases(tmp_path: Path):
         "cyc_eq = (cyc == cyc)\n"
         "cond = True\n"
         "print(1, 2, sep=('-' if cond else ','))\n"
-        "print(a, s1, len(d), u1, sp1, cyc_eq, (-1) << 63)\n"
+        "e_str = '' * (1 << 62)\n"
+        "e_lst = [] * (1 << 62)\n"
+        "e_tup = () * (1 << 62)\n"
+        "print(a, s1, len(d), u1, sp1, cyc_eq, (-1) << 63, len(e_str), len(e_lst), len(e_tup))\n"
     )
     expected = _run_py_and_vms(src)
     proc, _ = _build_and_run_standalone(src, tmp_path, name="hardening_ok")

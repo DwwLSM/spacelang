@@ -153,7 +153,7 @@ struct Value {
         if (tag == Tag::PYOBJ) {
             PyObject* old_obj = data.obj;
             tag = Tag::NONE;
-            Py_DECREF(old_obj);
+            Py_XDECREF(old_obj);
         }
     }
 

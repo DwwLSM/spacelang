@@ -51,7 +51,7 @@ class _TracedMixin:
             raise ValueError("max_steps must be non-negative")
         self.trace: list[dict[str, Any]] = []
         self._executing_ip = 0
-        self._max_steps = max_steps
+        self._trace_max_steps = max_steps
         self._include_heap = include_heap
         self._steps_seen = 0
         self.truncated = False
@@ -186,7 +186,7 @@ class TracedVM(_TracedMixin, VM):
         return self._output.getvalue()
 
     def _before_step(self, instr: Instr) -> None:
-        if self._max_steps is not None and self._steps_seen >= self._max_steps:
+        if self._trace_max_steps is not None and self._steps_seen >= self._trace_max_steps:
             self.truncated = True
             raise _TraceStepLimit()
         self._steps_seen += 1
@@ -222,7 +222,11 @@ class SafeTracedVM(_TracedMixin, SafeVM):
             raise ValueError("max_steps must be non-negative")
         cfg = config if config is not None else SandboxConfig(max_seconds=0.0)
         self._sandbox_env = SandboxEnv.create(stdin_lines=stdin_lines, config=cfg)
-        safe_step_cap = (max_steps + 1) if max_steps is not None else max(cfg.max_steps, 1_000_000)
+        safe_step_cap = (
+            (max_steps + 1)
+            if max_steps is not None
+            else (config.max_steps if config is not None else max(cfg.max_steps, 1_000_000))
+        )
         SafeVM.__init__(
             self,
             program,
@@ -238,7 +242,7 @@ class SafeTracedVM(_TracedMixin, SafeVM):
         return self._sandbox_env.stdout()
 
     def _before_step(self, instr: Instr) -> None:
-        if self._max_steps is not None and self._steps_seen >= self._max_steps:
+        if self._trace_max_steps is not None and self._steps_seen >= self._trace_max_steps:
             self.truncated = True
             raise _TraceStepLimit()
         self._steps_seen += 1

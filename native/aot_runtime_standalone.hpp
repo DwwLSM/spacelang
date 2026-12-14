@@ -1331,10 +1331,10 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
         const auto repeat_seq = [](const Value& seq, std::int64_t count) -> Value {
             if (seq.tag == Tag::Str) {
                 std::string out;
-                if (count > 0) {
-                    const auto& s = as_str(seq).text;
+                const auto& s = as_str(seq).text;
+                if (count > 0 && !s.empty()) {
                     const auto ucount = static_cast<std::uint64_t>(count);
-                    if (!s.empty() && ucount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / s.size())) {
+                    if (ucount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / s.size())) {
                         throw Error("OverflowError: repeated string is too long");
                     }
                     out.reserve(s.size() * static_cast<std::size_t>(ucount));
@@ -1345,9 +1345,9 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
             if (seq.tag == Tag::List || seq.tag == Tag::Tuple) {
                 const auto& src = seq.tag == Tag::List ? as_list(seq).items : as_tuple(seq).items;
                 std::vector<Value> out;
-                if (count > 0) {
+                if (count > 0 && !src.empty()) {
                     const auto ucount = static_cast<std::uint64_t>(count);
-                    if (!src.empty() && ucount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / src.size())) {
+                    if (ucount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / src.size())) {
                         throw Error("OverflowError: repeated sequence is too long");
                     }
                     out.reserve(src.size() * static_cast<std::size_t>(ucount));

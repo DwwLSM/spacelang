@@ -76,6 +76,12 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _unquote_win_token(tok: str) -> str:
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+        return tok[1:-1]
+    return tok
+
+
 def _resolve_cxx_argv(explicit: str | None = None) -> list[str]:
     """Locate a C++ compiler invocation (`explicit`, `$CXX`, or system PATH), supporting wrapper flags."""
     candidates: list[str] = []
@@ -97,7 +103,9 @@ def _resolve_cxx_argv(explicit: str | None = None) -> list[str]:
             parts = shlex.split(cand, posix=(os.name != "nt"))
         except ValueError:
             parts = []
-        if len(parts) > 1:
+        if os.name == "nt":
+            parts = [_unquote_win_token(tok) for tok in parts]
+        if parts:
             exe = parts[0]
             if Path(exe).is_file():
                 return [str(Path(exe)), *parts[1:]]
@@ -164,6 +172,7 @@ def _build_compile_command(
     options: AOTOptions,
     *,
     msvc_obj_path: Path | None = None,
+    msvc_implib_path: Path | None = None,
 ) -> list[str]:
     root = _repo_root()
     native_dir = root / "native"
@@ -196,6 +205,8 @@ def _build_compile_command(
                     f"/Fe:{out_path}",
                 ]
             )
+            if msvc_implib_path is not None:
+                cmd.extend(["/link", f"/IMPLIB:{msvc_implib_path}"])
         return cmd
 
     cmd = [
@@ -300,6 +311,7 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
 
     temp_cpp: Path | None = None
     msvc_obj: Path | None = None
+    msvc_implib: Path | None = None
     if options.emit_cpp_path is not None:
         cpp_path = options.emit_cpp_path
         cpp_path.parent.mkdir(parents=True, exist_ok=True)
@@ -313,6 +325,8 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
         obj_fd, obj_name = tempfile.mkstemp(prefix="spacelang_aot_", suffix=".obj")
         os.close(obj_fd)
         msvc_obj = Path(obj_name)
+        if options.target == "pyext":
+            msvc_implib = msvc_obj.with_suffix(".lib")
 
     succeeded = False
     try:
@@ -323,6 +337,7 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
             out_path,
             options,
             msvc_obj_path=msvc_obj,
+            msvc_implib_path=msvc_implib,
         )
         t0 = time.perf_counter()
         proc = subprocess.run(
@@ -340,16 +355,17 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
         warnings = [line for line in (proc.stderr or "").splitlines() if line.strip()]
         succeeded = True
     finally:
-        if temp_cpp is not None:
-            try:
-                temp_cpp.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if msvc_obj is not None:
-            try:
-                msvc_obj.unlink(missing_ok=True)
-            except OSError:
-                pass
+        for tmp_path in (
+            temp_cpp,
+            msvc_obj,
+            msvc_implib,
+            msvc_implib.with_suffix(".exp") if msvc_implib is not None else None,
+        ):
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if not succeeded and auto_tmp_dir is not None:
             shutil.rmtree(auto_tmp_dir, ignore_errors=True)
 
@@ -431,14 +447,15 @@ def _resolve_cache_dir(explicit: Path | None) -> Path:
 
 
 def _ensure_private_cache_dir(cdir: Path, *, enforce_mode: bool) -> Path:
+    created = False
     if cdir.exists() or cdir.is_symlink():
         st = os.lstat(cdir)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise AOTError(f"AOT cache path is not a regular directory: {cdir}")
     else:
+        created = True
         if os.name != "nt":
             cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(cdir, 0o700)
         else:
             cdir.mkdir(parents=True, exist_ok=True)
     st = os.lstat(cdir)
@@ -448,7 +465,7 @@ def _ensure_private_cache_dir(cdir: Path, *, enforce_mode: bool) -> Path:
         getuid = getattr(os, "getuid", None)
         if getuid is not None and st.st_uid != getuid():
             raise AOTError(f"AOT cache directory is not owned by current user: {cdir}")
-        if enforce_mode and (st.st_mode & 0o077) != 0:
+        if (enforce_mode or created) and (st.st_mode & 0o077) != 0:
             try:
                 os.chmod(cdir, 0o700)
                 st = os.lstat(cdir)
@@ -544,6 +561,12 @@ def run_aot_cached(
             except OSError:
                 pass
             raise
+        finally:
+            for sidecar_suffix in (".exp", ".lib"):
+                try:
+                    stage_path.with_suffix(sidecar_suffix).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     mod = load_pyext_module(ext_path, mod_name)
     return mod.run(init_globals)

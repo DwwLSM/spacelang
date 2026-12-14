@@ -482,3 +482,193 @@ def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
     )
     with pytest.raises(OverflowError):
         mod5.run()
+
+
+@needs_cxx
+def test_aot_pyext_nested_finally_override_order(tmp_path: Path):
+    """Verify record_finally_override matches CPython for both nested finally shapes."""
+    # Shape B: finally-inside-finally during unwind -> innermost finally (E3) MUST win over E2.
+    prog_inner_in_finally = assemble(
+        """
+        TRY 0 outer_fin
+            PUSH_STR "E1"
+            RAISE
+            END_TRY
+        .label outer_fin
+            TRY 0 inner_fin
+                PUSH_STR "E2"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_STR "E3"
+                RAISE
+                END_TRY
+            END_TRY
+        HALT
+        """
+    )
+    mod_b, _ = _build_and_load_pyext(
+        prog_inner_in_finally,
+        tmp_path,
+        mod_name="sp_fin_in_fin",
+    )
+    with pytest.raises(RuntimeError, match="E3"):
+        mod_b.run()
+
+    # Shape A: sequential nested try/finally -> outer finally (E3) replaces inner finally (E2).
+    prog_seq_finally = assemble(
+        """
+        TRY 0 outer_fin
+            TRY 0 inner_fin
+                PUSH_STR "E1"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_STR "E2"
+                RAISE
+                END_TRY
+            END_TRY
+        .label outer_fin
+            PUSH_STR "E3"
+            RAISE
+            END_TRY
+        HALT
+        """
+    )
+    mod_a, _ = _build_and_load_pyext(
+        prog_seq_finally,
+        tmp_path,
+        mod_name="sp_fin_seq",
+    )
+    with pytest.raises(RuntimeError, match="E3"):
+        mod_a.run()
+
+    # Shape B with BaseException (SystemExit) in inner finally -> preserved over outer finally Exception.
+    prog_base_in_fin = assemble(
+        """
+        TRY 0 outer_fin
+            PUSH_STR "E1"
+            RAISE
+            END_TRY
+        .label outer_fin
+            TRY 0 inner_fin
+                PUSH_STR "E2"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_INT 11
+                CALL_BUILTIN 30 1
+                STACK 3
+                END_TRY
+            END_TRY
+        HALT
+        """
+    )
+    mod_c, _ = _build_and_load_pyext(
+        prog_base_in_fin,
+        tmp_path,
+        mod_name="sp_fin_in_fin_base",
+    )
+    with pytest.raises(SystemExit) as sysexit_exc:
+        mod_c.run()
+    assert sysexit_exc.value.code == 11
+
+
+def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify quoted Windows $CXX, MSVC /IMPLIB & sidecar cleanup, POSIX lstat order, and RAII dict."""
+    import stat as stat_mod
+
+    from spacelang.aot import driver as aot_driver
+    from spacelang.aot.cfg_ir import lower_program_to_mid_ir
+    from spacelang.aot.codegen_cpp import emit_cpp_from_mid
+
+    # 1. sp_export_globals() uses sp::PyRef RAII for dict (no raw Py_DECREF(dict)).
+    mid = lower_program_to_mid_ir(compile_py("x = 1\ny = 'hi'\n"))
+    cg = emit_cpp_from_mid(mid, target="pyext", module_name="sp_raii_dict")
+    assert "sp::PyRef dict(PyDict_New());" in cg.cpp_source
+    assert "return dict.release();" in cg.cpp_source
+    assert "Py_DECREF(dict)" not in cg.cpp_source
+
+    # 2. Quoted Windows $CXX resolves both single-token and multi-token paths cleanly.
+    fake_dir = tmp_path / "Program Files" / "LLVM"
+    fake_dir.mkdir(parents=True)
+    fake_cxx = fake_dir / "clang++.exe"
+    fake_cxx.write_text("", encoding="utf-8")
+    monkeypatch.setattr(aot_driver.os, "name", "nt")
+    assert aot_driver._resolve_cxx_argv(f'"{fake_cxx}"') == [str(fake_cxx)]
+    assert aot_driver._resolve_cxx_argv(f'"{fake_cxx}" -DMACRO=1') == [str(fake_cxx), "-DMACRO=1"]
+
+    # 3. MSVC /LD command appends /link /IMPLIB:<temp> when msvc_implib_path is given.
+    implib = tmp_path / "temp_stage.lib"
+    cmd = aot_driver._build_compile_command(
+        ["cl.exe"],
+        tmp_path / "mod.cpp",
+        tmp_path / "mod.pyd",
+        AOTOptions(target="pyext"),
+        msvc_obj_path=tmp_path / "temp_stage.obj",
+        msvc_implib_path=implib,
+    )
+    assert "/LD" in cmd
+    assert "/link" in cmd
+    assert f"/IMPLIB:{implib}" in cmd
+
+    # 4. run_aot_cached cleans up .exp/.lib sidecars left next to stage_path.
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    captured_stage: list[Path] = []
+
+    def fake_build_aot(program, opts):
+        assert opts.output_path is not None
+        captured_stage.append(opts.output_path)
+        opts.output_path.write_bytes(b"fake_pyd")
+        opts.output_path.with_suffix(".exp").write_bytes(b"fake_exp")
+        opts.output_path.with_suffix(".lib").write_bytes(b"fake_lib")
+        return aot_driver.AOTResult(
+            target="pyext",
+            int_mode="checked",
+            std="c++17",
+            cpp_path=None,
+            output_path=opts.output_path,
+            module_name=opts.module_name or "m",
+            cpp_source="",
+        )
+
+    class _FakeMod:
+        @staticmethod
+        def run(init_globals=None):
+            return (42, {"x": 42})
+
+    monkeypatch.setattr(aot_driver, "_resolve_cxx_argv", lambda cxx=None: [str(fake_cxx)])
+    monkeypatch.setattr(aot_driver, "build_aot", fake_build_aot)
+    monkeypatch.setattr(aot_driver, "load_pyext_module", lambda path, name: _FakeMod)
+    ret, globs = aot_driver.run_aot_cached(compile_py("x = 42\n"), cache_dir=cache_dir)
+    assert ret == 42 and globs == {"x": 42}
+    assert len(captured_stage) == 1
+    assert not captured_stage[0].with_suffix(".exp").exists()
+    assert not captured_stage[0].with_suffix(".lib").exists()
+
+    # 5. POSIX _ensure_private_cache_dir never calls os.chmod before os.lstat verifies the path.
+    events: list[str] = []
+    posix_dir = tmp_path / "new_posix_cache"
+
+    class _FakeStat:
+        def __init__(self, mode: int, uid: int):
+            self.st_mode = mode
+            self.st_uid = uid
+
+    mode_box = [stat_mod.S_IFDIR | 0o755]
+
+    def fake_lstat(path):
+        events.append("lstat")
+        return _FakeStat(mode_box[0], 1000)
+
+    def fake_chmod(path, mode):
+        events.append("chmod")
+        mode_box[0] = stat_mod.S_IFDIR | mode
+
+    monkeypatch.setattr(aot_driver.os, "name", "posix")
+    monkeypatch.setattr(aot_driver.os, "lstat", fake_lstat)
+    monkeypatch.setattr(aot_driver.os, "chmod", fake_chmod)
+    monkeypatch.setattr(aot_driver.os, "getuid", lambda: 1000, raising=False)
+    aot_driver._ensure_private_cache_dir(posix_dir, enforce_mode=True)
+    assert events == ["lstat", "chmod", "lstat"]

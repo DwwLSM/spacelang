@@ -1319,7 +1319,8 @@ void check_sandbox_method_call(
         return;
     }
     if ((method_name == "extend" && (PyList_Check(recv) || PyByteArray_Check(recv)))
-        || ((method_name == "update" || method_name == "union" || method_name == "symmetric_difference_update")
+        || ((method_name == "update" || method_name == "union"
+             || method_name == "symmetric_difference" || method_name == "symmetric_difference_update")
             && (PyDict_Check(recv) || PyAnySet_Check(recv)))) {
         const Py_ssize_t recv_len = PyObject_Size(recv);
         if (recv_len < 0) {

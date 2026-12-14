@@ -1409,6 +1409,8 @@ def test_deep_review_b2_sandbox_parity_and_unsized_iterators(engine: str) -> Non
         ("ba[0:0] = gen\n", lambda: (0 for _ in range(10**9)), lambda: {"ba": bytearray()}),
         ("xs = []\nxs.extend(gen)\n", lambda: (i for i in range(10**9)), None),
         ("s = set()\ns.symmetric_difference_update(gen)\n", lambda: (i for i in range(10**9)), None),
+        ("s = set()\nr = s.symmetric_difference(gen)\n", lambda: (i for i in range(10**9)), None),
+        ("r = fs.symmetric_difference(gen)\n", lambda: (i for i in range(10**9)), lambda: {"fs": frozenset()}),
         ("d = type({})(gen)\n", lambda: ((i, i) for i in range(10**9)), None),
         ("b = type((0).to_bytes(1, 'big'))(gen)\n", lambda: (0 for _ in range(10**9)), None),
     )
@@ -1433,6 +1435,11 @@ def test_deep_review_b2_sandbox_parity_and_unsized_iterators(engine: str) -> Non
     assert bytes(g_ba["ba"]) == b"aCCb"
     g_str = run_with_gen("g_repr = str(gen)\n", lambda: (i for i in range(10**9)))
     assert "generator" in g_str["g_repr"]
+    g_symdiff = run_with_gen(
+        "s = {1, 2}\nr = s.symmetric_difference(gen)\n",
+        lambda: (i for i in range(2, 5)),
+    )
+    assert g_symdiff["r"] == {1, 3, 4}
 
 
 

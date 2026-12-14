@@ -150,16 +150,12 @@ inline PyException& tls_finally_override() noexcept {
     return slot;
 }
 
-inline void set_finally_override(const PyException& e) noexcept {
-    tls_finally_override() = e;
-    has_finally_override_flag() = true;
-    has_base_finally_override_flag() = false;
-}
-
-inline void set_base_finally_override(const PyBaseException& e) noexcept {
-    tls_finally_override() = e.inner;
-    has_finally_override_flag() = true;
-    has_base_finally_override_flag() = true;
+inline void record_finally_override(const PyException& e, bool is_base = false) noexcept {
+    if (!has_finally_override_flag()) {
+        tls_finally_override() = e;
+        has_finally_override_flag() = true;
+        has_base_finally_override_flag() = is_base;
+    }
 }
 
 inline bool consume_finally_override(PyException& out, bool& is_base) noexcept {
@@ -242,15 +238,15 @@ struct FinallyGuard {
                     restore_finally_override_state(true, prev_base, std::move(prev_exc));
                 }
             } catch (const PyException& replacement) {
-                set_finally_override(replacement);
+                record_finally_override(replacement, false);
             } catch (const PyBaseException& replacement) {
-                set_base_finally_override(replacement);
+                record_finally_override(replacement.inner, true);
             } catch (const std::exception& replacement) {
                 PyErr_SetString(PyExc_RuntimeError, replacement.what());
-                set_finally_override(PyException::fetch_current());
+                record_finally_override(PyException::fetch_current(), false);
             } catch (...) {
                 PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in finally");
-                set_finally_override(PyException::fetch_current());
+                record_finally_override(PyException::fetch_current(), false);
             }
         }
     }
@@ -603,7 +599,7 @@ struct Value {
         if (tag == Tag::PYOBJ && Py_IsInitialized()) {
             PyObject* old_obj = data.obj;
             tag = Tag::NONE;
-            Py_DECREF(old_obj);
+            Py_XDECREF(old_obj);
         }
     }
 

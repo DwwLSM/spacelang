@@ -1042,10 +1042,11 @@ def _lower_function(
                 catch_bid = get_fallthrough_block(catch_ip) if catch_ip != 0 else -1
                 finally_bid = get_fallthrough_block(finally_ip) if finally_ip != 0 else -1
                 end_bid = get_fallthrough_block(tend_ip)
+                reachable_end_bid = end_bid if end_bid in entry_depths else -1
                 _emit_slot_sync(ops, stack, len(stack), alloc_reg, ln, cur_ip)
                 blk.terminator = Terminator(
                     "try_enter",
-                    (cur_ip, body_bid, catch_bid, finally_bid, end_bid),
+                    (cur_ip, body_bid, catch_bid, finally_bid, reachable_end_bid),
                     ln,
                     cur_ip,
                 )
@@ -1054,7 +1055,8 @@ def _lower_function(
                     blk.succs.append(catch_bid)
                 if finally_bid >= 0:
                     blk.succs.append(finally_bid)
-                blk.succs.append(end_bid)
+                if reachable_end_bid >= 0:
+                    blk.succs.append(reachable_end_bid)
                 terminated = True
                 break
 
@@ -1393,6 +1395,7 @@ def _validate_try_regions(
         try_bid = ip_to_block[try_ip]
         if try_bid not in reachable_bids:
             continue
+        end_bid = get_fallthrough_block(end_ip)
         reg = TryRegion(
             region_id=idx,
             try_ip=try_ip,
@@ -1403,7 +1406,7 @@ def _validate_try_regions(
             body_entry_block_id=get_fallthrough_block(try_ip + 1),
             catch_block_id=get_fallthrough_block(catch_ip) if catch_ip != 0 else -1,
             finally_block_id=get_fallthrough_block(finally_ip) if finally_ip != 0 else -1,
-            end_block_id=get_fallthrough_block(end_ip),
+            end_block_id=end_bid if end_bid in reachable_bids else -1,
         )
         regions.append(reg)
 
