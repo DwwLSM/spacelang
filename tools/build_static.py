@@ -28,6 +28,7 @@ PYODIDE_FILES = tuple(PYODIDE_SHA256)
 # Server-, CLI-, and native-extension-only modules that are never imported in Pyodide.
 PYODIDE_EXCLUDED_MODULES = frozenset(
     {
+        "cli_tools.py",
         "compress.py",
         "llm_client.py",
         "main.py",

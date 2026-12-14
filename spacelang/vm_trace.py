@@ -23,14 +23,34 @@ from .ir import Instr, OP
 from .vm_py import Cell, Closure, Frame, VM
 
 
+class _TraceStepLimit(BaseException):
+    """Internal control-flow signal when TracedVM reaches its step budget."""
+
+
 class TracedVM(VM):
-    def __init__(self, program):
+    def __init__(
+        self,
+        program,
+        *,
+        max_steps: int | None = None,
+        include_heap: bool = True,
+    ):
         super().__init__(program)
+        if max_steps is not None and max_steps < 0:
+            raise ValueError("max_steps must be non-negative")
         self.trace: list[dict[str, Any]] = []
         self._output = StringIO()
         self._executing_ip = 0
+        self._max_steps = max_steps
+        self._include_heap = include_heap
+        self._steps_seen = 0
+        self.truncated = False
 
     def _before_step(self, instr: Instr) -> None:
+        if self._max_steps is not None and self._steps_seen >= self._max_steps:
+            self.truncated = True
+            raise _TraceStepLimit()
+        self._steps_seen += 1
         self._executing_ip = self.ip
 
     @staticmethod
@@ -117,10 +137,11 @@ class TracedVM(VM):
             opcode = str(instr.op)
         arg = instr.args[0] if instr.args else None
         frames = [self._frame_snapshot(frame) for frame in self.call_stack]
-        roots = list(self.stack) + list(self.globals_.values())
-        for frame in self.call_stack:
-            roots.extend(frame.locals)
-            roots.extend(frame.closure_cells)
+        roots = list(self.stack) + list(self.globals_.values()) if self._include_heap else []
+        if self._include_heap:
+            for frame in self.call_stack:
+                roots.extend(frame.locals)
+                roots.extend(frame.closure_cells)
         self.trace.append({
             "step": len(self.trace),
             "ip": ip,
@@ -133,17 +154,23 @@ class TracedVM(VM):
                 name: self._snapshot_value(value)
                 for name, value in self.globals_.items()
             },
-            "heap": self._collect_heap(roots),
+            "heap": self._collect_heap(roots) if self._include_heap else {},
             "output": self._output.getvalue(),
             "error": None if error is None else str(error),
         })
 
     def run(self):
         with redirect_stdout(self._output):
-            return super().run()
+            try:
+                return super().run()
+            except _TraceStepLimit:
+                return None
 
     def get_trace(self) -> list[dict[str, Any]]:
         return self.trace
+
+    def get_output(self) -> str:
+        return self._output.getvalue()
 
 
 __all__ = ["TracedVM"]

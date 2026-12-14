@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 from .asm import assemble
+from .cli_tools import dispatch_subcommand, register_subcommands
 from .compress import pack_file, unpack_bytes, unpack_file
 from .disasm import disassemble
 from .encoder import encode
@@ -112,6 +113,8 @@ def _build_parser() -> argparse.ArgumentParser:
     unpack_command = commands.add_parser("unpack", help="decompress a .spz file into .sp")
     unpack_command.add_argument("src", type=Path)
     unpack_command.add_argument("dst", nargs="?", type=Path)
+
+    register_subcommands(commands)
     return parser
 
 
@@ -155,6 +158,10 @@ def main(argv: list[str] | None = None) -> int:
         destination = args.dst or args.src.with_suffix(".sp")
         unpack_file(args.src, destination)
         return 0
+
+    handled = dispatch_subcommand(args)
+    if handled is not None:
+        return handled
 
     parser.error(f"unknown command {args.command}")
     return 2

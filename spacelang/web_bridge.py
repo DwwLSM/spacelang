@@ -204,45 +204,26 @@ def _first_difference(want, got) -> dict | None:
     return None
 
 
-def verify_py(
-    py_src: str,
-    spasm_src: str,
+def verify_programs(
+    want_program,
+    got_program,
     *,
     mode: str = "behavioral",
     engine: str = "auto",
+    max_steps: int | None = None,
+    max_seconds: float | None = None,
+    strict_globals: bool = False,
 ) -> dict[str, Any]:
-    """Check that a proposed Python mirror matches the target assembly.
-
-    Always runs fast-path canonical instruction equality first. When
-    ``mode == "exact"``, any instruction difference is rejected. When
-    ``mode == "behavioral"`` (default), differing instructions are checked
-    with sandboxed differential execution across top-level runs, scripted
-    ``input()`` feeds, and generated function arguments.
-    """
+    """Compare two compiled Programs using exact canonical equality and optional behavioral tests."""
     if mode not in VERIFY_MODES:
         return VerifyReport(
             ok=False,
             error="bad_config",
             detail=f"unsupported verify mode {mode!r}",
         ).to_dict()
-    try:
-        want_program = assemble(spasm_src)
-        want = canon(want_program)
-    except Exception:
-        return VerifyReport(
-            ok=False,
-            error="assembly_unparsable",
-            detail=traceback.format_exc(),
-        ).to_dict()
-    try:
-        got_program = compile_py(py_src)
-        got = canon(got_program)
-    except Exception:
-        return VerifyReport(
-            ok=False,
-            error="python_unparsable",
-            detail=traceback.format_exc(),
-        ).to_dict()
+
+    want = canon(want_program)
+    got = canon(got_program)
 
     if want == got:
         return VerifyReport(
@@ -262,7 +243,12 @@ def verify_py(
             error="not_equivalent",
         ).to_dict()
 
-    report = verify_behavioral(want_program, got_program, engine=engine)
+    kwargs: dict[str, Any] = {"engine": engine, "strict_globals": strict_globals}
+    if max_steps is not None:
+        kwargs["max_steps"] = max_steps
+    if max_seconds is not None:
+        kwargs["max_seconds"] = max_seconds
+    report = verify_behavioral(want_program, got_program, **kwargs)
     summary = {
         "engine": report.get("engine"),
         "cases_run": report.get("cases_run", 0),
@@ -291,12 +277,65 @@ def verify_py(
     ).to_dict()
 
 
+def verify_py(
+    py_src: str,
+    spasm_src: str,
+    *,
+    mode: str = "behavioral",
+    engine: str = "auto",
+    max_steps: int | None = None,
+    max_seconds: float | None = None,
+    strict_globals: bool = False,
+) -> dict[str, Any]:
+    """Check that a proposed Python mirror matches the target assembly.
+
+    Always runs fast-path canonical instruction equality first. When
+    ``mode == "exact"``, any instruction difference is rejected. When
+    ``mode == "behavioral"`` (default), differing instructions are checked
+    with sandboxed differential execution across top-level runs, scripted
+    ``input()`` feeds, and generated function arguments.
+    """
+    if mode not in VERIFY_MODES:
+        return VerifyReport(
+            ok=False,
+            error="bad_config",
+            detail=f"unsupported verify mode {mode!r}",
+        ).to_dict()
+    try:
+        want_program = assemble(spasm_src)
+    except Exception:
+        return VerifyReport(
+            ok=False,
+            error="assembly_unparsable",
+            detail=traceback.format_exc(),
+        ).to_dict()
+    try:
+        got_program = compile_py(py_src)
+    except Exception:
+        return VerifyReport(
+            ok=False,
+            error="python_unparsable",
+            detail=traceback.format_exc(),
+        ).to_dict()
+
+    return verify_programs(
+        want_program,
+        got_program,
+        mode=mode,
+        engine=engine,
+        max_steps=max_steps,
+        max_seconds=max_seconds,
+        strict_globals=strict_globals,
+    )
+
+
 __all__ = [
     "VERIFY_MODES",
     "VerifyReport",
     "trace_program",
     "convert",
     "annotate",
+    "verify_programs",
     "verify_py",
     "canon",
 ]
