@@ -725,6 +725,101 @@ def register_subcommands(commands: argparse._SubParsersAction) -> None:
     conv_cmd.add_argument("-o", "--output", type=Path, default=None)
     conv_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
 
+    aot_cmd = commands.add_parser(
+        "aot",
+        help="ahead-of-time compile a SpaceLang program to C++ / native executable / CPython extension",
+    )
+    aot_cmd.add_argument("source", help="program path (or '-' for stdin)")
+    aot_cmd.add_argument("-o", "--output", type=Path, default=None, help="output executable or extension path")
+    aot_cmd.add_argument("--format", choices=("auto", "py", "asm", "sp", "spz"), default="auto")
+    aot_cmd.add_argument("--target", choices=("standalone", "pyext"), default="standalone")
+    aot_cmd.add_argument("--int-mode", choices=("checked", "fast-i64"), default="checked")
+    aot_cmd.add_argument("--std", choices=("c++17", "c++20", "c++23"), default="c++17")
+    aot_cmd.add_argument("--O", dest="opt_level", type=int, choices=(0, 1, 2, 3), default=2)
+    aot_cmd.add_argument("--emit-cpp", type=Path, default=None, help="write generated C++ source to PATH")
+    aot_cmd.add_argument("--no-optimize", action="store_true", help="skip Core IR peephole optimization")
+    aot_cmd.add_argument("--module-name", default=None, help="extension module name for --target=pyext")
+    aot_cmd.add_argument("--cxx", default=None, help="explicit C++ compiler executable path")
+    aot_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+
+
+def run_aot(args: argparse.Namespace) -> int:
+    from .aot import AOTError, AOTOptions, build_aot, default_output_path
+
+    try:
+        program, fmt, _ = _read_text_and_program(args.source, args.format)
+    except CLIUsageError as exc:
+        if args.json:
+            _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "bad_config", "detail": str(exc)})
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except CLIParseError as exc:
+        if args.json:
+            _emit_json({
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "error": "parse_error",
+                "detail": str(exc),
+                "source": args.source,
+            })
+        else:
+            print(f"parse error: {exc}", file=sys.stderr)
+        return EXIT_PARSE
+
+    out_path = args.output
+    if out_path is None and args.emit_cpp is None:
+        stem = "a_out" if args.source == "-" else Path(args.source).stem
+        out_dir = Path.cwd() if args.source == "-" else Path(args.source).resolve().parent
+        out_path = default_output_path(stem, args.target, out_dir)
+
+    opts = AOTOptions(
+        target=args.target,
+        int_mode=args.int_mode,
+        std=args.std,
+        opt_level=args.opt_level,
+        optimize_ir=not args.no_optimize,
+        emit_cpp_path=args.emit_cpp,
+        output_path=out_path,
+        module_name=args.module_name,
+        cxx=args.cxx,
+    )
+    try:
+        result = build_aot(program, opts)
+    except AOTError as exc:
+        if args.json:
+            _emit_json({
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "error": "aot_error",
+                "detail": str(exc),
+                "source": args.source,
+                "target": args.target,
+            })
+        else:
+            print(f"aot error: {exc}", file=sys.stderr)
+        return EXIT_FAIL
+
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": True,
+        "source": args.source,
+        "format": fmt,
+        **result.to_dict(),
+    }
+    if args.json:
+        _emit_json(payload)
+    else:
+        if result.output_path is not None:
+            print(
+                f"built {result.output_path} ({result.target}, {result.int_mode}, {result.std}) "
+                f"in {result.compile_seconds:.2f}s "
+                f"[unboxed_funcs={result.unboxed_functions}, unboxed_loops={result.unboxed_range_loops}]"
+            )
+        elif result.cpp_path is not None:
+            print(f"emitted {result.cpp_path} ({result.target}, {result.int_mode}, {result.std})")
+    return EXIT_OK
+
 
 def dispatch_subcommand(args: argparse.Namespace) -> int | None:
     if args.command == "verify":
@@ -735,6 +830,8 @@ def dispatch_subcommand(args: argparse.Namespace) -> int | None:
         return run_opt_report(args)
     if args.command == "convert":
         return run_convert(args)
+    if args.command == "aot":
+        return run_aot(args)
     return None
 
 
@@ -747,6 +844,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "dispatch_subcommand",
     "register_subcommands",
+    "run_aot",
     "run_convert",
     "run_opt_report",
     "run_trace",
