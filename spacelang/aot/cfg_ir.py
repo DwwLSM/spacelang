@@ -203,6 +203,7 @@ def _lower_function(
     def_end_by_ip: dict[int, int],
     try_end_by_ip: dict[int, int],
     module_meta: MidModule,
+    const_globals: dict[int, int],
 ) -> MidFunction:
     instrs = program.instrs
     n_instrs = len(instrs)
@@ -549,6 +550,8 @@ def _lower_function(
                 name_id = int(ins.args[0])
                 module_meta.used_globals.add(name_id)
                 r = alloc_reg()
+                if name_id in const_globals:
+                    const_ints[r.index] = const_globals[name_id]
                 ops.append(MidOp("load_global", dst=r, args=(name_id,), line=ln, core_ip=cur_ip))
                 stack.append(r)
                 continue
@@ -1301,6 +1304,22 @@ def lower_program_to_mid_ir(program: Program) -> MidModule:
 
     try_end_by_ip = {try_ip: end_ip for try_ip, end_ip, _, _ in program.try_table}
 
+    # Detect constant-pooled globals (e.g. __const0 initialized once via PUSH_INT; STORE_GLOBAL)
+    # so MAKE_CLOSURE / CALL_*_KW recover compile-time name_ids even on pre-optimized .sp files.
+    store_counts: dict[int, int] = {}
+    const_candidates: dict[int, int] = {}
+    for ip, ins in enumerate(program.instrs):
+        if OP(ins.op) == OP.STORE_GLOBAL:
+            gid = int(ins.args[0])
+            store_counts[gid] = store_counts.get(gid, 0) + 1
+            if ip > 0 and OP(program.instrs[ip - 1].op) == OP.PUSH_INT:
+                const_candidates[gid] = int(program.instrs[ip - 1].args[0])
+    const_globals = {
+        gid: val
+        for gid, val in const_candidates.items()
+        if store_counts.get(gid, 0) == 1 and id_to_name.get(gid, "").startswith("__const")
+    }
+
     placeholder_main = MidFunction(func_id=None, name="__main__", entry_ip=0, end_ip=len(program.instrs))
     module = MidModule(
         program=program,
@@ -1320,6 +1339,7 @@ def lower_program_to_mid_ir(program: Program) -> MidModule:
         def_end_by_ip=def_end_by_ip,
         try_end_by_ip=try_end_by_ip,
         module_meta=module,
+        const_globals=const_globals,
     )
 
     for fid, (f_entry, f_end) in sorted(program.funcs.items()):
@@ -1335,6 +1355,7 @@ def lower_program_to_mid_ir(program: Program) -> MidModule:
             def_end_by_ip=def_end_by_ip,
             try_end_by_ip=try_end_by_ip,
             module_meta=module,
+            const_globals=const_globals,
         )
 
     return module

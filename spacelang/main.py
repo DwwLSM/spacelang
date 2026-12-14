@@ -101,9 +101,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_command.add_argument(
         "--engine",
-        choices=("auto", "py", "cpp"),
+        choices=("auto", "py", "cpp", "aot"),
         default="auto",
-        help="auto uses the native engine when it is built (default)",
+        help="auto uses the native engine when it is built (default); aot compiles to a cached native extension",
     )
 
     pack_command = commands.add_parser("pack", help="compress a .sp file into .spz")
@@ -143,7 +143,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
-        vm = _select_vm(args.engine)(_load_program(args.src))
+        program = _load_program(args.src)
+        if args.engine == "aot":
+            from .aot import run_aot_cached
+
+            run_aot_cached(
+                program,
+                init_globals={
+                    "__file__": str(args.src),
+                    "__argv__": [str(args.src), *args.args],
+                },
+            )
+            return 0
+        vm = _select_vm(args.engine)(program)
         vm.globals_["__file__"] = str(args.src)
         vm.globals_["__argv__"] = [str(args.src), *args.args]
         vm.run()

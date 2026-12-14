@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -120,7 +121,7 @@ def emit_cpp(program: Program, opts: AOTOptions | None = None) -> CodegenResult:
     """Lower `program` to Mid-IR, infer types, and generate C++ source code without compiling."""
     options = opts or AOTOptions()
     _validate_options(options)
-    ir_prog = optimize_program(program) if options.optimize_ir else program
+    ir_prog = optimize_program(program, constant_pool=False) if options.optimize_ir else program
     mid = lower_program_to_mid_ir(ir_prog)
     mod_name = _sanitize_module_name(options.module_name or "spacelang_aot_mod")
     return emit_cpp_from_mid(
@@ -235,7 +236,7 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
     options = opts or AOTOptions()
     _validate_options(options)
 
-    ir_prog = optimize_program(program) if options.optimize_ir else program
+    ir_prog = optimize_program(program, constant_pool=False) if options.optimize_ir else program
     mid = lower_program_to_mid_ir(ir_prog)
 
     out_path = options.output_path
@@ -334,3 +335,62 @@ def aot_cache_key(program_bytes: bytes, *, target: str, int_mode: str, std: str,
     h.update(program_bytes)
     h.update(f"|{target}|{int_mode}|{std}|{opt_level}|{sys.version_info.major}.{sys.version_info.minor}".encode("utf-8"))
     return h.hexdigest()[:16]
+
+
+def load_pyext_module(ext_path: Path, module_name: str):
+    """Dynamically load a compiled SpaceLang CPython extension module."""
+    spec = importlib.util.spec_from_file_location(module_name, str(ext_path))
+    if spec is None or spec.loader is None:
+        raise AOTError(f"failed to load AOT extension module {ext_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_aot_cached(
+    program: Program,
+    *,
+    init_globals: dict[str, Any] | None = None,
+    int_mode: str = "checked",
+    std: str = "c++17",
+    opt_level: int = 2,
+    optimize_ir: bool = True,
+    cache_dir: Path | None = None,
+    cxx: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Compile `program` to a cached CPython extension (`--target=pyext`) and run it."""
+    from ..disasm import disassemble
+
+    ir_prog = optimize_program(program, constant_pool=False) if optimize_ir else program
+    ir_sig = disassemble(ir_prog).encode("utf-8")
+    runtime_header = _repo_root() / "csrc" / "aot_runtime_py.hpp"
+    header_bytes = runtime_header.read_bytes() if runtime_header.is_file() else b""
+    key = aot_cache_key(
+        ir_sig + b"|" + hashlib.sha256(header_bytes).digest(),
+        target="pyext",
+        int_mode=int_mode,
+        std=std,
+        opt_level=opt_level,
+    )
+    mod_name = f"spacelang_aot_{key}"
+    cdir = cache_dir or (Path(tempfile.gettempdir()) / "spacelang_aot_cache")
+    cdir.mkdir(parents=True, exist_ok=True)
+    ext_path = default_output_path(mod_name, "pyext", cdir)
+
+    if not ext_path.is_file():
+        build_aot(
+            ir_prog,
+            AOTOptions(
+                target="pyext",
+                int_mode=int_mode,
+                std=std,
+                opt_level=opt_level,
+                optimize_ir=False,
+                output_path=ext_path,
+                module_name=mod_name,
+                cxx=cxx,
+            ),
+        )
+
+    mod = load_pyext_module(ext_path, mod_name)
+    return mod.run(init_globals)

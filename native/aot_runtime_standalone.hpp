@@ -1951,7 +1951,7 @@ inline Value call_obj(
     }
     if (fn.has_varargs) {
         std::vector<Value> varargs(positional.begin() + static_cast<std::ptrdiff_t>(npos), positional.end());
-        bound.push_back(make_tuple(std::move(varargs)));
+        bound.push_back(sp::make_tuple(std::move(varargs)));
     }
     if (fn.has_kwargs) {
         bound.push_back(std::move(extra_kw));

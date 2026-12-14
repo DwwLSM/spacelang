@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from ..ir import BinOp, BuiltinID, ModuleID
@@ -358,6 +359,7 @@ class _CppEmitter:
         self.emit("")
 
     def _emit_function(self, fn: MidFunction, ft: FunctionTypes) -> None:
+        start_line_idx = len(self.lines)
         self.emit(self._fn_signature(fn, ft) + " {")
 
         # Collect reachable blocks in emission order and compute only non-fallthrough jump targets
@@ -460,6 +462,20 @@ class _CppEmitter:
             self.emit(f"    return {_cpp_default(ft.return_type)};")
         self.emit("}")
         self.emit("")
+
+        # Strip any emitted labels that have no matching `goto` inside this function (0 -Wunused-label).
+        fn_slice = self.lines[start_line_idx:]
+        used_labels: set[str] = set()
+        for ln in fn_slice:
+            for match in re.finditer(r"\bgoto\s+(L_[A-Za-z0-9_]+)\s*;", ln):
+                used_labels.add(match.group(1))
+        filtered: list[str] = []
+        for ln in fn_slice:
+            m = re.match(r"^\s*(L_[A-Za-z0-9_]+)\s*:\s*;?\s*$", ln)
+            if m and m.group(1) not in used_labels:
+                continue
+            filtered.append(ln)
+        self.lines[start_line_idx:] = filtered
 
     def _emit_structured_try_function_body(
         self,
@@ -915,9 +931,25 @@ class _CppEmitter:
         if kind == "call_method":
             recv_op, nid, cargs = mop.args
             mname = self.module.id_to_name.get(nid, str(nid))
+            recv_expr = _box_expr(_op_name(recv_op), _op_type(ft, recv_op))
+            if self.target == "pyext":
+                m_lit = _cpp_str_literal(mname)
+                if len(cargs) == 1:
+                    a0 = _box_expr(_op_name(cargs[0]), _op_type(ft, cargs[0]))
+                    self.emit(f"{indent}{{ static PyObject* sp_mn = sp::intern_str({m_lit}.c_str(), {len(mname.encode('utf-8'))}u);")
+                    expr = f"sp::call_method1_interned({recv_expr}, sp_mn, {a0})"
+                    self.emit(f"{indent}  {dst_name} = {_coerce_expr(expr, ValType.ANY, dst_ty)};")
+                    self.emit(f"{indent}}}")
+                    return
+                boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
+                self.emit(f"{indent}{{ static PyObject* sp_mn = sp::intern_str({m_lit}.c_str(), {len(mname.encode('utf-8'))}u);")
+                expr = f"sp::call_method_interned({recv_expr}, sp_mn, std::vector<sp::Value>{{{', '.join(boxed)}}})"
+                self.emit(f"{indent}  {dst_name} = {_coerce_expr(expr, ValType.ANY, dst_ty)};")
+                self.emit(f"{indent}}}")
+                return
             boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
             expr = (
-                f"sp::call_method({_box_expr(_op_name(recv_op), _op_type(ft, recv_op))}, "
+                f"sp::call_method({recv_expr}, "
                 f"{_cpp_str_literal(mname)}, std::vector<sp::Value>{{{', '.join(boxed)}}})"
             )
             self.emit(f"{indent}{dst_name} = {_coerce_expr(expr, ValType.ANY, dst_ty)};")
@@ -1145,10 +1177,24 @@ class _CppEmitter:
     def _emit_pyext_module(self) -> None:
         mod = self.module_name
         self.emit("static PyObject* py_sp_run(PyObject* self, PyObject* args) {")
-        self.emit("    (void)self; (void)args;")
+        self.emit("    (void)self;")
+        self.emit("    PyObject* init_globals = nullptr;")
+        self.emit('    if (!PyArg_ParseTuple(args, "|O", &init_globals)) return nullptr;')
         self.emit("    try {")
         self.emit("        sp_reset_globals();")
+        self.emit("        if (init_globals != nullptr && init_globals != Py_None) {")
+        self.emit("            if (!PyDict_Check(init_globals)) {")
+        self.emit('                PyErr_SetString(PyExc_TypeError, "init_globals must be a dict or None");')
+        self.emit("                return nullptr;")
+        self.emit("            }")
+        self.emit("            sp_sync_globals_from_dict(init_globals);")
+        self.emit("        }")
         self.emit("        sp::Value ret = sp_main_entry();")
+        self.emit("        sp::PyException ov_exc; bool ov_base = false;")
+        self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) {")
+        self.emit("            ov_exc.restore();")
+        self.emit("            return nullptr;")
+        self.emit("        }")
         self.emit("        PyObject* gdict = sp_export_globals();")
         self.emit("        if (!gdict) return nullptr;")
         self.emit("        PyObject* rval = ret.to_python_new_ref();")
@@ -1158,8 +1204,15 @@ class _CppEmitter:
         self.emit("        PyTuple_SET_ITEM(out, 0, rval);")
         self.emit("        PyTuple_SET_ITEM(out, 1, gdict);")
         self.emit("        return out;")
+        self.emit("    } catch (const sp::PyBaseException& exc) {")
+        self.emit("        sp::PyException ov_exc; bool ov_base = false;")
+        self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) ov_exc.restore();")
+        self.emit("        else exc.restore();")
+        self.emit("        return nullptr;")
         self.emit("    } catch (const sp::PyException& exc) {")
-        self.emit("        exc.restore();")
+        self.emit("        sp::PyException ov_exc; bool ov_base = false;")
+        self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) ov_exc.restore();")
+        self.emit("        else exc.restore();")
         self.emit("        return nullptr;")
         self.emit("    } catch (const std::exception& exc) {")
         self.emit("        PyErr_SetString(PyExc_RuntimeError, exc.what());")
@@ -1172,7 +1225,7 @@ class _CppEmitter:
         self.emit("static PyObject* py_sp_call_fn(PyObject* self, PyObject* args) {")
         self.emit("    (void)self;")
         self.emit("    const Py_ssize_t total = PyTuple_GET_SIZE(args);")
-        self.emit("    if (total < 1) { PyErr_SetString(PyExc_TypeError, \"call_fn requires func_id\"); return nullptr; }")
+        self.emit('    if (total < 1) { PyErr_SetString(PyExc_TypeError, "call_fn requires func_id"); return nullptr; }')
         self.emit("    const long long fid = PyLong_AsLongLong(PyTuple_GET_ITEM(args, 0));")
         self.emit("    if (PyErr_Occurred()) return nullptr;")
         self.emit("    try {")
@@ -1188,9 +1241,21 @@ class _CppEmitter:
             self.emit(f"            case {fid}: res = sp_tramp_{fid}(call_args, empty_cells); break;")
         self.emit('            default: PyErr_SetString(PyExc_ValueError, "unknown func_id"); return nullptr;')
         self.emit("        }")
+        self.emit("        sp::PyException ov_exc; bool ov_base = false;")
+        self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) {")
+        self.emit("            ov_exc.restore();")
+        self.emit("            return nullptr;")
+        self.emit("        }")
         self.emit("        return res.to_python_new_ref();")
+        self.emit("    } catch (const sp::PyBaseException& exc) {")
+        self.emit("        sp::PyException ov_exc; bool ov_base = false;")
+        self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) ov_exc.restore();")
+        self.emit("        else exc.restore();")
+        self.emit("        return nullptr;")
         self.emit("    } catch (const sp::PyException& exc) {")
-        self.emit("        exc.restore();")
+        self.emit("        sp::PyException ov_exc; bool ov_base = false;")
+        self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) ov_exc.restore();")
+        self.emit("        else exc.restore();")
         self.emit("        return nullptr;")
         self.emit("    } catch (const std::exception& exc) {")
         self.emit("        PyErr_SetString(PyExc_RuntimeError, exc.what());")
@@ -1200,10 +1265,16 @@ class _CppEmitter:
         self.emit("")
 
         self.emit(f"static PyMethodDef sp_methods_{mod}[] = {{")
-        self.emit('    {"run", py_sp_run, METH_NOARGS, "Execute the compiled SpaceLang program and return (result, globals)."},')
+        self.emit('    {"run", py_sp_run, METH_VARARGS, "Execute the compiled SpaceLang program and return (result, globals)."},')
         self.emit('    {"call_fn", py_sp_call_fn, METH_VARARGS, "Invoke a compiled SpaceLang function by func_id."},')
         self.emit("    {nullptr, nullptr, 0, nullptr}")
         self.emit("};")
+        self.emit("")
+        self.emit(f"static void sp_free_{mod}(void*) {{")
+        self.emit("    if (Py_IsInitialized()) {")
+        self.emit("        sp_reset_globals();")
+        self.emit("    }")
+        self.emit("}")
         self.emit("")
         self.emit(f"static struct PyModuleDef sp_module_{mod} = {{")
         self.emit("    PyModuleDef_HEAD_INIT,")
@@ -1211,7 +1282,7 @@ class _CppEmitter:
         self.emit('    "SpaceLang AOT compiled CPython extension.",')
         self.emit("    -1,")
         self.emit(f"    sp_methods_{mod},")
-        self.emit("    nullptr, nullptr, nullptr, nullptr")
+        self.emit(f"    nullptr, nullptr, nullptr, sp_free_{mod}")
         self.emit("};")
         self.emit("")
         self.emit(f"PyMODINIT_FUNC PyInit_{mod}(void) {{")
