@@ -378,6 +378,19 @@ def _lower_function(
 
     try_info_by_ip = {t[0]: t for t in func_tries}
 
+    def unwind_tstack(tstack: tuple[int, ...], target_ip: int) -> tuple[int, ...]:
+        if not tstack:
+            return tstack
+        out = list(tstack)
+        while out:
+            top_try_ip = out[-1]
+            _, tend_ip, _, _ = try_info_by_ip[top_try_ip]
+            if not (top_try_ip < target_ip < tend_ip):
+                out.pop()
+            else:
+                break
+        return tuple(out)
+
     def enqueue(target_bid: int, depth: int, tstack: tuple[int, ...]) -> None:
         if depth < 0:
             raise AOTError(f"negative stack depth ({depth}) at block {target_bid} in {name}")
@@ -405,24 +418,27 @@ def _lower_function(
             op = OP(ins.op)
             if op == OP.DEF:
                 skip_to = def_end_by_ip.get(cur_ip, cur_ip + 1)
-                enqueue(get_fallthrough_block(skip_to), depth, tstack)
+                enqueue(get_fallthrough_block(skip_to), depth, unwind_tstack(tstack, skip_to))
                 terminated = True
                 break
             if op == OP.JMP:
-                enqueue(get_fallthrough_block(int(ins.args[0])), depth, tstack)
+                target_ip = int(ins.args[0])
+                enqueue(get_fallthrough_block(target_ip), depth, unwind_tstack(tstack, target_ip))
                 terminated = True
                 break
             if op in (OP.JZ, OP.JNZ):
                 depth -= 1
-                enqueue(get_fallthrough_block(int(ins.args[0])), depth, tstack)
-                enqueue(get_fallthrough_block(cur_ip + 1), depth, tstack)
+                target_ip = int(ins.args[0])
+                enqueue(get_fallthrough_block(target_ip), depth, unwind_tstack(tstack, target_ip))
+                enqueue(get_fallthrough_block(cur_ip + 1), depth, unwind_tstack(tstack, cur_ip + 1))
                 terminated = True
                 break
             if op == OP.FOR_ITER:
                 if depth < 1:
                     raise AOTError(f"FOR_ITER with empty stack at ip={cur_ip} in {name}")
-                enqueue(get_fallthrough_block(int(ins.args[0])), depth - 1, tstack)
-                enqueue(get_fallthrough_block(cur_ip + 1), depth + 1, tstack)
+                exit_ip = int(ins.args[0])
+                enqueue(get_fallthrough_block(exit_ip), depth - 1, unwind_tstack(tstack, exit_ip))
+                enqueue(get_fallthrough_block(cur_ip + 1), depth + 1, unwind_tstack(tstack, cur_ip + 1))
                 terminated = True
                 break
             if op == OP.TRY:
@@ -442,7 +458,7 @@ def _lower_function(
                     _, tend_ip, _, finally_ip = try_info_by_ip[top_try_ip]
                     if finally_ip != 0 and cur_ip < finally_ip:
                         enqueue(get_fallthrough_block(finally_ip), depth, tstack)
-                    enqueue(get_fallthrough_block(tend_ip), depth, tstack[:-1])
+                    enqueue(get_fallthrough_block(tend_ip), depth, unwind_tstack(tstack[:-1], tend_ip))
                 terminated = True
                 break
             if op in (OP.RET, OP.HALT, OP.RAISE):
@@ -452,7 +468,7 @@ def _lower_function(
             if depth < 0:
                 raise AOTError(f"stack underflow at ip={cur_ip} ({op.name}) in {name}")
         if not terminated:
-            enqueue(get_fallthrough_block(blk.end_ip), depth, tstack)
+            enqueue(get_fallthrough_block(blk.end_ip), depth, unwind_tstack(tstack, blk.end_ip))
 
     # 3. Abstract-execute each reachable block to produce register-based MidOps!
     next_reg = 0
@@ -462,7 +478,8 @@ def _lower_function(
     deref_regs: set[int] = set()
     uses_closure_cells = False
     max_deref_index = -1
-    const_ints: dict[int, int] = {}
+    const_ints: dict[int, int] = {}  # strictly literal PUSH_INT regs (used by types.py POW inference)
+    name_const_ints: dict[int, int] = {}  # literal PUSH_INT + straight-line prologue __const globals
 
     def alloc_reg() -> Reg:
         nonlocal next_reg
@@ -510,6 +527,7 @@ def _lower_function(
                 val = int(ins.args[0])
                 r = alloc_reg()
                 const_ints[r.index] = val
+                name_const_ints[r.index] = val
                 ops.append(MidOp("const_int", dst=r, args=(val,), line=ln, core_ip=cur_ip))
                 stack.append(r)
                 continue
@@ -551,7 +569,7 @@ def _lower_function(
                 module_meta.used_globals.add(name_id)
                 r = alloc_reg()
                 if name_id in const_globals:
-                    const_ints[r.index] = const_globals[name_id]
+                    name_const_ints[r.index] = const_globals[name_id]
                 ops.append(MidOp("load_global", dst=r, args=(name_id,), line=ln, core_ip=cur_ip))
                 stack.append(r)
                 continue
@@ -761,18 +779,21 @@ def _lower_function(
                 cargs = tuple(stack[len(stack) - npos :]) if npos else ()
                 if npos:
                     del stack[len(stack) - npos :]
-                kw_pairs: list[tuple[str, Operand]] = []
+                kw_pairs_raw: list[tuple[Operand, Operand]] = []
                 for _ in range(nkw):
                     kv_val = pop_op(stack, ins)
                     kv_name_op = pop_op(stack, ins)
-                    if not isinstance(kv_name_op, Reg) or kv_name_op.index not in const_ints:
-                        raise AOTError(f"dynamic keyword name id unsupported in AOT at ip={cur_ip}")
-                    kw_name_id = const_ints[kv_name_op.index]
-                    kw_pairs.append((id_to_name[kw_name_id], kv_val))
-                kw_pairs.reverse()
+                    kw_pairs_raw.append((kv_name_op, kv_val))
+                kw_pairs_raw.reverse()
                 r = alloc_reg()
                 ops.append(
-                    MidOp("call_builtin_kw", dst=r, args=(bid_val, cargs, tuple(kw_pairs)), line=ln, core_ip=cur_ip)
+                    MidOp(
+                        "call_builtin_kw_raw",
+                        dst=r,
+                        args=(bid_val, cargs, tuple(kw_pairs_raw)),
+                        line=ln,
+                        core_ip=cur_ip,
+                    )
                 )
                 stack.append(r)
                 continue
@@ -813,22 +834,25 @@ def _lower_function(
             if op == OP.CALL_OBJ_KW:
                 npos, nkw = int(ins.args[0]), int(ins.args[1])
                 # CALL_OBJ_KW pops keywords FIRST, then positional, then callable!
-                kw_pairs = []
+                kw_pairs_raw = []
                 for _ in range(nkw):
                     kv_val = pop_op(stack, ins)
                     kv_name_op = pop_op(stack, ins)
-                    if not isinstance(kv_name_op, Reg) or kv_name_op.index not in const_ints:
-                        raise AOTError(f"dynamic keyword name id unsupported in AOT at ip={cur_ip}")
-                    kw_name_id = const_ints[kv_name_op.index]
-                    kw_pairs.append((id_to_name[kw_name_id], kv_val))
-                kw_pairs.reverse()
+                    kw_pairs_raw.append((kv_name_op, kv_val))
+                kw_pairs_raw.reverse()
                 cargs = tuple(stack[len(stack) - npos :]) if npos else ()
                 if npos:
                     del stack[len(stack) - npos :]
                 callee = pop_op(stack, ins)
                 r = alloc_reg()
                 ops.append(
-                    MidOp("call_obj_kw", dst=r, args=(callee, cargs, tuple(kw_pairs)), line=ln, core_ip=cur_ip)
+                    MidOp(
+                        "call_obj_kw_raw",
+                        dst=r,
+                        args=(callee, cargs, tuple(kw_pairs_raw)),
+                        line=ln,
+                        core_ip=cur_ip,
+                    )
                 )
                 stack.append(r)
                 continue
@@ -870,41 +894,35 @@ def _lower_function(
                     stack.append(r)
                     continue
 
-                def pop_const_name() -> str:
-                    op_name = pop_op(stack, ins)
-                    if not isinstance(op_name, Reg) or op_name.index not in const_ints:
-                        raise AOTError(f"dynamic closure parameter name unsupported in AOT at ip={cur_ip}")
-                    return id_to_name[const_ints[op_name.index]]
-
-                kwarg_name = pop_const_name() if (flags & CLOSURE_FLAG_KWARGS) else None
-                vararg_name = pop_const_name() if (flags & CLOSURE_FLAG_VARARGS) else None
-                kw_defaults: list[tuple[str, Operand]] = []
+                kwarg_name_op = pop_op(stack, ins) if (flags & CLOSURE_FLAG_KWARGS) else None
+                vararg_name_op = pop_op(stack, ins) if (flags & CLOSURE_FLAG_VARARGS) else None
+                kw_defaults_raw: list[tuple[Operand, Operand]] = []
                 for _ in range(nkwdef):
                     dval = pop_op(stack, ins)
-                    dname = pop_const_name()
-                    kw_defaults.append((dname, dval))
-                kw_defaults.reverse()
+                    dname_op = pop_op(stack, ins)
+                    kw_defaults_raw.append((dname_op, dval))
+                kw_defaults_raw.reverse()
                 pos_defaults = [pop_op(stack, ins) for _ in range(nposdef)]
                 pos_defaults.reverse()
-                param_names = [pop_const_name() for _ in range(npos + nkwonly)]
-                param_names.reverse()
+                param_name_ops = [pop_op(stack, ins) for _ in range(npos + nkwonly)]
+                param_name_ops.reverse()
                 cells = [pop_op(stack, ins) for _ in range(ncells)]
                 cells.reverse()
                 r = alloc_reg()
                 ops.append(
                     MidOp(
-                        "make_closure",
+                        "make_closure_raw",
                         dst=r,
                         args=(
                             target_fid,
                             tuple(cells),
-                            tuple(param_names),
+                            tuple(param_name_ops),
                             tuple(pos_defaults),
-                            tuple(kw_defaults),
+                            tuple(kw_defaults_raw),
                             npos,
                             nposonly,
-                            vararg_name,
-                            kwarg_name,
+                            vararg_name_op,
+                            kwarg_name_op,
                         ),
                         line=ln,
                         core_ip=cur_ip,
@@ -1065,6 +1083,162 @@ def _lower_function(
             if blk.block_id not in blocks[s].preds:
                 blocks[s].preds.append(blk.block_id)
 
+    # 3b. Cross-block constant & deref propagation across stack-boundary Slots!
+    # Resolves keyword/parameter name IDs even when ternary/control-flow splits a call site
+    # (e.g. `print(1, sep=('-' if cond else ','))`) and propagates `LOAD_DEREF` across blocks.
+    _NON_CONST = object()
+    reachable_bids = set(entry_depths.keys())
+    entry_slot_consts: dict[int, dict[int, Any]] = {bid: {} for bid in reachable_bids}
+    entry_slot_derefs: dict[int, set[int]] = {bid: set() for bid in reachable_bids}
+
+    for _iter in range(max(8, len(reachable_bids) * 4)):
+        prop_changed = False
+        for bid in sorted(reachable_bids):
+            blk = blocks[bid]
+            cur_slot_consts: dict[int, Any] = dict(entry_slot_consts[bid])
+            cur_slot_derefs: set[int] = set(entry_slot_derefs[bid])
+            cur_reg_consts: dict[int, Any] = {}
+            cur_reg_derefs: set[int] = set()
+
+            def lookup_const(opnd: Operand) -> Any:
+                if isinstance(opnd, Reg):
+                    if opnd.index in cur_reg_consts:
+                        return cur_reg_consts[opnd.index]
+                    if opnd.index in name_const_ints:
+                        return name_const_ints[opnd.index]
+                    return _NON_CONST
+                return cur_slot_consts.get(opnd.index, _NON_CONST)
+
+            def is_deref(opnd: Operand) -> bool:
+                if isinstance(opnd, Reg):
+                    return opnd.index in cur_reg_derefs or opnd.index in deref_regs
+                return opnd.index in cur_slot_derefs
+
+            for mop in blk.ops:
+                if mop.kind == "move":
+                    src = mop.args[0]
+                    cval = lookup_const(src)
+                    dflag = is_deref(src)
+                    if isinstance(mop.dst, Slot):
+                        cur_slot_consts[mop.dst.index] = cval
+                        if dflag:
+                            cur_slot_derefs.add(mop.dst.index)
+                        else:
+                            cur_slot_derefs.discard(mop.dst.index)
+                    elif isinstance(mop.dst, Reg):
+                        cur_reg_consts[mop.dst.index] = cval
+                        if dflag:
+                            cur_reg_derefs.add(mop.dst.index)
+                elif mop.kind == "store_local":
+                    slot_idx, val_op = mop.args
+                    if is_deref(val_op) and slot_idx not in cellified_locals:
+                        cellified_locals.add(slot_idx)
+                        prop_changed = True
+
+            # Propagate exit slot facts to reachable successors.
+            if blk.terminator.kind == "for_iter":
+                item_slot = blk.terminator.args[2]
+                if isinstance(item_slot, Slot):
+                    cur_slot_consts[item_slot.index] = _NON_CONST
+                    cur_slot_derefs.discard(item_slot.index)
+
+            for succ in blk.succs:
+                if succ not in reachable_bids:
+                    continue
+                succ_depth = blocks[succ].entry_depth
+                s_consts = entry_slot_consts[succ]
+                s_derefs = entry_slot_derefs[succ]
+                for sidx in range(succ_depth):
+                    val = cur_slot_consts.get(sidx, _NON_CONST)
+                    if sidx not in s_consts:
+                        s_consts[sidx] = val
+                        prop_changed = True
+                    elif s_consts[sidx] is not _NON_CONST and s_consts[sidx] != val:
+                        s_consts[sidx] = _NON_CONST
+                        prop_changed = True
+                    if sidx in cur_slot_derefs and sidx not in s_derefs:
+                        s_derefs.add(sidx)
+                        prop_changed = True
+        if not prop_changed:
+            break
+
+    # Finalize pending keyword/closure name_id resolutions using converged per-block slot constants.
+    for bid in sorted(reachable_bids):
+        blk = blocks[bid]
+        s_consts = entry_slot_consts[bid]
+
+        def resolve_name_id(opnd: Operand, core_ip: int, label: str) -> str:
+            if isinstance(opnd, Reg):
+                val = name_const_ints.get(opnd.index, _NON_CONST)
+            else:
+                val = s_consts.get(opnd.index, _NON_CONST)
+            if val is _NON_CONST or not isinstance(val, int) or val not in id_to_name:
+                raise AOTError(f"dynamic {label} unsupported in AOT at ip={core_ip}")
+            return id_to_name[val]
+
+        for idx, mop in enumerate(blk.ops):
+            if mop.kind == "call_builtin_kw_raw":
+                bid_val, cargs, kw_pairs_raw = mop.args
+                kw_pairs = tuple(
+                    (resolve_name_id(k_op, mop.core_ip, "keyword name id"), v_op)
+                    for k_op, v_op in kw_pairs_raw
+                )
+                blk.ops[idx] = MidOp("call_builtin_kw", dst=mop.dst, args=(bid_val, cargs, kw_pairs), line=mop.line, core_ip=mop.core_ip)
+            elif mop.kind == "call_obj_kw_raw":
+                callee, cargs, kw_pairs_raw = mop.args
+                kw_pairs = tuple(
+                    (resolve_name_id(k_op, mop.core_ip, "keyword name id"), v_op)
+                    for k_op, v_op in kw_pairs_raw
+                )
+                blk.ops[idx] = MidOp("call_obj_kw", dst=mop.dst, args=(callee, cargs, kw_pairs), line=mop.line, core_ip=mop.core_ip)
+            elif mop.kind == "make_closure_raw":
+                (
+                    target_fid,
+                    cells,
+                    param_name_ops,
+                    pos_defaults,
+                    kw_defaults_raw,
+                    npos,
+                    nposonly,
+                    vararg_name_op,
+                    kwarg_name_op,
+                ) = mop.args
+                param_names = tuple(
+                    resolve_name_id(p_op, mop.core_ip, "closure parameter name")
+                    for p_op in param_name_ops
+                )
+                kw_defaults = tuple(
+                    (resolve_name_id(k_op, mop.core_ip, "closure kw-default name"), v_op)
+                    for k_op, v_op in kw_defaults_raw
+                )
+                vararg_name = (
+                    resolve_name_id(vararg_name_op, mop.core_ip, "closure vararg name")
+                    if vararg_name_op is not None
+                    else None
+                )
+                kwarg_name = (
+                    resolve_name_id(kwarg_name_op, mop.core_ip, "closure kwarg name")
+                    if kwarg_name_op is not None
+                    else None
+                )
+                blk.ops[idx] = MidOp(
+                    "make_closure",
+                    dst=mop.dst,
+                    args=(
+                        target_fid,
+                        cells,
+                        param_names,
+                        pos_defaults,
+                        kw_defaults,
+                        npos,
+                        nposonly,
+                        vararg_name,
+                        kwarg_name,
+                    ),
+                    line=mop.line,
+                    core_ip=mop.core_ip,
+                )
+
     mid_fn = MidFunction(
         func_id=func_id,
         name=name,
@@ -1086,7 +1260,7 @@ def _lower_function(
 
     # 5. Validate structured TRY regions (for Phase 4 pyext).
     if func_tries:
-        _validate_try_regions(mid_fn, func_tries, ip_to_block, get_fallthrough_block)
+        _validate_try_regions(mid_fn, func_tries, ip_to_block, get_fallthrough_block, reachable_bids)
 
     return mid_fn
 
@@ -1207,6 +1381,7 @@ def _validate_try_regions(
     func_tries: list[tuple[int, int, int, int]],
     ip_to_block: dict[int, int],
     get_fallthrough_block,
+    reachable_bids: set[int],
 ) -> None:
     """Validate single-entry, well-nested TRY regions for structured C++ try/catch emission."""
     # Sort outer-first (ascending try_ip, descending end_ip).
@@ -1215,13 +1390,16 @@ def _validate_try_regions(
     for idx, (try_ip, end_ip, catch_ip, finally_ip) in enumerate(sorted_tries):
         if try_ip not in ip_to_block:
             continue
+        try_bid = ip_to_block[try_ip]
+        if try_bid not in reachable_bids:
+            continue
         reg = TryRegion(
             region_id=idx,
             try_ip=try_ip,
             end_ip=end_ip,
             catch_ip=catch_ip,
             finally_ip=finally_ip,
-            try_block_id=ip_to_block[try_ip],
+            try_block_id=try_bid,
             body_entry_block_id=get_fallthrough_block(try_ip + 1),
             catch_block_id=get_fallthrough_block(catch_ip) if catch_ip != 0 else -1,
             finally_block_id=get_fallthrough_block(finally_ip) if finally_ip != 0 else -1,
@@ -1238,10 +1416,10 @@ def _validate_try_regions(
                 )
                 return
 
-    # Assign parent/child hierarchy and partition blocks into body/catch/finally.
+    # Assign parent/child hierarchy and partition reachable blocks into body/catch/finally.
     for reg in regions:
         for blk in fn.blocks:
-            if blk.start_ip >= blk.end_ip:
+            if blk.block_id not in reachable_bids or blk.start_ip >= blk.end_ip:
                 continue
             if reg.try_ip < blk.start_ip < reg.end_ip:
                 if reg.finally_ip != 0 and blk.start_ip >= reg.finally_ip:
@@ -1261,10 +1439,12 @@ def _validate_try_regions(
             child.parent_id = best_parent.region_id
             best_parent.children.append(child)
 
-    # Verify single-entry: no jump from outside [try_ip, end_ip) may enter any interior block!
+    # Verify single-entry and safe finally control flow over reachable blocks only.
     for reg in regions:
         interior = reg.body_blocks | reg.catch_blocks | reg.finally_blocks
         for blk in fn.blocks:
+            if blk.block_id not in reachable_bids:
+                continue
             if blk.block_id in interior or blk.block_id == reg.try_block_id:
                 continue
             for succ in blk.succs:
@@ -1282,6 +1462,22 @@ def _validate_try_regions(
                         f"unstructured jump from TRY body ip={blk.start_ip} directly into handler"
                     )
                     return
+        # Reject return or outward jump/branch from inside finally_blocks (emitted inside a C++ lambda).
+        for bid in reg.finally_blocks:
+            blk = fn.blocks[bid]
+            tkind = blk.terminator.kind
+            if tkind in ("return", "return_none", "halt"):
+                fn.try_validation_error = (
+                    f"{tkind} inside finally block ip={blk.start_ip} is unsupported in AOT"
+                )
+                return
+            if tkind in ("jump", "branch", "for_iter"):
+                for succ in blk.succs:
+                    if succ not in reg.finally_blocks:
+                        fn.try_validation_error = (
+                            f"outward jump from finally block ip={blk.start_ip} to block {succ} is unsupported in AOT"
+                        )
+                        return
 
     fn.try_regions = regions
 
@@ -1304,16 +1500,52 @@ def lower_program_to_mid_ir(program: Program) -> MidModule:
 
     try_end_by_ip = {try_ip: end_ip for try_ip, end_ip, _, _ in program.try_table}
 
-    # Detect constant-pooled globals (e.g. __const0 initialized once via PUSH_INT; STORE_GLOBAL)
+    # Detect constant-pooled globals initialized in the straight-line module prologue
+    # (`PUSH_INT; STORE_GLOBAL __const*` before any control-flow/branch target)
     # so MAKE_CLOSURE / CALL_*_KW recover compile-time name_ids even on pre-optimized .sp files.
     store_counts: dict[int, int] = {}
-    const_candidates: dict[int, int] = {}
-    for ip, ins in enumerate(program.instrs):
-        if OP(ins.op) == OP.STORE_GLOBAL:
+    jump_targets: set[int] = set()
+    for ins in program.instrs:
+        op = OP(ins.op)
+        if op == OP.STORE_GLOBAL:
             gid = int(ins.args[0])
             store_counts[gid] = store_counts.get(gid, 0) + 1
-            if ip > 0 and OP(program.instrs[ip - 1].op) == OP.PUSH_INT:
-                const_candidates[gid] = int(program.instrs[ip - 1].args[0])
+        elif op in (OP.JMP, OP.JZ, OP.JNZ, OP.FOR_ITER):
+            jump_targets.add(int(ins.args[0]))
+        elif op == OP.TRY:
+            if int(ins.args[0]) != 0:
+                jump_targets.add(int(ins.args[0]))
+            if int(ins.args[1]) != 0:
+                jump_targets.add(int(ins.args[1]))
+
+    const_candidates: dict[int, int] = {}
+    for ip, ins in enumerate(program.instrs):
+        if ip > 0 and ip in jump_targets:
+            break
+        op = OP(ins.op)
+        if op in (
+            OP.JMP,
+            OP.JZ,
+            OP.JNZ,
+            OP.FOR_ITER,
+            OP.DEF,
+            OP.TRY,
+            OP.END_TRY,
+            OP.RET,
+            OP.HALT,
+            OP.RAISE,
+            OP.CALL_USER,
+            OP.CALL_OBJ,
+            OP.CALL_OBJ_KW,
+            OP.CALL_OBJ_EX,
+            OP.CALL_METHOD,
+            OP.IMPORT,
+        ):
+            break
+        if op == OP.STORE_GLOBAL and ip > 0 and OP(program.instrs[ip - 1].op) == OP.PUSH_INT:
+            gid = int(ins.args[0])
+            const_candidates[gid] = int(program.instrs[ip - 1].args[0])
+
     const_globals = {
         gid: val
         for gid, val in const_candidates.items()

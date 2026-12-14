@@ -145,15 +145,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         program = _load_program(args.src)
         if args.engine == "aot":
-            from .aot import run_aot_cached
+            from .aot import AOTError, run_aot_cached
 
-            run_aot_cached(
-                program,
-                init_globals={
-                    "__file__": str(args.src),
-                    "__argv__": [str(args.src), *args.args],
-                },
-            )
+            try:
+                run_aot_cached(
+                    program,
+                    init_globals={
+                        "__file__": str(args.src),
+                        "__argv__": [str(args.src), *args.args],
+                    },
+                )
+            except AOTError as exc:
+                print(f"aot error: {exc}", file=sys.stderr)
+                return 1
             return 0
         vm = _select_vm(args.engine)(program)
         vm.globals_["__file__"] = str(args.src)

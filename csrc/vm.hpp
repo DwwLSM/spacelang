@@ -211,7 +211,7 @@ private:
     bool invoke_callable_object(
         const LoweredProgram& prog,
         const pybind11::object& callable,
-        const std::vector<pybind11::object>& positional_values,
+        std::vector<pybind11::object>& positional_values,
         const pybind11::dict* keywords,
         std::int32_t line,
         bool record_call,

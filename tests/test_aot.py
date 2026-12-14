@@ -282,3 +282,60 @@ def test_aot_cli_json_and_executable(tmp_path: Path, capsys):
         check=True,
     )
     assert run_proc.stdout.strip() == "42"
+
+
+def test_aot_codegen_escapes_malicious_global_and_module_names():
+    from spacelang.aot.cfg_ir import lower_program_to_mid_ir
+    from spacelang.aot.codegen_cpp import emit_cpp_from_mid
+    from spacelang.ir import Instr, OP, Program
+
+    evil_name = 'foo"); abort(); //'
+    prog = Program(
+        instrs=[Instr(OP.LOAD_GLOBAL, [0]), Instr(OP.HALT)],
+        names={evil_name: 0},
+    )
+    mid = lower_program_to_mid_ir(prog)
+    cg = emit_cpp_from_mid(mid, target="pyext", module_name='bad"); system("x"); //')
+    assert 'abort(); //' not in cg.cpp_source or '\\"' in cg.cpp_source
+    assert 'sp::throw_error("undefined global foo")' not in cg.cpp_source
+    assert 'PyInit_bad____system__x______' in cg.cpp_source
+    assert cg.module_name == "bad____system__x______"
+
+
+@needs_cxx
+def test_aot_standalone_hardening_edge_cases(tmp_path: Path):
+    src = (
+        "a = [1, 2, 3]\n"
+        "a.extend(a)\n"
+        "s1 = [1, 2, 3][1::9223372036854775807]\n"
+        "d = {'a': 1, 'b': 2}\n"
+        "d.update(d)\n"
+        "u1 = '\u00e9'.strip('\u00e8')\n"
+        "sp1 = '  a  b  c  '.split(None, 1)\n"
+        "cyc = []\n"
+        "cyc.append(cyc)\n"
+        "cyc_eq = (cyc == cyc)\n"
+        "cond = True\n"
+        "print(1, 2, sep=('-' if cond else ','))\n"
+        "print(a, s1, len(d), u1, sp1, cyc_eq, (-1) << 63)\n"
+    )
+    expected = _run_py_and_vms(src)
+    proc, _ = _build_and_run_standalone(src, tmp_path, name="hardening_ok")
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == expected
+
+    # Runtime errors must fail cleanly (no UB/crash/silent coercion).
+    for idx, bad_src in enumerate(
+        (
+            "x = 'a,b'.split(123)\n",
+            "x = [1, 2][1.5]\n",
+            "x = 0.0 ** -1.0\n",
+            "import math\nx = math.sqrt(-1)\n",
+            "import math\nx = math.log(0)\n",
+            "x = int('')\n",
+            "x = float('')\n",
+            "x = 2 << 62\n",
+        )
+    ):
+        err_proc, _ = _build_and_run_standalone(bad_src, tmp_path, name=f"hardening_err_{idx}")
+        assert err_proc.returncode != 0, (idx, bad_src, err_proc.stdout)

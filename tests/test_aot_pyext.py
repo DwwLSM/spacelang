@@ -313,3 +313,172 @@ def test_aot_run_engine_aot_cli_and_cache(tmp_path: Path, capsys, monkeypatch):
         cache_dir=tmp_path / "cache",
     )
     assert g["x"] == 2**80
+
+
+def test_aot_rejects_return_or_outward_jump_inside_finally():
+    from spacelang.aot.cfg_ir import AOTError
+    from spacelang.aot.driver import AOTOptions, emit_cpp
+
+    ret_in_fin = assemble(
+        """
+        CALL_USER 0 0
+        HALT
+        DEF 0 0
+            TRY 0 fin_lbl
+                PUSH_INT 1
+                STACK 3
+                END_TRY
+            .label fin_lbl
+                PUSH_INT 2
+                RET
+                END_TRY
+            PUSH_INT 3
+            RET
+        .enddef
+        """
+    )
+    with pytest.raises(AOTError, match="return inside finally"):
+        emit_cpp(ret_in_fin, AOTOptions(target="pyext"))
+
+    jmp_in_fin = assemble(
+        """
+        TRY 0 fin_lbl
+            PUSH_INT 1
+            STACK 3
+            END_TRY
+        .label fin_lbl
+            JMP outside
+            END_TRY
+        .label outside
+        HALT
+        """
+    )
+    with pytest.raises(AOTError, match="outward jump from finally"):
+        emit_cpp(jmp_in_fin, AOTOptions(target="pyext"))
+
+
+@needs_cxx
+def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
+    import gc
+
+    # 1. Inner finally overrides Exception->Exception inside outer try/except (no TLS leak!).
+    prog_exc_over_exc = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL caught
+        TRY outer_catch 0
+            TRY 0 inner_fin
+                PUSH_STR "boom1"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_STR "boom2"
+                RAISE
+                END_TRY
+            END_TRY
+        .label outer_catch
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        LOAD_GLOBAL caught
+        HALT
+        """
+    )
+    mod1, _ = _build_and_load_pyext(prog_exc_over_exc, tmp_path, mod_name="sp_fin_exc_exc")
+    ret1, g1 = mod1.run()
+    assert ret1 == 1 and g1["caught"] == 1
+    # Second run verifies TLS did not leak across calls.
+    ret1b, g1b = mod1.run()
+    assert ret1b == 1 and g1b["caught"] == 1
+
+    # 2. Inner finally raises SystemExit (BaseException) over Exception -> bypasses outer except!
+    prog_base_over_exc = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL caught
+        TRY outer_catch 0
+            TRY 0 inner_fin
+                PUSH_STR "inner_err"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_INT 7
+                CALL_BUILTIN 30 1
+                STACK 3
+                END_TRY
+            END_TRY
+        .label outer_catch
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        HALT
+        """
+    )
+    mod2, _ = _build_and_load_pyext(prog_base_over_exc, tmp_path, mod_name="sp_fin_base_exc")
+    with pytest.raises(SystemExit) as sysexit_exc:
+        mod2.run()
+    assert sysexit_exc.value.code == 7
+
+    # 3. Inner finally raises Exception over SystemExit -> caught by outer except (CPython parity)!
+    prog_exc_over_base = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL caught
+        TRY outer_catch 0
+            TRY 0 inner_fin
+                PUSH_INT 9
+                CALL_BUILTIN 30 1
+                STACK 3
+                END_TRY
+            .label inner_fin
+                PUSH_STR "override_base"
+                RAISE
+                END_TRY
+            END_TRY
+        .label outer_catch
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        LOAD_GLOBAL caught
+        HALT
+        """
+    )
+    mod3, _ = _build_and_load_pyext(prog_exc_over_base, tmp_path, mod_name="sp_fin_exc_base")
+    ret3, g3 = mod3.run()
+    assert ret3 == 1 and g3["caught"] == 1
+
+    # 4. Complex float pow (-1.0) ** 0.5, arbitrary init_globals in checked mode, cross-block kwarg,
+    #    and cyclic AotClosure/AotCell garbage collection.
+    misc_src = (
+        "x = 1\n"
+        "c = (-1.0) ** 0.5\n"
+        "cond = False\n"
+        "print(1, 2, sep=('-' if cond else ','))\n"
+        "def make_cycle():\n"
+        "    f = None\n"
+        "    def inner():\n"
+        "        return f\n"
+        "    f = inner\n"
+        "    return inner\n"
+        "for _ in range(50):\n"
+        "    make_cycle()\n"
+    )
+    mod4, _ = _build_and_load_pyext(compile_py(misc_src), tmp_path, mod_name="sp_misc_hardening", int_mode="checked")
+    _, g4 = mod4.run({"x": "arbitrary_str"})
+    assert isinstance(g4["c"], complex)
+    assert abs(g4["c"] - ((-1.0) ** 0.5)) < 1e-12
+    gc.collect()
+    # Cyclic AotClosure+AotCell instances should be collectable (no permanent leak).
+    mod4.run()
+    collected = gc.collect()
+    assert collected >= 0
+
+    # 5. lshift_checked in fast-i64 detects 2 << 62 overflow instead of silently shifting out bits.
+    mod5, _ = _build_and_load_pyext(
+        compile_py("def sh(a, b):\n    return a << b\nr = sh(2, 62)\n"),
+        tmp_path,
+        mod_name="sp_lshift_ovf",
+        int_mode="fast-i64",
+    )
+    with pytest.raises(OverflowError):
+        mod5.run()

@@ -67,6 +67,9 @@ def _init_func_types(fn: MidFunction, *, escaped: bool, allow_int: bool) -> Func
     return ft
 
 
+_PINNED_ANY_GLOBALS = frozenset({"__file__", "__argv__"})
+
+
 def infer_module_types(
     module: MidModule,
     *,
@@ -75,10 +78,20 @@ def infer_module_types(
 ) -> ModuleTypes:
     """Run optimistic interprocedural fixed-point type inference over `MidModule`."""
     allow_int = _allow_unboxed_int_math(target, int_mode)
+    # In pyext --int-mode=checked, pin all globals to ANY so arbitrary `init_globals`
+    # dicts never trigger unboxing TypeErrors; keep unboxed numeric globals in fast-i64.
+    pin_all_globals = target == "pyext" and int_mode == "checked"
+
+    def is_pinned_global(nid: int) -> bool:
+        return (
+            pin_all_globals
+            or nid in module.import_written_globals
+            or module.id_to_name.get(nid, "") in _PINNED_ANY_GLOBALS
+        )
 
     mtypes = ModuleTypes(target=target, int_mode=int_mode)
     for nid in module.used_globals:
-        mtypes.global_types[nid] = ValType.ANY if nid in module.import_written_globals else ValType.UNINIT
+        mtypes.global_types[nid] = ValType.ANY if is_pinned_global(nid) else ValType.UNINIT
 
     mtypes.main_types = _init_func_types(module.main_func, escaped=False, allow_int=allow_int)
     mtypes.main_types.return_type = ValType.ANY
@@ -126,7 +139,12 @@ def infer_module_types(
                 return ValType.DOUBLE
             return ValType.ANY
         if lt == ValType.DOUBLE and rt == ValType.DOUBLE:
-            if binop_id in (int(BinOp.ADD), int(BinOp.SUB), int(BinOp.MUL), int(BinOp.MOD), int(BinOp.FLOORDIV), int(BinOp.POW)):
+            float_ops = (
+                (int(BinOp.ADD), int(BinOp.SUB), int(BinOp.MUL), int(BinOp.MOD), int(BinOp.FLOORDIV))
+                if target == "pyext"
+                else (int(BinOp.ADD), int(BinOp.SUB), int(BinOp.MUL), int(BinOp.MOD), int(BinOp.FLOORDIV), int(BinOp.POW))
+            )
+            if binop_id in float_ops:
                 return ValType.DOUBLE
             return ValType.ANY
         if (lt == ValType.DOUBLE and rt == ValType.INT64) or (lt == ValType.INT64 and rt == ValType.DOUBLE):
@@ -181,6 +199,7 @@ def infer_module_types(
         all_funcs.append((module.functions[fid], mtypes.func_types[fid]))
 
     # Fixed-point iteration until types stabilize (bounded to prevent pathological loops).
+    converged = False
     for _iteration in range(64):
         changed = False
         for fn, ft in all_funcs:
@@ -237,9 +256,7 @@ def infer_module_types(
                             changed = True
                     elif kind == "store_global":
                         nid, val_op = mop.args
-                        vt = get_op_type(ft, val_op)
-                        if nid in module.import_written_globals:
-                            vt = ValType.ANY
+                        vt = ValType.ANY if is_pinned_global(nid) else get_op_type(ft, val_op)
                         cur_gt = mtypes.global_types.get(nid, ValType.UNINIT)
                         joined = join_type(cur_gt, vt)
                         if joined != cur_gt:
@@ -314,7 +331,21 @@ def infer_module_types(
                             changed = True
 
         if not changed:
+            converged = True
             break
+
+    if not converged:
+        # Conservatively fall back to boxed ANY everywhere if iteration did not converge.
+        for nid in list(mtypes.global_types.keys()):
+            mtypes.global_types[nid] = ValType.ANY
+        for _fn, ft in all_funcs:
+            ft.param_types = [ValType.ANY for _ in ft.param_types]
+            ft.return_type = ValType.ANY
+            ft.local_types = [ValType.ANY for _ in ft.local_types]
+            ft.reg_types = [ValType.ANY for _ in ft.reg_types]
+            ft.slot_types = [ValType.ANY for _ in ft.slot_types]
+            ft.unboxed_range_loops.clear()
+        return mtypes
 
     # Finalize: replace any remaining UNINIT with ANY, and lock in unboxed range loops.
     for nid, gt in list(mtypes.global_types.items()):

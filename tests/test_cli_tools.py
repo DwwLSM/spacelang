@@ -233,3 +233,60 @@ def test_cli_subprocess_entrypoint_exit_code(tmp_path: Path) -> None:
     payload = json.loads(res.stdout)
     assert payload["ok"] is False
     assert payload["error"] == "not_equivalent"
+
+
+def test_cli_trace_sandbox_default_allow_unsafe_and_json_hardening(tmp_path: Path) -> None:
+    from spacelang.vm_trace import SafeTracedVM
+    from spacelang.web_bridge import trace_program
+
+    # 1. Default trace is sandboxed and blocks unsafe imports (`import os`).
+    unsafe_prog = tmp_path / "unsafe.py"
+    unsafe_prog.write_text("import os\nprint(1)\n", encoding="utf-8")
+    rc, data = _run_cli_json(["trace", str(unsafe_prog), "--json"])
+    assert rc == EXIT_LIMIT
+    assert data["ok"] is False
+    assert data["sandboxed"] is True
+    assert data["abort_code"] == "unsafe_operation"
+
+    # 2. --allow-unsafe allows trusted sys.exit(5) and still emits valid JSON!
+    exit_prog = tmp_path / "ex.py"
+    exit_prog.write_text("import sys\nsys.exit(5)\n", encoding="utf-8")
+    rc_exit, data_exit = _run_cli_json(["trace", str(exit_prog), "--allow-unsafe", "--json"])
+    assert rc_exit == EXIT_FAIL
+    assert data_exit["ok"] is False
+    assert data_exit["sandboxed"] is False
+    assert "SystemExit: 5" in (data_exit["error"] or "")
+
+    # 3. Negative --tail is rejected with EXIT_USAGE and valid JSON.
+    ok_prog = tmp_path / "ok.py"
+    ok_prog.write_text("x = 1\n", encoding="utf-8")
+    rc_tail, data_tail = _run_cli_json(["trace", str(ok_prog), "--tail", "-1", "--json"])
+    assert rc_tail == EXIT_USAGE
+    assert data_tail["ok"] is False
+    assert data_tail["error"] == "bad_config"
+
+    # 4. opt-report --bench-steps on an infinite loop reports ok=False and EXIT_LIMIT.
+    inf_prog = tmp_path / "inf.py"
+    inf_prog.write_text("while True:\n    x = 1\n", encoding="utf-8")
+    rc_opt, data_opt = _run_cli_json(
+        ["opt-report", str(inf_prog), "--bench-steps", "--max-steps", "20", "--json"]
+    )
+    assert rc_opt == EXIT_LIMIT
+    assert data_opt["ok"] is False
+    assert data_opt["bench_steps"]["before_ok"] is False
+
+    # 5. web_bridge.trace_program truncates infinite loops cleanly via default/explicit max_steps.
+    wb = trace_program("while True:\n    x = 1\n", is_asm=False, max_steps=30)
+    assert wb["ok"] is True
+    assert wb["truncated"] is True
+    assert len(wb["trace"]) == 30
+
+    # 6. SafeTracedVM bounds _safe_repr length and caps heap snapshot at 256 objects.
+    from spacelang.pyfront import compile_py
+
+    big_heap = compile_py("xs = [[i] for i in range(400)]\ns = 'a' * 500\n")
+    tvm = SafeTracedVM(big_heap, max_steps=5000)
+    tvm.run()
+    last = tvm.get_trace()[-1]
+    assert len(last["heap"]) <= 256
+    assert len(last["globals"]["s"]["repr"]) <= 220

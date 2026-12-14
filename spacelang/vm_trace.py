@@ -16,42 +16,48 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 from io import StringIO
+import reprlib
 from types import FunctionType, ModuleType
 from typing import Any
 
+from .equivalence import SafeVM, SandboxConfig, SandboxEnv
 from .ir import Instr, OP
 from .vm_py import Cell, Closure, Frame, VM
 
+_MAX_HEAP_OBJECTS = 256
+_TRACE_REPR = reprlib.Repr()
+_TRACE_REPR.maxlevel = 4
+_TRACE_REPR.maxtuple = 20
+_TRACE_REPR.maxlist = 20
+_TRACE_REPR.maxdict = 20
+_TRACE_REPR.maxset = 20
+_TRACE_REPR.maxfrozenset = 20
+_TRACE_REPR.maxstring = 200
+_TRACE_REPR.maxother = 200
+
 
 class _TraceStepLimit(BaseException):
-    """Internal control-flow signal when TracedVM reaches its step budget."""
+    """Internal control-flow signal when a traced VM reaches its step budget."""
 
 
-class TracedVM(VM):
-    def __init__(
+class _TracedMixin:
+    def _init_trace(
         self,
-        program,
         *,
         max_steps: int | None = None,
         include_heap: bool = True,
-    ):
-        super().__init__(program)
+    ) -> None:
         if max_steps is not None and max_steps < 0:
             raise ValueError("max_steps must be non-negative")
         self.trace: list[dict[str, Any]] = []
-        self._output = StringIO()
         self._executing_ip = 0
         self._max_steps = max_steps
         self._include_heap = include_heap
         self._steps_seen = 0
         self.truncated = False
 
-    def _before_step(self, instr: Instr) -> None:
-        if self._max_steps is not None and self._steps_seen >= self._max_steps:
-            self.truncated = True
-            raise _TraceStepLimit()
-        self._steps_seen += 1
-        self._executing_ip = self.ip
+    def _get_current_output(self) -> str:
+        return ""
 
     @staticmethod
     def _is_heap_object(value: Any) -> bool:
@@ -66,7 +72,7 @@ class TracedVM(VM):
     @staticmethod
     def _safe_repr(value: Any) -> str:
         try:
-            return repr(value)
+            return _TRACE_REPR.repr(value)
         except Exception as exc:
             return f"<{type(value).__name__} repr failed: {exc}>"
 
@@ -93,7 +99,7 @@ class TracedVM(VM):
     def _collect_heap(self, roots: list[Any]) -> dict[str, dict[str, Any]]:
         heap: dict[str, dict[str, Any]] = {}
         pending = list(roots)
-        while pending:
+        while pending and len(heap) < _MAX_HEAP_OBJECTS:
             value = pending.pop()
             if not self._is_heap_object(value):
                 continue
@@ -109,7 +115,8 @@ class TracedVM(VM):
                 "repr": self._safe_repr(value),
                 "refs": refs,
             }
-            pending.extend(children)
+            if len(heap) < _MAX_HEAP_OBJECTS:
+                pending.extend(children)
         return heap
 
     def _frame_snapshot(self, frame: Frame) -> dict[str, Any]:
@@ -128,7 +135,7 @@ class TracedVM(VM):
             "locals": locals_,
         }
 
-    def _after_step(self, instr: Instr, error: Exception | None = None) -> None:
+    def _record_trace_step(self, instr: Instr, error: Exception | None = None) -> None:
         ip = self._executing_ip
         try:
             op = OP(instr.op)
@@ -155,22 +162,101 @@ class TracedVM(VM):
                 for name, value in self.globals_.items()
             },
             "heap": self._collect_heap(roots) if self._include_heap else {},
-            "output": self._output.getvalue(),
+            "output": self._get_current_output(),
             "error": None if error is None else str(error),
         })
+
+    def get_trace(self) -> list[dict[str, Any]]:
+        return self.trace
+
+
+class TracedVM(_TracedMixin, VM):
+    def __init__(
+        self,
+        program,
+        *,
+        max_steps: int | None = None,
+        include_heap: bool = True,
+    ):
+        VM.__init__(self, program)
+        self._output = StringIO()
+        self._init_trace(max_steps=max_steps, include_heap=include_heap)
+
+    def _get_current_output(self) -> str:
+        return self._output.getvalue()
+
+    def _before_step(self, instr: Instr) -> None:
+        if self._max_steps is not None and self._steps_seen >= self._max_steps:
+            self.truncated = True
+            raise _TraceStepLimit()
+        self._steps_seen += 1
+        self._executing_ip = self.ip
+
+    def _after_step(self, instr: Instr, error: Exception | None = None) -> None:
+        self._record_trace_step(instr, error)
 
     def run(self):
         with redirect_stdout(self._output):
             try:
-                return super().run()
+                return VM.run(self)
             except _TraceStepLimit:
                 return None
-
-    def get_trace(self) -> list[dict[str, Any]]:
-        return self.trace
 
     def get_output(self) -> str:
         return self._output.getvalue()
 
 
-__all__ = ["TracedVM"]
+class SafeTracedVM(_TracedMixin, SafeVM):
+    """Sandboxed traced VM using ``SandboxEnv`` for bounded I/O and resource ceilings."""
+
+    def __init__(
+        self,
+        program,
+        *,
+        max_steps: int | None = 10_000,
+        include_heap: bool = True,
+        stdin_lines: tuple[str, ...] = (),
+        config: SandboxConfig | None = None,
+    ):
+        if max_steps is not None and max_steps < 0:
+            raise ValueError("max_steps must be non-negative")
+        cfg = config if config is not None else SandboxConfig(max_seconds=0.0)
+        self._sandbox_env = SandboxEnv.create(stdin_lines=stdin_lines, config=cfg)
+        safe_step_cap = (max_steps + 1) if max_steps is not None else max(cfg.max_steps, 1_000_000)
+        SafeVM.__init__(
+            self,
+            program,
+            config=cfg,
+            max_steps=safe_step_cap,
+            builtin_overrides=self._sandbox_env.builtin_overrides,
+            import_override=self._sandbox_env.import_override,
+            format_validator=self._sandbox_env.format_validator,
+        )
+        self._init_trace(max_steps=max_steps, include_heap=include_heap)
+
+    def _get_current_output(self) -> str:
+        return self._sandbox_env.stdout()
+
+    def _before_step(self, instr: Instr) -> None:
+        if self._max_steps is not None and self._steps_seen >= self._max_steps:
+            self.truncated = True
+            raise _TraceStepLimit()
+        self._steps_seen += 1
+        self._executing_ip = self.ip
+        SafeVM._before_step(self, instr)
+
+    def _after_step(self, instr: Instr, error: Exception | None = None) -> None:
+        SafeVM._after_step(self, instr, error)
+        self._record_trace_step(instr, error)
+
+    def run(self):
+        try:
+            return SafeVM.run(self)
+        except _TraceStepLimit:
+            return None
+
+    def get_output(self) -> str:
+        return self._sandbox_env.stdout()
+
+
+__all__ = ["SafeTracedVM", "TracedVM"]

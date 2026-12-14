@@ -61,6 +61,8 @@ def trace_program(
     source: str,
     is_asm: bool = True,
     is_sp: bool = False,
+    *,
+    max_steps: int = 10_000,
 ) -> dict[str, Any]:
     try:
         if is_sp:
@@ -69,11 +71,21 @@ def trace_program(
             program = assemble(source)
         else:
             program = compile_py(source)
-        vm = TracedVM(program)
+        vm = TracedVM(program, max_steps=max_steps)
         vm.run()
-        return {"ok": True, "trace": vm.get_trace(), "error": None}
+        return {
+            "ok": True,
+            "trace": vm.get_trace(),
+            "truncated": vm.truncated,
+            "error": None,
+        }
     except Exception:
-        return {"ok": False, "trace": [], "error": traceback.format_exc()}
+        return {
+            "ok": False,
+            "trace": [],
+            "truncated": False,
+            "error": traceback.format_exc(),
+        }
 
 
 def canon(program) -> list[tuple[int, tuple]]:

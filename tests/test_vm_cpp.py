@@ -1049,6 +1049,28 @@ def test_native_vm_phase2_security_and_crash_fixes():
     with pytest.raises(StackUnderflow):
         VM(bad_kw_call).run()
 
+    # 6. Standalone VM.run_sandboxed (no builtin_overrides) enforces type constructor limits on builtins.
+    for src in (
+        "x = int('1' * 100000, 2)\n",
+        "x = range(10 ** 9)\n",
+        "x = set(range(10 ** 9))\n",
+    ):
+        with pytest.raises(SandboxAbort) as exc:
+            VM(compile_py(src)).run_sandboxed(max_seq_len=500, max_int_bits=256)
+        assert exc.value.code == "resource_limit", (src, exc.value)
+    vm_gen = VM(compile_py("x = set(gen)\n"))
+    vm_gen.globals_["gen"] = (i for i in range(10**9))
+    with pytest.raises(SandboxAbort) as exc:
+        vm_gen.run_sandboxed(max_seq_len=500, max_int_bits=256)
+    assert exc.value.code == "resource_limit"
+
+    # 7. Negative CALL_OBJ arity does not overflow size_t or read stack OOB.
+    neg_call_obj = Program(
+        instrs=[Instr(OP.PUSH_INT, [1]), Instr(OP.CALL_OBJ, [-1]), Instr(OP.HALT)]
+    )
+    with pytest.raises(Exception):
+        VM(neg_call_obj).run()
+
     # 6. apply_dict_mapping checks max_seq_len inside the loop.
     dict_bomb = compile_py("d = {}\nfor i in range(150):\n    d[i] = i\ne = {**d}\n")
     with pytest.raises(SandboxAbort) as exc:

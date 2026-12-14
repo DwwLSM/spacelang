@@ -28,13 +28,13 @@ from .compress import unpack_bytes
 from .disasm import disassemble
 from .encoder import encode
 from .equivalence import DEFAULT_MAX_SECONDS, DEFAULT_MAX_STEPS, select_backend
-from .errors import EncodingError
+from .errors import EncodingError, SandboxAbort
 from .ir import Program
 from .lexer import tokenize
 from .parser import parse
 from .peephole import optimize
 from .pyfront import compile_py
-from .vm_trace import TracedVM
+from .vm_trace import SafeTracedVM, TracedVM
 from .web_bridge import annotate, convert, verify_programs
 
 SCHEMA_VERSION = 1
@@ -91,14 +91,18 @@ def _read_text_and_program(path_str: str, fmt: str = "auto") -> tuple[Program, s
     sidecar_path: Path | None = None
 
     if path_str == "-":
-        if resolved_fmt == "spz":
-            raw_bytes = sys.stdin.buffer.read()
-            try:
+        try:
+            if resolved_fmt == "spz":
+                raw_bytes = sys.stdin.buffer.read()
                 text = unpack_bytes(raw_bytes).decode("ascii")
-            except Exception as exc:
-                raise CLIParseError(f"failed to decode .spz from stdin: {exc}") from exc
-        else:
-            text = sys.stdin.read()
+            else:
+                text = sys.stdin.read()
+        except UnicodeDecodeError as exc:
+            raise CLIParseError(f"failed to decode stdin: {exc}") from exc
+        except OSError as exc:
+            raise CLIUsageError(f"cannot read stdin: {exc}") from exc
+        except Exception as exc:
+            raise CLIParseError(f"failed to unpack stdin: {exc}") from exc
     else:
         path = Path(path_str)
         if not path.is_file():
@@ -235,15 +239,22 @@ def run_verify(args: argparse.Namespace) -> int:
             print(f"target parse error: {exc}", file=sys.stderr)
         return EXIT_PARSE
 
-    report = verify_programs(
-        target_prog,
-        cand_prog,
-        mode=args.mode,
-        engine=args.engine,
-        max_steps=args.max_steps,
-        max_seconds=args.max_seconds,
-        strict_globals=args.strict_globals,
-    )
+    try:
+        report = verify_programs(
+            target_prog,
+            cand_prog,
+            mode=args.mode,
+            engine=args.engine,
+            max_steps=args.max_steps,
+            max_seconds=args.max_seconds,
+            strict_globals=args.strict_globals,
+        )
+    except (ImportError, ValueError) as exc:
+        if args.json:
+            _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "bad_config", "detail": str(exc)})
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     payload = {
         "schema_version": SCHEMA_VERSION,
         "mode": args.mode,
@@ -296,6 +307,13 @@ def run_trace(args: argparse.Namespace) -> int:
         else:
             print(f"error: {msg}", file=sys.stderr)
         return EXIT_USAGE
+    if args.tail is not None and args.tail < 0:
+        msg = "--tail must be non-negative"
+        if args.json:
+            _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "bad_config", "detail": msg})
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return EXIT_USAGE
 
     slice_bounds: tuple[int | None, int | None] | None = None
     if args.slice is not None:
@@ -318,7 +336,22 @@ def run_trace(args: argparse.Namespace) -> int:
             else:
                 print(f"error: {msg}", file=sys.stderr)
             return EXIT_USAGE
-        stdin_text = stdin_path.read_text(encoding="utf-8")
+        try:
+            stdin_text = stdin_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            msg = f"failed to decode stdin file {stdin_path}: {exc}"
+            if args.json:
+                _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "parse_error", "detail": msg})
+            else:
+                print(f"parse error: {msg}", file=sys.stderr)
+            return EXIT_PARSE
+        except OSError as exc:
+            msg = f"cannot read stdin file {stdin_path}: {exc}"
+            if args.json:
+                _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "bad_config", "detail": msg})
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return EXIT_USAGE
 
     try:
         program, fmt, _ = _read_text_and_program(args.source, args.format)
@@ -341,13 +374,33 @@ def run_trace(args: argparse.Namespace) -> int:
             print(f"parse error: {exc}", file=sys.stderr)
         return EXIT_PARSE
 
-    vm = TracedVM(program, max_steps=args.max_steps, include_heap=not args.compact)
+    allow_unsafe = bool(getattr(args, "allow_unsafe", False))
+    if allow_unsafe:
+        vm: TracedVM | SafeTracedVM = TracedVM(
+            program,
+            max_steps=args.max_steps,
+            include_heap=not args.compact,
+        )
+    else:
+        stdin_lines = tuple(stdin_text.splitlines()) if stdin_text is not None else ()
+        vm = SafeTracedVM(
+            program,
+            max_steps=args.max_steps,
+            include_heap=not args.compact,
+            stdin_lines=stdin_lines,
+        )
     vm.globals_["__file__"] = args.source
     vm.globals_["__argv__"] = [args.source]
     runtime_error: str | None = None
-    with _redirect_stdin_text(stdin_text):
+    abort_code: str | None = None
+    with _redirect_stdin_text(stdin_text if allow_unsafe else None):
         try:
             vm.run()
+        except SandboxAbort as abort:
+            abort_code = abort.code
+            runtime_error = f"SandboxAbort({abort.code}): {abort}"
+        except SystemExit as exc:
+            runtime_error = f"SystemExit: {exc.code}"
         except Exception as exc:
             runtime_error = f"{type(exc).__name__}: {exc}"
 
@@ -372,18 +425,19 @@ def run_trace(args: argparse.Namespace) -> int:
         ]
 
     ok = (not vm.truncated) and (runtime_error is None)
-    if vm.truncated:
+    if vm.truncated or abort_code is not None:
         exit_code = EXIT_LIMIT
     elif runtime_error is not None:
         exit_code = EXIT_FAIL
     else:
         exit_code = EXIT_OK
 
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "ok": ok,
         "source": args.source,
         "format": fmt,
+        "sandboxed": not allow_unsafe,
         "total_steps": total_steps,
         "shown_steps": len(selected),
         "truncated": vm.truncated,
@@ -392,6 +446,8 @@ def run_trace(args: argparse.Namespace) -> int:
         "error": runtime_error,
         "trace": selected,
     }
+    if abort_code is not None:
+        payload["abort_code"] = abort_code
     if args.json:
         _emit_json(payload)
     else:
@@ -483,10 +539,18 @@ def run_opt_report(args: argparse.Namespace) -> int:
     final_bytes, final_enc_err = _measure_sp_bytes(current)
 
     bench_steps: dict[str, Any] | None = None
+    exit_code = EXIT_OK
     if args.bench_steps:
-        backend = select_backend(args.engine)
-        before_out = backend.run_toplevel(initial, max_steps=args.max_steps, max_seconds=args.max_seconds)
-        after_out = backend.run_toplevel(current, max_steps=args.max_steps, max_seconds=args.max_seconds)
+        try:
+            backend = select_backend(args.engine)
+            before_out = backend.run_toplevel(initial, max_steps=args.max_steps, max_seconds=args.max_seconds)
+            after_out = backend.run_toplevel(current, max_steps=args.max_steps, max_seconds=args.max_seconds)
+        except (ImportError, ValueError) as exc:
+            if args.json:
+                _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "bad_config", "detail": str(exc)})
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
         bench_steps = {
             "engine": backend.name,
             "before_ok": before_out.ok,
@@ -498,19 +562,32 @@ def run_opt_report(args: argparse.Namespace) -> int:
             "before_abort": before_out.abort_code,
             "after_abort": after_out.abort_code,
         }
+        if not before_out.ok or not after_out.ok:
+            if before_out.abort_code or after_out.abort_code:
+                exit_code = EXIT_LIMIT
+            else:
+                exit_code = EXIT_FAIL
 
     verification: dict[str, Any] | None = None
-    exit_code = EXIT_OK
     if args.verify:
-        verification = verify_programs(
-            initial,
-            current,
-            mode="behavioral",
-            engine=args.engine,
-            max_steps=args.max_steps,
-            max_seconds=args.max_seconds,
-        )
-        exit_code = _verify_exit_code(verification)
+        try:
+            verification = verify_programs(
+                initial,
+                current,
+                mode="behavioral",
+                engine=args.engine,
+                max_steps=args.max_steps,
+                max_seconds=args.max_seconds,
+            )
+        except (ImportError, ValueError) as exc:
+            if args.json:
+                _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "bad_config", "detail": str(exc)})
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        verify_rc = _verify_exit_code(verification)
+        if verify_rc != EXIT_OK:
+            exit_code = verify_rc
 
     diff_text: str | None = None
     if args.diff:
@@ -559,9 +636,11 @@ def run_opt_report(args: argparse.Namespace) -> int:
     if args.json:
         _emit_json(payload)
     else:
+        pct_val = payload["summary"]["instrs_pct"]
+        pct_str = f"{pct_val}%" if pct_val is not None else "n/a"
         print(
             f"opt-report ({args.source}): "
-            f"instrs {initial_instrs} -> {len(current.instrs)} ({payload['summary']['instrs_pct']}%), "
+            f"instrs {initial_instrs} -> {len(current.instrs)} ({pct_str}), "
             f"sp_bytes {initial_bytes} -> {final_bytes}"
         )
         for item in passes:
@@ -644,8 +723,16 @@ def run_convert(args: argparse.Namespace) -> int:
                 print(f"error: {msg}", file=sys.stderr)
             return EXIT_USAGE
         only_text = next(iter(texts.values()))
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(only_text, encoding="utf-8")
+        try:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(only_text, encoding="utf-8")
+        except OSError as exc:
+            msg = f"cannot write {args.output}: {exc}"
+            if args.json:
+                _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "bad_config", "detail": msg})
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return EXIT_USAGE
 
     if args.json:
         _emit_json({
@@ -694,6 +781,11 @@ def register_subcommands(commands: argparse._SubParsersAction) -> None:
     trace_cmd.add_argument("--tail", type=int, default=None, help="emit only the last N steps")
     trace_cmd.add_argument("--compact", action="store_true", help="omit heap snapshots from trace steps")
     trace_cmd.add_argument("--stdin", default=None, help="file supplying deterministic stdin lines")
+    trace_cmd.add_argument(
+        "--allow-unsafe",
+        action="store_true",
+        help="run trace on the unsandboxed VM (trusted local debugging only)",
+    )
     trace_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
 
     opt_cmd = commands.add_parser(
@@ -799,6 +891,19 @@ def run_aot(args: argparse.Namespace) -> int:
         else:
             print(f"aot error: {exc}", file=sys.stderr)
         return EXIT_FAIL
+    except OSError as exc:
+        if args.json:
+            _emit_json({
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "error": "bad_config",
+                "detail": str(exc),
+                "source": args.source,
+                "target": args.target,
+            })
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
     payload = {
         "schema_version": SCHEMA_VERSION,

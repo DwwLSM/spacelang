@@ -1347,5 +1347,93 @@ def test_batch25_r9_negative_local_and_deref_slots_rejected() -> None:
             SafeVM(prog).run()
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_deep_review_b2_sandbox_parity_and_unsized_iterators(engine: str) -> None:
+    from spacelang.errors import SandboxAbort
+    from spacelang.equivalence import SafeVM, SandboxEnv
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_seq_len=500, max_steps=10_000, max_seconds=2.0)
+
+    # 1. Pure compiled Python bombs (set(range), range OverflowError, cumulative %, descriptor dict.setdefault).
+    for src in (
+        "s = set(range(10 ** 9))\n",
+        "s = type(set())(range(0, 10 ** 30))\n",
+        "s = ('%(a)200s' * 10) % {'a': ''}\n",
+        "d = {i: i for i in range(500)}\ntype({}).setdefault(d, 'extra', 1)\n",
+        "d = {i: i for i in range(500)}\nfn = type({}).setdefault\nfn(d, 'extra', 1)\n",
+    ):
+        out = backend.run_toplevel(compile_py(src), config=small_cfg)
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, src, out)
+
+    # 2. Unsized generator bombs tested directly on BOTH SafeVM and CppVM (injected via globals_).
+    def run_with_gen(src: str, gen_factory, *, extra_globals: dict | None = None, use_env: bool = True):
+        prog = compile_py(src)
+        env = SandboxEnv.create(config=small_cfg) if use_env else None
+        if engine == "py":
+            vm = SafeVM(
+                prog,
+                config=small_cfg,
+                builtin_overrides=env.builtin_overrides if env else None,
+                import_override=env.import_override if env else None,
+                format_validator=env.format_validator if env else None,
+            )
+            vm.globals_["gen"] = gen_factory()
+            if extra_globals:
+                vm.globals_.update(extra_globals)
+            vm.run()
+            return vm.globals_
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm = CppVM(prog)
+        vm.globals_["gen"] = gen_factory()
+        if extra_globals:
+            vm.globals_.update(extra_globals)
+        vm.run_sandboxed(
+            max_steps=small_cfg.max_steps,
+            builtin_overrides=env.builtin_overrides if env else None,
+            max_power_exp=small_cfg.max_power_exp,
+            max_seq_len=small_cfg.max_seq_len,
+            max_seconds=small_cfg.max_seconds,
+            max_int_bits=small_cfg.max_int_bits,
+            import_override=env.import_override if env else None,
+            format_validator=env.format_validator if env else None,
+        )
+        return vm.globals_
+
+    gen_bombs = (
+        ("s = set(gen)\n", lambda: (i for i in range(10**9)), None),
+        ("def f(*args):\n    return args\nxs = f(*gen)\n", lambda: (i for i in range(10**9)), None),
+        ("s = ''.join(gen)\n", lambda: (str(i) for i in range(10**9)), None),
+        ("s = ''.join(gen)\n", lambda: ("" for _ in range(10**9)), None),
+        ("ba[0:0] = gen\n", lambda: (0 for _ in range(10**9)), lambda: {"ba": bytearray()}),
+        ("xs = []\nxs.extend(gen)\n", lambda: (i for i in range(10**9)), None),
+        ("s = set()\ns.symmetric_difference_update(gen)\n", lambda: (i for i in range(10**9)), None),
+        ("d = type({})(gen)\n", lambda: ((i, i) for i in range(10**9)), None),
+        ("b = type((0).to_bytes(1, 'big'))(gen)\n", lambda: (0 for _ in range(10**9)), None),
+    )
+    for src, factory, extra_fn in gen_bombs:
+        with pytest.raises(SandboxAbort) as exc:
+            run_with_gen(src, factory, extra_globals=extra_fn() if extra_fn else None)
+        assert exc.value.code == "resource_limit", (engine, src, exc.value)
+
+    # 3. Benign small unsized iterators succeed without double-consuming generators;
+    #    and str(gen) does NOT consume an infinite generator.
+    g_set = run_with_gen("s = set(gen)\n", lambda: (i * 2 for i in range(5)))
+    assert g_set["s"] == {0, 2, 4, 6, 8}
+    g_ext = run_with_gen("def f(*args):\n    return args\nxs = f(10, *gen)\n", lambda: (i for i in range(4)))
+    assert g_ext["xs"] == (10, 0, 1, 2, 3)
+    g_join = run_with_gen("j = ','.join(gen)\n", lambda: (str(i) for i in range(4)))
+    assert g_join["j"] == "0,1,2,3"
+    g_ba = run_with_gen(
+        "ba[1:1] = gen\n",
+        lambda: (67 for _ in range(2)),
+        extra_globals={"ba": bytearray(b"ab")},
+    )
+    assert bytes(g_ba["ba"]) == b"aCCb"
+    g_str = run_with_gen("g_repr = str(gen)\n", lambda: (i for i in range(10**9)))
+    assert "generator" in g_str["g_repr"]
+
+
 
 
