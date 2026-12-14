@@ -6,6 +6,8 @@ find_package(pybind11 CONFIG REQUIRED)
 
 pybind11_add_module(_spacelang_cpp MODULE
     csrc/binding.cpp
+    csrc/lowering.cpp
+    csrc/sandbox.cpp
     csrc/vm.cpp
 )
 target_compile_features(_spacelang_cpp PRIVATE cxx_std_17)
