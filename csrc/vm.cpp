@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <string>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include <Python.h>
@@ -13,65 +13,174 @@ namespace spacelang {
 
 namespace {
 
-enum Opcode : std::uint8_t {
-    NOP = 0,
-    PUSH_INT = 1,
-    LOAD_LOCAL = 2,
-    STORE_LOCAL = 3,
-    LOAD_GLOBAL = 4,
-    STORE_GLOBAL = 5,
-    OP = 6,
-    CALL_USER = 7,
-    CALL_BUILTIN = 8,
-    CALL_METHOD = 9,
-    JMP = 10,
-    JZ = 11,
-    JNZ = 12,
-    STACK = 13,
-    INDEX = 14,
-    PUSH_STR = 15,
-    RET = 16,
-    DEF = 17,
-    PUSH_NONE = 18,
-    GET_ATTR = 19,
-    STORE_ATTR = 20,
-    STORE_INDEX = 21,
-    GET_ITER = 22,
-    FOR_ITER = 23,
-    BUILD_LIST = 24,
-    BUILD_TUPLE = 25,
-    BUILD_DICT = 26,
-    BUILD_SET = 27,
-    BUILD_SLICE = 28,
-    CONCAT = 29,
-    UNPACK_SEQUENCE = 30,
-    LIST_EXTEND = 31,
-    DICT_MERGE = 32,
-    DICT_UPDATE = 33,
-    UNARY_INVERT = 34,
-    CALL_OBJ = 35,
-    CALL_OBJ_KW = 36,
-    CALL_OBJ_EX = 37,
-    CALL_BUILTIN_KW = 38,
-    CALL_BUILTIN_EX = 39,
-    MAKE_CLOSURE = 40,
-    CELLIFY = 41,
-    LOAD_CELL_REF = 42,
-    LOAD_DEREF = 43,
-    IMPORT = 44,
-    TRY = 45,
-    END_TRY = 46,
-    RAISE = 47,
-    HALT = 48,
+// v1 Core IR opcodes (loaded from Python Program).
+enum CoreOpcode : std::uint8_t {
+    CORE_NOP = 0,
+    CORE_PUSH_INT = 1,
+    CORE_LOAD_LOCAL = 2,
+    CORE_STORE_LOCAL = 3,
+    CORE_LOAD_GLOBAL = 4,
+    CORE_STORE_GLOBAL = 5,
+    CORE_OP = 6,
+    CORE_CALL_USER = 7,
+    CORE_CALL_BUILTIN = 8,
+    CORE_CALL_METHOD = 9,
+    CORE_JMP = 10,
+    CORE_JZ = 11,
+    CORE_JNZ = 12,
+    CORE_STACK = 13,
+    CORE_INDEX = 14,
+    CORE_PUSH_STR = 15,
+    CORE_RET = 16,
+    CORE_DEF = 17,
+    CORE_PUSH_NONE = 18,
+    CORE_GET_ATTR = 19,
+    CORE_STORE_ATTR = 20,
+    CORE_STORE_INDEX = 21,
+    CORE_GET_ITER = 22,
+    CORE_FOR_ITER = 23,
+    CORE_BUILD_LIST = 24,
+    CORE_BUILD_TUPLE = 25,
+    CORE_BUILD_DICT = 26,
+    CORE_BUILD_SET = 27,
+    CORE_BUILD_SLICE = 28,
+    CORE_CONCAT = 29,
+    CORE_UNPACK_SEQUENCE = 30,
+    CORE_LIST_EXTEND = 31,
+    CORE_DICT_MERGE = 32,
+    CORE_DICT_UPDATE = 33,
+    CORE_UNARY_INVERT = 34,
+    CORE_CALL_OBJ = 35,
+    CORE_CALL_OBJ_KW = 36,
+    CORE_CALL_OBJ_EX = 37,
+    CORE_CALL_BUILTIN_KW = 38,
+    CORE_CALL_BUILTIN_EX = 39,
+    CORE_MAKE_CLOSURE = 40,
+    CORE_CELLIFY = 41,
+    CORE_LOAD_CELL_REF = 42,
+    CORE_LOAD_DEREF = 43,
+    CORE_IMPORT = 44,
+    CORE_TRY = 45,
+    CORE_END_TRY = 46,
+    CORE_RAISE = 47,
+    CORE_HALT = 48,
 };
 
-constexpr std::int64_t kMaxOpcode = HALT;
+// Lowered internal 16-byte execution opcodes.
+enum ExecOp : std::uint8_t {
+    EXEC_NOP = 0,
+    EXEC_HALT,
+    EXEC_DEF,
+
+    EXEC_PUSH_INT,
+    EXEC_PUSH_NONE,
+    EXEC_PUSH_STR,
+    EXEC_DUP,
+    EXEC_SWAP,
+    EXEC_DROP,
+    EXEC_OVER,
+    EXEC_ROT,
+    EXEC_STACK_BAD,
+
+    EXEC_LOAD_LOCAL,
+    EXEC_STORE_LOCAL,
+    EXEC_LOAD_GLOBAL,
+    EXEC_STORE_GLOBAL,
+
+    EXEC_ADD,
+    EXEC_SUB,
+    EXEC_MUL,
+    EXEC_TRUEDIV,
+    EXEC_MOD,
+    EXEC_EQ,
+    EXEC_LT,
+    EXEC_GT,
+    EXEC_NE,
+    EXEC_LE,
+    EXEC_GE,
+    EXEC_IN,
+    EXEC_NOT_IN,
+    EXEC_IS,
+    EXEC_IS_NOT,
+    EXEC_FLOORDIV,
+    EXEC_POW,
+    EXEC_LSHIFT,
+    EXEC_RSHIFT,
+    EXEC_BITAND,
+    EXEC_BITOR,
+    EXEC_BITXOR,
+    EXEC_OP_BAD,
+    EXEC_UNARY_INVERT,
+
+    EXEC_JMP,
+    EXEC_JZ,
+    EXEC_JNZ,
+
+    EXEC_CALL_USER,
+    EXEC_CALL_BUILTIN,
+    EXEC_CALL_BUILTIN_KW,
+    EXEC_CALL_BUILTIN_EX,
+    EXEC_CALL_METHOD,
+    EXEC_CALL_OBJ,
+    EXEC_CALL_OBJ_KW,
+    EXEC_CALL_OBJ_EX,
+    EXEC_RET,
+
+    EXEC_GET_ATTR,
+    EXEC_STORE_ATTR,
+    EXEC_INDEX,
+    EXEC_STORE_INDEX,
+    EXEC_GET_ITER,
+    EXEC_FOR_ITER,
+    EXEC_BUILD_LIST,
+    EXEC_BUILD_TUPLE,
+    EXEC_BUILD_DICT,
+    EXEC_BUILD_SET,
+    EXEC_BUILD_SLICE,
+    EXEC_CONCAT,
+    EXEC_UNPACK_SEQUENCE,
+    EXEC_LIST_EXTEND,
+    EXEC_DICT_MERGE,
+    EXEC_DICT_UPDATE,
+
+    EXEC_MAKE_CLOSURE,
+    EXEC_CELLIFY,
+    EXEC_LOAD_CELL_REF,
+    EXEC_LOAD_DEREF,
+    EXEC_IMPORT,
+    EXEC_TRY,
+    EXEC_END_TRY,
+    EXEC_RAISE,
+
+    // Unsandboxed-only fused fast-path opcodes
+    EXEC_FOR_RANGE_INIT,
+    EXEC_FOR_RANGE_NEXT,
+    EXEC_FOR_RANGE_NEXT_LOCAL,
+    EXEC_FOR_RANGE_NEXT_GLOBAL,
+    EXEC_LOCAL_IMM_LT_JZ,
+    EXEC_LOCAL_IMM_LE_JZ,
+    EXEC_LOCAL_IMM_EQ_JZ,
+    EXEC_LOCAL_IMM_SUB,
+    EXEC_LOCAL_IMM_ADD,
+    EXEC_LOCAL_IMM_MUL,
+    EXEC_LOCAL_LOCAL_ADD_STORE,
+    EXEC_GLOBAL_IMM_MUL,
+    EXEC_GLOBAL_IMM_ADD,
+    EXEC_ADD_STORE_GLOBAL,
+
+    EXEC_OP_COUNT
+};
+
+constexpr std::int64_t kMaxCoreOpcode = CORE_HALT;
 constexpr std::int64_t kMaxBinOpId = 22;
 constexpr std::int64_t kClosureFlagVarargs = 1;
 constexpr std::int64_t kClosureFlagKwargs = 2;
 constexpr std::int64_t kClosureFlagLegacy = 4;
+constexpr std::int64_t kDenseTableLimit = 65536;
+constexpr std::size_t kMaxPreallocLocals = 4096;
+constexpr std::int64_t kExactFloatIntLimit = (1LL << 53);
 
-bool checked_add(std::int64_t left, std::int64_t right, std::int64_t& result) {
+inline bool checked_add(std::int64_t left, std::int64_t right, std::int64_t& result) noexcept {
     if ((right > 0 && left > std::numeric_limits<std::int64_t>::max() - right)
         || (right < 0 && left < std::numeric_limits<std::int64_t>::min() - right)) {
         return false;
@@ -80,7 +189,7 @@ bool checked_add(std::int64_t left, std::int64_t right, std::int64_t& result) {
     return true;
 }
 
-bool checked_subtract(std::int64_t left, std::int64_t right, std::int64_t& result) {
+inline bool checked_subtract(std::int64_t left, std::int64_t right, std::int64_t& result) noexcept {
     if ((right < 0 && left > std::numeric_limits<std::int64_t>::max() + right)
         || (right > 0 && left < std::numeric_limits<std::int64_t>::min() + right)) {
         return false;
@@ -89,7 +198,7 @@ bool checked_subtract(std::int64_t left, std::int64_t right, std::int64_t& resul
     return true;
 }
 
-bool checked_multiply(std::int64_t left, std::int64_t right, std::int64_t& result) {
+inline bool checked_multiply(std::int64_t left, std::int64_t right, std::int64_t& result) noexcept {
     constexpr auto minimum = std::numeric_limits<std::int64_t>::min();
     constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
     if (left == 0 || right == 0) {
@@ -111,51 +220,29 @@ bool checked_multiply(std::int64_t left, std::int64_t right, std::int64_t& resul
     return true;
 }
 
-bool try_numeric_binary_fast(std::int64_t op, const Value& left, const Value& right, Value& result) {
-    if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
-        std::int64_t integer_result = 0;
-        switch (op) {
-            case 1:
-                if (checked_add(left.data.i, right.data.i, integer_result)) {
-                    result = Value(integer_result);
-                    return true;
-                }
-                break;
-            case 2:
-                if (checked_subtract(left.data.i, right.data.i, integer_result)) {
-                    result = Value(integer_result);
-                    return true;
-                }
-                break;
-            case 3:
-                if (checked_multiply(left.data.i, right.data.i, integer_result)) {
-                    result = Value(integer_result);
-                    return true;
-                }
-                break;
-            case 6:
-                result = Value(left.data.i == right.data.i);
-                return true;
-            case 7:
-                result = Value(left.data.i < right.data.i);
-                return true;
-            case 8:
-                result = Value(left.data.i > right.data.i);
-                return true;
-            case 9:
-                result = Value(left.data.i != right.data.i);
-                return true;
-            case 10:
-                result = Value(left.data.i <= right.data.i);
-                return true;
-            case 11:
-                result = Value(left.data.i >= right.data.i);
-                return true;
-            default:
-                break;
-        }
+inline bool checked_floordiv(std::int64_t left, std::int64_t right, std::int64_t& result) noexcept {
+    if (right == 0 || (left == std::numeric_limits<std::int64_t>::min() && right == -1)) {
+        return false;
     }
-    return false;
+    std::int64_t q = left / right;
+    const std::int64_t r = left % right;
+    if (r != 0 && ((r < 0) != (right < 0))) {
+        --q;
+    }
+    result = q;
+    return true;
+}
+
+inline bool checked_mod(std::int64_t left, std::int64_t right, std::int64_t& result) noexcept {
+    if (right == 0 || (left == std::numeric_limits<std::int64_t>::min() && right == -1)) {
+        return false;
+    }
+    std::int64_t r = left % right;
+    if (r != 0 && ((r < 0) != (right < 0))) {
+        r += right;
+    }
+    result = r;
+    return true;
 }
 
 Value numeric_binary(std::int64_t op, const Value& left, const Value& right) {
@@ -174,6 +261,7 @@ Value numeric_binary(std::int64_t op, const Value& left, const Value& right) {
                     identical = left.data.b == right.data.b;
                     break;
                 case Value::Tag::NONE:
+                case Value::Tag::UNINIT:
                     break;
                 case Value::Tag::PYOBJ:
                     identical = left.data.obj == right.data.obj;
@@ -192,9 +280,49 @@ Value numeric_binary(std::int64_t op, const Value& left, const Value& right) {
         return Value(op == 14 ? identical : !identical);
     }
 
-    Value fast_result;
-    if (try_numeric_binary_fast(op, left, right, fast_result)) {
-        return fast_result;
+    if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+        std::int64_t int_res = 0;
+        switch (op) {
+            case 1:
+                if (checked_add(left.data.i, right.data.i, int_res)) {
+                    return Value(int_res);
+                }
+                break;
+            case 2:
+                if (checked_subtract(left.data.i, right.data.i, int_res)) {
+                    return Value(int_res);
+                }
+                break;
+            case 3:
+                if (checked_multiply(left.data.i, right.data.i, int_res)) {
+                    return Value(int_res);
+                }
+                break;
+            case 5:
+                if (checked_mod(left.data.i, right.data.i, int_res)) {
+                    return Value(int_res);
+                }
+                break;
+            case 6:
+                return Value(left.data.i == right.data.i);
+            case 7:
+                return Value(left.data.i < right.data.i);
+            case 8:
+                return Value(left.data.i > right.data.i);
+            case 9:
+                return Value(left.data.i != right.data.i);
+            case 10:
+                return Value(left.data.i <= right.data.i);
+            case 11:
+                return Value(left.data.i >= right.data.i);
+            case 16:
+                if (checked_floordiv(left.data.i, right.data.i, int_res)) {
+                    return Value(int_res);
+                }
+                break;
+            default:
+                break;
+        }
     }
 
     const auto left_object = left.to_python();
@@ -270,8 +398,7 @@ Value numeric_binary(std::int64_t op, const Value& left, const Value& right) {
     if (result == nullptr) {
         throw pybind11::error_already_set();
     }
-    pybind11::object owned_result = pybind11::reinterpret_steal<pybind11::object>(result);
-    return Value::from_python(owned_result);
+    return Value::from_stolen_python(result);
 }
 
 bool is_dunder_name(const std::string& attr_name) {
@@ -283,6 +410,21 @@ pybind11::object intern_unicode(const char* text) {
     if (raw == nullptr) {
         throw pybind11::error_already_set();
     }
+    return pybind11::reinterpret_steal<pybind11::object>(raw);
+}
+
+pybind11::object intern_unicode(const std::string& text) {
+    if (text.find('\0') != std::string::npos) {
+        throw pybind11::value_error("identifier name must not contain NUL bytes");
+    }
+    PyObject* raw = PyUnicode_FromStringAndSize(
+        text.data(),
+        static_cast<Py_ssize_t>(text.size())
+    );
+    if (raw == nullptr) {
+        throw pybind11::error_already_set();
+    }
+    PyUnicode_InternInPlace(&raw);
     return pybind11::reinterpret_steal<pybind11::object>(raw);
 }
 
@@ -741,7 +883,8 @@ void check_sandbox_method_call(
     const std::vector<pybind11::object>& positional,
     const pybind11::dict* keywords,
     std::size_t max_seq_len,
-    const pybind11::object& format_validator
+    const pybind11::object& format_validator,
+    bool allow_type_unwrap = true
 ) {
     PyObject* recv = receiver.ptr();
     if (method_name == "format" || method_name == "format_map") {
@@ -755,7 +898,7 @@ void check_sandbox_method_call(
         throw SandboxAbort("unsafe_operation", "format method requires validator in sandbox");
     }
 
-    if (PyType_Check(recv) && !positional.empty()) {
+    if (allow_type_unwrap && PyType_Check(recv) && !positional.empty()) {
         std::vector<pybind11::object> shifted(positional.begin() + 1, positional.end());
         check_sandbox_method_call(
             method_name,
@@ -763,17 +906,25 @@ void check_sandbox_method_call(
             shifted,
             keywords,
             max_seq_len,
-            format_validator
+            format_validator,
+            false
         );
         return;
     }
+
+    const auto lookup_kw = [&](const char* kw_name) -> PyObject* {
+        if (keywords == nullptr) {
+            return nullptr;
+        }
+        return PyDict_GetItemString(keywords->ptr(), kw_name);
+    };
 
     const auto check_width_arg = [&](const char* kw_name, const char* what) {
         PyObject* arg_obj = nullptr;
         if (!positional.empty()) {
             arg_obj = positional[0].ptr();
-        } else if (keywords != nullptr && keywords->contains(kw_name)) {
-            arg_obj = (*keywords)[kw_name].ptr();
+        } else {
+            arg_obj = lookup_kw(kw_name);
         }
         if (arg_obj != nullptr) {
             std::uint64_t val = 0;
@@ -797,12 +948,7 @@ void check_sandbox_method_call(
         && (PyUnicode_Check(recv) || PyBytes_Check(recv) || PyByteArray_Check(recv))) {
         std::uint64_t tabsize = 8;
         bool overflowed = false;
-        PyObject* arg_obj = nullptr;
-        if (!positional.empty()) {
-            arg_obj = positional[0].ptr();
-        } else if (keywords != nullptr && keywords->contains("tabsize")) {
-            arg_obj = (*keywords)["tabsize"].ptr();
-        }
+        PyObject* arg_obj = !positional.empty() ? positional[0].ptr() : lookup_kw("tabsize");
         if (arg_obj != nullptr) {
             if (!extract_pyobj_positive_int(arg_obj, tabsize, overflowed)) {
                 tabsize = 0;
@@ -832,12 +978,7 @@ void check_sandbox_method_call(
         }
         bool has_limit = false;
         std::uint64_t limit = 0;
-        PyObject* count_obj = nullptr;
-        if (positional.size() >= 3) {
-            count_obj = positional[2].ptr();
-        } else if (keywords != nullptr && keywords->contains("count")) {
-            count_obj = (*keywords)["count"].ptr();
-        }
+        PyObject* count_obj = positional.size() >= 3 ? positional[2].ptr() : lookup_kw("count");
         if (count_obj != nullptr) {
             if (!PyLong_Check(count_obj)) {
                 return;
@@ -922,11 +1063,11 @@ void check_sandbox_method_call(
             PyErr_Clear();
             return;
         }
+        const std::size_t usep = static_cast<std::size_t>(sep_len);
         if (PyUnicode_Check(iterable)) {
             const Py_ssize_t count = PyUnicode_GET_LENGTH(iterable);
             if (count > 0) {
                 const std::size_t ucount = static_cast<std::size_t>(count);
-                const std::size_t usep = static_cast<std::size_t>(sep_len);
                 if (usep > 0 && ucount - 1 > max_seq_len / usep) {
                     throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
                 }
@@ -937,14 +1078,12 @@ void check_sandbox_method_call(
             }
             return;
         }
-        if (PyList_Check(iterable) || PyTuple_Check(iterable)
-            || PyAnySet_Check(iterable) || PyDict_Check(iterable)) {
-            const Py_ssize_t count = PyObject_Size(iterable);
-            if (count < 0) {
-                PyErr_Clear();
-            } else if (count > 0) {
+        if (PyList_CheckExact(iterable) || PyTuple_CheckExact(iterable)) {
+            const Py_ssize_t count = PyList_CheckExact(iterable)
+                ? PyList_GET_SIZE(iterable)
+                : PyTuple_GET_SIZE(iterable);
+            if (count > 0) {
                 const std::size_t ucount = static_cast<std::size_t>(count);
-                const std::size_t usep = static_cast<std::size_t>(sep_len);
                 if (usep > 0 && ucount - 1 > max_seq_len / usep) {
                     throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
                 }
@@ -952,32 +1091,46 @@ void check_sandbox_method_call(
                 if (total > max_seq_len) {
                     throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
                 }
-                if (PyList_Check(iterable) || PyTuple_Check(iterable)) {
-                    for (Py_ssize_t idx = 0; idx < count; ++idx) {
-                        PyObject* item = PySequence_Fast_GET_ITEM(iterable, idx);
-                        const Py_ssize_t item_len = PyObject_Size(item);
-                        if (item_len < 0) {
-                            PyErr_Clear();
-                            continue;
-                        }
-                        total += static_cast<std::size_t>(item_len);
-                        if (total > max_seq_len) {
-                            throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
-                        }
+                for (Py_ssize_t idx = 0; idx < count; ++idx) {
+                    PyObject* item = PyList_CheckExact(iterable)
+                        ? PyList_GET_ITEM(iterable, idx)
+                        : PyTuple_GET_ITEM(iterable, idx);
+                    const Py_ssize_t item_len = PyObject_Size(item);
+                    if (item_len < 0) {
+                        PyErr_Clear();
+                        continue;
                     }
-                } else {
-                    for (const auto& item : pybind11::reinterpret_borrow<pybind11::iterable>(iterable)) {
-                        const Py_ssize_t item_len = PyObject_Size(item.ptr());
-                        if (item_len < 0) {
-                            PyErr_Clear();
-                            continue;
-                        }
-                        total += static_cast<std::size_t>(item_len);
-                        if (total > max_seq_len) {
-                            throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
-                        }
+                    const std::size_t uitem = static_cast<std::size_t>(item_len);
+                    if (uitem > max_seq_len || total > max_seq_len - uitem) {
+                        throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
                     }
+                    total += uitem;
                 }
+            }
+            return;
+        }
+        if (PyList_Check(iterable) || PyTuple_Check(iterable)
+            || PyAnySet_Check(iterable) || PyDict_Check(iterable)) {
+            std::size_t total = 0;
+            std::size_t seen = 0;
+            for (const auto& item : pybind11::reinterpret_borrow<pybind11::iterable>(iterable)) {
+                if (seen > 0) {
+                    if (usep > max_seq_len || total > max_seq_len - usep) {
+                        throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
+                    }
+                    total += usep;
+                }
+                ++seen;
+                const Py_ssize_t item_len = PyObject_Size(item.ptr());
+                if (item_len < 0) {
+                    PyErr_Clear();
+                    continue;
+                }
+                const std::size_t uitem = static_cast<std::size_t>(item_len);
+                if (uitem > max_seq_len || total > max_seq_len - uitem) {
+                    throw SandboxAbort("resource_limit", "join result exceeds sandbox limit");
+                }
+                total += uitem;
             }
         }
         return;
@@ -1293,11 +1446,6 @@ struct StepsGuard {
     ~StepsGuard() { dst = src; }
 };
 
-constexpr std::int64_t kDenseTableLimit = 65536;
-
-// RAII buffer for PEP 590 Vectorcall with PY_VECTORCALL_ARGUMENTS_OFFSET.
-// Reserves buf[0] as CPython's scratch slot so args[-1] is always valid memory;
-// destructor decrefs only owned slots [1, owned_end).
 struct VectorcallArgs {
     static constexpr std::size_t kStackSlots = 10;
     PyObject* stack_buf[kStackSlots];
@@ -1341,6 +1489,51 @@ struct VectorcallBorrowedArgs {
     VectorcallBorrowedArgs& operator=(const VectorcallBorrowedArgs&) = delete;
 };
 
+inline std::uint64_t compute_range_remaining(std::int64_t start, std::int64_t stop, std::int64_t step) noexcept {
+    if (step > 0) {
+        if (start >= stop) {
+            return 0;
+        }
+        const std::uint64_t span = static_cast<std::uint64_t>(stop) - static_cast<std::uint64_t>(start);
+        const std::uint64_t ustep = static_cast<std::uint64_t>(step);
+        return (span - 1ULL) / ustep + 1ULL;
+    }
+    if (start <= stop) {
+        return 0;
+    }
+    const std::uint64_t span = static_cast<std::uint64_t>(start) - static_cast<std::uint64_t>(stop);
+    const std::uint64_t ustep = 0ULL - static_cast<std::uint64_t>(step);
+    return (span - 1ULL) / ustep + 1ULL;
+}
+
+inline ExecOp binop_to_exec_op(std::int64_t op_id) noexcept {
+    switch (op_id) {
+        case 1: return EXEC_ADD;
+        case 2: return EXEC_SUB;
+        case 3: return EXEC_MUL;
+        case 4: return EXEC_TRUEDIV;
+        case 5: return EXEC_MOD;
+        case 6: return EXEC_EQ;
+        case 7: return EXEC_LT;
+        case 8: return EXEC_GT;
+        case 9: return EXEC_NE;
+        case 10: return EXEC_LE;
+        case 11: return EXEC_GE;
+        case 12: return EXEC_IN;
+        case 13: return EXEC_NOT_IN;
+        case 14: return EXEC_IS;
+        case 15: return EXEC_IS_NOT;
+        case 16: return EXEC_FLOORDIV;
+        case 17: return EXEC_POW;
+        case 18: return EXEC_LSHIFT;
+        case 19: return EXEC_RSHIFT;
+        case 20: return EXEC_BITAND;
+        case 21: return EXEC_BITOR;
+        case 22: return EXEC_BITXOR;
+        default: return EXEC_OP_BAD;
+    }
+}
+
 }  // namespace
 
 VM::VM(pybind11::object program) {
@@ -1352,17 +1545,17 @@ VM::VM(pybind11::object program) {
         8, 1, 1, 1, 1, 2, 0, 0, 0,
     };
     static_assert(
-        std::size(expected) == static_cast<std::size_t>(HALT) + 1,
-        "expected arg count table must cover every Opcode"
+        std::size(expected) == static_cast<std::size_t>(CORE_HALT) + 1,
+        "expected arg count table must cover every CoreOpcode"
     );
 
     const auto source = program.attr("instrs").cast<pybind11::sequence>();
-    instrs_.reserve(static_cast<std::size_t>(source.size()));
+    core_instrs_.reserve(static_cast<std::size_t>(source.size()));
     std::vector<std::int64_t> raw_args;
     for (const auto item : source) {
-        Instr instr;
+        CoreInstr instr;
         const auto opcode = item.attr("op").cast<std::int64_t>();
-        if (opcode < 0 || opcode > kMaxOpcode) {
+        if (opcode < 0 || opcode > kMaxCoreOpcode) {
             throw pybind11::value_error("invalid native VM opcode");
         }
         instr.op = static_cast<std::uint8_t>(opcode);
@@ -1374,21 +1567,21 @@ VM::VM(pybind11::object program) {
         for (std::size_t index = 0; index < arg_count; ++index) {
             raw_args.push_back(args[static_cast<pybind11::ssize_t>(index)].cast<std::int64_t>());
         }
-        if (instr.op == PUSH_STR
+        if (instr.op == CORE_PUSH_STR
             ? (raw_args.empty() || raw_args[0] < 0 || raw_args[0] > 1000
                 || raw_args.size() != static_cast<std::size_t>(raw_args[0]) + 1)
             : raw_args.size() != expected[instr.op]) {
             throw pybind11::value_error("invalid native VM instruction shape");
         }
         for (std::size_t index = 0; index < raw_args.size(); ++index) {
-            if (!(instr.op == PUSH_INT && index == 0) && raw_args[index] < 0) {
+            if (!(instr.op == CORE_PUSH_INT && index == 0) && raw_args[index] < 0) {
                 throw pybind11::value_error("native VM arguments must be non-negative");
             }
-            if (instr.op == PUSH_STR && index > 0 && raw_args[index] > 65535) {
+            if (instr.op == CORE_PUSH_STR && index > 0 && raw_args[index] > 65535) {
                 throw pybind11::value_error("native VM string code point exceeds MAX_LINE");
             }
         }
-        if (instr.op == PUSH_STR) {
+        if (instr.op == CORE_PUSH_STR) {
             std::u32string text;
             const auto length = static_cast<std::size_t>(raw_args[0]);
             text.reserve(length);
@@ -1414,7 +1607,7 @@ VM::VM(pybind11::object program) {
             instr.arg0 = static_cast<std::int64_t>(extra_args_.size());
             extra_args_.insert(extra_args_.end(), raw_args.begin(), raw_args.end());
         }
-        instrs_.push_back(instr);
+        core_instrs_.push_back(instr);
     }
 
     const auto source_names = program.attr("names").cast<pybind11::dict>();
@@ -1432,14 +1625,14 @@ VM::VM(pybind11::object program) {
     if (max_dense_name_id >= 0) {
         const auto dense_size = static_cast<std::size_t>(max_dense_name_id) + 1;
         dense_names_.resize(dense_size);
-        dense_name_present_.assign(dense_size, false);
+        dense_name_present_.assign(dense_size, 0);
         dense_name_objects_.resize(dense_size);
     }
     for (auto& entry : loaded_names) {
         if (entry.first >= 0 && entry.first < kDenseTableLimit) {
             const auto idx = static_cast<std::size_t>(entry.first);
             dense_names_[idx] = std::move(entry.second);
-            dense_name_present_[idx] = true;
+            dense_name_present_[idx] = 1;
         } else {
             sparse_names_.emplace(entry.first, std::move(entry.second));
         }
@@ -1452,20 +1645,20 @@ VM::VM(pybind11::object program) {
     for (const auto item : source_funcs) {
         const auto func_id = pybind11::cast<std::int64_t>(item.first);
         const auto bounds = item.second.cast<pybind11::sequence>();
-        const FuncBounds fb{bounds[0].cast<std::int64_t>(), bounds[1].cast<std::int64_t>()};
+        const FuncBounds fb{bounds[0].cast<std::int64_t>(), bounds[1].cast<std::int64_t>(), 0};
         if (func_id >= 0 && func_id < kDenseTableLimit && func_id > max_dense_func_id) {
             max_dense_func_id = func_id;
         }
         loaded_funcs.emplace_back(func_id, fb);
     }
     if (max_dense_func_id >= 0) {
-        dense_funcs_.resize(static_cast<std::size_t>(max_dense_func_id) + 1);
+        core_dense_funcs_.resize(static_cast<std::size_t>(max_dense_func_id) + 1);
     }
     for (const auto& entry : loaded_funcs) {
         if (entry.first >= 0 && entry.first < kDenseTableLimit) {
-            dense_funcs_[static_cast<std::size_t>(entry.first)] = entry.second;
+            core_dense_funcs_[static_cast<std::size_t>(entry.first)] = entry.second;
         } else {
-            sparse_funcs_[entry.first] = entry.second;
+            core_sparse_funcs_[entry.first] = entry.second;
         }
     }
 
@@ -1480,6 +1673,7 @@ VM::VM(pybind11::object program) {
     }
 
     cache_python_objects();
+    build_global_slot_table();
 }
 
 void VM::cache_python_objects() {
@@ -1500,7 +1694,6 @@ void VM::cache_python_objects() {
         "print", "input", "len", "int", "float", "str", "bool", "abs",
         "range", "type", "open", "getattr", "setattr", "callable", "repr", "isinstance", "set",
     };
-    constexpr std::size_t kTotalBuiltinSlots = 31;
     builtins_.resize(kTotalBuiltinSlots);
     for (std::size_t idx = 0; idx < std::size(builtin_names); ++idx) {
         builtins_[idx] = builtins_module.attr(builtin_names[idx]);
@@ -1510,12 +1703,12 @@ void VM::cache_python_objects() {
 
     for (std::size_t idx = 0; idx < dense_names_.size(); ++idx) {
         if (dense_name_present_[idx]) {
-            dense_name_objects_[idx] = intern_unicode(dense_names_[idx].c_str());
+            dense_name_objects_[idx] = intern_unicode(dense_names_[idx]);
         }
     }
     sparse_name_objects_.reserve(sparse_names_.size());
     for (const auto& entry : sparse_names_) {
-        sparse_name_objects_.emplace(entry.first, intern_unicode(entry.second.c_str()));
+        sparse_name_objects_.emplace(entry.first, intern_unicode(entry.second));
     }
     cell_value_name_ = intern_unicode("value");
     cell_initialized_name_ = intern_unicode("initialized");
@@ -1541,6 +1734,772 @@ void VM::cache_python_objects() {
     }
 }
 
+void VM::build_global_slot_table() {
+    global_slot_keys_.clear();
+    global_slot_by_name_id_.clear();
+    for (const auto& instr : core_instrs_) {
+        if (instr.op != CORE_LOAD_GLOBAL && instr.op != CORE_STORE_GLOBAL) {
+            continue;
+        }
+        const std::int64_t name_id = instr.arg0;
+        if (global_slot_by_name_id_.find(name_id) != global_slot_by_name_id_.end()) {
+            continue;
+        }
+        PyObject* key = nullptr;
+        if (name_id >= 0 && static_cast<std::size_t>(name_id) < dense_name_objects_.size()) {
+            key = dense_name_objects_[static_cast<std::size_t>(name_id)].ptr();
+        } else {
+            const auto found = sparse_name_objects_.find(name_id);
+            if (found != sparse_name_objects_.end()) {
+                key = found->second.ptr();
+            }
+        }
+        if (key == nullptr) {
+            continue;
+        }
+        if (global_slot_keys_.size() >= 65536) {
+            break;
+        }
+        const auto slot = static_cast<std::uint16_t>(global_slot_keys_.size());
+        global_slot_by_name_id_.emplace(name_id, slot);
+        global_slot_keys_.push_back(key);
+    }
+}
+
+void VM::hydrate_globals_from_dict() {
+    const std::size_t count = global_slot_keys_.size();
+    global_slots_.assign(count, Value::uninit());
+    global_dirty_.assign(count, 0);
+    if (count == 0 || PyDict_Size(globals_.ptr()) == 0) {
+        return;
+    }
+    for (std::size_t idx = 0; idx < count; ++idx) {
+        PyObject* val = PyDict_GetItemWithError(globals_.ptr(), global_slot_keys_[idx]);
+        if (val != nullptr) {
+            global_slots_[idx] = Value::from_python(pybind11::handle(val));
+        } else if (PyErr_Occurred()) {
+            throw pybind11::error_already_set();
+        }
+    }
+}
+
+void VM::flush_globals_to_dict(bool suppress_errors) {
+    const std::size_t count = global_slots_.size();
+    for (std::size_t idx = 0; idx < count; ++idx) {
+        if (!global_dirty_[idx]) {
+            continue;
+        }
+        global_dirty_[idx] = 0;
+        const Value& val = global_slots_[idx];
+        if (val.tag == Value::Tag::UNINIT) {
+            continue;
+        }
+        int rc = 0;
+        if (val.tag == Value::Tag::PYOBJ) {
+            rc = PyDict_SetItem(globals_.ptr(), global_slot_keys_[idx], val.data.obj);
+        } else {
+            PyObject* converted = nullptr;
+            try {
+                converted = val.to_python_new_ref();
+            } catch (...) {
+                if (suppress_errors) {
+                    PyErr_Clear();
+                    continue;
+                }
+                throw;
+            }
+            rc = PyDict_SetItem(globals_.ptr(), global_slot_keys_[idx], converted);
+            Py_DECREF(converted);
+        }
+        if (rc < 0) {
+            if (suppress_errors) {
+                PyErr_Clear();
+            } else {
+                throw pybind11::error_already_set();
+            }
+        }
+    }
+}
+
+void VM::clear_global_slots() noexcept {
+    global_slots_.clear();
+    global_dirty_.clear();
+}
+
+void VM::prune_range_stack(std::size_t target_call_depth, std::size_t target_stack_depth) noexcept {
+    while (!range_stack_.empty()) {
+        const auto& top = range_stack_.back();
+        if (top.call_depth > target_call_depth
+            || (top.call_depth == target_call_depth && top.sentinel_depth >= target_stack_depth)) {
+            range_stack_.pop_back();
+        } else {
+            break;
+        }
+    }
+}
+
+const VM::LoweredProgram& VM::ensure_lowered(bool fuse) {
+    LoweredProgram& target = fuse ? fast_prog_ : sandbox_prog_;
+    if (!target.built) {
+        lower_into(target, fuse);
+    }
+    return target;
+}
+
+void VM::lower_into(LoweredProgram& target, bool fuse) {
+    target.instrs.clear();
+    target.debug.clear();
+    target.dense_funcs.clear();
+    target.sparse_funcs.clear();
+
+    const std::size_t core_size = core_instrs_.size();
+    const auto core_size_i64 = static_cast<std::int64_t>(core_size);
+
+    std::vector<std::uint8_t> is_leader(core_size + 1, 0);
+    if (core_size > 0) {
+        is_leader[0] = 1;
+    }
+    const auto mark_leader = [&](std::int64_t ip) {
+        if (ip >= 0 && ip < core_size_i64) {
+            is_leader[static_cast<std::size_t>(ip)] = 1;
+        }
+    };
+
+    for (const auto& fb : core_dense_funcs_) {
+        if (fb.entry >= 0) {
+            mark_leader(fb.entry);
+            mark_leader(fb.end);
+        }
+    }
+    for (const auto& entry : core_sparse_funcs_) {
+        mark_leader(entry.second.entry);
+        mark_leader(entry.second.end);
+    }
+    for (std::size_t ci = 0; ci < core_size; ++ci) {
+        const auto& ins = core_instrs_[ci];
+        switch (ins.op) {
+            case CORE_JMP:
+            case CORE_JZ:
+            case CORE_JNZ:
+            case CORE_FOR_ITER:
+                mark_leader(ins.arg0);
+                break;
+            case CORE_TRY: {
+                mark_leader(static_cast<std::int64_t>(ci));
+                mark_leader(static_cast<std::int64_t>(ci + 1));
+                if (ins.arg0 != 0) {
+                    mark_leader(ins.arg0);
+                }
+                if (ins.arg1 != 0) {
+                    mark_leader(ins.arg1);
+                }
+                const auto found = try_end_by_ip_.find(static_cast<std::int64_t>(ci));
+                if (found != try_end_by_ip_.end()) {
+                    mark_leader(found->second);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    const auto lookup_name_ptr = [&](std::int64_t name_id) -> PyObject* {
+        if (name_id >= 0 && static_cast<std::size_t>(name_id) < dense_name_objects_.size()) {
+            return dense_name_objects_[static_cast<std::size_t>(name_id)].ptr();
+        }
+        const auto found = sparse_name_objects_.find(name_id);
+        return found != sparse_name_objects_.end() ? found->second.ptr() : nullptr;
+    };
+
+    const auto lookup_global_slot = [&](std::int64_t name_id, std::uint16_t& out_slot) -> bool {
+        const auto found = global_slot_by_name_id_.find(name_id);
+        if (found == global_slot_by_name_id_.end()) {
+            return false;
+        }
+        out_slot = found->second;
+        return true;
+    };
+
+    const auto lookup_cached_builtin_ptr = [&](std::int64_t func_id) -> PyObject* {
+        if (func_id >= 0 && func_id <= 16) {
+            return builtins_[static_cast<std::size_t>(func_id)].ptr();
+        }
+        if (func_id >= 17 && func_id <= 25) {
+            // Lazily load math.* builtins only if referenced by the program.
+            return builtin(func_id).ptr();
+        }
+        // Keep random/os/re/sys (26..30) lazy until runtime invocation.
+        return nullptr;
+    };
+
+    target.instrs.reserve(core_size + 2);
+    target.debug.reserve(core_size + 2);
+    std::vector<std::int32_t> core_to_exec(core_size + 1, 0);
+
+    const auto emit = [&](const ExecInstr& exec, std::size_t core_ip, std::size_t span) {
+        const auto exec_ip = static_cast<std::int32_t>(target.instrs.size());
+        for (std::size_t k = 0; k < span; ++k) {
+            core_to_exec[core_ip + k] = exec_ip;
+        }
+        target.instrs.push_back(exec);
+        target.debug.push_back(DebugMeta{core_instrs_[core_ip].line, static_cast<std::int32_t>(core_ip)});
+    };
+
+    std::size_t ci = 0;
+    while (ci < core_size) {
+        const auto& ins = core_instrs_[ci];
+
+        if (fuse) {
+            // 1. Native FOR_RANGE loop pattern:
+            //    CALL_BUILTIN 8 nargs (1..3); GET_ITER; FOR_ITER target [; STORE_LOCAL/GLOBAL]
+            if (ins.op == CORE_CALL_BUILTIN
+                && ins.arg0 == 8
+                && ins.arg1 >= 1 && ins.arg1 <= 3
+                && ci + 2 < core_size
+                && !is_leader[ci + 1]
+                && core_instrs_[ci + 1].op == CORE_GET_ITER
+                && core_instrs_[ci + 2].op == CORE_FOR_ITER
+                && core_instrs_[ci + 2].arg0 >= 0
+                && core_instrs_[ci + 2].arg0 < core_size_i64) {
+                ExecInstr init_exec;
+                init_exec.op = EXEC_FOR_RANGE_INIT;
+                init_exec.a = static_cast<std::uint16_t>(ins.arg1);
+                emit(init_exec, ci, 2);
+
+                const std::size_t for_ci = ci + 2;
+                const auto raw_target = core_instrs_[for_ci].arg0;
+                if (for_ci + 1 < core_size && !is_leader[for_ci + 1]) {
+                    const auto& next_ins = core_instrs_[for_ci + 1];
+                    std::uint16_t gslot = 0;
+                    if (next_ins.op == CORE_STORE_LOCAL
+                        && next_ins.arg0 >= 0
+                        && next_ins.arg0 <= 65535) {
+                        ExecInstr next_exec;
+                        next_exec.op = EXEC_FOR_RANGE_NEXT_LOCAL;
+                        next_exec.a = static_cast<std::uint16_t>(next_ins.arg0);
+                        next_exec.imm.i64 = raw_target;
+                        emit(next_exec, for_ci, 2);
+                        ci += 4;
+                        continue;
+                    }
+                    if (next_ins.op == CORE_STORE_GLOBAL
+                        && lookup_global_slot(next_ins.arg0, gslot)) {
+                        ExecInstr next_exec;
+                        next_exec.op = EXEC_FOR_RANGE_NEXT_GLOBAL;
+                        next_exec.a = gslot;
+                        next_exec.imm.i64 = raw_target;
+                        emit(next_exec, for_ci, 2);
+                        ci += 4;
+                        continue;
+                    }
+                }
+                ExecInstr next_exec;
+                next_exec.op = EXEC_FOR_RANGE_NEXT;
+                next_exec.imm.i64 = raw_target;
+                emit(next_exec, for_ci, 1);
+                ci += 3;
+                continue;
+            }
+
+            // 2. Intra-basic-block fused local patterns
+            if (ins.op == CORE_LOAD_LOCAL && ins.arg0 >= 0 && ins.arg0 <= 65535) {
+                // LOAD_LOCAL s; PUSH_INT imm32; OP (LT|LE|EQ); JZ target
+                if (ci + 3 < core_size
+                    && !is_leader[ci + 1] && !is_leader[ci + 2] && !is_leader[ci + 3]
+                    && core_instrs_[ci + 1].op == CORE_PUSH_INT
+                    && core_instrs_[ci + 1].arg0 >= std::numeric_limits<std::int32_t>::min()
+                    && core_instrs_[ci + 1].arg0 <= std::numeric_limits<std::int32_t>::max()
+                    && core_instrs_[ci + 2].op == CORE_OP
+                    && (core_instrs_[ci + 2].arg0 == 7 || core_instrs_[ci + 2].arg0 == 10
+                        || core_instrs_[ci + 2].arg0 == 6)
+                    && core_instrs_[ci + 3].op == CORE_JZ
+                    && core_instrs_[ci + 3].arg0 >= 0
+                    && core_instrs_[ci + 3].arg0 < core_size_i64) {
+                    ExecInstr fused;
+                    const auto bop = core_instrs_[ci + 2].arg0;
+                    fused.op = bop == 7 ? EXEC_LOCAL_IMM_LT_JZ
+                        : (bop == 10 ? EXEC_LOCAL_IMM_LE_JZ : EXEC_LOCAL_IMM_EQ_JZ);
+                    fused.a = static_cast<std::uint16_t>(ins.arg0);
+                    fused.mid.i32 = static_cast<std::int32_t>(core_instrs_[ci + 1].arg0);
+                    fused.imm.i64 = core_instrs_[ci + 3].arg0;
+                    emit(fused, ci, 4);
+                    ci += 4;
+                    continue;
+                }
+                // LOAD_LOCAL a; LOAD_LOCAL b; OP ADD; STORE_LOCAL dst
+                if (ci + 3 < core_size
+                    && !is_leader[ci + 1] && !is_leader[ci + 2] && !is_leader[ci + 3]
+                    && core_instrs_[ci + 1].op == CORE_LOAD_LOCAL
+                    && core_instrs_[ci + 1].arg0 >= 0 && core_instrs_[ci + 1].arg0 <= 65535
+                    && core_instrs_[ci + 2].op == CORE_OP && core_instrs_[ci + 2].arg0 == 1
+                    && core_instrs_[ci + 3].op == CORE_STORE_LOCAL
+                    && core_instrs_[ci + 3].arg0 >= 0 && core_instrs_[ci + 3].arg0 <= 65535) {
+                    ExecInstr fused;
+                    fused.op = EXEC_LOCAL_LOCAL_ADD_STORE;
+                    fused.a = static_cast<std::uint16_t>(core_instrs_[ci + 3].arg0);
+                    fused.mid.pair.b = static_cast<std::uint16_t>(ins.arg0);
+                    fused.mid.pair.c = static_cast<std::uint16_t>(core_instrs_[ci + 1].arg0);
+                    emit(fused, ci, 4);
+                    ci += 4;
+                    continue;
+                }
+                // LOAD_LOCAL s; PUSH_INT imm; OP (ADD|SUB|MUL)
+                if (ci + 2 < core_size
+                    && !is_leader[ci + 1] && !is_leader[ci + 2]
+                    && core_instrs_[ci + 1].op == CORE_PUSH_INT
+                    && core_instrs_[ci + 2].op == CORE_OP
+                    && (core_instrs_[ci + 2].arg0 == 1 || core_instrs_[ci + 2].arg0 == 2
+                        || core_instrs_[ci + 2].arg0 == 3)) {
+                    ExecInstr fused;
+                    const auto bop = core_instrs_[ci + 2].arg0;
+                    fused.op = bop == 1 ? EXEC_LOCAL_IMM_ADD
+                        : (bop == 2 ? EXEC_LOCAL_IMM_SUB : EXEC_LOCAL_IMM_MUL);
+                    fused.a = static_cast<std::uint16_t>(ins.arg0);
+                    fused.imm.i64 = core_instrs_[ci + 1].arg0;
+                    emit(fused, ci, 3);
+                    ci += 3;
+                    continue;
+                }
+            }
+
+            // 3. LOAD_GLOBAL g; PUSH_INT imm; OP (ADD|MUL)
+            if (ins.op == CORE_LOAD_GLOBAL) {
+                std::uint16_t gslot = 0;
+                if (lookup_global_slot(ins.arg0, gslot)
+                    && ci + 2 < core_size
+                    && !is_leader[ci + 1] && !is_leader[ci + 2]
+                    && core_instrs_[ci + 1].op == CORE_PUSH_INT
+                    && core_instrs_[ci + 2].op == CORE_OP
+                    && (core_instrs_[ci + 2].arg0 == 1 || core_instrs_[ci + 2].arg0 == 3)) {
+                    ExecInstr fused;
+                    fused.op = core_instrs_[ci + 2].arg0 == 1 ? EXEC_GLOBAL_IMM_ADD : EXEC_GLOBAL_IMM_MUL;
+                    fused.a = gslot;
+                    fused.imm.i64 = core_instrs_[ci + 1].arg0;
+                    emit(fused, ci, 3);
+                    ci += 3;
+                    continue;
+                }
+            }
+
+            // 4. OP ADD; STORE_GLOBAL g
+            if (ins.op == CORE_OP && ins.arg0 == 1
+                && ci + 1 < core_size && !is_leader[ci + 1]
+                && core_instrs_[ci + 1].op == CORE_STORE_GLOBAL) {
+                std::uint16_t gslot = 0;
+                if (lookup_global_slot(core_instrs_[ci + 1].arg0, gslot)) {
+                    ExecInstr fused;
+                    fused.op = EXEC_ADD_STORE_GLOBAL;
+                    fused.a = gslot;
+                    emit(fused, ci, 2);
+                    ci += 2;
+                    continue;
+                }
+            }
+        }
+
+        // Standard 1:1 lowering into 16-byte ExecInstr
+        ExecInstr exec;
+        switch (ins.op) {
+            case CORE_NOP:
+                exec.op = EXEC_NOP;
+                break;
+            case CORE_PUSH_INT:
+                exec.op = EXEC_PUSH_INT;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_PUSH_NONE:
+                exec.op = EXEC_PUSH_NONE;
+                break;
+            case CORE_PUSH_STR:
+                exec.op = EXEC_PUSH_STR;
+                exec.imm.ptr = str_constants_[static_cast<std::size_t>(ins.arg0)].ptr();
+                break;
+            case CORE_LOAD_LOCAL:
+                exec.op = EXEC_LOAD_LOCAL;
+                if (ins.arg0 >= 0 && ins.arg0 <= 65535) {
+                    exec.aux = 0;
+                    exec.a = static_cast<std::uint16_t>(ins.arg0);
+                } else {
+                    exec.aux = 1;
+                    exec.imm.i64 = ins.arg0;
+                }
+                break;
+            case CORE_STORE_LOCAL:
+                exec.op = EXEC_STORE_LOCAL;
+                if (ins.arg0 >= 0 && ins.arg0 <= 65535) {
+                    exec.aux = 0;
+                    exec.a = static_cast<std::uint16_t>(ins.arg0);
+                } else {
+                    exec.aux = 1;
+                    exec.imm.i64 = ins.arg0;
+                }
+                break;
+            case CORE_LOAD_GLOBAL: {
+                exec.op = EXEC_LOAD_GLOBAL;
+                std::uint16_t gslot = 0;
+                if (lookup_global_slot(ins.arg0, gslot)) {
+                    exec.aux = 0;
+                    exec.a = gslot;
+                    exec.imm.ptr = global_slot_keys_[gslot];
+                } else {
+                    exec.aux = 1;
+                    exec.imm.i64 = ins.arg0;
+                }
+                break;
+            }
+            case CORE_STORE_GLOBAL: {
+                exec.op = EXEC_STORE_GLOBAL;
+                std::uint16_t gslot = 0;
+                if (lookup_global_slot(ins.arg0, gslot)) {
+                    exec.aux = 0;
+                    exec.a = gslot;
+                    exec.imm.ptr = global_slot_keys_[gslot];
+                } else {
+                    exec.aux = 1;
+                    exec.imm.i64 = ins.arg0;
+                }
+                break;
+            }
+            case CORE_OP:
+                exec.op = binop_to_exec_op(ins.arg0);
+                if (exec.op == EXEC_OP_BAD) {
+                    exec.imm.i64 = ins.arg0;
+                }
+                break;
+            case CORE_UNARY_INVERT:
+                exec.op = EXEC_UNARY_INVERT;
+                break;
+            case CORE_STACK:
+                switch (ins.arg0) {
+                    case 1: exec.op = EXEC_DUP; break;
+                    case 2: exec.op = EXEC_SWAP; break;
+                    case 3: exec.op = EXEC_DROP; break;
+                    case 4: exec.op = EXEC_OVER; break;
+                    case 5: exec.op = EXEC_ROT; break;
+                    default:
+                        exec.op = EXEC_STACK_BAD;
+                        exec.imm.i64 = ins.arg0;
+                        break;
+                }
+                break;
+            case CORE_JMP:
+                exec.op = EXEC_JMP;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_JZ:
+                exec.op = EXEC_JZ;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_JNZ:
+                exec.op = EXEC_JNZ;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_CALL_USER:
+                exec.op = EXEC_CALL_USER;
+                exec.aux = 1;  // Resolved to fast path in Pass 2
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_CALL_BUILTIN:
+                exec.op = EXEC_CALL_BUILTIN;
+                if (ins.arg0 >= 0 && ins.arg0 <= std::numeric_limits<std::int32_t>::max()
+                    && ins.arg1 >= 0 && ins.arg1 <= 65535) {
+                    exec.aux = 0;
+                    exec.a = static_cast<std::uint16_t>(ins.arg1);
+                    exec.mid.i32 = static_cast<std::int32_t>(ins.arg0);
+                    exec.imm.ptr = lookup_cached_builtin_ptr(ins.arg0);
+                } else {
+                    exec.aux = 1;
+                }
+                break;
+            case CORE_CALL_BUILTIN_KW: {
+                exec.op = EXEC_CALL_BUILTIN_KW;
+                const auto base = static_cast<std::size_t>(ins.arg0);
+                exec.mid.u32 = static_cast<std::uint32_t>(base);
+                exec.imm.ptr = lookup_cached_builtin_ptr(extra_args_[base]);
+                break;
+            }
+            case CORE_CALL_BUILTIN_EX:
+                exec.op = EXEC_CALL_BUILTIN_EX;
+                if (ins.arg0 >= 0 && ins.arg0 <= std::numeric_limits<std::int32_t>::max()) {
+                    exec.aux = 0;
+                    exec.mid.i32 = static_cast<std::int32_t>(ins.arg0);
+                    exec.imm.ptr = lookup_cached_builtin_ptr(ins.arg0);
+                } else {
+                    exec.aux = 1;
+                }
+                break;
+            case CORE_CALL_METHOD:
+                exec.op = EXEC_CALL_METHOD;
+                if (ins.arg1 >= 0 && ins.arg1 <= 65535) {
+                    exec.aux = 0;
+                    exec.a = static_cast<std::uint16_t>(ins.arg1);
+                    exec.imm.ptr = lookup_name_ptr(ins.arg0);
+                } else {
+                    exec.aux = 1;
+                }
+                break;
+            case CORE_CALL_OBJ:
+                exec.op = EXEC_CALL_OBJ;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_CALL_OBJ_KW:
+                exec.op = EXEC_CALL_OBJ_KW;
+                exec.imm.i64 = ins.arg0;
+                if (ins.arg1 >= 0 && ins.arg1 <= std::numeric_limits<std::int32_t>::max()) {
+                    exec.aux = 0;
+                    exec.mid.i32 = static_cast<std::int32_t>(ins.arg1);
+                } else {
+                    exec.aux = 1;
+                }
+                break;
+            case CORE_CALL_OBJ_EX:
+                exec.op = EXEC_CALL_OBJ_EX;
+                break;
+            case CORE_RET:
+                exec.op = EXEC_RET;
+                break;
+            case CORE_DEF:
+                exec.op = EXEC_DEF;
+                exec.imm.i64 = ins.arg0;  // func_id, remapped to end_ip in Pass 2
+                break;
+            case CORE_GET_ATTR:
+                exec.op = EXEC_GET_ATTR;
+                exec.imm.ptr = lookup_name_ptr(ins.arg0);
+                break;
+            case CORE_STORE_ATTR:
+                exec.op = EXEC_STORE_ATTR;
+                exec.imm.ptr = lookup_name_ptr(ins.arg0);
+                break;
+            case CORE_INDEX:
+                exec.op = EXEC_INDEX;
+                break;
+            case CORE_STORE_INDEX:
+                exec.op = EXEC_STORE_INDEX;
+                break;
+            case CORE_GET_ITER:
+                exec.op = EXEC_GET_ITER;
+                break;
+            case CORE_FOR_ITER:
+                exec.op = EXEC_FOR_ITER;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_BUILD_LIST:
+                exec.op = EXEC_BUILD_LIST;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_BUILD_TUPLE:
+                exec.op = EXEC_BUILD_TUPLE;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_BUILD_DICT:
+                exec.op = EXEC_BUILD_DICT;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_BUILD_SET:
+                exec.op = EXEC_BUILD_SET;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_BUILD_SLICE:
+                exec.op = EXEC_BUILD_SLICE;
+                break;
+            case CORE_CONCAT:
+                exec.op = EXEC_CONCAT;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_UNPACK_SEQUENCE:
+                exec.op = EXEC_UNPACK_SEQUENCE;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_LIST_EXTEND:
+                exec.op = EXEC_LIST_EXTEND;
+                break;
+            case CORE_DICT_MERGE:
+                exec.op = EXEC_DICT_MERGE;
+                break;
+            case CORE_DICT_UPDATE:
+                exec.op = EXEC_DICT_UPDATE;
+                break;
+            case CORE_MAKE_CLOSURE:
+                exec.op = EXEC_MAKE_CLOSURE;
+                exec.mid.u32 = static_cast<std::uint32_t>(ins.arg0);
+                break;
+            case CORE_CELLIFY:
+                exec.op = EXEC_CELLIFY;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_LOAD_CELL_REF:
+                exec.op = EXEC_LOAD_CELL_REF;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_LOAD_DEREF:
+                exec.op = EXEC_LOAD_DEREF;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_IMPORT:
+                exec.op = EXEC_IMPORT;
+                exec.imm.i64 = ins.arg0;
+                break;
+            case CORE_TRY:
+                exec.op = EXEC_TRY;
+                // Targets remapped in Pass 2 from core_instrs_[core_ip]
+                break;
+            case CORE_END_TRY:
+                exec.op = EXEC_END_TRY;
+                break;
+            case CORE_RAISE:
+                exec.op = EXEC_RAISE;
+                break;
+            case CORE_HALT:
+                exec.op = EXEC_HALT;
+                break;
+            default:
+                throw pybind11::value_error("opcode is not implemented by the native VM yet");
+        }
+        emit(exec, ci, 1);
+        ++ci;
+    }
+
+    // Trailing sentinels:
+    //   end_ip = target.instrs.size()     -> fallthrough loop exit (returns None, 0 extra steps)
+    //   halt_ip = end_ip + 1              -> fixed EXEC_HALT for call_function_sandboxed RET
+    const auto end_ip = static_cast<std::int32_t>(target.instrs.size());
+    core_to_exec[core_size] = end_ip;
+    ExecInstr fallthrough_placeholder;
+    fallthrough_placeholder.op = EXEC_NOP;
+    target.instrs.push_back(fallthrough_placeholder);
+    target.debug.push_back(DebugMeta{0, static_cast<std::int32_t>(core_size)});
+
+    target.halt_ip = static_cast<std::int64_t>(target.instrs.size());
+    ExecInstr halt_sentinel;
+    halt_sentinel.op = EXEC_HALT;
+    target.instrs.push_back(halt_sentinel);
+    target.debug.push_back(DebugMeta{0, static_cast<std::int32_t>(core_size)});
+
+    // Compute per-function remapped bounds & prealloc_locals
+    const auto remap_func = [&](const FuncBounds& core_fb) -> FuncBounds {
+        FuncBounds out;
+        if (core_fb.entry < 0) {
+            return out;
+        }
+        out.entry = (core_fb.entry >= 0 && core_fb.entry <= core_size_i64)
+            ? core_to_exec[static_cast<std::size_t>(core_fb.entry)]
+            : core_fb.entry;
+        out.end = (core_fb.end >= 0 && core_fb.end <= core_size_i64)
+            ? core_to_exec[static_cast<std::size_t>(core_fb.end)]
+            : end_ip;
+        const std::size_t lo = core_fb.entry > 0 ? static_cast<std::size_t>(core_fb.entry) : 0;
+        const std::size_t hi = (core_fb.end > 0 && core_fb.end <= core_size_i64)
+            ? static_cast<std::size_t>(core_fb.end)
+            : core_size;
+        std::size_t max_slot = 0;
+        bool has_local = false;
+        for (std::size_t idx = lo; idx < hi && idx < core_size; ++idx) {
+            const auto op = core_instrs_[idx].op;
+            if (op == CORE_LOAD_LOCAL || op == CORE_STORE_LOCAL
+                || op == CORE_CELLIFY || op == CORE_LOAD_CELL_REF) {
+                const auto slot = core_instrs_[idx].arg0;
+                if (slot >= 0 && static_cast<std::size_t>(slot) < kMaxPreallocLocals) {
+                    const auto uslot = static_cast<std::size_t>(slot);
+                    if (!has_local || uslot > max_slot) {
+                        max_slot = uslot;
+                        has_local = true;
+                    }
+                }
+            }
+        }
+        out.max_locals = has_local ? std::min<std::size_t>(max_slot + 1, kMaxPreallocLocals) : 0;
+        return out;
+    };
+
+    target.dense_funcs.resize(core_dense_funcs_.size());
+    for (std::size_t idx = 0; idx < core_dense_funcs_.size(); ++idx) {
+        target.dense_funcs[idx] = remap_func(core_dense_funcs_[idx]);
+    }
+    target.sparse_funcs.reserve(core_sparse_funcs_.size());
+    for (const auto& entry : core_sparse_funcs_) {
+        target.sparse_funcs.emplace(entry.first, remap_func(entry.second));
+    }
+
+    // Pass 2: Remap branch / call / def / try targets
+    for (std::size_t ei = 0; ei < static_cast<std::size_t>(end_ip); ++ei) {
+        auto& exec = target.instrs[ei];
+        switch (exec.op) {
+            case EXEC_JMP:
+            case EXEC_JZ:
+            case EXEC_JNZ:
+            case EXEC_FOR_ITER:
+                if (exec.imm.i64 < 0 || exec.imm.i64 >= core_size_i64) {
+                    exec.aux = 1;
+                } else {
+                    exec.aux = 0;
+                    exec.imm.i64 = core_to_exec[static_cast<std::size_t>(exec.imm.i64)];
+                }
+                break;
+            case EXEC_FOR_RANGE_NEXT:
+            case EXEC_FOR_RANGE_NEXT_LOCAL:
+            case EXEC_FOR_RANGE_NEXT_GLOBAL:
+            case EXEC_LOCAL_IMM_LT_JZ:
+            case EXEC_LOCAL_IMM_LE_JZ:
+            case EXEC_LOCAL_IMM_EQ_JZ:
+                exec.imm.i64 = core_to_exec[static_cast<std::size_t>(exec.imm.i64)];
+                break;
+            case EXEC_DEF: {
+                const FuncBounds* fb = find_func(target, exec.imm.i64);
+                exec.imm.i64 = fb == nullptr ? static_cast<std::int64_t>(ei) + 1 : fb->end;
+                break;
+            }
+            case EXEC_CALL_USER: {
+                const auto core_ip = static_cast<std::size_t>(target.debug[ei].core_ip);
+                const std::int64_t func_id = core_instrs_[core_ip].arg0;
+                const std::int64_t nargs = core_instrs_[core_ip].arg1;
+                const FuncBounds* fb = find_func(target, func_id);
+                if (fb != nullptr
+                    && func_id >= 0 && func_id <= std::numeric_limits<std::int32_t>::max()
+                    && nargs >= 0 && nargs <= 65535
+                    && fb->entry >= 0 && fb->entry <= std::numeric_limits<std::int32_t>::max()) {
+                    exec.aux = 0;
+                    exec.a = static_cast<std::uint16_t>(nargs);
+                    exec.mid.i32 = static_cast<std::int32_t>(fb->entry);
+                    exec.imm.targets.x = static_cast<std::int32_t>(func_id);
+                    exec.imm.targets.y = static_cast<std::int32_t>(fb->max_locals);
+                } else {
+                    exec.aux = 1;
+                }
+                break;
+            }
+            case EXEC_TRY: {
+                const auto core_ip = static_cast<std::int64_t>(target.debug[ei].core_ip);
+                const auto& core_try = core_instrs_[static_cast<std::size_t>(core_ip)];
+                const std::int64_t catch_core = core_try.arg0;
+                const std::int64_t finally_core = core_try.arg1;
+                const bool bad_catch = (catch_core != 0 && (catch_core < 0 || catch_core >= core_size_i64));
+                const bool bad_finally = (finally_core != 0 && (finally_core < 0 || finally_core >= core_size_i64));
+                if (bad_catch || bad_finally) {
+                    exec.aux = 1;
+                    exec.imm.i64 = bad_catch ? catch_core : finally_core;
+                } else {
+                    exec.aux = 0;
+                    exec.mid.i32 = catch_core == 0 ? 0 : core_to_exec[static_cast<std::size_t>(catch_core)];
+                    exec.imm.targets.x = finally_core == 0 ? 0 : core_to_exec[static_cast<std::size_t>(finally_core)];
+                    const auto end_found = try_end_by_ip_.find(core_ip);
+                    const std::int64_t end_core = end_found == try_end_by_ip_.end()
+                        ? (core_ip + 1)
+                        : end_found->second;
+                    exec.imm.targets.y = (end_core >= 0 && end_core <= core_size_i64)
+                        ? core_to_exec[static_cast<std::size_t>(end_core)]
+                        : end_ip;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    target.built = true;
+}
+
 bool VM::is_cell(const Value& value) const {
     if (value.tag != Value::Tag::PYOBJ) {
         return false;
@@ -1556,18 +2515,18 @@ bool VM::is_cell(const Value& value) const {
     return result != 0;
 }
 
-const VM::FuncBounds* VM::find_func(std::int64_t func_id) const noexcept {
-    if (func_id >= 0 && static_cast<std::size_t>(func_id) < dense_funcs_.size()) {
-        const auto& bounds = dense_funcs_[static_cast<std::size_t>(func_id)];
+const VM::FuncBounds* VM::find_func(const LoweredProgram& prog, std::int64_t func_id) noexcept {
+    if (func_id >= 0 && static_cast<std::size_t>(func_id) < prog.dense_funcs.size()) {
+        const auto& bounds = prog.dense_funcs[static_cast<std::size_t>(func_id)];
         return bounds.entry >= 0 ? &bounds : nullptr;
     }
-    const auto found = sparse_funcs_.find(func_id);
-    return found != sparse_funcs_.end() ? &found->second : nullptr;
+    const auto found = prog.sparse_funcs.find(func_id);
+    return found != prog.sparse_funcs.end() ? &found->second : nullptr;
 }
 
-Value VM::pop(const char* name) {
+Value VM::pop(const char* label) {
     if (stack_.empty()) {
-        raise_space_error("StackUnderflow", std::string("stack underflow while popping ") + name);
+        raise_space_error("StackUnderflow", std::string("stack underflow while popping ") + label);
     }
     Value result = std::move(stack_.back());
     stack_.pop_back();
@@ -1600,9 +2559,13 @@ PyObject* VM::name_object(std::int64_t name_id) const {
     return found->second.ptr();
 }
 
-VM::Frame VM::make_frame(std::int64_t return_ip, std::size_t local_count,
-                         std::size_t stack_depth,
-                         pybind11::object cells) {
+VM::Frame VM::make_frame(
+    std::int64_t return_ip,
+    std::size_t local_count,
+    std::size_t prealloc_locals,
+    std::size_t stack_depth,
+    pybind11::object cells
+) {
     Frame frame;
     frame.return_ip = return_ip;
     frame.stack_depth = stack_depth;
@@ -1611,13 +2574,8 @@ VM::Frame VM::make_frame(std::int64_t return_ip, std::size_t local_count,
         locals_pool_.pop_back();
         frame.locals.clear();
     }
-    if (!initialized_pool_.empty()) {
-        frame.initialized = std::move(initialized_pool_.back());
-        initialized_pool_.pop_back();
-        frame.initialized.clear();
-    }
-    frame.locals.resize(local_count);
-    frame.initialized.assign(local_count, true);
+    const std::size_t target_size = std::max(local_count, prealloc_locals);
+    frame.locals.assign(target_size, Value::uninit());
     frame.closure_cells = std::move(cells);
     return frame;
 }
@@ -1627,10 +2585,6 @@ void VM::recycle_frame(Frame&& frame) {
     if (locals_pool_.size() < kMaxPooledFrames) {
         frame.locals.clear();
         locals_pool_.push_back(std::move(frame.locals));
-    }
-    if (initialized_pool_.size() < kMaxPooledFrames) {
-        frame.initialized.clear();
-        initialized_pool_.push_back(std::move(frame.initialized));
     }
 }
 
@@ -1682,9 +2636,11 @@ bool VM::route_exception(const pybind11::object& exception, std::int64_t& ip) {
         if (stack_.size() > frame.stack_depth) {
             stack_.resize(frame.stack_depth);
         }
-        if (call_stack_.size() > frame.call_depth) {
-            call_stack_.resize(frame.call_depth);
+        while (call_stack_.size() > frame.call_depth) {
+            recycle_frame(std::move(call_stack_.back()));
+            call_stack_.pop_back();
         }
+        prune_range_stack(frame.call_depth, frame.stack_depth);
         if (frame.stage == TryFrame::Stage::BODY && frame.catch_ip != 0) {
             frame.exception = exception;
             frame.stage = TryFrame::Stage::CATCH;
@@ -1721,16 +2677,21 @@ void VM::populate_sandbox_overrides(pybind11::object builtin_overrides, SandboxC
     const auto mapping = builtin_overrides.cast<pybind11::dict>();
     for (const auto item : mapping) {
         const auto id = pybind11::cast<std::int64_t>(item.first);
-        sandbox.builtin_overrides[id] = pybind11::reinterpret_borrow<pybind11::object>(item.second);
+        if (id >= 0 && static_cast<std::size_t>(id) < kTotalBuiltinSlots) {
+            sandbox.builtin_overrides[static_cast<std::size_t>(id)] =
+                pybind11::reinterpret_borrow<pybind11::object>(item.second);
+        }
     }
 }
 
 template <bool Sandboxed>
 pybind11::object VM::resolve_builtin(std::int64_t func_id, SandboxContext* sandbox) {
     if constexpr (Sandboxed) {
-        const auto found = sandbox->builtin_overrides.find(func_id);
-        if (found != sandbox->builtin_overrides.end()) {
-            return found->second;
+        if (func_id >= 0 && static_cast<std::size_t>(func_id) < kTotalBuiltinSlots) {
+            const auto& override_obj = sandbox->builtin_overrides[static_cast<std::size_t>(func_id)];
+            if (override_obj) {
+                return override_obj;
+            }
         }
         if (func_id == 10 || func_id == 11 || func_id == 12
             || (func_id >= 26 && func_id <= 30)) {
@@ -1742,10 +2703,12 @@ pybind11::object VM::resolve_builtin(std::int64_t func_id, SandboxContext* sandb
 
 pybind11::object VM::run() {
     RunGuard run_guard{running_};
-    return run_impl<false>(0, nullptr);
+    const auto& prog = ensure_lowered(/*fuse=*/true);
+    return run_impl<false>(prog, 0, nullptr);
 }
 
 pybind11::dict VM::execute_sandboxed(
+    const LoweredProgram& prog,
     std::int64_t start_ip,
     std::uint64_t max_steps,
     pybind11::object builtin_overrides,
@@ -1776,7 +2739,7 @@ pybind11::dict VM::execute_sandboxed(
     }
     populate_sandbox_overrides(std::move(builtin_overrides), sandbox);
     StepsGuard steps_guard{last_steps_, sandbox.steps};
-    pybind11::object result = run_impl<true>(start_ip, &sandbox);
+    pybind11::object result = run_impl<true>(prog, start_ip, &sandbox);
     check_sandbox_pyobj_size(result.ptr(), bit_length_name_.ptr(), sandbox.max_seq_len, sandbox.max_int_bits);
     pybind11::dict report;
     report["result"] = std::move(result);
@@ -1799,12 +2762,15 @@ pybind11::dict VM::run_sandboxed(
     if (running_) {
         throw pybind11::value_error("VM is already executing (re-entrant invocation is unsupported)");
     }
+    const auto& prog = ensure_lowered(/*fuse=*/false);
     stack_.clear();
     call_stack_.clear();
     try_stack_.clear();
+    range_stack_.clear();
     current_ip_ = 0;
     last_steps_ = 0;
     return execute_sandboxed(
+        prog,
         0,
         max_steps,
         std::move(builtin_overrides),
@@ -1834,32 +2800,28 @@ pybind11::dict VM::call_function_sandboxed(
     if (running_) {
         throw pybind11::value_error("VM is already executing (re-entrant invocation is unsupported)");
     }
-    const FuncBounds* found = find_func(func_id);
+    const auto& prog = ensure_lowered(/*fuse=*/false);
+    const FuncBounds* found = find_func(prog, func_id);
     if (found == nullptr) {
         raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id));
     }
-    if (instrs_.empty() || instrs_.back().op != HALT) {
-        Instr halt_instr;
-        halt_instr.op = HALT;
-        halt_instr.line = 0;
-        instrs_.push_back(halt_instr);
-    }
-    const auto halt_ip = static_cast<std::int64_t>(instrs_.size()) - 1;
     stack_.clear();
     call_stack_.clear();
     try_stack_.clear();
+    range_stack_.clear();
     current_ip_ = found->entry;
     last_steps_ = 0;
 
     const std::size_t arg_count = static_cast<std::size_t>(args.size());
     pybind11::object cells_obj = closure_cells.is_none() ? pybind11::object() : closure_cells;
-    Frame frame = make_frame(halt_ip, arg_count, 0, std::move(cells_obj));
+    Frame frame = make_frame(prog.halt_ip, arg_count, found->max_locals, 0, std::move(cells_obj));
     for (std::size_t idx = 0; idx < arg_count; ++idx) {
         frame.locals[idx] = Value::from_python(args[static_cast<pybind11::ssize_t>(idx)]);
     }
     call_stack_.push_back(std::move(frame));
 
     return execute_sandboxed(
+        prog,
         found->entry,
         max_steps,
         std::move(builtin_overrides),
@@ -1874,10 +2836,10 @@ pybind11::dict VM::call_function_sandboxed(
 }
 
 std::vector<pybind11::object> VM::pop_positional_args(std::int64_t count) {
-    const auto n = static_cast<std::size_t>(count);
-    if (stack_.size() < n) {
+    if (count < 0 || static_cast<std::uint64_t>(count) > stack_.size()) {
         raise_space_error("StackUnderflow", "stack underflow while popping call argument");
     }
+    const auto n = static_cast<std::size_t>(count);
     const std::size_t start = stack_.size() - n;
     std::vector<pybind11::object> values;
     values.reserve(n);
@@ -1889,6 +2851,9 @@ std::vector<pybind11::object> VM::pop_positional_args(std::int64_t count) {
 }
 
 pybind11::dict VM::pop_keyword_args(std::int64_t count, std::int32_t line) {
+    if (count < 0 || static_cast<std::uint64_t>(count) > stack_.size() / 2) {
+        raise_space_error("StackUnderflow", "stack underflow while popping keyword arguments", line);
+    }
     pybind11::dict keywords;
     std::vector<std::pair<std::string, pybind11::object>> items;
     items.reserve(static_cast<std::size_t>(count));
@@ -1930,6 +2895,7 @@ void VM::pop_expanded_args(
 
 template <bool Sandboxed>
 bool VM::invoke_callable_object(
+    const LoweredProgram& prog,
     const pybind11::object& callable,
     const std::vector<pybind11::object>& positional_values,
     const pybind11::dict* keywords,
@@ -1955,7 +2921,7 @@ bool VM::invoke_callable_object(
         }
         PyObject* closure_ptr = callable.ptr();
         const auto func_id_value = closure_field(closure_ptr, ClosureField::FuncId).cast<std::int64_t>();
-        const FuncBounds* function = find_func(func_id_value);
+        const FuncBounds* function = find_func(prog, func_id_value);
         if (function == nullptr) {
             raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id_value));
         }
@@ -1980,6 +2946,7 @@ bool VM::invoke_callable_object(
             Frame frame = make_frame(
                 ip + 1,
                 positional_values.size(),
+                function->max_locals,
                 stack_.size(),
                 closure_field(closure_ptr, ClosureField::Cells)
             );
@@ -2077,6 +3044,7 @@ bool VM::invoke_callable_object(
         Frame frame = make_frame(
             ip + 1,
             bound.size() + (has_varargs ? 1 : 0) + (has_kwargs ? 1 : 0),
+            function->max_locals,
             stack_.size(),
             closure_field(closure_ptr, ClosureField::Cells)
         );
@@ -2259,20 +3227,19 @@ void VM::apply_dict_mapping(bool strict_keywords, std::int32_t line, SandboxCont
             }
         }
         target[key] = mapping[key];
-    }
-    if constexpr (Sandboxed) {
-        if (static_cast<std::size_t>(PyDict_Size(target.ptr())) > sandbox->max_seq_len) {
-            throw SandboxAbort("resource_limit", "dict size exceeds sandbox limit");
+        if constexpr (Sandboxed) {
+            if (static_cast<std::size_t>(PyDict_Size(target.ptr())) > sandbox->max_seq_len) {
+                throw SandboxAbort("resource_limit", "dict size exceeds sandbox limit");
+            }
         }
     }
     stack_.push_back(Value::from_python(target));
 }
 
-pybind11::object VM::build_closure(const Instr& instr) {
-    const auto base = static_cast<std::size_t>(instr.arg0);
+pybind11::object VM::build_closure(const LoweredProgram& prog, std::size_t base, std::int32_t line) {
     const auto func_id = extra_args_[base];
-    if (find_func(func_id) == nullptr) {
-        raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id), instr.line);
+    if (find_func(prog, func_id) == nullptr) {
+        raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id), line);
     }
     const auto cell_count = static_cast<std::size_t>(extra_args_[base + 1]);
     const auto positional_only_count = static_cast<std::size_t>(extra_args_[base + 2]);
@@ -2288,7 +3255,7 @@ pybind11::object VM::build_closure(const Instr& instr) {
             || keyword_only_count != 0
             || positional_default_count != 0
             || keyword_default_count != 0) {
-            raise_space_error("RuntimeError", "invalid closure signature", instr.line);
+            raise_space_error("RuntimeError", "invalid closure signature", line);
         }
         pybind11::list cells(cell_count);
         for (std::size_t index = cell_count; index > 0; --index) {
@@ -2301,7 +3268,7 @@ pybind11::object VM::build_closure(const Instr& instr) {
         || positional_only_count > positional_count
         || positional_default_count > positional_count
         || keyword_default_count > keyword_only_count) {
-        raise_space_error("RuntimeError", "invalid closure signature", instr.line);
+        raise_space_error("RuntimeError", "invalid closure signature", line);
     }
     const bool has_varargs = (flags & kClosureFlagVarargs) != 0;
     const bool has_kwargs = (flags & kClosureFlagKwargs) != 0;
@@ -2355,9 +3322,163 @@ pybind11::object VM::build_closure(const Instr& instr) {
 }
 
 template <bool Sandboxed>
-pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
+pybind11::object VM::run_impl(
+    const LoweredProgram& prog,
+    std::int64_t start_ip,
+    SandboxContext* sandbox
+) {
+    struct GlobalSlotsGuard {
+        VM& vm;
+        bool active = true;
+        explicit GlobalSlotsGuard(VM& owner) : vm(owner) {
+            vm.hydrate_globals_from_dict();
+        }
+        void finish_normal() {
+            if (active) {
+                active = false;
+                vm.flush_globals_to_dict(false);
+                vm.clear_global_slots();
+            }
+        }
+        ~GlobalSlotsGuard() {
+            if (active) {
+                active = false;
+                pybind11::error_scope err_scope;
+                vm.flush_globals_to_dict(true);
+                vm.clear_global_slots();
+            }
+        }
+    };
+
+    GlobalSlotsGuard global_guard{*this};
+    range_stack_.clear();
+
+    const ExecInstr* const code = prog.instrs.data();
+    const auto instr_count = static_cast<std::int64_t>(prog.instrs.size());
+    const std::int64_t end_ip = prog.halt_ip - 1;
     std::int64_t ip = start_ip;
-    while (ip >= 0 && ip < static_cast<std::int64_t>(instrs_.size())) {
+
+    const auto load_local_value = [&](std::size_t slot, std::int32_t line) -> Value {
+        if (call_stack_.empty()) {
+            raise_space_error("UndefinedName", "LOAD_LOCAL outside function", line);
+        }
+        const auto& frame = call_stack_.back();
+        if (slot >= frame.locals.size() || frame.locals[slot].tag == Value::Tag::UNINIT) {
+            raise_space_error("UndefinedName", "undefined local slot " + std::to_string(slot), line);
+        }
+        const auto& local = frame.locals[slot];
+        if (local.tag == Value::Tag::PYOBJ && is_cell(local)) {
+            PyObject* initialized = PyObject_GetAttr(local.data.obj, cell_initialized_name_.ptr());
+            if (initialized == nullptr) {
+                throw pybind11::error_already_set();
+            }
+            const bool is_initialized = (initialized == Py_True);
+            Py_DECREF(initialized);
+            if (!is_initialized) {
+                raise_space_error("UndefinedName", "undefined local slot " + std::to_string(slot), line);
+            }
+            PyObject* cell_value = PyObject_GetAttr(local.data.obj, cell_value_name_.ptr());
+            if (cell_value == nullptr) {
+                throw pybind11::error_already_set();
+            }
+            return Value::from_stolen_python(cell_value);
+        }
+        return local;
+    };
+
+    const auto store_local_value = [&](std::size_t slot, Value&& value, std::int32_t line) {
+        if (call_stack_.empty()) {
+            raise_space_error("UndefinedName", "STORE_LOCAL outside function", line);
+        }
+        auto& frame = call_stack_.back();
+        if (frame.locals.size() <= slot) {
+            frame.locals.resize(slot + 1, Value::uninit());
+        }
+        if (frame.locals[slot].tag == Value::Tag::PYOBJ && is_cell(frame.locals[slot])) {
+            PyObject* cell_object = frame.locals[slot].data.obj;
+            int rc = 0;
+            if (value.tag == Value::Tag::PYOBJ) {
+                rc = PyObject_SetAttr(cell_object, cell_value_name_.ptr(), value.data.obj);
+            } else {
+                PyObject* converted = value.to_python_new_ref();
+                rc = PyObject_SetAttr(cell_object, cell_value_name_.ptr(), converted);
+                Py_DECREF(converted);
+            }
+            if (rc < 0) {
+                throw pybind11::error_already_set();
+            }
+            if (PyObject_SetAttr(cell_object, cell_initialized_name_.ptr(), Py_True) < 0) {
+                throw pybind11::error_already_set();
+            }
+            return;
+        }
+        frame.locals[slot] = std::move(value);
+    };
+
+    const auto load_global_slot_value = [&](std::uint16_t slot, std::int32_t line, std::int64_t exec_ip) -> Value {
+        const Value& cached = global_slots_[slot];
+        if (cached.tag != Value::Tag::UNINIT) {
+            return cached;
+        }
+        PyObject* val = PyDict_GetItemWithError(globals_.ptr(), global_slot_keys_[slot]);
+        if (val != nullptr) {
+            global_slots_[slot] = Value::from_python(pybind11::handle(val));
+            return global_slots_[slot];
+        }
+        if (PyErr_Occurred()) {
+            throw pybind11::error_already_set();
+        }
+        const auto name_id = core_instrs_[static_cast<std::size_t>(prog.debug[static_cast<std::size_t>(exec_ip)].core_ip)].arg0;
+        raise_space_error("UndefinedName", "undefined global " + name(name_id), line);
+    };
+
+    const auto check_binary_stack = [&](std::int32_t line) {
+        if (stack_.size() < 2) {
+            raise_space_error(
+                "StackUnderflow",
+                stack_.empty() ? "stack underflow while popping rhs" : "stack underflow while popping lhs",
+                line
+            );
+        }
+    };
+
+    const auto for_iter_python_fallback = [&](std::int64_t target, std::int32_t line, bool push_item, Value& out_item) -> bool {
+        if (stack_.empty()) {
+            raise_space_error("StackUnderflow", "stack underflow while iterating", line);
+        }
+        PyObject* item = nullptr;
+        if (stack_.back().tag == Value::Tag::PYOBJ) {
+            PyObject* raw_iter = stack_.back().data.obj;
+            if (!PyIter_Check(raw_iter)) {
+                PyErr_SetString(PyExc_TypeError, "FOR_ITER target is not an iterator");
+                throw pybind11::error_already_set();
+            }
+            item = PyIter_Next(raw_iter);
+        } else {
+            const auto iter_obj = stack_.back().to_python();
+            if (!PyIter_Check(iter_obj.ptr())) {
+                PyErr_SetString(PyExc_TypeError, "FOR_ITER target is not an iterator");
+                throw pybind11::error_already_set();
+            }
+            item = PyIter_Next(iter_obj.ptr());
+        }
+        if (item == nullptr) {
+            if (PyErr_Occurred()) {
+                throw pybind11::error_already_set();
+            }
+            stack_.pop_back();
+            ip = target;
+            return false;
+        }
+        if (push_item) {
+            stack_.push_back(Value::from_stolen_python(item));
+        } else {
+            out_item = Value::from_stolen_python(item);
+        }
+        return true;
+    };
+
+    while (ip >= 0 && ip != end_ip && ip < instr_count) {
         if constexpr (Sandboxed) {
             if (++sandbox->steps > sandbox->max_steps) {
                 throw SandboxAbort(
@@ -2371,8 +3492,10 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 throw SandboxAbort("time_limit", "execution exceeded wall-clock limit");
             }
         }
-        current_ip_ = ip;
-        const auto& instr = instrs_[static_cast<std::size_t>(ip)];
+        const auto& meta = prog.debug[static_cast<std::size_t>(ip)];
+        current_ip_ = meta.core_ip;
+        const auto& instr = code[static_cast<std::size_t>(ip)];
+
         const auto dispatch_exception = [&](const pybind11::object& original) {
             auto exception = original;
             const int is_space_error = PyObject_IsInstance(exception.ptr(), space_error_type_.ptr());
@@ -2381,8 +3504,8 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
             }
             if (!is_space_error) {
                 exception = runtime_error_type_(
-                    instr.line,
-                    ip,
+                    meta.line,
+                    meta.core_ip,
                     pybind11::str(original)
                 );
                 Py_INCREF(original.ptr());
@@ -2397,68 +3520,260 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 throw routed_exception;
             }
         };
+
         try {
 #if defined(__GNUC__) || defined(__clang__)
         static const void* dispatch_table[] = {
-            &&op_nop, &&op_push_int, &&op_load_local, &&op_store_local,
-            &&op_load_global, &&op_store_global, &&op_operation, &&op_call_user,
-            &&op_call_builtin, &&op_call_method, &&op_jmp, &&op_jz,
-            &&op_jnz, &&op_stack, &&op_index, &&op_push_str,
-            &&op_ret, &&op_def, &&op_push_none, &&op_get_attr,
-            &&op_store_attr, &&op_store_index, &&op_get_iter, &&op_for_iter,
-            &&op_build_list, &&op_build_tuple, &&op_build_dict, &&op_build_set,
-            &&op_build_slice, &&op_concat, &&op_unpack_sequence, &&op_list_extend,
-            &&op_dict_merge, &&op_dict_update, &&op_unary_invert, &&op_call_obj,
-            &&op_call_obj_kw, &&op_call_obj_ex, &&op_call_builtin_kw, &&op_call_builtin_ex,
+            &&op_nop, &&op_halt, &&op_def,
+            &&op_push_int, &&op_push_none, &&op_push_str, &&op_dup, &&op_swap, &&op_drop, &&op_over, &&op_rot, &&op_stack_bad,
+            &&op_load_local, &&op_store_local, &&op_load_global, &&op_store_global,
+            &&op_add, &&op_sub, &&op_mul, &&op_truediv, &&op_mod,
+            &&op_eq, &&op_lt, &&op_gt, &&op_ne, &&op_le, &&op_ge,
+            &&op_in, &&op_not_in, &&op_is, &&op_is_not,
+            &&op_floordiv, &&op_pow, &&op_lshift, &&op_rshift, &&op_bitand, &&op_bitor, &&op_bitxor,
+            &&op_op_bad, &&op_unary_invert,
+            &&op_jmp, &&op_jz, &&op_jnz,
+            &&op_call_user, &&op_call_builtin, &&op_call_builtin_kw, &&op_call_builtin_ex,
+            &&op_call_method, &&op_call_obj, &&op_call_obj_kw, &&op_call_obj_ex, &&op_ret,
+            &&op_get_attr, &&op_store_attr, &&op_index, &&op_store_index,
+            &&op_get_iter, &&op_for_iter,
+            &&op_build_list, &&op_build_tuple, &&op_build_dict, &&op_build_set, &&op_build_slice,
+            &&op_concat, &&op_unpack_sequence, &&op_list_extend, &&op_dict_merge, &&op_dict_update,
             &&op_make_closure, &&op_cellify, &&op_load_cell_ref, &&op_load_deref,
             &&op_import, &&op_try, &&op_end_try, &&op_raise,
-            &&op_halt,
+            &&op_for_range_init, &&op_for_range_next, &&op_for_range_next_local, &&op_for_range_next_global,
+            &&op_local_imm_lt_jz, &&op_local_imm_le_jz, &&op_local_imm_eq_jz,
+            &&op_local_imm_sub, &&op_local_imm_add, &&op_local_imm_mul,
+            &&op_local_local_add_store, &&op_global_imm_mul, &&op_global_imm_add, &&op_add_store_global,
         };
         static_assert(
-            std::size(dispatch_table) == static_cast<std::size_t>(HALT) + 1,
-            "dispatch_table must cover every Opcode"
+            std::size(dispatch_table) == static_cast<std::size_t>(EXEC_OP_COUNT),
+            "dispatch_table must cover every ExecOp"
         );
         goto *dispatch_table[instr.op];
 #endif
         switch (instr.op) {
-            case NOP:
+            case EXEC_NOP:
 #if defined(__GNUC__) || defined(__clang__)
             op_nop:
 #endif
                 ++ip;
                 break;
-            case PUSH_STR: {
+
+            case EXEC_HALT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_halt:
+#endif
+                pybind11::object res = stack_.empty() ? pybind11::none() : pop("halt result").to_python();
+                global_guard.finish_normal();
+                return res;
+            }
+
+            case EXEC_DEF:
+#if defined(__GNUC__) || defined(__clang__)
+            op_def:
+#endif
+                ip = instr.imm.i64;
+                break;
+
+            case EXEC_PUSH_INT:
+#if defined(__GNUC__) || defined(__clang__)
+            op_push_int:
+#endif
+                stack_.emplace_back(instr.imm.i64);
+                ++ip;
+                break;
+
+            case EXEC_PUSH_NONE:
+#if defined(__GNUC__) || defined(__clang__)
+            op_push_none:
+#endif
+                stack_.emplace_back();
+                ++ip;
+                break;
+
+            case EXEC_PUSH_STR:
 #if defined(__GNUC__) || defined(__clang__)
             op_push_str:
 #endif
-                stack_.push_back(Value::from_borrowed_pyobj(
-                    str_constants_[static_cast<std::size_t>(instr.arg0)].ptr()
-                ));
+                stack_.push_back(Value::from_borrowed_pyobj(static_cast<PyObject*>(instr.imm.ptr)));
+                ++ip;
+                break;
+
+            case EXEC_DUP:
+#if defined(__GNUC__) || defined(__clang__)
+            op_dup:
+#endif
+                if (stack_.empty()) {
+                    raise_space_error("StackUnderflow", "dup requires 1 value", meta.line);
+                }
+                stack_.push_back(stack_.back());
+                ++ip;
+                break;
+
+            case EXEC_SWAP: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_swap:
+#endif
+                if (stack_.size() < 2) {
+                    raise_space_error("StackUnderflow", "swap requires 2 values", meta.line);
+                }
+                stack_[stack_.size() - 1].swap(stack_[stack_.size() - 2]);
                 ++ip;
                 break;
             }
-            case LOAD_GLOBAL: {
+
+            case EXEC_DROP:
+#if defined(__GNUC__) || defined(__clang__)
+            op_drop:
+#endif
+                if (stack_.empty()) {
+                    raise_space_error("StackUnderflow", "drop requires 1 value", meta.line);
+                }
+                if constexpr (!Sandboxed) {
+                    if (stack_.back().tag == Value::Tag::UNINIT
+                        && !range_stack_.empty()
+                        && range_stack_.back().call_depth == call_stack_.size()
+                        && range_stack_.back().sentinel_depth == stack_.size() - 1) {
+                        range_stack_.pop_back();
+                    }
+                }
+                stack_.pop_back();
+                ++ip;
+                break;
+
+            case EXEC_OVER:
+#if defined(__GNUC__) || defined(__clang__)
+            op_over:
+#endif
+                if (stack_.size() < 2) {
+                    raise_space_error("StackUnderflow", "over requires 2 values", meta.line);
+                }
+                stack_.push_back(stack_[stack_.size() - 2]);
+                ++ip;
+                break;
+
+            case EXEC_ROT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_rot:
+#endif
+                if (stack_.size() < 3) {
+                    raise_space_error("StackUnderflow", "rot requires 3 values", meta.line);
+                }
+                const std::size_t n = stack_.size();
+                Value a = std::move(stack_[n - 3]);
+                stack_[n - 3] = std::move(stack_[n - 2]);
+                stack_[n - 2] = std::move(stack_[n - 1]);
+                stack_[n - 1] = std::move(a);
+                ++ip;
+                break;
+            }
+
+            case EXEC_STACK_BAD:
+#if defined(__GNUC__) || defined(__clang__)
+            op_stack_bad:
+#endif
+                raise_space_error("ParseError", "unsupported stack op " + std::to_string(instr.imm.i64), meta.line);
+
+            case EXEC_LOAD_LOCAL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_load_local:
+#endif
+                if (call_stack_.empty()) {
+                    raise_space_error("UndefinedName", "LOAD_LOCAL outside function", meta.line);
+                }
+                const std::int64_t raw_slot = instr.aux == 0 ? static_cast<std::int64_t>(instr.a) : instr.imm.i64;
+                const auto& frame = call_stack_.back();
+                if (raw_slot < 0 || raw_slot >= static_cast<std::int64_t>(frame.locals.size())) {
+                    raise_space_error("UndefinedName", "undefined local slot " + std::to_string(raw_slot), meta.line);
+                }
+                const auto& local = frame.locals[static_cast<std::size_t>(raw_slot)];
+                if (local.tag == Value::Tag::UNINIT) {
+                    raise_space_error("UndefinedName", "undefined local slot " + std::to_string(raw_slot), meta.line);
+                }
+                if (local.tag == Value::Tag::PYOBJ && is_cell(local)) {
+                    PyObject* initialized = PyObject_GetAttr(local.data.obj, cell_initialized_name_.ptr());
+                    if (initialized == nullptr) {
+                        throw pybind11::error_already_set();
+                    }
+                    const bool is_initialized = (initialized == Py_True);
+                    Py_DECREF(initialized);
+                    if (!is_initialized) {
+                        raise_space_error("UndefinedName", "undefined local slot " + std::to_string(raw_slot), meta.line);
+                    }
+                    PyObject* cell_value = PyObject_GetAttr(local.data.obj, cell_value_name_.ptr());
+                    if (cell_value == nullptr) {
+                        throw pybind11::error_already_set();
+                    }
+                    stack_.push_back(Value::from_stolen_python(cell_value));
+                } else {
+                    stack_.push_back(local);
+                }
+                ++ip;
+                break;
+            }
+
+            case EXEC_STORE_LOCAL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_store_local:
+#endif
+                const std::int64_t raw_slot = instr.aux == 0 ? static_cast<std::int64_t>(instr.a) : instr.imm.i64;
+                if (call_stack_.empty() || raw_slot < 0) {
+                    raise_space_error("UndefinedName", "STORE_LOCAL outside function", meta.line);
+                }
+                const auto slot = static_cast<std::size_t>(raw_slot);
+                if constexpr (Sandboxed) {
+                    if (slot > sandbox->max_local_slot) {
+                        throw SandboxAbort("resource_limit", "local slot index exceeds sandbox limit");
+                    }
+                }
+                auto value = pop("local value");
+                store_local_value(slot, std::move(value), meta.line);
+                ++ip;
+                break;
+            }
+
+            case EXEC_LOAD_GLOBAL: {
 #if defined(__GNUC__) || defined(__clang__)
             op_load_global:
 #endif
-                PyObject* key = name_object(instr.arg0);
+                if (instr.aux == 0) {
+                    const Value& cached = global_slots_[instr.a];
+                    if (cached.tag != Value::Tag::UNINIT) {
+                        stack_.push_back(cached);
+                        ++ip;
+                        break;
+                    }
+                    stack_.push_back(load_global_slot_value(instr.a, meta.line, ip));
+                    ++ip;
+                    break;
+                }
+                const std::int64_t name_id = instr.imm.i64;
+                PyObject* key = name_object(name_id);
                 PyObject* value = PyDict_GetItemWithError(globals_.ptr(), key);
                 if (value == nullptr) {
                     if (PyErr_Occurred()) {
                         throw pybind11::error_already_set();
                     }
-                    raise_space_error("UndefinedName", "undefined global " + name(instr.arg0), instr.line);
+                    raise_space_error("UndefinedName", "undefined global " + name(name_id), meta.line);
                 }
                 stack_.push_back(Value::from_python(pybind11::handle(value)));
                 ++ip;
                 break;
             }
-            case STORE_GLOBAL: {
+
+            case EXEC_STORE_GLOBAL: {
 #if defined(__GNUC__) || defined(__clang__)
             op_store_global:
 #endif
                 auto value = pop("global value");
-                PyObject* key = name_object(instr.arg0);
+                if (instr.aux == 0) {
+                    global_slots_[instr.a] = std::move(value);
+                    global_dirty_[instr.a] = 1;
+                    ++ip;
+                    break;
+                }
+                PyObject* key = name_object(instr.imm.i64);
                 int rc = 0;
                 if (value.tag == Value::Tag::PYOBJ) {
                     rc = PyDict_SetItem(globals_.ptr(), key, value.data.obj);
@@ -2473,45 +3788,687 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case GET_ATTR: {
+
+            // --- First-class split binary / comparison / bitwise ops ---
+            case EXEC_ADD: {
 #if defined(__GNUC__) || defined(__clang__)
-            op_get_attr:
+            op_add:
 #endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_add(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                } else if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    const double res = left.data.f + right.data.f;
+                    if (!std::isnan(res)) {
+                        left.data.f = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
                 if constexpr (Sandboxed) {
-                    const std::string& attr_name = name(instr.arg0);
-                    if (is_dunder_name(attr_name)) {
-                        throw SandboxAbort("unsafe_operation", "dunder attribute access is disallowed: " + attr_name);
-                    }
+                    check_sandbox_binary_op(1, lhs, rhs, bit_length_name_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
                 }
-                const auto object = pop("object").to_python();
+                auto computed = numeric_binary(1, lhs, rhs);
                 if constexpr (Sandboxed) {
-                    const std::string& attr_name = name(instr.arg0);
-                    if (PyType_Check(object.ptr()) && (attr_name == "mro" || (!attr_name.empty() && attr_name[0] == '_'))) {
-                        throw SandboxAbort("unsafe_operation", "type attribute is disallowed in sandbox: " + attr_name);
-                    }
-                    if (PyModule_Check(object.ptr()) && !attr_name.empty() && attr_name[0] == '_') {
-                        throw SandboxAbort("unsafe_operation", "private module attribute is disallowed in sandbox: " + attr_name);
-                    }
-                    if (attr_name == "format" || attr_name == "format_map") {
-                        if (!PyUnicode_CheckExact(object.ptr())) {
-                            throw SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox");
-                        }
-                        if (sandbox->format_validator && !sandbox->format_validator.is_none()) {
-                            sandbox->format_validator(object);
-                        } else {
-                            throw SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox");
-                        }
-                    }
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
                 }
-                PyObject* attribute = PyObject_GetAttr(object.ptr(), name_object(instr.arg0));
-                if (attribute == nullptr) {
-                    throw pybind11::error_already_set();
-                }
-                stack_.push_back(Value::from_stolen_python(attribute));
+                stack_.push_back(std::move(computed));
                 ++ip;
                 break;
             }
-            case CALL_USER: {
+
+            case EXEC_SUB: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_sub:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_subtract(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                } else if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    const double res = left.data.f - right.data.f;
+                    if (!std::isnan(res)) {
+                        left.data.f = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(2, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_MUL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_mul:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_multiply(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                } else if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    const double res = left.data.f * right.data.f;
+                    if (!std::isnan(res)) {
+                        left.data.f = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(3, lhs, rhs, bit_length_name_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(3, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_TRUEDIV: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_truediv:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT && right.data.f != 0.0) {
+                    const double res = left.data.f / right.data.f;
+                    if (!std::isnan(res)) {
+                        left.data.f = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                } else if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT
+                    && right.data.i != 0
+                    && left.data.i > -kExactFloatIntLimit && left.data.i < kExactFloatIntLimit
+                    && right.data.i > -kExactFloatIntLimit && right.data.i < kExactFloatIntLimit) {
+                    left = Value(static_cast<double>(left.data.i) / static_cast<double>(right.data.i));
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(4, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_MOD: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_mod:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_mod(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(5, lhs, rhs, bit_length_name_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(5, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_FLOORDIV: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_floordiv:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_floordiv(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(16, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_EQ: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_eq:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left = Value(left.data.i == right.data.i);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left = Value(left.data.f == right.data.f);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(6, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_LT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_lt:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left = Value(left.data.i < right.data.i);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left = Value(left.data.f < right.data.f);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(7, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_GT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_gt:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left = Value(left.data.i > right.data.i);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left = Value(left.data.f > right.data.f);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(8, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_NE: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_ne:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left = Value(left.data.i != right.data.i);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left = Value(left.data.f != right.data.f);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(9, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_LE: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_le:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left = Value(left.data.i <= right.data.i);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left = Value(left.data.f <= right.data.f);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(10, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_GE: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_ge:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left = Value(left.data.i >= right.data.i);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left = Value(left.data.f >= right.data.f);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(11, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IN: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_in:
+#endif
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                stack_.push_back(numeric_binary(12, lhs, rhs));
+                ++ip;
+                break;
+            }
+
+            case EXEC_NOT_IN: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_not_in:
+#endif
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                stack_.push_back(numeric_binary(13, lhs, rhs));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IS: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_is:
+#endif
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                stack_.push_back(numeric_binary(14, lhs, rhs));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IS_NOT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_is_not:
+#endif
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                stack_.push_back(numeric_binary(15, lhs, rhs));
+                ++ip;
+                break;
+            }
+
+            case EXEC_POW: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_pow:
+#endif
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(17, lhs, rhs, bit_length_name_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(17, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_LSHIFT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_lshift:
+#endif
+                check_binary_stack(meta.line);
+                if constexpr (!Sandboxed) {
+                    const std::size_t n = stack_.size();
+                    Value& left = stack_[n - 2];
+                    const Value& right = stack_[n - 1];
+                    if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT
+                        && right.data.i >= 0 && right.data.i < 63) {
+                        if (left.data.i == 0) {
+                            stack_.pop_back();
+                            ++ip;
+                            break;
+                        }
+                        if (left.data.i > 0
+                            && left.data.i <= (std::numeric_limits<std::int64_t>::max() >> right.data.i)) {
+                            left.data.i = static_cast<std::int64_t>(
+                                static_cast<std::uint64_t>(left.data.i) << right.data.i
+                            );
+                            stack_.pop_back();
+                            ++ip;
+                            break;
+                        }
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(18, lhs, rhs, bit_length_name_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(18, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_RSHIFT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_rshift:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT && right.data.i >= 0) {
+                    if (right.data.i >= 63) {
+                        left.data.i = left.data.i < 0 ? -1 : 0;
+                    } else if (left.data.i >= 0) {
+                        left.data.i >>= right.data.i;
+                    } else {
+                        left.data.i = ~((~left.data.i) >> right.data.i);
+                    }
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(19, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_BITAND: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_bitand:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left.data.i &= right.data.i;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(20, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_BITOR: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_bitor:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left.data.i |= right.data.i;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(21, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_BITXOR: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_bitxor:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left.data.i ^= right.data.i;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(22, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_OP_BAD: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_op_bad:
+#endif
+                (void)pop("rhs");
+                (void)pop("lhs");
+                raise_space_error("ParseError", "unsupported op_id " + std::to_string(instr.imm.i64), meta.line);
+            }
+
+            case EXEC_UNARY_INVERT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_unary_invert:
+#endif
+                const auto operand = pop("unary operand");
+                if (operand.tag == Value::Tag::INT) {
+                    stack_.emplace_back(~operand.data.i);
+                    ++ip;
+                    break;
+                }
+                if (operand.tag == Value::Tag::BOOL) {
+                    stack_.emplace_back(~static_cast<std::int64_t>(operand.data.b ? 1 : 0));
+                    ++ip;
+                    break;
+                }
+                const auto operand_obj = operand.to_python();
+                PyObject* inverted = PyNumber_Invert(operand_obj.ptr());
+                if (inverted == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                auto result = Value::from_stolen_python(inverted);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(result, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(result));
+                ++ip;
+                break;
+            }
+
+            // --- Jumps ---
+            case EXEC_JMP:
+#if defined(__GNUC__) || defined(__clang__)
+            op_jmp:
+#endif
+                if (instr.aux != 0) {
+                    raise_space_error("JumpOutOfRange", "jump target " + std::to_string(instr.imm.i64) + " out of range", meta.line);
+                }
+                ip = instr.imm.i64;
+                break;
+
+            case EXEC_JZ: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_jz:
+#endif
+                if (instr.aux != 0) {
+                    raise_space_error("JumpOutOfRange", "jump target " + std::to_string(instr.imm.i64) + " out of range", meta.line);
+                }
+                const bool condition = pop("condition").truthy();
+                ip = !condition ? instr.imm.i64 : (ip + 1);
+                break;
+            }
+
+            case EXEC_JNZ: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_jnz:
+#endif
+                if (instr.aux != 0) {
+                    raise_space_error("JumpOutOfRange", "jump target " + std::to_string(instr.imm.i64) + " out of range", meta.line);
+                }
+                const bool condition = pop("condition").truthy();
+                ip = condition ? instr.imm.i64 : (ip + 1);
+                break;
+            }
+
+            // --- Calls & Return ---
+            case EXEC_CALL_USER: {
 #if defined(__GNUC__) || defined(__clang__)
             op_call_user:
 #endif
@@ -2520,17 +4477,31 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                         throw SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit");
                     }
                 }
-                const std::int64_t func_id = instr.arg0;
-                const auto positional_count = static_cast<std::size_t>(instr.arg1);
-                const FuncBounds* function = find_func(func_id);
-                if (function == nullptr) {
-                    raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id));
+                std::int64_t func_id = 0;
+                std::size_t positional_count = 0;
+                std::int64_t entry_ip = -1;
+                std::size_t prealloc_locals = 0;
+                if (instr.aux == 0) {
+                    positional_count = static_cast<std::size_t>(instr.a);
+                    entry_ip = static_cast<std::int64_t>(instr.mid.i32);
+                    func_id = static_cast<std::int64_t>(instr.imm.targets.x);
+                    prealloc_locals = static_cast<std::size_t>(instr.imm.targets.y);
+                } else {
+                    const auto& ci = core_instrs_[static_cast<std::size_t>(meta.core_ip)];
+                    func_id = ci.arg0;
+                    positional_count = static_cast<std::size_t>(ci.arg1);
+                    const FuncBounds* function = find_func(prog, func_id);
+                    if (function == nullptr) {
+                        raise_space_error("UndefinedFunc", "undefined user function " + std::to_string(func_id), meta.line);
+                    }
+                    entry_ip = function->entry;
+                    prealloc_locals = function->max_locals;
                 }
                 if (stack_.size() < positional_count) {
-                    raise_space_error("StackUnderflow", "stack underflow while popping function argument");
+                    raise_space_error("StackUnderflow", "stack underflow while popping function argument", meta.line);
                 }
                 const std::size_t start = stack_.size() - positional_count;
-                Frame frame = make_frame(ip + 1, positional_count, start);
+                Frame frame = make_frame(ip + 1, positional_count, prealloc_locals, start);
                 for (std::size_t index = 0; index < positional_count; ++index) {
                     frame.locals[index] = std::move(stack_[start + index]);
                 }
@@ -2550,25 +4521,42 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     }
                 }
                 call_stack_.push_back(std::move(frame));
-                ip = function->entry;
+                ip = entry_ip;
                 break;
             }
-            case CALL_BUILTIN: {
+
+            case EXEC_CALL_BUILTIN: {
 #if defined(__GNUC__) || defined(__clang__)
             op_call_builtin:
 #endif
-                const std::int64_t func_id = instr.arg0;
-                const auto callable = resolve_builtin<Sandboxed>(func_id, sandbox);
-                const auto arg_count = static_cast<std::size_t>(instr.arg1);
+                std::int64_t func_id = 0;
+                std::size_t arg_count = 0;
+                if (instr.aux == 0) {
+                    func_id = static_cast<std::int64_t>(instr.mid.i32);
+                    arg_count = static_cast<std::size_t>(instr.a);
+                } else {
+                    const auto& ci = core_instrs_[static_cast<std::size_t>(meta.core_ip)];
+                    func_id = ci.arg0;
+                    arg_count = static_cast<std::size_t>(ci.arg1);
+                }
+                PyObject* callable_ptr = nullptr;
+                pybind11::object owned_callable;
                 if constexpr (Sandboxed) {
-                    if (func_id == 9
-                        && sandbox->builtin_overrides.find(9) == sandbox->builtin_overrides.end()
-                        && arg_count != 1) {
+                    owned_callable = resolve_builtin<true>(func_id, sandbox);
+                    callable_ptr = owned_callable.ptr();
+                    if (func_id == 9 && !sandbox->builtin_overrides[9] && arg_count != 1) {
                         throw SandboxAbort("unsafe_operation", "3-argument type() is disallowed in sandbox");
+                    }
+                } else {
+                    if (instr.aux == 0 && instr.imm.ptr != nullptr) {
+                        callable_ptr = static_cast<PyObject*>(instr.imm.ptr);
+                    } else {
+                        owned_callable = builtin(func_id);
+                        callable_ptr = owned_callable.ptr();
                     }
                 }
                 if (stack_.size() < arg_count) {
-                    raise_space_error("StackUnderflow", "stack underflow while popping call argument");
+                    raise_space_error("StackUnderflow", "stack underflow while popping call argument", meta.line);
                 }
                 const std::size_t start = stack_.size() - arg_count;
                 VectorcallArgs vargs(arg_count + 1);
@@ -2578,7 +4566,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 }
                 stack_.resize(start);
                 PyObject* raw_result = PyObject_Vectorcall(
-                    callable.ptr(),
+                    callable_ptr,
                     vargs.buf + 1,
                     arg_count | PY_VECTORCALL_ARGUMENTS_OFFSET,
                     nullptr
@@ -2601,18 +4589,25 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case CALL_BUILTIN_KW: {
+
+            case EXEC_CALL_BUILTIN_KW: {
 #if defined(__GNUC__) || defined(__clang__)
             op_call_builtin_kw:
 #endif
-                const auto base = static_cast<std::size_t>(instr.arg0);
+                const auto base = static_cast<std::size_t>(instr.mid.u32);
                 const std::int64_t func_id = extra_args_[base];
-                const auto callable = resolve_builtin<Sandboxed>(func_id, sandbox);
-                const auto positional_values = pop_positional_args(extra_args_[base + 1]);
-                const auto keywords = pop_keyword_args(extra_args_[base + 2], instr.line);
+                pybind11::object callable;
                 if constexpr (Sandboxed) {
-                    if (func_id == 9
-                        && sandbox->builtin_overrides.find(9) == sandbox->builtin_overrides.end()
+                    callable = resolve_builtin<true>(func_id, sandbox);
+                } else if (instr.imm.ptr != nullptr) {
+                    callable = pybind11::reinterpret_borrow<pybind11::object>(static_cast<PyObject*>(instr.imm.ptr));
+                } else {
+                    callable = builtin(func_id);
+                }
+                const auto positional_values = pop_positional_args(extra_args_[base + 1]);
+                const auto keywords = pop_keyword_args(extra_args_[base + 2], meta.line);
+                if constexpr (Sandboxed) {
+                    if (func_id == 9 && !sandbox->builtin_overrides[9]
                         && (positional_values.size() != 1 || !keywords.empty())) {
                         throw SandboxAbort("unsafe_operation", "3-argument type() is disallowed in sandbox");
                     }
@@ -2626,17 +4621,27 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case CALL_BUILTIN_EX: {
+
+            case EXEC_CALL_BUILTIN_EX: {
 #if defined(__GNUC__) || defined(__clang__)
             op_call_builtin_ex:
 #endif
-                const auto callable = resolve_builtin<Sandboxed>(instr.arg0, sandbox);
+                const std::int64_t func_id = instr.aux == 0
+                    ? static_cast<std::int64_t>(instr.mid.i32)
+                    : core_instrs_[static_cast<std::size_t>(meta.core_ip)].arg0;
+                pybind11::object callable;
+                if constexpr (Sandboxed) {
+                    callable = resolve_builtin<true>(func_id, sandbox);
+                } else if (instr.aux == 0 && instr.imm.ptr != nullptr) {
+                    callable = pybind11::reinterpret_borrow<pybind11::object>(static_cast<PyObject*>(instr.imm.ptr));
+                } else {
+                    callable = builtin(func_id);
+                }
                 std::vector<pybind11::object> positional_values;
                 pybind11::dict keywords;
-                pop_expanded_args(positional_values, keywords, instr.line);
+                pop_expanded_args(positional_values, keywords, meta.line);
                 if constexpr (Sandboxed) {
-                    if (instr.arg0 == 9
-                        && sandbox->builtin_overrides.find(9) == sandbox->builtin_overrides.end()
+                    if (func_id == 9 && !sandbox->builtin_overrides[9]
                         && (positional_values.size() != 1 || !keywords.empty())) {
                         throw SandboxAbort("unsafe_operation", "3-argument type() is disallowed in sandbox");
                     }
@@ -2650,13 +4655,15 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case CALL_METHOD: {
+
+            case EXEC_CALL_METHOD: {
 #if defined(__GNUC__) || defined(__clang__)
             op_call_method:
 #endif
                 if constexpr (Sandboxed) {
-                    const auto positional_values = pop_positional_args(instr.arg1);
-                    const std::string& method_name = name(instr.arg0);
+                    const auto& ci = core_instrs_[static_cast<std::size_t>(meta.core_ip)];
+                    const auto positional_values = pop_positional_args(ci.arg1);
+                    const std::string& method_name = name(ci.arg0);
                     if (is_dunder_name(method_name)) {
                         throw SandboxAbort("unsafe_operation", "dunder method call is disallowed: " + method_name);
                     }
@@ -2681,8 +4688,11 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     for (std::size_t index = 0; index < nargs; ++index) {
                         vargs.buf[2 + index] = positional_values[index].ptr();
                     }
+                    PyObject* mname_obj = (instr.aux == 0 && instr.imm.ptr != nullptr)
+                        ? static_cast<PyObject*>(instr.imm.ptr)
+                        : name_object(ci.arg0);
                     PyObject* raw_result = PyObject_VectorcallMethod(
-                        name_object(instr.arg0),
+                        mname_obj,
                         vargs.buf + 1,
                         (nargs + 1) | PY_VECTORCALL_ARGUMENTS_OFFSET,
                         nullptr
@@ -2695,13 +4705,18 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     check_sandbox_pyobj_size(receiver.ptr(), bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
                     stack_.push_back(Value::from_stolen_python(owned_result.release().ptr()));
                 } else {
-                    const auto nargs = static_cast<std::size_t>(instr.arg1);
+                    const std::size_t nargs = instr.aux == 0
+                        ? static_cast<std::size_t>(instr.a)
+                        : static_cast<std::size_t>(core_instrs_[static_cast<std::size_t>(meta.core_ip)].arg1);
                     if (stack_.size() < nargs) {
-                        raise_space_error("StackUnderflow", "stack underflow while popping call argument");
+                        raise_space_error("StackUnderflow", "stack underflow while popping call argument", meta.line);
                     }
                     if (stack_.size() < nargs + 1) {
-                        raise_space_error("StackUnderflow", "stack underflow while popping method object");
+                        raise_space_error("StackUnderflow", "stack underflow while popping method object", meta.line);
                     }
+                    PyObject* mname_obj = (instr.aux == 0 && instr.imm.ptr != nullptr)
+                        ? static_cast<PyObject*>(instr.imm.ptr)
+                        : name_object(core_instrs_[static_cast<std::size_t>(meta.core_ip)].arg0);
                     const std::size_t base = stack_.size() - nargs - 1;
                     VectorcallArgs vargs(nargs + 2);
                     vargs.buf[1] = stack_[base].to_python_new_ref();
@@ -2712,7 +4727,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     }
                     stack_.resize(base);
                     PyObject* raw_result = PyObject_VectorcallMethod(
-                        name_object(instr.arg0),
+                        mname_obj,
                         vargs.buf + 1,
                         (nargs + 1) | PY_VECTORCALL_ARGUMENTS_OFFSET,
                         nullptr
@@ -2725,11 +4740,12 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case CALL_OBJ: {
+
+            case EXEC_CALL_OBJ: {
 #if defined(__GNUC__) || defined(__clang__)
             op_call_obj:
 #endif
-                const auto nargs = static_cast<std::size_t>(instr.arg0);
+                const auto nargs = static_cast<std::size_t>(instr.imm.i64);
                 if (stack_.size() >= nargs + 1) {
                     const std::size_t callable_index = stack_.size() - nargs - 1;
                     const Value& callable_val = stack_[callable_index];
@@ -2775,16 +4791,17 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                                 }
                                 const auto func_id_value =
                                     closure_field(closure_ptr, ClosureField::FuncId).cast<std::int64_t>();
-                                const FuncBounds* function = find_func(func_id_value);
+                                const FuncBounds* function = find_func(prog, func_id_value);
                                 if (function == nullptr) {
                                     stack_.resize(callable_index);
                                     raise_space_error(
                                         "UndefinedFunc",
-                                        "undefined user function " + std::to_string(func_id_value)
+                                        "undefined user function " + std::to_string(func_id_value),
+                                        meta.line
                                     );
                                 }
                                 auto cells = closure_field(closure_ptr, ClosureField::Cells);
-                                Frame frame = make_frame(ip + 1, nargs, callable_index, std::move(cells));
+                                Frame frame = make_frame(ip + 1, nargs, function->max_locals, callable_index, std::move(cells));
                                 for (std::size_t index = 0; index < nargs; ++index) {
                                     frame.locals[index] = std::move(stack_[callable_index + 1 + index]);
                                 }
@@ -2812,66 +4829,152 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                         }
                     }
                 }
-                const auto positional_values = pop_positional_args(instr.arg0);
+                const auto positional_values = pop_positional_args(instr.imm.i64);
                 const auto callable = pop("callable").to_python();
                 if (!invoke_callable_object<Sandboxed>(
-                        callable, positional_values, nullptr, instr.line, true, ip, sandbox)) {
+                        prog, callable, positional_values, nullptr, meta.line, true, ip, sandbox)) {
                     ++ip;
                 }
                 break;
             }
-            case CALL_OBJ_KW: {
+
+            case EXEC_CALL_OBJ_KW: {
 #if defined(__GNUC__) || defined(__clang__)
             op_call_obj_kw:
 #endif
-                const auto keywords = pop_keyword_args(instr.arg1, instr.line);
-                const auto positional_values = pop_positional_args(instr.arg0);
+                const std::int64_t nkw = instr.aux == 0
+                    ? static_cast<std::int64_t>(instr.mid.i32)
+                    : core_instrs_[static_cast<std::size_t>(meta.core_ip)].arg1;
+                const auto keywords = pop_keyword_args(nkw, meta.line);
+                const auto positional_values = pop_positional_args(instr.imm.i64);
                 const auto callable = pop("callable").to_python();
                 if (!invoke_callable_object<Sandboxed>(
-                        callable, positional_values, &keywords, instr.line, false, ip, sandbox)) {
+                        prog, callable, positional_values, &keywords, meta.line, false, ip, sandbox)) {
                     ++ip;
                 }
                 break;
             }
-            case CALL_OBJ_EX: {
+
+            case EXEC_CALL_OBJ_EX: {
 #if defined(__GNUC__) || defined(__clang__)
             op_call_obj_ex:
 #endif
                 std::vector<pybind11::object> positional_values;
                 pybind11::dict keywords;
-                pop_expanded_args(positional_values, keywords, instr.line);
+                pop_expanded_args(positional_values, keywords, meta.line);
                 const auto callable = pop("callable").to_python();
                 if (!invoke_callable_object<Sandboxed>(
-                        callable, positional_values, &keywords, instr.line, false, ip, sandbox)) {
+                        prog, callable, positional_values, &keywords, meta.line, false, ip, sandbox)) {
                     ++ip;
                 }
                 break;
             }
-            case IMPORT: {
+
+            case EXEC_RET: {
 #if defined(__GNUC__) || defined(__clang__)
-            op_import:
+            op_ret:
 #endif
+                auto value = pop("return value");
+                if (call_stack_.empty()) {
+                    try_stack_.clear();
+                    range_stack_.clear();
+                    pybind11::object res = value.to_python();
+                    global_guard.finish_normal();
+                    return res;
+                }
+                const std::size_t returning_depth = call_stack_.size();
+                while (!try_stack_.empty() && try_stack_.back().call_depth >= returning_depth) {
+                    try_stack_.pop_back();
+                }
+                const auto return_ip = call_stack_.back().return_ip;
+                const auto return_stack_depth = call_stack_.back().stack_depth;
+                recycle_frame(std::move(call_stack_.back()));
+                call_stack_.pop_back();
+                prune_range_stack(call_stack_.size(), return_stack_depth);
+                if (stack_.size() > return_stack_depth) {
+                    stack_.resize(return_stack_depth);
+                }
+                stack_.push_back(std::move(value));
+                ip = return_ip;
+                break;
+            }
+
+            // --- Attributes, indexing, iteration & containers ---
+            case EXEC_GET_ATTR: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_get_attr:
+#endif
+                const std::int64_t name_id = core_instrs_[static_cast<std::size_t>(meta.core_ip)].arg0;
                 if constexpr (Sandboxed) {
-                    if (sandbox->import_override && !sandbox->import_override.is_none()) {
-                        const auto result = sandbox->import_override(instr.arg0, globals_);
-                        stack_.push_back(Value::from_python(result));
-                        ++ip;
-                        break;
-                    }
-                    const std::int64_t module_id = instr.arg0;
-                    if (module_id != 0) {
-                        throw SandboxAbort(
-                            "unsafe_operation",
-                            "module id " + std::to_string(module_id) + " is disallowed in sandbox"
-                        );
+                    const std::string& attr_name = name(name_id);
+                    if (is_dunder_name(attr_name)) {
+                        throw SandboxAbort("unsafe_operation", "dunder attribute access is disallowed: " + attr_name);
                     }
                 }
-                const auto result = do_import_(instr.arg0, globals_);
-                stack_.push_back(Value::from_python(result));
+                const auto object = pop("object").to_python();
+                if constexpr (Sandboxed) {
+                    const std::string& attr_name = name(name_id);
+                    if (PyType_Check(object.ptr()) && (attr_name == "mro" || (!attr_name.empty() && attr_name[0] == '_'))) {
+                        throw SandboxAbort("unsafe_operation", "type attribute is disallowed in sandbox: " + attr_name);
+                    }
+                    if (PyModule_Check(object.ptr()) && !attr_name.empty() && attr_name[0] == '_') {
+                        throw SandboxAbort("unsafe_operation", "private module attribute is disallowed in sandbox: " + attr_name);
+                    }
+                    if (attr_name == "format" || attr_name == "format_map") {
+                        if (!PyUnicode_CheckExact(object.ptr())) {
+                            throw SandboxAbort("unsafe_operation", "unbound format access is disallowed in sandbox");
+                        }
+                        if (sandbox->format_validator && !sandbox->format_validator.is_none()) {
+                            sandbox->format_validator(object);
+                        } else {
+                            throw SandboxAbort("unsafe_operation", "format attribute requires validator in sandbox");
+                        }
+                    }
+                }
+                PyObject* attr_name_obj = instr.imm.ptr != nullptr
+                    ? static_cast<PyObject*>(instr.imm.ptr)
+                    : name_object(name_id);
+                PyObject* attribute = PyObject_GetAttr(object.ptr(), attr_name_obj);
+                if (attribute == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                stack_.push_back(Value::from_stolen_python(attribute));
                 ++ip;
                 break;
             }
-            case INDEX: {
+
+            case EXEC_STORE_ATTR: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_store_attr:
+#endif
+                const std::int64_t name_id = core_instrs_[static_cast<std::size_t>(meta.core_ip)].arg0;
+                if constexpr (Sandboxed) {
+                    const std::string& attr_name = name(name_id);
+                    if (is_dunder_name(attr_name)) {
+                        throw SandboxAbort("unsafe_operation", "dunder attribute mutation is disallowed: " + attr_name);
+                    }
+                }
+                const auto object = pop("attribute object").to_python();
+                const auto value = pop("attribute value").to_python();
+                if constexpr (Sandboxed) {
+                    if (PyModule_Check(object.ptr())
+                        || PyType_Check(object.ptr())
+                        || reinterpret_cast<PyObject*>(Py_TYPE(object.ptr())) == closure_type_.ptr()
+                        || reinterpret_cast<PyObject*>(Py_TYPE(object.ptr())) == cell_type_.ptr()) {
+                        throw SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox");
+                    }
+                }
+                PyObject* attr_name_obj = instr.imm.ptr != nullptr
+                    ? static_cast<PyObject*>(instr.imm.ptr)
+                    : name_object(name_id);
+                if (PyObject_SetAttr(object.ptr(), attr_name_obj, value.ptr()) < 0) {
+                    throw pybind11::error_already_set();
+                }
+                ++ip;
+                break;
+            }
+
+            case EXEC_INDEX: {
 #if defined(__GNUC__) || defined(__clang__)
             op_index:
 #endif
@@ -2881,7 +4984,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     if (PyList_CheckExact(object.data.obj)) {
                         const Py_ssize_t len = PyList_GET_SIZE(object.data.obj);
                         std::int64_t idx = key.data.i;
-                        if (idx < 0) {
+                        if (idx < 0 && idx >= -len) {
                             idx += len;
                         }
                         if (idx >= 0 && idx < len) {
@@ -2893,7 +4996,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     } else if (PyTuple_CheckExact(object.data.obj)) {
                         const Py_ssize_t len = PyTuple_GET_SIZE(object.data.obj);
                         std::int64_t idx = key.data.i;
-                        if (idx < 0) {
+                        if (idx < 0 && idx >= -len) {
                             idx += len;
                         }
                         if (idx >= 0 && idx < len) {
@@ -2914,52 +5017,8 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case BUILD_SLICE: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_build_slice:
-#endif
-                const auto step = pop("slice step").to_python();
-                const auto upper = pop("slice upper bound").to_python();
-                const auto lower = pop("slice lower bound").to_python();
-                PyObject* raw_slice = PySlice_New(
-                    lower.ptr(),
-                    upper.ptr(),
-                    step.ptr()
-                );
-                if (raw_slice == nullptr) {
-                    throw pybind11::error_already_set();
-                }
-                stack_.push_back(Value::from_stolen_python(raw_slice));
-                ++ip;
-                break;
-            }
-            case STORE_ATTR: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_store_attr:
-#endif
-                if constexpr (Sandboxed) {
-                    const std::string& attr_name = name(instr.arg0);
-                    if (is_dunder_name(attr_name)) {
-                        throw SandboxAbort("unsafe_operation", "dunder attribute mutation is disallowed: " + attr_name);
-                    }
-                }
-                const auto object = pop("attribute object").to_python();
-                const auto value = pop("attribute value").to_python();
-                if constexpr (Sandboxed) {
-                    if (PyModule_Check(object.ptr())
-                        || PyType_Check(object.ptr())
-                        || reinterpret_cast<PyObject*>(Py_TYPE(object.ptr())) == closure_type_.ptr()
-                        || reinterpret_cast<PyObject*>(Py_TYPE(object.ptr())) == cell_type_.ptr()) {
-                        throw SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox");
-                    }
-                }
-                if (PyObject_SetAttr(object.ptr(), name_object(instr.arg0), value.ptr()) < 0) {
-                    throw pybind11::error_already_set();
-                }
-                ++ip;
-                break;
-            }
-            case STORE_INDEX: {
+
+            case EXEC_STORE_INDEX: {
 #if defined(__GNUC__) || defined(__clang__)
             op_store_index:
 #endif
@@ -2971,7 +5030,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     && key.tag == Value::Tag::INT) {
                     const Py_ssize_t len = PyList_GET_SIZE(object.data.obj);
                     std::int64_t idx = key.data.i;
-                    if (idx < 0) {
+                    if (idx < 0 && idx >= -len) {
                         idx += len;
                     }
                     if (idx >= 0 && idx < len) {
@@ -3011,11 +5070,276 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case UNPACK_SEQUENCE: {
+
+            case EXEC_GET_ITER: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_get_iter:
+#endif
+                const auto iterable = pop("iterable").to_python();
+                PyObject* iterator = PyObject_GetIter(iterable.ptr());
+                if (iterator == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                stack_.push_back(Value::from_stolen_python(iterator));
+                ++ip;
+                break;
+            }
+
+            case EXEC_FOR_ITER: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_for_iter:
+#endif
+                if (instr.aux != 0) {
+                    raise_space_error(
+                        "JumpOutOfRange",
+                        "jump target " + std::to_string(instr.imm.i64) + " out of range",
+                        meta.line
+                    );
+                }
+                Value dummy;
+                if (for_iter_python_fallback(instr.imm.i64, meta.line, true, dummy)) {
+                    ++ip;
+                }
+                break;
+            }
+
+            case EXEC_BUILD_LIST: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_build_list:
+#endif
+                const auto count = static_cast<std::size_t>(instr.imm.i64);
+                if constexpr (Sandboxed) {
+                    if (count > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "container literal exceeds sandbox limit");
+                    }
+                }
+                if (stack_.size() < count) {
+                    raise_space_error("StackUnderflow", "stack underflow while popping container element", meta.line);
+                }
+                const std::size_t start = stack_.size() - count;
+                PyObject* raw_list = PyList_New(static_cast<Py_ssize_t>(count));
+                if (raw_list == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                auto owned_list = pybind11::reinterpret_steal<pybind11::object>(raw_list);
+                for (std::size_t index = 0; index < count; ++index) {
+                    PyList_SET_ITEM(
+                        raw_list,
+                        static_cast<Py_ssize_t>(index),
+                        stack_[start + index].to_python_new_ref()
+                    );
+                }
+                stack_.resize(start);
+                stack_.push_back(Value::from_stolen_python(owned_list.release().ptr()));
+                ++ip;
+                break;
+            }
+
+            case EXEC_BUILD_TUPLE: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_build_tuple:
+#endif
+                const auto count = static_cast<std::size_t>(instr.imm.i64);
+                if constexpr (Sandboxed) {
+                    if (count > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "container literal exceeds sandbox limit");
+                    }
+                }
+                if (stack_.size() < count) {
+                    raise_space_error("StackUnderflow", "stack underflow while popping container element", meta.line);
+                }
+                const std::size_t start = stack_.size() - count;
+                PyObject* raw_tuple = PyTuple_New(static_cast<Py_ssize_t>(count));
+                if (raw_tuple == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                auto owned_tuple = pybind11::reinterpret_steal<pybind11::object>(raw_tuple);
+                for (std::size_t index = 0; index < count; ++index) {
+                    PyTuple_SET_ITEM(
+                        raw_tuple,
+                        static_cast<Py_ssize_t>(index),
+                        stack_[start + index].to_python_new_ref()
+                    );
+                }
+                stack_.resize(start);
+                stack_.push_back(Value::from_stolen_python(owned_tuple.release().ptr()));
+                ++ip;
+                break;
+            }
+
+            case EXEC_BUILD_DICT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_build_dict:
+#endif
+                const auto count = instr.imm.i64;
+                if constexpr (Sandboxed) {
+                    if (count > 0 && static_cast<std::size_t>(count) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "dict literal exceeds sandbox limit");
+                    }
+                }
+                if (count < 0 || static_cast<std::uint64_t>(count) > stack_.size() / 2) {
+                    raise_space_error("StackUnderflow", "stack underflow while popping dict entry", meta.line);
+                }
+                std::vector<std::pair<pybind11::object, pybind11::object>> items;
+                items.reserve(static_cast<std::size_t>(count));
+                for (std::int64_t index = 0; index < count; ++index) {
+                    auto value = pop("dict value").to_python();
+                    auto key = pop("dict key").to_python();
+                    items.emplace_back(std::move(key), std::move(value));
+                }
+                std::reverse(items.begin(), items.end());
+                pybind11::dict result;
+                for (const auto& item : items) {
+                    result[item.first] = item.second;
+                }
+                stack_.push_back(Value::from_python(result));
+                ++ip;
+                break;
+            }
+
+            case EXEC_BUILD_SET: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_build_set:
+#endif
+                const auto count = instr.imm.i64;
+                if constexpr (Sandboxed) {
+                    if (count > 0 && static_cast<std::size_t>(count) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "set literal exceeds sandbox limit");
+                    }
+                }
+                if (count < 0 || static_cast<std::uint64_t>(count) > stack_.size()) {
+                    raise_space_error("StackUnderflow", "stack underflow while popping set element", meta.line);
+                }
+                std::vector<pybind11::object> values;
+                values.reserve(static_cast<std::size_t>(count));
+                for (std::int64_t index = 0; index < count; ++index) {
+                    values.push_back(pop("set element").to_python());
+                }
+                std::reverse(values.begin(), values.end());
+                PyObject* raw_set = PySet_New(nullptr);
+                if (raw_set == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                auto result = pybind11::reinterpret_steal<pybind11::set>(raw_set);
+                for (const auto& value : values) {
+                    if (PySet_Add(result.ptr(), value.ptr()) < 0) {
+                        throw pybind11::error_already_set();
+                    }
+                }
+                stack_.push_back(Value::from_python(result));
+                ++ip;
+                break;
+            }
+
+            case EXEC_BUILD_SLICE: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_build_slice:
+#endif
+                const auto step = pop("slice step").to_python();
+                const auto upper = pop("slice upper bound").to_python();
+                const auto lower = pop("slice lower bound").to_python();
+                PyObject* raw_slice = PySlice_New(lower.ptr(), upper.ptr(), step.ptr());
+                if (raw_slice == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                stack_.push_back(Value::from_stolen_python(raw_slice));
+                ++ip;
+                break;
+            }
+
+            case EXEC_CONCAT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_concat:
+#endif
+                const auto count = instr.imm.i64;
+                if (count < 0 || static_cast<std::uint64_t>(count) > stack_.size()) {
+                    raise_space_error("StackUnderflow", "stack underflow while popping concat operand", meta.line);
+                }
+                std::vector<pybind11::object> values;
+                values.reserve(static_cast<std::size_t>(count));
+                for (std::int64_t index = 0; index < count; ++index) {
+                    values.push_back(pop("concat operand").to_python());
+                }
+                std::reverse(values.begin(), values.end());
+                pybind11::object result = pybind11::str("");
+                if (count > 0) {
+                    const auto category = [](PyObject* value) {
+                        if (PyUnicode_Check(value)) {
+                            return 1;
+                        }
+                        if (PyBytes_Check(value) || PyByteArray_Check(value)) {
+                            return 2;
+                        }
+                        if (PyList_Check(value)) {
+                            return 3;
+                        }
+                        if (PyTuple_Check(value)) {
+                            return 4;
+                        }
+                        return 0;
+                    };
+                    const auto kind = category(values.front().ptr());
+                    if (kind == 0 || std::any_of(values.begin(), values.end(), [&](const auto& value) {
+                        return category(value.ptr()) != kind;
+                    })) {
+                        raise_space_error("TypeError", "Concat requires homogeneous types", meta.line);
+                    }
+                    if constexpr (Sandboxed) {
+                        std::size_t total_len = 0;
+                        for (const auto& value : values) {
+                            const Py_ssize_t part_len = PyObject_Size(value.ptr());
+                            if (part_len < 0) {
+                                PyErr_Clear();
+                                continue;
+                            }
+                            const std::size_t upart = static_cast<std::size_t>(part_len);
+                            if (upart > sandbox->max_seq_len || total_len > sandbox->max_seq_len - upart) {
+                                throw SandboxAbort("resource_limit", "concat result exceeds sandbox limit");
+                            }
+                            total_len += upart;
+                        }
+                    }
+
+                    if (kind == 1 || kind == 2) {
+                        pybind11::list sequence;
+                        for (const auto& value : values) {
+                            sequence.append(kind == 2 && PyByteArray_Check(value.ptr())
+                                ? bytes_type_(value)
+                                : value);
+                        }
+                        pybind11::object separator = kind == 1
+                            ? pybind11::object(pybind11::str(""))
+                            : pybind11::object(pybind11::bytes(""));
+                        result = separator.attr("join")(sequence);
+                    } else {
+                        pybind11::list sequence;
+                        for (const auto& value : values) {
+                            for (const auto item : pybind11::reinterpret_borrow<pybind11::iterable>(value)) {
+                                sequence.append(item);
+                            }
+                        }
+                        result = kind == 3 ? pybind11::object(std::move(sequence))
+                                           : pybind11::object(pybind11::tuple(sequence));
+                    }
+                }
+                stack_.push_back(Value::from_python(result));
+                ++ip;
+                break;
+            }
+
+            case EXEC_UNPACK_SEQUENCE: {
 #if defined(__GNUC__) || defined(__clang__)
             op_unpack_sequence:
 #endif
-                const auto count = instr.arg0;
+                const auto count = instr.imm.i64;
+                if (count < 0) {
+                    raise_space_error("ParseError", "negative unpack count", meta.line);
+                }
+                if constexpr (Sandboxed) {
+                    if (static_cast<std::size_t>(count) > sandbox->max_seq_len) {
+                        throw SandboxAbort("resource_limit", "unpack count exceeds sandbox limit");
+                    }
+                }
                 const auto iterable = pop("unpack value").to_python();
                 PyObject* iterator = PyObject_GetIter(iterable.ptr());
                 if (iterator == nullptr) {
@@ -3023,7 +5347,7 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 }
                 auto owned_iterator = pybind11::reinterpret_steal<pybind11::object>(iterator);
                 std::vector<pybind11::object> values;
-                values.reserve(static_cast<std::size_t>(count));
+                values.reserve(std::min<std::size_t>(static_cast<std::size_t>(count), 4096));
                 for (std::int64_t index = 0; index < count; ++index) {
                     PyObject* item = PyIter_Next(owned_iterator.ptr());
                     if (item == nullptr) {
@@ -3054,184 +5378,15 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case GET_ITER: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_get_iter:
-#endif
-                const auto iterable = pop("iterable").to_python();
-                PyObject* iterator = PyObject_GetIter(iterable.ptr());
-                if (iterator == nullptr) {
-                    throw pybind11::error_already_set();
-                }
-                stack_.push_back(Value::from_stolen_python(iterator));
-                ++ip;
-                break;
-            }
-            case FOR_ITER: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_for_iter:
-#endif
-                const auto target = instr.arg0;
-                if (target < 0 || target >= static_cast<std::int64_t>(instrs_.size())) {
-                    raise_space_error(
-                        "JumpOutOfRange",
-                        "jump target " + std::to_string(target) + " out of range",
-                        instr.line
-                    );
-                }
-                if (stack_.empty()) {
-                    raise_space_error("StackUnderflow", "stack underflow while iterating", instr.line);
-                }
-                PyObject* item = nullptr;
-                if (stack_.back().tag == Value::Tag::PYOBJ) {
-                    PyObject* raw_iter = stack_.back().data.obj;
-                    if (!PyIter_Check(raw_iter)) {
-                        PyErr_SetString(PyExc_TypeError, "FOR_ITER target is not an iterator");
-                        throw pybind11::error_already_set();
-                    }
-                    item = PyIter_Next(raw_iter);
-                } else {
-                    const auto iter_obj = stack_.back().to_python();
-                    if (!PyIter_Check(iter_obj.ptr())) {
-                        PyErr_SetString(PyExc_TypeError, "FOR_ITER target is not an iterator");
-                        throw pybind11::error_already_set();
-                    }
-                    item = PyIter_Next(iter_obj.ptr());
-                }
-                if (item == nullptr) {
-                    if (PyErr_Occurred()) {
-                        throw pybind11::error_already_set();
-                    }
-                    stack_.pop_back();
-                    ip = target;
-                } else {
-                    stack_.push_back(Value::from_stolen_python(item));
-                    ++ip;
-                }
-                break;
-            }
-            case BUILD_LIST: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_build_list:
-#endif
-                const auto count = static_cast<std::size_t>(instr.arg0);
-                if constexpr (Sandboxed) {
-                    if (count > sandbox->max_seq_len) {
-                        throw SandboxAbort("resource_limit", "container literal exceeds sandbox limit");
-                    }
-                }
-                if (stack_.size() < count) {
-                    raise_space_error("StackUnderflow", "stack underflow while popping container element");
-                }
-                const std::size_t start = stack_.size() - count;
-                PyObject* raw_list = PyList_New(static_cast<Py_ssize_t>(count));
-                if (raw_list == nullptr) {
-                    throw pybind11::error_already_set();
-                }
-                auto owned_list = pybind11::reinterpret_steal<pybind11::object>(raw_list);
-                for (std::size_t index = 0; index < count; ++index) {
-                    PyList_SET_ITEM(
-                        raw_list,
-                        static_cast<Py_ssize_t>(index),
-                        stack_[start + index].to_python_new_ref()
-                    );
-                }
-                stack_.resize(start);
-                stack_.push_back(Value::from_stolen_python(owned_list.release().ptr()));
-                ++ip;
-                break;
-            }
-            case BUILD_TUPLE: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_build_tuple:
-#endif
-                const auto count = static_cast<std::size_t>(instr.arg0);
-                if constexpr (Sandboxed) {
-                    if (count > sandbox->max_seq_len) {
-                        throw SandboxAbort("resource_limit", "container literal exceeds sandbox limit");
-                    }
-                }
-                if (stack_.size() < count) {
-                    raise_space_error("StackUnderflow", "stack underflow while popping container element");
-                }
-                const std::size_t start = stack_.size() - count;
-                PyObject* raw_tuple = PyTuple_New(static_cast<Py_ssize_t>(count));
-                if (raw_tuple == nullptr) {
-                    throw pybind11::error_already_set();
-                }
-                auto owned_tuple = pybind11::reinterpret_steal<pybind11::object>(raw_tuple);
-                for (std::size_t index = 0; index < count; ++index) {
-                    PyTuple_SET_ITEM(
-                        raw_tuple,
-                        static_cast<Py_ssize_t>(index),
-                        stack_[start + index].to_python_new_ref()
-                    );
-                }
-                stack_.resize(start);
-                stack_.push_back(Value::from_stolen_python(owned_tuple.release().ptr()));
-                ++ip;
-                break;
-            }
-            case BUILD_DICT: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_build_dict:
-#endif
-                if constexpr (Sandboxed) {
-                    if (instr.arg0 > 0 && static_cast<std::size_t>(instr.arg0) > sandbox->max_seq_len) {
-                        throw SandboxAbort("resource_limit", "dict literal exceeds sandbox limit");
-                    }
-                }
-                std::vector<std::pair<pybind11::object, pybind11::object>> items;
-                for (std::int64_t index = 0; index < instr.arg0; ++index) {
-                    auto value = pop("dict value").to_python();
-                    auto key = pop("dict key").to_python();
-                    items.emplace_back(std::move(key), std::move(value));
-                }
-                std::reverse(items.begin(), items.end());
-                pybind11::dict result;
-                for (const auto& item : items) {
-                    result[item.first] = item.second;
-                }
-                stack_.push_back(Value::from_python(result));
-                ++ip;
-                break;
-            }
-            case BUILD_SET: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_build_set:
-#endif
-                if constexpr (Sandboxed) {
-                    if (instr.arg0 > 0 && static_cast<std::size_t>(instr.arg0) > sandbox->max_seq_len) {
-                        throw SandboxAbort("resource_limit", "set literal exceeds sandbox limit");
-                    }
-                }
-                std::vector<pybind11::object> values;
-                for (std::int64_t index = 0; index < instr.arg0; ++index) {
-                    values.push_back(pop("set element").to_python());
-                }
-                std::reverse(values.begin(), values.end());
-                PyObject* raw_set = PySet_New(nullptr);
-                if (raw_set == nullptr) {
-                    throw pybind11::error_already_set();
-                }
-                auto result = pybind11::reinterpret_steal<pybind11::set>(raw_set);
-                for (const auto& value : values) {
-                    if (PySet_Add(result.ptr(), value.ptr()) < 0) {
-                        throw pybind11::error_already_set();
-                    }
-                }
-                stack_.push_back(Value::from_python(result));
-                ++ip;
-                break;
-            }
-            case LIST_EXTEND: {
+
+            case EXEC_LIST_EXTEND: {
 #if defined(__GNUC__) || defined(__clang__)
             op_list_extend:
 #endif
                 const auto iterable = pop("list iterable").to_python();
                 const auto target = pop("list").to_python();
                 if (!PyList_Check(target.ptr())) {
-                    raise_space_error("TypeError", "LIST_EXTEND target must be a list", instr.line);
+                    raise_space_error("TypeError", "LIST_EXTEND target must be a list", meta.line);
                 }
                 if constexpr (Sandboxed) {
                     const Py_ssize_t target_len = PyList_GET_SIZE(target.ptr());
@@ -3257,239 +5412,86 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                 ++ip;
                 break;
             }
-            case DICT_MERGE: {
+
+            case EXEC_DICT_MERGE:
 #if defined(__GNUC__) || defined(__clang__)
             op_dict_merge:
 #endif
-                apply_dict_mapping<Sandboxed>(true, instr.line, sandbox);
+                apply_dict_mapping<Sandboxed>(true, meta.line, sandbox);
                 ++ip;
                 break;
-            }
-            case DICT_UPDATE: {
+
+            case EXEC_DICT_UPDATE:
 #if defined(__GNUC__) || defined(__clang__)
             op_dict_update:
 #endif
-                apply_dict_mapping<Sandboxed>(false, instr.line, sandbox);
+                apply_dict_mapping<Sandboxed>(false, meta.line, sandbox);
                 ++ip;
                 break;
-            }
-            case CONCAT: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_concat:
-#endif
-                const auto count = instr.arg0;
-                std::vector<pybind11::object> values;
-                for (std::int64_t index = 0; index < count; ++index) {
-                    values.push_back(pop("concat operand").to_python());
-                }
-                std::reverse(values.begin(), values.end());
-                pybind11::object result = pybind11::str("");
-                if (count > 0) {
-                    const auto category = [](PyObject* value) {
-                        if (PyUnicode_Check(value)) {
-                            return 1;
-                        }
-                        if (PyBytes_Check(value) || PyByteArray_Check(value)) {
-                            return 2;
-                        }
-                        if (PyList_Check(value)) {
-                            return 3;
-                        }
-                        if (PyTuple_Check(value)) {
-                            return 4;
-                        }
-                        return 0;
-                    };
-                    const auto kind = category(values.front().ptr());
-                    if (kind == 0 || std::any_of(values.begin(), values.end(), [&](const auto& value) {
-                        return category(value.ptr()) != kind;
-                    })) {
-                        raise_space_error("TypeError", "Concat requires homogeneous types");
-                    }
-                    if constexpr (Sandboxed) {
-                        std::size_t total_len = 0;
-                        for (const auto& value : values) {
-                            const Py_ssize_t part_len = PyObject_Size(value.ptr());
-                            if (part_len < 0) {
-                                PyErr_Clear();
-                                continue;
-                            }
-                            total_len += static_cast<std::size_t>(part_len);
-                            if (total_len > sandbox->max_seq_len) {
-                                throw SandboxAbort("resource_limit", "concat result exceeds sandbox limit");
-                            }
-                        }
-                    }
 
-                    if (kind == 1 || kind == 2) {
-                        pybind11::list sequence;
-                        for (const auto& value : values) {
-                            sequence.append(kind == 2 && PyByteArray_Check(value.ptr())
-                                ? bytes_type_(value)
-                                : value);
-                        }
-                        pybind11::object separator = kind == 1
-                            ? pybind11::object(pybind11::str(""))
-                            : pybind11::object(pybind11::bytes(""));
-                        result = separator.attr("join")(sequence);
-                    } else {
-                        pybind11::list sequence;
-                        for (const auto& value : values) {
-                            for (const auto item : pybind11::reinterpret_borrow<pybind11::iterable>(value)) {
-                                sequence.append(item);
-                            }
-                        }
-                        result = kind == 3 ? pybind11::object(std::move(sequence))
-                                           : pybind11::object(pybind11::tuple(sequence));
-                    }
-                }
-                stack_.push_back(Value::from_python(result));
+            // --- Closures, modules, exceptions ---
+            case EXEC_MAKE_CLOSURE:
+#if defined(__GNUC__) || defined(__clang__)
+            op_make_closure:
+#endif
+                stack_.push_back(Value::from_python(build_closure(prog, static_cast<std::size_t>(instr.mid.u32), meta.line)));
                 ++ip;
                 break;
-            }
-            case DEF: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_def:
-#endif
-                const FuncBounds* function = find_func(instr.arg0);
-                ip = function == nullptr ? ip + 1 : function->end;
-                break;
-            }
-            case LOAD_LOCAL: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_load_local:
-#endif
-                if (call_stack_.empty()) {
-                    raise_space_error("UndefinedName", "LOAD_LOCAL outside function");
-                }
-                const auto slot = instr.arg0;
-                const auto& frame = call_stack_.back();
-                if (slot < 0 || slot >= static_cast<std::int64_t>(frame.locals.size())
-                    || !frame.initialized[static_cast<std::size_t>(slot)]) {
-                    raise_space_error("UndefinedName", "undefined local slot " + std::to_string(slot), instr.line);
-                }
-                const auto& local = frame.locals[static_cast<std::size_t>(slot)];
-                if (is_cell(local)) {
-                    PyObject* initialized = PyObject_GetAttr(local.data.obj, cell_initialized_name_.ptr());
-                    if (initialized == nullptr) {
-                        throw pybind11::error_already_set();
-                    }
-                    const bool is_initialized = initialized == Py_True;
-                    Py_DECREF(initialized);
-                    if (!is_initialized) {
-                        raise_space_error("UndefinedName", "undefined local slot " + std::to_string(slot), instr.line);
-                    }
-                    PyObject* cell_value = PyObject_GetAttr(local.data.obj, cell_value_name_.ptr());
-                    if (cell_value == nullptr) {
-                        throw pybind11::error_already_set();
-                    }
-                    stack_.push_back(Value::from_stolen_python(cell_value));
-                    ++ip;
-                    break;
-                }
-                stack_.push_back(local);
-                ++ip;
-                break;
-            }
-            case STORE_LOCAL: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_store_local:
-#endif
-                if (call_stack_.empty() || instr.arg0 < 0) {
-                    raise_space_error("UndefinedName", "STORE_LOCAL outside function");
-                }
-                auto& frame = call_stack_.back();
-                const auto slot = static_cast<std::size_t>(instr.arg0);
-                if constexpr (Sandboxed) {
-                    if (slot > sandbox->max_local_slot) {
-                        throw SandboxAbort("resource_limit", "local slot index exceeds sandbox limit");
-                    }
-                }
-                if (frame.locals.size() <= slot) {
-                    frame.locals.resize(slot + 1);
-                    frame.initialized.resize(slot + 1, false);
-                }
-                auto value = pop("local value");
-                if (frame.initialized[slot] && is_cell(frame.locals[slot])) {
-                    PyObject* cell_object = frame.locals[slot].data.obj;
-                    int rc = 0;
-                    if (value.tag == Value::Tag::PYOBJ) {
-                        rc = PyObject_SetAttr(cell_object, cell_value_name_.ptr(), value.data.obj);
-                    } else {
-                        PyObject* converted = value.to_python_new_ref();
-                        rc = PyObject_SetAttr(cell_object, cell_value_name_.ptr(), converted);
-                        Py_DECREF(converted);
-                    }
-                    if (rc < 0) {
-                        throw pybind11::error_already_set();
-                    }
-                    if (PyObject_SetAttr(cell_object, cell_initialized_name_.ptr(), Py_True) < 0) {
-                        throw pybind11::error_already_set();
-                    }
-                    ++ip;
-                    break;
-                }
-                frame.locals[slot] = std::move(value);
-                frame.initialized[slot] = true;
-                ++ip;
-                break;
-            }
-            case CELLIFY: {
+
+            case EXEC_CELLIFY: {
 #if defined(__GNUC__) || defined(__clang__)
             op_cellify:
 #endif
-                if (call_stack_.empty() || instr.arg0 < 0) {
-                    raise_space_error("UndefinedName", "CELLIFY outside function", instr.line);
+                if (call_stack_.empty() || instr.imm.i64 < 0) {
+                    raise_space_error("UndefinedName", "CELLIFY outside function", meta.line);
                 }
                 auto& frame = call_stack_.back();
-                const auto slot = static_cast<std::size_t>(instr.arg0);
+                const auto slot = static_cast<std::size_t>(instr.imm.i64);
                 if constexpr (Sandboxed) {
                     if (slot > sandbox->max_local_slot) {
                         throw SandboxAbort("resource_limit", "local slot index exceeds sandbox limit");
                     }
                 }
                 if (frame.locals.size() <= slot) {
-                    frame.locals.resize(slot + 1);
-                    frame.initialized.resize(slot + 1, false);
+                    frame.locals.resize(slot + 1, Value::uninit());
                 }
-                if (!frame.initialized[slot] || !is_cell(frame.locals[slot])) {
-                    const bool initialized = frame.initialized[slot];
+                const bool initialized = (frame.locals[slot].tag != Value::Tag::UNINIT);
+                if (!initialized || !is_cell(frame.locals[slot])) {
                     const auto value = initialized
                         ? frame.locals[slot].to_python()
                         : pybind11::none();
                     frame.locals[slot] = Value::from_python(cell_type_(value, initialized));
                 }
-                frame.initialized[slot] = true;
                 ++ip;
                 break;
             }
-            case LOAD_CELL_REF: {
+
+            case EXEC_LOAD_CELL_REF: {
 #if defined(__GNUC__) || defined(__clang__)
             op_load_cell_ref:
 #endif
-                if (call_stack_.empty() || instr.arg0 < 0) {
-                    raise_space_error("UndefinedName", "LOAD_CELL_REF outside function", instr.line);
+                if (call_stack_.empty() || instr.imm.i64 < 0) {
+                    raise_space_error("UndefinedName", "LOAD_CELL_REF outside function", meta.line);
                 }
-                const auto slot = static_cast<std::size_t>(instr.arg0);
+                const auto slot = static_cast<std::size_t>(instr.imm.i64);
                 const auto& frame = call_stack_.back();
-                if (slot >= frame.locals.size() || !frame.initialized[slot]) {
-                    raise_space_error("UndefinedName", "local slot is not a cell", instr.line);
-                }
-                if (!is_cell(frame.locals[slot])) {
-                    raise_space_error("UndefinedName", "local slot is not a cell", instr.line);
+                if (slot >= frame.locals.size() || frame.locals[slot].tag == Value::Tag::UNINIT
+                    || !is_cell(frame.locals[slot])) {
+                    raise_space_error("UndefinedName", "local slot is not a cell", meta.line);
                 }
                 stack_.push_back(frame.locals[slot]);
                 ++ip;
                 break;
             }
-            case LOAD_DEREF: {
+
+            case EXEC_LOAD_DEREF: {
 #if defined(__GNUC__) || defined(__clang__)
             op_load_deref:
 #endif
-                if (call_stack_.empty() || instr.arg0 < 0) {
-                    raise_space_error("UndefinedName", "LOAD_DEREF outside function", instr.line);
+                if (call_stack_.empty() || instr.imm.i64 < 0) {
+                    raise_space_error("UndefinedName", "LOAD_DEREF outside function", meta.line);
                 }
-                const auto index = static_cast<std::size_t>(instr.arg0);
+                const auto index = static_cast<std::size_t>(instr.imm.i64);
                 const auto& cells = call_stack_.back().closure_cells;
                 PyObject* cell_item = nullptr;
                 if (cells) {
@@ -3504,233 +5506,89 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     }
                 }
                 if (cell_item == nullptr) {
-                    raise_space_error("UndefinedName", "undefined closure cell", instr.line);
+                    raise_space_error("UndefinedName", "undefined closure cell", meta.line);
                 }
                 stack_.push_back(Value::from_python(pybind11::handle(cell_item)));
                 ++ip;
                 break;
             }
-            case MAKE_CLOSURE: {
+
+            case EXEC_IMPORT: {
 #if defined(__GNUC__) || defined(__clang__)
-            op_make_closure:
+            op_import:
 #endif
-                stack_.push_back(Value::from_python(build_closure(instr)));
-                ++ip;
-                break;
-            }
-            case RET: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_ret:
-#endif
-                auto value = pop("return value");
-                if (call_stack_.empty()) {
-                    try_stack_.clear();
-                    return value.to_python();
-                }
-                const std::size_t returning_depth = call_stack_.size();
-                while (!try_stack_.empty() && try_stack_.back().call_depth >= returning_depth) {
-                    try_stack_.pop_back();
-                }
-                const auto return_ip = call_stack_.back().return_ip;
-                const auto return_stack_depth = call_stack_.back().stack_depth;
-                recycle_frame(std::move(call_stack_.back()));
-                call_stack_.pop_back();
-                if (stack_.size() > return_stack_depth) {
-                    stack_.resize(return_stack_depth);
-                }
-                stack_.push_back(std::move(value));
-                ip = return_ip;
-                break;
-            }
-            case PUSH_INT:
-#if defined(__GNUC__) || defined(__clang__)
-            op_push_int:
-#endif
-                stack_.emplace_back(instr.arg0);
-                ++ip;
-                break;
-            case PUSH_NONE:
-#if defined(__GNUC__) || defined(__clang__)
-            op_push_none:
-#endif
-                stack_.emplace_back();
-                ++ip;
-                break;
-            case OP: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_operation:
-#endif
-                const auto right = pop("rhs");
-                const auto left = pop("lhs");
-                if (instr.arg0 < 1 || instr.arg0 > kMaxBinOpId) {
-                    raise_space_error("ParseError", "unsupported op_id " + std::to_string(instr.arg0));
-                }
+                const std::int64_t module_id = instr.imm.i64;
                 if constexpr (Sandboxed) {
-                    check_sandbox_binary_op(
-                        instr.arg0,
-                        left,
-                        right,
-                        bit_length_name_.ptr(),
-                        sandbox->max_power_exp,
-                        sandbox->max_seq_len,
-                        sandbox->max_int_bits
-                    );
-                }
-                auto computed = numeric_binary(instr.arg0, left, right);
-                if constexpr (Sandboxed) {
-                    check_sandbox_value_size(computed, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
-                }
-                stack_.push_back(std::move(computed));
-                ++ip;
-                break;
-            }
-            case UNARY_INVERT: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_unary_invert:
-#endif
-                const auto operand = pop("unary operand");
-                if (operand.tag == Value::Tag::INT) {
-                    stack_.emplace_back(~operand.data.i);
-                    ++ip;
-                    break;
-                }
-                if (operand.tag == Value::Tag::BOOL) {
-                    stack_.emplace_back(~static_cast<std::int64_t>(operand.data.b ? 1 : 0));
-                    ++ip;
-                    break;
-                }
-                const auto operand_obj = operand.to_python();
-                PyObject* inverted = PyNumber_Invert(operand_obj.ptr());
-                if (inverted == nullptr) {
-                    throw pybind11::error_already_set();
-                }
-                auto result = Value::from_stolen_python(inverted);
-                if constexpr (Sandboxed) {
-                    check_sandbox_value_size(result, bit_length_name_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
-                }
-                stack_.push_back(std::move(result));
-                ++ip;
-                break;
-            }
-            case STACK:
-#if defined(__GNUC__) || defined(__clang__)
-            op_stack:
-#endif
-                switch (instr.arg0) {
-                    case 1:
-                        if (stack_.empty()) {
-                            raise_space_error("StackUnderflow", "dup requires 1 value");
+                    if (!sandbox->import_override || sandbox->import_override.is_none()) {
+                        if (module_id != 0) {
+                            throw SandboxAbort(
+                                "unsafe_operation",
+                                "module id " + std::to_string(module_id) + " is disallowed in sandbox"
+                            );
                         }
-                        stack_.push_back(stack_.back());
-                        break;
-                    case 2: {
-                        if (stack_.size() < 2) {
-                            raise_space_error("StackUnderflow", "swap requires 2 values");
-                        }
-                        const auto first = pop("swap");
-                        const auto second = pop("swap");
-                        stack_.push_back(first);
-                        stack_.push_back(second);
-                        break;
                     }
-                    case 3:
-                        if (stack_.empty()) {
-                            raise_space_error("StackUnderflow", "drop requires 1 value");
-                        }
-                        stack_.pop_back();
-                        break;
-                    case 4:
-                        if (stack_.size() < 2) {
-                            raise_space_error("StackUnderflow", "over requires 2 values");
-                        }
-                        stack_.push_back(stack_[stack_.size() - 2]);
-                        break;
-                    case 5: {
-                        if (stack_.size() < 3) {
-                            raise_space_error("StackUnderflow", "rot requires 3 values");
-                        }
-                        const auto c = pop("rot");
-                        const auto b = pop("rot");
-                        const auto a = pop("rot");
-                        stack_.push_back(b);
-                        stack_.push_back(c);
-                        stack_.push_back(a);
-                        break;
-                    }
-                    default:
-                        raise_space_error("ParseError", "unsupported stack op " + std::to_string(instr.arg0));
                 }
+                // Synchronize flat global slots with globals_ dict around do_import.
+                flush_globals_to_dict(false);
+                struct ImportRehydrateGuard {
+                    VM& vm;
+                    bool done = false;
+                    ~ImportRehydrateGuard() {
+                        if (!done) {
+                            pybind11::error_scope err_scope;
+                            try {
+                                vm.hydrate_globals_from_dict();
+                            } catch (...) {
+                                PyErr_Clear();
+                            }
+                        }
+                    }
+                } rehydrate_guard{*this};
+                pybind11::object result;
+                if constexpr (Sandboxed) {
+                    if (sandbox->import_override && !sandbox->import_override.is_none()) {
+                        result = sandbox->import_override(module_id, globals_);
+                    } else {
+                        result = do_import_(module_id, globals_);
+                    }
+                } else {
+                    result = do_import_(module_id, globals_);
+                }
+                hydrate_globals_from_dict();
+                rehydrate_guard.done = true;
+                stack_.push_back(Value::from_python(result));
                 ++ip;
                 break;
-            case JMP:
-#if defined(__GNUC__) || defined(__clang__)
-            op_jmp:
-#endif
-                if (instr.arg0 < 0 || instr.arg0 >= static_cast<std::int64_t>(instrs_.size())) {
-                    raise_space_error(
-                        "JumpOutOfRange",
-                        "jump target " + std::to_string(instr.arg0) + " out of range"
-                    );
-                }
-                ip = instr.arg0;
-                break;
-            case JZ:
-            case JNZ: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_jz:
-            op_jnz:
-#endif
-                if (instr.arg0 < 0 || instr.arg0 >= static_cast<std::int64_t>(instrs_.size())) {
-                    raise_space_error(
-                        "JumpOutOfRange",
-                        "jump target " + std::to_string(instr.arg0) + " out of range"
-                    );
-                }
-                const bool condition = pop("condition").truthy();
-                const bool jump = instr.op == JZ ? !condition : condition;
-                ip = jump ? instr.arg0 : ip + 1;
-                break;
             }
-            case RAISE: {
-#if defined(__GNUC__) || defined(__clang__)
-            op_raise:
-#endif
-                raise_exception(pop("exception").to_python());
-                break;
-            }
-            case TRY: {
+
+            case EXEC_TRY: {
 #if defined(__GNUC__) || defined(__clang__)
             op_try:
 #endif
-                const auto catch_ip = instr.arg0;
-                const auto finally_ip = instr.arg1;
-                for (const auto target : {catch_ip, finally_ip}) {
-                    if (target != 0 && (target < 0 || target >= static_cast<std::int64_t>(instrs_.size()))) {
-                        raise_space_error(
-                            "JumpOutOfRange",
-                            "try target " + std::to_string(target) + " out of range",
-                            instr.line
-                        );
-                    }
+                if (instr.aux != 0) {
+                    raise_space_error(
+                        "JumpOutOfRange",
+                        "try target " + std::to_string(instr.imm.i64) + " out of range",
+                        meta.line
+                    );
                 }
-                const auto end_found = try_end_by_ip_.find(ip);
-                const auto end_ip = end_found == try_end_by_ip_.end() ? ip + 1 : end_found->second;
                 try_stack_.push_back(TryFrame{
-                    catch_ip,
-                    finally_ip,
-                    end_ip,
+                    static_cast<std::int64_t>(instr.mid.i32),
+                    static_cast<std::int64_t>(instr.imm.targets.x),
+                    static_cast<std::int64_t>(instr.imm.targets.y),
                     call_stack_.size(),
                     stack_.size(),
                 });
                 ++ip;
                 break;
             }
-            case END_TRY: {
+
+            case EXEC_END_TRY: {
 #if defined(__GNUC__) || defined(__clang__)
             op_end_try:
 #endif
                 if (try_stack_.empty()) {
-                    raise_space_error("ParseError", "END_TRY without TRY");
+                    raise_space_error("ParseError", "END_TRY without TRY", meta.line);
                 }
                 auto& frame = try_stack_.back();
                 if (frame.stage == TryFrame::Stage::BODY || frame.stage == TryFrame::Stage::CATCH) {
@@ -3746,31 +5604,433 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
                     }
                 } else {
                     const auto exception = frame.exception;
-                    const auto end_ip = frame.end_ip;
+                    const auto target_end_ip = frame.end_ip;
                     try_stack_.pop_back();
                     if (!exception.is_none()) {
                         raise_exception(exception);
                     }
-                    ip = end_ip;
+                    ip = target_end_ip;
                 }
                 break;
             }
-            case HALT:
+
+            case EXEC_RAISE:
 #if defined(__GNUC__) || defined(__clang__)
-            op_halt:
+            op_raise:
 #endif
-                if (stack_.empty()) {
-                    return pybind11::none();
+                raise_exception(pop("exception").to_python());
+                break;
+
+            // --- Fused unsandboxed fast-path opcodes ---
+            case EXEC_FOR_RANGE_INIT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_for_range_init:
+#endif
+                const std::size_t nargs = static_cast<std::size_t>(instr.a);
+                if (stack_.size() < nargs) {
+                    raise_space_error("StackUnderflow", "stack underflow while popping range argument", meta.line);
                 }
-                return pop("halt result").to_python();
+                const std::size_t base = stack_.size() - nargs;
+                bool native_ok = false;
+                std::int64_t start = 0;
+                std::int64_t stop = 0;
+                std::int64_t step = 1;
+                if (nargs == 1 && stack_[base].tag == Value::Tag::INT) {
+                    stop = stack_[base].data.i;
+                    native_ok = true;
+                } else if (nargs == 2
+                    && stack_[base].tag == Value::Tag::INT
+                    && stack_[base + 1].tag == Value::Tag::INT) {
+                    start = stack_[base].data.i;
+                    stop = stack_[base + 1].data.i;
+                    native_ok = true;
+                } else if (nargs == 3
+                    && stack_[base].tag == Value::Tag::INT
+                    && stack_[base + 1].tag == Value::Tag::INT
+                    && stack_[base + 2].tag == Value::Tag::INT
+                    && stack_[base + 2].data.i != 0) {
+                    start = stack_[base].data.i;
+                    stop = stack_[base + 1].data.i;
+                    step = stack_[base + 2].data.i;
+                    native_ok = true;
+                }
+                if (native_ok) {
+                    stack_.resize(base);
+                    prune_range_stack(call_stack_.size(), base);
+                    range_stack_.push_back(NativeRangeIter{
+                        start,
+                        step,
+                        compute_range_remaining(start, stop, step),
+                        call_stack_.size(),
+                        base,
+                    });
+                    stack_.push_back(Value::uninit());
+                    ++ip;
+                    break;
+                }
+                // Fallback to Python range(...) + iter(...) for non-int, bigint, or step == 0.
+                VectorcallArgs vargs(nargs + 1);
+                for (std::size_t index = 0; index < nargs; ++index) {
+                    vargs.buf[1 + index] = stack_[base + index].to_python_new_ref();
+                    vargs.owned_end = 2 + index;
+                }
+                stack_.resize(base);
+                PyObject* range_obj = PyObject_Vectorcall(
+                    builtins_[8].ptr(),
+                    vargs.buf + 1,
+                    nargs | PY_VECTORCALL_ARGUMENTS_OFFSET,
+                    nullptr
+                );
+                if (range_obj == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                PyObject* iter_obj = PyObject_GetIter(range_obj);
+                Py_DECREF(range_obj);
+                if (iter_obj == nullptr) {
+                    throw pybind11::error_already_set();
+                }
+                stack_.push_back(Value::from_stolen_python(iter_obj));
+                ++ip;
+                break;
+            }
+
+            case EXEC_FOR_RANGE_NEXT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_for_range_next:
+#endif
+                if (!stack_.empty()
+                    && stack_.back().tag == Value::Tag::UNINIT
+                    && !range_stack_.empty()
+                    && range_stack_.back().call_depth == call_stack_.size()
+                    && range_stack_.back().sentinel_depth == stack_.size() - 1) {
+                    auto& it = range_stack_.back();
+                    if (it.remaining == 0) {
+                        range_stack_.pop_back();
+                        stack_.pop_back();
+                        ip = instr.imm.i64;
+                    } else {
+                        const std::int64_t val = it.cur;
+                        --it.remaining;
+                        if (it.remaining > 0) {
+                            it.cur += it.step;
+                        }
+                        stack_.emplace_back(val);
+                        ++ip;
+                    }
+                    break;
+                }
+                Value dummy;
+                if (for_iter_python_fallback(instr.imm.i64, meta.line, true, dummy)) {
+                    ++ip;
+                }
+                break;
+            }
+
+            case EXEC_FOR_RANGE_NEXT_LOCAL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_for_range_next_local:
+#endif
+                if (!stack_.empty()
+                    && stack_.back().tag == Value::Tag::UNINIT
+                    && !range_stack_.empty()
+                    && range_stack_.back().call_depth == call_stack_.size()
+                    && range_stack_.back().sentinel_depth == stack_.size() - 1) {
+                    auto& it = range_stack_.back();
+                    if (it.remaining == 0) {
+                        range_stack_.pop_back();
+                        stack_.pop_back();
+                        ip = instr.imm.i64;
+                        break;
+                    }
+                    const std::int64_t val = it.cur;
+                    --it.remaining;
+                    if (it.remaining > 0) {
+                        it.cur += it.step;
+                    }
+                    const std::size_t slot = static_cast<std::size_t>(instr.a);
+                    if (!call_stack_.empty()) {
+                        auto& frame = call_stack_.back();
+                        if (slot < frame.locals.size() && frame.locals[slot].tag != Value::Tag::PYOBJ) {
+                            frame.locals[slot] = Value(val);
+                            ++ip;
+                            break;
+                        }
+                    }
+                    store_local_value(slot, Value(val), meta.line);
+                    ++ip;
+                    break;
+                }
+                Value item;
+                if (for_iter_python_fallback(instr.imm.i64, meta.line, false, item)) {
+                    store_local_value(static_cast<std::size_t>(instr.a), std::move(item), meta.line);
+                    ++ip;
+                }
+                break;
+            }
+
+            case EXEC_FOR_RANGE_NEXT_GLOBAL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_for_range_next_global:
+#endif
+                if (!stack_.empty()
+                    && stack_.back().tag == Value::Tag::UNINIT
+                    && !range_stack_.empty()
+                    && range_stack_.back().call_depth == call_stack_.size()
+                    && range_stack_.back().sentinel_depth == stack_.size() - 1) {
+                    auto& it = range_stack_.back();
+                    if (it.remaining == 0) {
+                        range_stack_.pop_back();
+                        stack_.pop_back();
+                        ip = instr.imm.i64;
+                        break;
+                    }
+                    const std::int64_t val = it.cur;
+                    --it.remaining;
+                    if (it.remaining > 0) {
+                        it.cur += it.step;
+                    }
+                    global_slots_[instr.a] = Value(val);
+                    global_dirty_[instr.a] = 1;
+                    ++ip;
+                    break;
+                }
+                Value item;
+                if (for_iter_python_fallback(instr.imm.i64, meta.line, false, item)) {
+                    global_slots_[instr.a] = std::move(item);
+                    global_dirty_[instr.a] = 1;
+                    ++ip;
+                }
+                break;
+            }
+
+            case EXEC_LOCAL_IMM_LT_JZ: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_local_imm_lt_jz:
+#endif
+                if (!call_stack_.empty()) {
+                    const auto& frame = call_stack_.back();
+                    if (instr.a < frame.locals.size() && frame.locals[instr.a].tag == Value::Tag::INT) {
+                        ip = (frame.locals[instr.a].data.i < static_cast<std::int64_t>(instr.mid.i32))
+                            ? (ip + 1)
+                            : instr.imm.i64;
+                        break;
+                    }
+                }
+                const Value lhs = load_local_value(instr.a, meta.line);
+                const Value cond = numeric_binary(7, lhs, Value(static_cast<std::int64_t>(instr.mid.i32)));
+                ip = cond.truthy() ? (ip + 1) : instr.imm.i64;
+                break;
+            }
+
+            case EXEC_LOCAL_IMM_LE_JZ: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_local_imm_le_jz:
+#endif
+                if (!call_stack_.empty()) {
+                    const auto& frame = call_stack_.back();
+                    if (instr.a < frame.locals.size() && frame.locals[instr.a].tag == Value::Tag::INT) {
+                        ip = (frame.locals[instr.a].data.i <= static_cast<std::int64_t>(instr.mid.i32))
+                            ? (ip + 1)
+                            : instr.imm.i64;
+                        break;
+                    }
+                }
+                const Value lhs = load_local_value(instr.a, meta.line);
+                const Value cond = numeric_binary(10, lhs, Value(static_cast<std::int64_t>(instr.mid.i32)));
+                ip = cond.truthy() ? (ip + 1) : instr.imm.i64;
+                break;
+            }
+
+            case EXEC_LOCAL_IMM_EQ_JZ: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_local_imm_eq_jz:
+#endif
+                if (!call_stack_.empty()) {
+                    const auto& frame = call_stack_.back();
+                    if (instr.a < frame.locals.size() && frame.locals[instr.a].tag == Value::Tag::INT) {
+                        ip = (frame.locals[instr.a].data.i == static_cast<std::int64_t>(instr.mid.i32))
+                            ? (ip + 1)
+                            : instr.imm.i64;
+                        break;
+                    }
+                }
+                const Value lhs = load_local_value(instr.a, meta.line);
+                const Value cond = numeric_binary(6, lhs, Value(static_cast<std::int64_t>(instr.mid.i32)));
+                ip = cond.truthy() ? (ip + 1) : instr.imm.i64;
+                break;
+            }
+
+            case EXEC_LOCAL_IMM_SUB: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_local_imm_sub:
+#endif
+                if (!call_stack_.empty()) {
+                    const auto& frame = call_stack_.back();
+                    if (instr.a < frame.locals.size() && frame.locals[instr.a].tag == Value::Tag::INT) {
+                        std::int64_t res = 0;
+                        if (checked_subtract(frame.locals[instr.a].data.i, instr.imm.i64, res)) {
+                            stack_.emplace_back(res);
+                            ++ip;
+                            break;
+                        }
+                    }
+                }
+                const Value lhs = load_local_value(instr.a, meta.line);
+                stack_.push_back(numeric_binary(2, lhs, Value(instr.imm.i64)));
+                ++ip;
+                break;
+            }
+
+            case EXEC_LOCAL_IMM_ADD: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_local_imm_add:
+#endif
+                if (!call_stack_.empty()) {
+                    const auto& frame = call_stack_.back();
+                    if (instr.a < frame.locals.size() && frame.locals[instr.a].tag == Value::Tag::INT) {
+                        std::int64_t res = 0;
+                        if (checked_add(frame.locals[instr.a].data.i, instr.imm.i64, res)) {
+                            stack_.emplace_back(res);
+                            ++ip;
+                            break;
+                        }
+                    }
+                }
+                const Value lhs = load_local_value(instr.a, meta.line);
+                stack_.push_back(numeric_binary(1, lhs, Value(instr.imm.i64)));
+                ++ip;
+                break;
+            }
+
+            case EXEC_LOCAL_IMM_MUL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_local_imm_mul:
+#endif
+                if (!call_stack_.empty()) {
+                    const auto& frame = call_stack_.back();
+                    if (instr.a < frame.locals.size() && frame.locals[instr.a].tag == Value::Tag::INT) {
+                        std::int64_t res = 0;
+                        if (checked_multiply(frame.locals[instr.a].data.i, instr.imm.i64, res)) {
+                            stack_.emplace_back(res);
+                            ++ip;
+                            break;
+                        }
+                    }
+                }
+                const Value lhs = load_local_value(instr.a, meta.line);
+                stack_.push_back(numeric_binary(3, lhs, Value(instr.imm.i64)));
+                ++ip;
+                break;
+            }
+
+            case EXEC_LOCAL_LOCAL_ADD_STORE: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_local_local_add_store:
+#endif
+                if (!call_stack_.empty()) {
+                    auto& frame = call_stack_.back();
+                    const std::size_t sz = frame.locals.size();
+                    if (instr.mid.pair.b < sz && instr.mid.pair.c < sz && instr.a < sz) {
+                        const Value& lv = frame.locals[instr.mid.pair.b];
+                        const Value& rv = frame.locals[instr.mid.pair.c];
+                        if (lv.tag == Value::Tag::INT && rv.tag == Value::Tag::INT
+                            && frame.locals[instr.a].tag != Value::Tag::PYOBJ) {
+                            std::int64_t res = 0;
+                            if (checked_add(lv.data.i, rv.data.i, res)) {
+                                frame.locals[instr.a] = Value(res);
+                                ++ip;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const Value lhs = load_local_value(instr.mid.pair.b, meta.line);
+                const Value rhs = load_local_value(instr.mid.pair.c, meta.line);
+                store_local_value(instr.a, numeric_binary(1, lhs, rhs), meta.line);
+                ++ip;
+                break;
+            }
+
+            case EXEC_GLOBAL_IMM_MUL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_global_imm_mul:
+#endif
+                const Value& gv = global_slots_[instr.a];
+                if (gv.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_multiply(gv.data.i, instr.imm.i64, res)) {
+                        stack_.emplace_back(res);
+                        ++ip;
+                        break;
+                    }
+                }
+                const Value lhs = load_global_slot_value(instr.a, meta.line, ip);
+                stack_.push_back(numeric_binary(3, lhs, Value(instr.imm.i64)));
+                ++ip;
+                break;
+            }
+
+            case EXEC_GLOBAL_IMM_ADD: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_global_imm_add:
+#endif
+                const Value& gv = global_slots_[instr.a];
+                if (gv.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_add(gv.data.i, instr.imm.i64, res)) {
+                        stack_.emplace_back(res);
+                        ++ip;
+                        break;
+                    }
+                }
+                const Value lhs = load_global_slot_value(instr.a, meta.line, ip);
+                stack_.push_back(numeric_binary(1, lhs, Value(instr.imm.i64)));
+                ++ip;
+                break;
+            }
+
+            case EXEC_ADD_STORE_GLOBAL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_add_store_global:
+#endif
+                if (stack_.size() >= 2) {
+                    const std::size_t n = stack_.size();
+                    const Value& lv = stack_[n - 2];
+                    const Value& rv = stack_[n - 1];
+                    if (lv.tag == Value::Tag::INT && rv.tag == Value::Tag::INT) {
+                        std::int64_t res = 0;
+                        if (checked_add(lv.data.i, rv.data.i, res)) {
+                            stack_.resize(n - 2);
+                            global_slots_[instr.a] = Value(res);
+                            global_dirty_[instr.a] = 1;
+                            ++ip;
+                            break;
+                        }
+                    } else if (lv.tag == Value::Tag::FLOAT && rv.tag == Value::Tag::FLOAT) {
+                        const double res = lv.data.f + rv.data.f;
+                        if (!std::isnan(res)) {
+                            stack_.resize(n - 2);
+                            global_slots_[instr.a] = Value(res);
+                            global_dirty_[instr.a] = 1;
+                            ++ip;
+                            break;
+                        }
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                global_slots_[instr.a] = numeric_binary(1, lhs, rhs);
+                global_dirty_[instr.a] = 1;
+                ++ip;
+                break;
+            }
+
             default:
                 throw pybind11::value_error("opcode is not implemented by the native VM yet");
         }
         } catch (pybind11::error_already_set& exception) {
-            if constexpr (Sandboxed) {
-                if (!PyErr_GivenExceptionMatches(exception.type().ptr(), PyExc_Exception)) {
-                    throw;
-                }
+            if (!PyErr_GivenExceptionMatches(exception.type().ptr(), PyExc_Exception)) {
+                throw;
             }
             const auto value = pybind11::reinterpret_borrow<pybind11::object>(exception.value());
             dispatch_exception(value);
@@ -3784,13 +6044,18 @@ pybind11::object VM::run_impl(std::int64_t start_ip, SandboxContext* sandbox) {
     if (ip < 0) {
         throw pybind11::value_error("instruction pointer out of range");
     }
+    global_guard.finish_normal();
     return pybind11::none();
 }
 
 pybind11::list VM::stack() const {
     pybind11::list result;
     for (const auto& value : stack_) {
-        result.append(value.to_python());
+        if (value.tag == Value::Tag::UNINIT) {
+            result.append(pybind11::none());
+        } else {
+            result.append(value.to_python());
+        }
     }
     return result;
 }
