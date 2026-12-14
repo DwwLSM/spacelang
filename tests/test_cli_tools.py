@@ -226,6 +226,8 @@ def test_cli_subprocess_entrypoint_exit_code(tmp_path: Path) -> None:
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert res.returncode == EXIT_FAIL
     payload = json.loads(res.stdout)

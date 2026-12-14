@@ -62,37 +62,49 @@ struct PyException {
 
     PyException& operator=(const PyException& other) noexcept {
         if (this == &other) return *this;
+        PyObject* old_exc = exc;
+        PyObject* old_val = val;
+        PyObject* old_tb = tb;
         Py_XINCREF(other.exc);
         Py_XINCREF(other.val);
         Py_XINCREF(other.tb);
-        Py_XDECREF(exc);
-        Py_XDECREF(val);
-        Py_XDECREF(tb);
         exc = other.exc;
         val = other.val;
         tb = other.tb;
+        Py_XDECREF(old_exc);
+        Py_XDECREF(old_val);
+        Py_XDECREF(old_tb);
         return *this;
     }
 
     PyException& operator=(PyException&& other) noexcept {
         if (this == &other) return *this;
-        Py_XDECREF(exc);
-        Py_XDECREF(val);
-        Py_XDECREF(tb);
+        PyObject* old_exc = exc;
+        PyObject* old_val = val;
+        PyObject* old_tb = tb;
         exc = other.exc;
         val = other.val;
         tb = other.tb;
         other.exc = nullptr;
         other.val = nullptr;
         other.tb = nullptr;
+        Py_XDECREF(old_exc);
+        Py_XDECREF(old_val);
+        Py_XDECREF(old_tb);
         return *this;
     }
 
     ~PyException() {
         if (Py_IsInitialized()) {
-            Py_XDECREF(exc);
-            Py_XDECREF(val);
-            Py_XDECREF(tb);
+            PyObject* old_exc = exc;
+            PyObject* old_val = val;
+            PyObject* old_tb = tb;
+            exc = nullptr;
+            val = nullptr;
+            tb = nullptr;
+            Py_XDECREF(old_exc);
+            Py_XDECREF(old_val);
+            Py_XDECREF(old_tb);
         }
     }
 
@@ -161,6 +173,33 @@ inline bool consume_finally_override(PyException& out, bool& is_base) noexcept {
     return true;
 }
 
+inline void restore_finally_override_state(bool had, bool is_base, PyException&& e) noexcept {
+    if (had) {
+        tls_finally_override() = std::move(e);
+        has_finally_override_flag() = true;
+        has_base_finally_override_flag() = is_base;
+    } else {
+        has_finally_override_flag() = false;
+        has_base_finally_override_flag() = false;
+        tls_finally_override() = PyException();
+    }
+}
+
+struct TlsOverrideSaveRestore {
+    bool saved_has = false;
+    bool saved_base = false;
+    PyException saved_exc;
+
+    TlsOverrideSaveRestore() noexcept {
+        saved_has = consume_finally_override(saved_exc, saved_base);
+    }
+    ~TlsOverrideSaveRestore() {
+        restore_finally_override_state(saved_has, saved_base, std::move(saved_exc));
+    }
+    TlsOverrideSaveRestore(const TlsOverrideSaveRestore&) = delete;
+    TlsOverrideSaveRestore& operator=(const TlsOverrideSaveRestore&) = delete;
+};
+
 [[noreturn]] inline void throw_current_py_error() {
     if (!PyErr_Occurred()) {
         PyErr_SetString(PyExc_RuntimeError, "internal SpaceLang AOT error");
@@ -194,12 +233,24 @@ struct FinallyGuard {
         if (!unwinding) {
             fn();
         } else {
+            PyException prev_exc;
+            bool prev_base = false;
+            const bool had_prev = consume_finally_override(prev_exc, prev_base);
             try {
                 fn();
+                if (had_prev && !has_finally_override_flag()) {
+                    restore_finally_override_state(true, prev_base, std::move(prev_exc));
+                }
             } catch (const PyException& replacement) {
                 set_finally_override(replacement);
             } catch (const PyBaseException& replacement) {
                 set_base_finally_override(replacement);
+            } catch (const std::exception& replacement) {
+                PyErr_SetString(PyExc_RuntimeError, replacement.what());
+                set_finally_override(PyException::fetch_current());
+            } catch (...) {
+                PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in finally");
+                set_finally_override(PyException::fetch_current());
             }
         }
     }
@@ -282,9 +333,18 @@ inline bool try_mul_i64(std::int64_t a, std::int64_t b, std::int64_t& out) noexc
     return true;
 }
 
-inline std::int64_t add_fast(std::int64_t a, std::int64_t b) noexcept { return a + b; }
-inline std::int64_t sub_fast(std::int64_t a, std::int64_t b) noexcept { return a - b; }
-inline std::int64_t mul_fast(std::int64_t a, std::int64_t b) noexcept { return a * b; }
+inline std::int64_t add_fast(std::int64_t a, std::int64_t b) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) + static_cast<std::uint64_t>(b));
+}
+inline std::int64_t sub_fast(std::int64_t a, std::int64_t b) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) - static_cast<std::uint64_t>(b));
+}
+inline std::int64_t mul_fast(std::int64_t a, std::int64_t b) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) * static_cast<std::uint64_t>(b));
+}
+inline std::int64_t abs_fast(std::int64_t a) noexcept {
+    return a < 0 ? static_cast<std::int64_t>(0ULL - static_cast<std::uint64_t>(a)) : a;
+}
 
 inline std::int64_t floordiv_i64(std::int64_t a, std::int64_t b) {
     if (b == 0) {
@@ -333,8 +393,23 @@ inline std::int64_t lshift_checked(std::int64_t a, std::int64_t b) {
         PyErr_SetString(PyExc_ValueError, "negative shift count");
         throw_current_py_error();
     }
-    if (a == 0) return 0;
-    if (b >= 63) {
+    if (a == 0 || b == 0) return a;
+    if (b >= 64) {
+        PyErr_SetString(PyExc_OverflowError, "integer shift overflow");
+        throw_current_py_error();
+    }
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if (b == 63) {
+        if (a == -1) return kMin;
+        PyErr_SetString(PyExc_OverflowError, "integer shift overflow");
+        throw_current_py_error();
+    }
+    if (a > 0 && a > (kMax >> b)) {
+        PyErr_SetString(PyExc_OverflowError, "integer shift overflow");
+        throw_current_py_error();
+    }
+    if (a < 0 && a < (kMin / (1LL << b))) {
         PyErr_SetString(PyExc_OverflowError, "integer shift overflow");
         throw_current_py_error();
     }
@@ -506,24 +581,30 @@ struct Value {
             data = other.data;
             return *this;
         }
+        PyObject* old_obj = (tag == Tag::PYOBJ) ? data.obj : nullptr;
         if (other.tag == Tag::PYOBJ) Py_INCREF(other.data.obj);
-        if (tag == Tag::PYOBJ) Py_DECREF(data.obj);
         tag = other.tag;
         data = other.data;
+        Py_XDECREF(old_obj);
         return *this;
     }
 
     Value& operator=(Value&& other) noexcept {
         if (this == &other) return *this;
-        if (tag == Tag::PYOBJ) Py_DECREF(data.obj);
+        PyObject* old_obj = (tag == Tag::PYOBJ) ? data.obj : nullptr;
         tag = other.tag;
         data = other.data;
         other.tag = Tag::NONE;
+        Py_XDECREF(old_obj);
         return *this;
     }
 
     ~Value() {
-        if (tag == Tag::PYOBJ && Py_IsInitialized()) Py_DECREF(data.obj);
+        if (tag == Tag::PYOBJ && Py_IsInitialized()) {
+            PyObject* old_obj = data.obj;
+            tag = Tag::NONE;
+            Py_DECREF(old_obj);
+        }
     }
 
     PyObject* to_python_new_ref() const {
@@ -689,32 +770,64 @@ struct AotCellObject {
     bool initialized;
 };
 
-inline void aot_cell_dealloc(PyObject* self) {
+inline int aot_cell_traverse(PyObject* self, visitproc visit, void* arg) {
     auto* cell = reinterpret_cast<AotCellObject*>(self);
-    delete cell->value;
+    if (cell->value != nullptr && cell->value->tag == Value::Tag::PYOBJ) {
+        Py_VISIT(cell->value->data.obj);
+    }
+    return 0;
+}
+
+inline int aot_cell_clear(PyObject* self) {
+    auto* cell = reinterpret_cast<AotCellObject*>(self);
+    if (cell->value != nullptr) {
+        *cell->value = Value::nil();
+    }
+    cell->initialized = false;
+    return 0;
+}
+
+inline void aot_cell_dealloc(PyObject* self) {
+    PyObject_GC_UnTrack(self);
+    auto* cell = reinterpret_cast<AotCellObject*>(self);
+    Value* old_val = cell->value;
     cell->value = nullptr;
+    delete old_val;
     Py_TYPE(self)->tp_free(self);
 }
 
 inline PyTypeObject& aot_cell_type() {
-    static PyTypeObject type = []() {
-        PyTypeObject t{};
-        t.ob_base = PyVarObject_HEAD_INIT(nullptr, 0)
-        t.tp_name = "spacelang_aot.Cell";
-        t.tp_basicsize = sizeof(AotCellObject);
-        t.tp_dealloc = aot_cell_dealloc;
-        t.tp_flags = Py_TPFLAGS_DEFAULT;
-        PyType_Ready(&t);
-        return t;
-    }();
+    static PyTypeObject type{};
+    static bool ready = false;
+    if (!ready) {
+        type.ob_base = PyVarObject_HEAD_INIT(nullptr, 0)
+        type.tp_name = "spacelang_aot.Cell";
+        type.tp_basicsize = sizeof(AotCellObject);
+        type.tp_dealloc = aot_cell_dealloc;
+        type.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC;
+        type.tp_traverse = aot_cell_traverse;
+        type.tp_clear = aot_cell_clear;
+        if (PyType_Ready(&type) < 0) {
+            throw_current_py_error();
+        }
+        ready = true;
+    }
     return type;
 }
 
 inline Value make_cell_obj(Value val, bool init) {
-    auto* cell = PyObject_New(AotCellObject, &aot_cell_type());
+    auto* cell = PyObject_GC_New(AotCellObject, &aot_cell_type());
     if (!cell) throw_current_py_error();
-    cell->value = new Value(std::move(val));
-    cell->initialized = init;
+    cell->value = nullptr;
+    cell->initialized = false;
+    try {
+        cell->value = new Value(std::move(val));
+        cell->initialized = init;
+    } catch (...) {
+        PyObject_GC_Del(cell);
+        throw;
+    }
+    PyObject_GC_Track(reinterpret_cast<PyObject*>(cell));
     return Value::from_stolen(reinterpret_cast<PyObject*>(cell));
 }
 
@@ -858,15 +971,50 @@ inline Value invoke_aot_closure_data(
     return fn.fn(bound, fn.cells);
 }
 
-inline void aot_closure_dealloc(PyObject* self) {
+inline int aot_closure_traverse(PyObject* self, visitproc visit, void* arg) {
     auto* cl = reinterpret_cast<AotClosureObject*>(self);
-    delete cl->data;
+    if (cl->data != nullptr) {
+        for (const auto& c : cl->data->cells) {
+            if (c.tag == Value::Tag::PYOBJ) {
+                Py_VISIT(c.data.obj);
+            }
+        }
+        for (const auto& def : cl->data->defaults) {
+            if (def.second.tag == Value::Tag::PYOBJ) {
+                Py_VISIT(def.second.data.obj);
+            }
+        }
+    }
+    return 0;
+}
+
+inline int aot_closure_clear(PyObject* self) {
+    auto* cl = reinterpret_cast<AotClosureObject*>(self);
+    if (cl->data != nullptr) {
+        std::vector<Value> old_cells;
+        old_cells.swap(cl->data->cells);
+        std::vector<std::pair<std::string, Value>> old_defaults;
+        old_defaults.swap(cl->data->defaults);
+    }
+    return 0;
+}
+
+inline void aot_closure_dealloc(PyObject* self) {
+    PyObject_GC_UnTrack(self);
+    auto* cl = reinterpret_cast<AotClosureObject*>(self);
+    AotClosureData* old_data = cl->data;
     cl->data = nullptr;
+    delete old_data;
     Py_TYPE(self)->tp_free(self);
 }
 
 inline PyObject* aot_closure_tp_call(PyObject* self, PyObject* args, PyObject* kwargs) {
     auto* cl = reinterpret_cast<AotClosureObject*>(self);
+    if (cl->data == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "cannot call cleared closure");
+        return nullptr;
+    }
+    TlsOverrideSaveRestore tls_guard;
     try {
         const Py_ssize_t nargs = PyTuple_GET_SIZE(args);
         std::vector<Value> pos;
@@ -887,12 +1035,24 @@ inline PyObject* aot_closure_tp_call(PyObject* self, PyObject* args, PyObject* k
             }
         }
         Value res = invoke_aot_closure_data(*cl->data, pos, kws);
+        PyException ov_exc;
+        bool ov_base = false;
+        if (consume_finally_override(ov_exc, ov_base)) {
+            ov_exc.restore();
+            return nullptr;
+        }
         return res.to_python_new_ref();
     } catch (const PyBaseException& exc) {
-        exc.restore();
+        PyException ov_exc;
+        bool ov_base = false;
+        if (consume_finally_override(ov_exc, ov_base)) ov_exc.restore();
+        else exc.restore();
         return nullptr;
     } catch (const PyException& exc) {
-        exc.restore();
+        PyException ov_exc;
+        bool ov_base = false;
+        if (consume_finally_override(ov_exc, ov_base)) ov_exc.restore();
+        else exc.restore();
         return nullptr;
     } catch (const std::exception& exc) {
         PyErr_SetString(PyExc_RuntimeError, exc.what());
@@ -901,29 +1061,41 @@ inline PyObject* aot_closure_tp_call(PyObject* self, PyObject* args, PyObject* k
 }
 
 inline PyTypeObject& aot_closure_type() {
-    static PyTypeObject type = []() {
-        PyTypeObject t{};
-        t.ob_base = PyVarObject_HEAD_INIT(nullptr, 0)
-        t.tp_name = "spacelang_aot.Closure";
-        t.tp_basicsize = sizeof(AotClosureObject);
-        t.tp_dealloc = aot_closure_dealloc;
-        t.tp_call = aot_closure_tp_call;
-        t.tp_flags = Py_TPFLAGS_DEFAULT;
-        PyType_Ready(&t);
-        return t;
-    }();
+    static PyTypeObject type{};
+    static bool ready = false;
+    if (!ready) {
+        type.ob_base = PyVarObject_HEAD_INIT(nullptr, 0)
+        type.tp_name = "spacelang_aot.Closure";
+        type.tp_basicsize = sizeof(AotClosureObject);
+        type.tp_dealloc = aot_closure_dealloc;
+        type.tp_call = aot_closure_tp_call;
+        type.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC;
+        type.tp_traverse = aot_closure_traverse;
+        type.tp_clear = aot_closure_clear;
+        if (PyType_Ready(&type) < 0) {
+            throw_current_py_error();
+        }
+        ready = true;
+    }
     return type;
 }
 
 inline Value make_closure_legacy(TrampolineFn fn, std::vector<Value> cells, std::size_t arity) {
-    auto* cl = PyObject_New(AotClosureObject, &aot_closure_type());
+    auto* cl = PyObject_GC_New(AotClosureObject, &aot_closure_type());
     if (!cl) throw_current_py_error();
-    auto* data = new AotClosureData();
-    data->fn = fn;
-    data->cells = std::move(cells);
-    data->legacy = true;
-    data->legacy_arity = arity;
-    cl->data = data;
+    cl->data = nullptr;
+    try {
+        auto* data = new AotClosureData();
+        data->fn = fn;
+        data->cells = std::move(cells);
+        data->legacy = true;
+        data->legacy_arity = arity;
+        cl->data = data;
+    } catch (...) {
+        PyObject_GC_Del(cl);
+        throw;
+    }
+    PyObject_GC_Track(reinterpret_cast<PyObject*>(cl));
     return Value::from_stolen(reinterpret_cast<PyObject*>(cl));
 }
 
@@ -939,21 +1111,28 @@ inline Value make_closure(
     bool has_kwargs,
     std::string kwarg_name
 ) {
-    auto* cl = PyObject_New(AotClosureObject, &aot_closure_type());
+    auto* cl = PyObject_GC_New(AotClosureObject, &aot_closure_type());
     if (!cl) throw_current_py_error();
-    auto* data = new AotClosureData();
-    data->fn = fn;
-    data->cells = std::move(cells);
-    data->legacy = false;
-    data->parameter_names = std::move(parameter_names);
-    data->defaults = std::move(defaults);
-    data->positional_count = positional_count;
-    data->positional_only_count = positional_only_count;
-    data->has_varargs = has_varargs;
-    data->vararg_name = std::move(vararg_name);
-    data->has_kwargs = has_kwargs;
-    data->kwarg_name = std::move(kwarg_name);
-    cl->data = data;
+    cl->data = nullptr;
+    try {
+        auto* data = new AotClosureData();
+        data->fn = fn;
+        data->cells = std::move(cells);
+        data->legacy = false;
+        data->parameter_names = std::move(parameter_names);
+        data->defaults = std::move(defaults);
+        data->positional_count = positional_count;
+        data->positional_only_count = positional_only_count;
+        data->has_varargs = has_varargs;
+        data->vararg_name = std::move(vararg_name);
+        data->has_kwargs = has_kwargs;
+        data->kwarg_name = std::move(kwarg_name);
+        cl->data = data;
+    } catch (...) {
+        PyObject_GC_Del(cl);
+        throw;
+    }
+    PyObject_GC_Track(reinterpret_cast<PyObject*>(cl));
     return Value::from_stolen(reinterpret_cast<PyObject*>(cl));
 }
 
@@ -998,15 +1177,15 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
         std::int64_t r = 0;
         switch (op) {
             case 1:
-                if (fast_i64) return Value::from_int(a + b);
+                if (fast_i64) return Value::from_int(add_fast(a, b));
                 if (try_add_i64(a, b, r)) return Value::from_int(r);
                 break;
             case 2:
-                if (fast_i64) return Value::from_int(a - b);
+                if (fast_i64) return Value::from_int(sub_fast(a, b));
                 if (try_sub_i64(a, b, r)) return Value::from_int(r);
                 break;
             case 3:
-                if (fast_i64) return Value::from_int(a * b);
+                if (fast_i64) return Value::from_int(mul_fast(a, b));
                 if (try_mul_i64(a, b, r)) return Value::from_int(r);
                 break;
             case 5:
@@ -1071,8 +1250,25 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
 
 // ------------------------------------------------------------------ CPython Builtins, Methods, Calls & Ops
 
-inline PyObject* resolve_builtin(int id) {
+inline std::array<PyObject*, 31>& builtin_cache() noexcept {
     static std::array<PyObject*, 31> cache{};
+    return cache;
+}
+
+inline PyObject*& do_import_cache() noexcept {
+    static PyObject* fn = nullptr;
+    return fn;
+}
+
+inline void clear_runtime_caches() noexcept {
+    for (PyObject*& obj : builtin_cache()) {
+        Py_CLEAR(obj);
+    }
+    Py_CLEAR(do_import_cache());
+}
+
+inline PyObject* resolve_builtin(int id) {
+    auto& cache = builtin_cache();
     if (id < 0 || id >= 31) {
         PyErr_Format(PyExc_RuntimeError, "undefined builtin id %d", id);
         throw_current_py_error();
@@ -1085,17 +1281,10 @@ inline PyObject* resolve_builtin(int id) {
             "print", "input", "len", "int", "float", "str", "bool", "abs",
             "range", "type", "open", "getattr", "setattr", "callable", "repr", "isinstance", "set",
         };
-        PyObject* builtins = PyEval_GetBuiltins();
-        PyObject* fn = PyDict_GetItemString(builtins, names[id]);
-        if (!fn) {
-            PyRef mod(PyImport_ImportModule("builtins"));
-            if (!mod.ptr) throw_current_py_error();
-            fn = PyObject_GetAttrString(mod.ptr, names[id]);
-            if (!fn) throw_current_py_error();
-            cache[static_cast<std::size_t>(id)] = fn;  // leaked intentionally for module lifetime
-            return fn;
-        }
-        Py_INCREF(fn);
+        PyRef mod(PyImport_ImportModule("builtins"));
+        if (!mod.ptr) throw_current_py_error();
+        PyObject* fn = PyObject_GetAttrString(mod.ptr, names[id]);
+        if (!fn) throw_current_py_error();
         cache[static_cast<std::size_t>(id)] = fn;
         return fn;
     }
@@ -1208,6 +1397,13 @@ inline PyObject* intern_str(const char* data, std::size_t len) {
     return raw;
 }
 
+inline PyObject* intern_slot(PyObject*& slot, const std::string& name) {
+    if (slot == nullptr) {
+        slot = intern_str(name.data(), name.size());
+    }
+    return slot;
+}
+
 inline Value call_method_interned(const Value& recv, PyObject* mname, const std::vector<Value>& args) {
     const std::size_t nargs = args.size();
     VectorcallBuf vbuf(nargs + 2);
@@ -1228,18 +1424,15 @@ inline Value call_method_interned(const Value& recv, PyObject* mname, const std:
 }
 
 inline Value call_method1_interned(const Value& recv, PyObject* mname, const Value& arg0) {
-    PyObject* buf[3];
-    buf[0] = nullptr;
-    buf[1] = recv.to_python_new_ref();
-    buf[2] = arg0.to_python_new_ref();
+    PyRef r(recv.to_python_new_ref());
+    PyRef a(arg0.to_python_new_ref());
+    PyObject* buf[3] = {nullptr, r.ptr, a.ptr};
     PyObject* res = PyObject_VectorcallMethod(
         mname,
         buf + 1,
         2 | PY_VECTORCALL_ARGUMENTS_OFFSET,
         nullptr
     );
-    Py_DECREF(buf[1]);
-    Py_DECREF(buf[2]);
     if (!res) throw_current_py_error();
     return Value::from_stolen(res);
 }
@@ -1375,7 +1568,9 @@ inline Value dict_update(const Value& target, const Value& mapping, bool strict_
                 PyErr_SetString(PyExc_TypeError, "keywords must be strings");
                 throw_current_py_error();
             }
-            if (PyDict_Contains(t.ptr, k.ptr) == 1) {
+            const int contains = PyDict_Contains(t.ptr, k.ptr);
+            if (contains < 0) throw_current_py_error();
+            if (contains == 1) {
                 PyErr_SetString(PyExc_TypeError, "got multiple values for keyword argument");
                 throw_current_py_error();
             }
@@ -1404,6 +1599,7 @@ inline Value concat_values(const std::vector<Value>& parts) {
             PyList_SET_ITEM(lst.ptr, static_cast<Py_ssize_t>(i), p);
         }
         PyRef sep(PyUnicode_FromString(""));
+        if (!sep.ptr) throw_current_py_error();
         PyObject* res = PyUnicode_Join(sep.ptr, lst.ptr);
         if (!res) throw_current_py_error();
         return Value::from_stolen(res);
@@ -1421,6 +1617,7 @@ inline Value concat_values(const std::vector<Value>& parts) {
             PyList_SET_ITEM(lst.ptr, static_cast<Py_ssize_t>(i), p);
         }
         PyRef sep(PyBytes_FromString(""));
+        if (!sep.ptr) throw_current_py_error();
         PyObject* res = PyObject_CallMethod(sep.ptr, "join", "O", lst.ptr);
         if (!res) throw_current_py_error();
         return Value::from_stolen(res);
@@ -1449,7 +1646,7 @@ inline Value concat_values(const std::vector<Value>& parts) {
 }
 
 inline Value import_module(int mod_id, PyObject* globals_dict) {
-    static PyObject* do_import_fn = nullptr;
+    PyObject*& do_import_fn = do_import_cache();
     if (!do_import_fn) {
         PyRef mod(PyImport_ImportModule("spacelang.modules"));
         if (!mod.ptr) throw_current_py_error();
@@ -1468,8 +1665,10 @@ inline Value import_module(int mod_id, PyObject* globals_dict) {
     PyRef obj(exc_val.to_python_new_ref());
     if (!PyExceptionInstance_Check(obj.ptr)) {
         PyRef s(PyObject_Str(obj.ptr));
-        const char* msg = s.ptr ? PyUnicode_AsUTF8(s.ptr) : "exception";
-        PyErr_SetString(PyExc_RuntimeError, msg ? msg : "exception");
+        if (!s.ptr) throw_current_py_error();
+        const char* msg = PyUnicode_AsUTF8(s.ptr);
+        if (!msg) throw_current_py_error();
+        PyErr_SetString(PyExc_RuntimeError, msg);
     } else {
         PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(obj.ptr)), obj.ptr);
     }

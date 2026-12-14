@@ -127,14 +127,13 @@ struct Value {
             data = other.data;
             return *this;
         }
+        PyObject* old_obj = (tag == Tag::PYOBJ) ? data.obj : nullptr;
         if (other.tag == Tag::PYOBJ) {
             Py_INCREF(other.data.obj);
         }
-        if (tag == Tag::PYOBJ) {
-            Py_DECREF(data.obj);
-        }
         tag = other.tag;
         data = other.data;
+        Py_XDECREF(old_obj);
         return *this;
     }
 
@@ -142,18 +141,19 @@ struct Value {
         if (this == &other) {
             return *this;
         }
-        if (tag == Tag::PYOBJ) {
-            Py_DECREF(data.obj);
-        }
+        PyObject* old_obj = (tag == Tag::PYOBJ) ? data.obj : nullptr;
         tag = other.tag;
         data = other.data;
         other.tag = Tag::NONE;
+        Py_XDECREF(old_obj);
         return *this;
     }
 
     ~Value() {
         if (tag == Tag::PYOBJ) {
-            Py_DECREF(data.obj);
+            PyObject* old_obj = data.obj;
+            tag = Tag::NONE;
+            Py_DECREF(old_obj);
         }
     }
 

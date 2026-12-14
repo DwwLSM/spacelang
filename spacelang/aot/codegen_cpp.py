@@ -50,6 +50,13 @@ _STANDALONE_ALLOWED_BUILTINS: frozenset[int] = frozenset(
 )
 
 
+def sanitize_module_name(raw: str) -> str:
+    cleaned = re.sub(r"[^0-9A-Za-z_]", "_", raw)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = "sp_" + cleaned
+    return cleaned
+
+
 def _cpp_type(ty: ValType) -> str:
     if ty == ValType.INT64:
         return "std::int64_t"
@@ -193,8 +200,28 @@ class _CppEmitter:
         self.target = target
         self.int_mode = int_mode
         self.fast_i64 = int_mode == "fast-i64"
-        self.module_name = module_name
+        self.module_name = sanitize_module_name(module_name)
         self.lines: list[str] = []
+        self._method_name_ids: dict[str, int] = {}
+        self._used_labels: set[str] = set()
+
+    def _collect_method_names(self) -> None:
+        self._method_name_ids.clear()
+        if self.target != "pyext":
+            return
+        funcs = [self.module.main_func, *(self.module.functions[fid] for fid in sorted(self.module.functions))]
+        for fn in funcs:
+            for blk in fn.blocks:
+                for mop in blk.ops:
+                    if mop.kind == "call_method":
+                        nid = mop.args[1]
+                        mname = self.module.id_to_name.get(nid, str(nid))
+                        if mname not in self._method_name_ids:
+                            self._method_name_ids[mname] = len(self._method_name_ids)
+
+    def _mark_goto(self, label: str) -> str:
+        self._used_labels.add(label)
+        return f"goto {label};"
 
     def emit(self, line: str = "") -> None:
         self.lines.append(line)
@@ -232,6 +259,7 @@ class _CppEmitter:
 
     def generate(self) -> str:
         self._validate_target()
+        self._collect_method_names()
 
         if self.target == "standalone":
             self.emit('#include "aot_runtime_standalone.hpp"')
@@ -284,6 +312,15 @@ class _CppEmitter:
             self.emit(f"static {_cpp_type(gty)} g_{gid} = {_cpp_default(gty)};")
             self.emit(f"static bool g_{gid}_init = false;")
         if self.target == "pyext":
+            if self._method_name_ids:
+                self.emit(f"static PyObject* sp_mnames[{len(self._method_name_ids)}] = {{}};")
+                self.emit("static void sp_clear_mnames() {")
+                self.emit("    for (PyObject*& obj : sp_mnames) {")
+                self.emit("        Py_CLEAR(obj);")
+                self.emit("    }")
+                self.emit("}")
+            else:
+                self.emit("static void sp_clear_mnames() {}")
             # Helper to reset globals before each run() invocation and snapshot to Python dict.
             self.emit("static void sp_reset_globals() {")
             for gid in sorted_gids:
@@ -298,12 +335,13 @@ class _CppEmitter:
                 gname = self.module.id_to_name.get(gid, f"g_{gid}")
                 gty = self.mtypes.global_types.get(gid, ValType.ANY)
                 self.emit(f"    if (g_{gid}_init) {{")
-                self.emit(f"        PyObject* val = {_box_expr(f'g_{gid}', gty)}.to_python_new_ref();")
-                self.emit(f"        if (!val) {{ Py_DECREF(dict); return nullptr; }}")
-                self.emit(f"        if (PyDict_SetItemString(dict, {_cpp_str_literal(gname)}.c_str(), val) < 0) {{")
-                self.emit("            Py_DECREF(val); Py_DECREF(dict); return nullptr;")
+                self.emit(f"        const std::string gkey_s = {_cpp_str_literal(gname)};")
+                self.emit("        sp::PyRef gkey(PyUnicode_FromStringAndSize(gkey_s.data(), static_cast<Py_ssize_t>(gkey_s.size())));")
+                self.emit("        if (!gkey.ptr) { Py_DECREF(dict); return nullptr; }")
+                self.emit(f"        sp::PyRef val({_box_expr(f'g_{gid}', gty)}.to_python_new_ref());")
+                self.emit("        if (PyDict_SetItem(dict, gkey.ptr, val.ptr) < 0) {")
+                self.emit("            Py_DECREF(dict); return nullptr;")
                 self.emit("        }")
-                self.emit("        Py_DECREF(val);")
                 self.emit("    }")
             self.emit("    return dict;")
             self.emit("}")
@@ -312,7 +350,11 @@ class _CppEmitter:
             for gid in sorted_gids:
                 gname = self.module.id_to_name.get(gid, f"g_{gid}")
                 gty = self.mtypes.global_types.get(gid, ValType.ANY)
-                self.emit(f"    {{ PyObject* item = PyDict_GetItemString(dict, {_cpp_str_literal(gname)}.c_str());")
+                self.emit(f"    {{ const std::string gkey_s = {_cpp_str_literal(gname)};")
+                self.emit("      sp::PyRef gkey(PyUnicode_FromStringAndSize(gkey_s.data(), static_cast<Py_ssize_t>(gkey_s.size())));")
+                self.emit("      if (!gkey.ptr) sp::throw_current_py_error();")
+                self.emit("      PyObject* item = PyDict_GetItemWithError(dict, gkey.ptr);")
+                self.emit("      if (item == nullptr && PyErr_Occurred()) sp::throw_current_py_error();")
                 self.emit("      if (item != nullptr) {")
                 self.emit(
                     f"          g_{gid} = {_coerce_expr('sp::Value::from_borrowed(item)', ValType.ANY, gty)};"
@@ -344,10 +386,9 @@ class _CppEmitter:
         )
         self.emit("    (void)args;")
         self.emit("    (void)cells;")
-        if fn.param_count > 0:
-            self.emit(f"    if (args.size() < {fn.param_count}u) {{")
-            self.emit(f'        sp::throw_error("expected {fn.param_count} arguments");')
-            self.emit("    }")
+        self.emit(f"    if (args.size() != {fn.param_count}u) {{")
+        self.emit(f'        sp::throw_error("expected {fn.param_count} arguments");')
+        self.emit("    }")
         call_args: list[str] = []
         for idx in range(fn.param_count):
             call_args.append(_coerce_expr(f"args[{idx}]", ValType.ANY, ft.param_types[idx]))
@@ -360,6 +401,7 @@ class _CppEmitter:
 
     def _emit_function(self, fn: MidFunction, ft: FunctionTypes) -> None:
         start_line_idx = len(self.lines)
+        self._used_labels = set()
         self.emit(self._fn_signature(fn, ft) + " {")
 
         # Collect reachable blocks in emission order and compute only non-fallthrough jump targets
@@ -464,11 +506,9 @@ class _CppEmitter:
         self.emit("")
 
         # Strip any emitted labels that have no matching `goto` inside this function (0 -Wunused-label).
+        # Uses `_used_labels` recorded directly during goto emission (immune to string literals).
         fn_slice = self.lines[start_line_idx:]
-        used_labels: set[str] = set()
-        for ln in fn_slice:
-            for match in re.finditer(r"\bgoto\s+(L_[A-Za-z0-9_]+)\s*;", ln):
-                used_labels.add(match.group(1))
+        used_labels = self._used_labels
         filtered: list[str] = []
         for ln in fn_slice:
             m = re.match(r"^\s*(L_[A-Za-z0-9_]+)\s*:\s*;?\s*$", ln)
@@ -519,11 +559,11 @@ class _CppEmitter:
                     self._emit_ops_list(fn, ft, blk, unboxed_by_init, indent)
                     if owner_region is not None:
                         if stage == "body":
-                            self.emit(f"{indent}goto L_try_done_{owner_region.region_id};")
+                            self.emit(f"{indent}{self._mark_goto(f'L_try_done_{owner_region.region_id}')}")
                         elif stage == "catch":
-                            self.emit(f"{indent}goto L_catch_done_{owner_region.region_id};")
+                            self.emit(f"{indent}{self._mark_goto(f'L_catch_done_{owner_region.region_id}')}")
                         elif stage == "finally":
-                            self.emit(f"{indent}goto L_fin_done_{owner_region.region_id};")
+                            self.emit(f"{indent}{self._mark_goto(f'L_fin_done_{owner_region.region_id}')}")
                     continue
                 next_bid = top_bids[pos + 1] if pos + 1 < len(top_bids) else -1
                 self._emit_block_body(
@@ -547,12 +587,29 @@ class _CppEmitter:
                 self.emit(f"{inner}sp::FinallyGuard sp_fin_guard_{rid}(sp_fin_fn_{rid});")
 
             if has_catch:
+                self.emit(f"{inner}bool sp_caught_{rid} = false;")
                 self.emit(f"{inner}try {{")
                 body_bids = sorted(reg.body_blocks)
                 emit_block_subset(body_bids, reg, "body", inner + "    ")
                 self.emit(f"L_try_done_{rid}: ;")
+                self.emit(f"{inner}}} catch (const sp::PyBaseException& sp_bexc_{rid}) {{")
+                self.emit(f"{inner}    sp::PyException sp_ov_{rid}; bool sp_ov_base_{rid} = false;")
+                self.emit(f"{inner}    if (sp::consume_finally_override(sp_ov_{rid}, sp_ov_base_{rid})) {{")
+                self.emit(f"{inner}        if (sp_ov_base_{rid}) throw sp::PyBaseException(std::move(sp_ov_{rid}));")
+                self.emit(f"{inner}        sp_caught_{rid} = true;")
+                self.emit(f"{inner}    }} else {{")
+                self.emit(f"{inner}        (void)sp_bexc_{rid};")
+                self.emit(f"{inner}        throw;")
+                self.emit(f"{inner}    }}")
                 self.emit(f"{inner}}} catch (const sp::PyException& sp_exc_{rid}) {{")
                 self.emit(f"{inner}    (void)sp_exc_{rid};")
+                self.emit(f"{inner}    sp::PyException sp_ov_{rid}; bool sp_ov_base_{rid} = false;")
+                self.emit(f"{inner}    if (sp::consume_finally_override(sp_ov_{rid}, sp_ov_base_{rid}) && sp_ov_base_{rid}) {{")
+                self.emit(f"{inner}        throw sp::PyBaseException(std::move(sp_ov_{rid}));")
+                self.emit(f"{inner}    }}")
+                self.emit(f"{inner}    sp_caught_{rid} = true;")
+                self.emit(f"{inner}}}")
+                self.emit(f"{inner}if (sp_caught_{rid}) {{")
                 catch_bids = sorted(reg.catch_blocks)
                 emit_block_subset(catch_bids, reg, "catch", inner + "    ")
                 self.emit(f"L_catch_done_{rid}: ;")
@@ -563,7 +620,7 @@ class _CppEmitter:
                 self.emit(f"L_try_done_{rid}: ;")
 
             self.emit(f"{indent}}}")
-            self.emit(f"{indent}goto L_bb{reg.end_block_id};")
+            self.emit(f"{indent}{self._mark_goto(f'L_bb{reg.end_block_id}')}")
             jumped_blocks.add(reg.end_block_id)
 
         all_reachable = [
@@ -620,29 +677,35 @@ class _CppEmitter:
         if kind == "jump":
             target_bid = term.args[0]
             if target_bid != next_bid:
-                self.emit(f"{indent}goto L_bb{target_bid};")
+                self.emit(f"{indent}{self._mark_goto(f'L_bb{target_bid}')}")
         elif kind == "branch":
             cond_op, true_bid, false_bid = term.args
             cond_expr = _truthy_expr(_op_name(cond_op), _op_type(ft, cond_op))
             if true_bid == next_bid:
-                self.emit(f"{indent}if (!({cond_expr})) goto L_bb{false_bid};")
+                self.emit(f"{indent}if (!({cond_expr})) {self._mark_goto(f'L_bb{false_bid}')}")
             elif false_bid == next_bid:
-                self.emit(f"{indent}if ({cond_expr}) goto L_bb{true_bid};")
+                self.emit(f"{indent}if ({cond_expr}) {self._mark_goto(f'L_bb{true_bid}')}")
             else:
-                self.emit(f"{indent}if ({cond_expr}) goto L_bb{true_bid}; else goto L_bb{false_bid};")
+                self.emit(
+                    f"{indent}if ({cond_expr}) {self._mark_goto(f'L_bb{true_bid}')} "
+                    f"else {self._mark_goto(f'L_bb{false_bid}')}"
+                )
         elif kind == "for_iter":
             iter_slot, yield_reg, item_slot, body_bid, exit_bid = term.args
             rl = unboxed_by_loop.get(blk.block_id)
             if rl is not None:
-                self.emit(f"{indent}if (!sp::range_next(r_{rl.iter_slot}, {_op_name(yield_reg)})) goto L_bb{exit_bid};")
+                self.emit(
+                    f"{indent}if (!sp::range_next(r_{rl.iter_slot}, {_op_name(yield_reg)})) "
+                    f"{self._mark_goto(f'L_bb{exit_bid}')}"
+                )
                 assign = _coerce_expr(_op_name(yield_reg), _op_type(ft, yield_reg), _op_type(ft, item_slot))
                 self.emit(f"{indent}{_op_name(item_slot)} = {assign};")
                 if body_bid != next_bid:
-                    self.emit(f"{indent}goto L_bb{body_bid};")
+                    self.emit(f"{indent}{self._mark_goto(f'L_bb{body_bid}')}")
             else:
                 iter_expr = _box_expr(_op_name(iter_slot), _op_type(ft, iter_slot))
                 self.emit(f"{indent}{{ sp::Value sp_it_tmp;")
-                self.emit(f"{indent}  if (!sp::iter_next({iter_expr}, sp_it_tmp)) goto L_bb{exit_bid};")
+                self.emit(f"{indent}  if (!sp::iter_next({iter_expr}, sp_it_tmp)) {self._mark_goto(f'L_bb{exit_bid}')}")
                 self.emit(
                     f"{indent}  {_op_name(yield_reg)} = {_coerce_expr('sp_it_tmp', ValType.ANY, _op_type(ft, yield_reg))};"
                 )
@@ -651,7 +714,7 @@ class _CppEmitter:
                 )
                 self.emit(f"{indent}}}")
                 if body_bid != next_bid:
-                    self.emit(f"{indent}goto L_bb{body_bid};")
+                    self.emit(f"{indent}{self._mark_goto(f'L_bb{body_bid}')}")
         elif kind == "return":
             val_op = term.args[0]
             ret_expr = _coerce_expr(_op_name(val_op), _op_type(ft, val_op), ft.return_type)
@@ -736,7 +799,7 @@ class _CppEmitter:
             gid = mop.args[0]
             gname = self.module.id_to_name.get(gid, str(gid))
             gty = self.mtypes.global_types.get(gid, ValType.ANY)
-            self.emit(f'{indent}if (!g_{gid}_init) sp::throw_error("undefined global {gname}");')
+            self.emit(f'{indent}if (!g_{gid}_init) sp::throw_error(std::string("undefined global ") + {_cpp_str_literal(gname)});')
             self.emit(f"{indent}{dst_name} = {_coerce_expr(f'g_{gid}', gty, dst_ty)};")
             return
 
@@ -865,6 +928,11 @@ class _CppEmitter:
             callee_fid, cargs = mop.args
             callee_fn = self.module.functions[callee_fid]
             callee_ft = self.mtypes.func_types[callee_fid]
+            if len(cargs) != callee_fn.param_count:
+                raise AOTError(
+                    f"CALL_USER arity mismatch for func_id {callee_fid}: "
+                    f"expected {callee_fn.param_count}, got {len(cargs)}"
+                )
             args_cpp = [
                 _coerce_expr(_op_name(a), _op_type(ft, a), callee_ft.param_types[idx])
                 for idx, a in enumerate(cargs)
@@ -886,7 +954,7 @@ class _CppEmitter:
                     return
                 if aty == ValType.INT64 and (self.target == "standalone" or self.fast_i64):
                     if self.fast_i64:
-                        expr = f"({aname} < 0 ? -{aname} : {aname})"
+                        expr = f"sp::abs_fast({aname})"
                     else:
                         expr = f"sp::sub_checked(0, {aname})"
                         self.emit(f"{indent}{dst_name} = {_coerce_expr(f'({aname} < 0 ? {expr} : {aname})', ValType.INT64, dst_ty)};")
@@ -897,7 +965,7 @@ class _CppEmitter:
                 aname = _op_name(cargs[0])
                 aty = _op_type(ft, cargs[0])
                 if aty in (ValType.INT64, ValType.DOUBLE):
-                    self.emit(f"{indent}{dst_name} = {_coerce_expr(f'std::sqrt(static_cast<double>({aname}))', ValType.DOUBLE, dst_ty)};")
+                    self.emit(f"{indent}{dst_name} = {_coerce_expr(f'sp::sqrt_checked(static_cast<double>({aname}))', ValType.DOUBLE, dst_ty)};")
                     return
             boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
             expr = f"sp::call_builtin({bid_val}, std::vector<sp::Value>{{{', '.join(boxed)}}})"
@@ -934,15 +1002,16 @@ class _CppEmitter:
             recv_expr = _box_expr(_op_name(recv_op), _op_type(ft, recv_op))
             if self.target == "pyext":
                 m_lit = _cpp_str_literal(mname)
+                m_idx = self._method_name_ids[mname]
                 if len(cargs) == 1:
                     a0 = _box_expr(_op_name(cargs[0]), _op_type(ft, cargs[0]))
-                    self.emit(f"{indent}{{ static PyObject* sp_mn = sp::intern_str({m_lit}.c_str(), {len(mname.encode('utf-8'))}u);")
+                    self.emit(f"{indent}{{ PyObject* sp_mn = sp::intern_slot(sp_mnames[{m_idx}], {m_lit});")
                     expr = f"sp::call_method1_interned({recv_expr}, sp_mn, {a0})"
                     self.emit(f"{indent}  {dst_name} = {_coerce_expr(expr, ValType.ANY, dst_ty)};")
                     self.emit(f"{indent}}}")
                     return
                 boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
-                self.emit(f"{indent}{{ static PyObject* sp_mn = sp::intern_str({m_lit}.c_str(), {len(mname.encode('utf-8'))}u);")
+                self.emit(f"{indent}{{ PyObject* sp_mn = sp::intern_slot(sp_mnames[{m_idx}], {m_lit});")
                 expr = f"sp::call_method_interned({recv_expr}, sp_mn, std::vector<sp::Value>{{{', '.join(boxed)}}})"
                 self.emit(f"{indent}  {dst_name} = {_coerce_expr(expr, ValType.ANY, dst_ty)};")
                 self.emit(f"{indent}}}")
@@ -1041,11 +1110,10 @@ class _CppEmitter:
                     if mgid in self.module.used_globals:
                         self.emit(f"{indent}if (!g_{mgid}_init) {{ g_{mgid} = {dst_name}; g_{mgid}_init = true; }}")
             else:
-                self.emit(f"{indent}{{ PyObject* sp_imp_g = sp_export_globals();")
-                self.emit(f"{indent}  if (!sp_imp_g) sp::throw_current_py_error();")
-                self.emit(f"{indent}  {dst_name} = sp::import_module({mod_id}, sp_imp_g);")
-                self.emit(f"{indent}  sp_sync_globals_from_dict(sp_imp_g);")
-                self.emit(f"{indent}  Py_DECREF(sp_imp_g);")
+                self.emit(f"{indent}{{ sp::PyRef sp_imp_g(sp_export_globals());")
+                self.emit(f"{indent}  if (!sp_imp_g.ptr) sp::throw_current_py_error();")
+                self.emit(f"{indent}  {dst_name} = sp::import_module({mod_id}, sp_imp_g.ptr);")
+                self.emit(f"{indent}  sp_sync_globals_from_dict(sp_imp_g.ptr);")
                 self.emit(f"{indent}}}")
             return
 
@@ -1179,7 +1247,8 @@ class _CppEmitter:
         self.emit("static PyObject* py_sp_run(PyObject* self, PyObject* args) {")
         self.emit("    (void)self;")
         self.emit("    PyObject* init_globals = nullptr;")
-        self.emit('    if (!PyArg_ParseTuple(args, "|O", &init_globals)) return nullptr;')
+        self.emit("    if (!PyArg_ParseTuple(args, \"|O\", &init_globals)) return nullptr;")
+        self.emit("    sp::TlsOverrideSaveRestore sp_tls_guard;")
         self.emit("    try {")
         self.emit("        sp_reset_globals();")
         self.emit("        if (init_globals != nullptr && init_globals != Py_None) {")
@@ -1228,6 +1297,7 @@ class _CppEmitter:
         self.emit('    if (total < 1) { PyErr_SetString(PyExc_TypeError, "call_fn requires func_id"); return nullptr; }')
         self.emit("    const long long fid = PyLong_AsLongLong(PyTuple_GET_ITEM(args, 0));")
         self.emit("    if (PyErr_Occurred()) return nullptr;")
+        self.emit("    sp::TlsOverrideSaveRestore sp_tls_guard;")
         self.emit("    try {")
         self.emit("        std::vector<sp::Value> call_args;")
         self.emit("        call_args.reserve(static_cast<std::size_t>(total - 1));")
@@ -1273,6 +1343,8 @@ class _CppEmitter:
         self.emit(f"static void sp_free_{mod}(void*) {{")
         self.emit("    if (Py_IsInitialized()) {")
         self.emit("        sp_reset_globals();")
+        self.emit("        sp_clear_mnames();")
+        self.emit("        sp::clear_runtime_caches();")
         self.emit("    }")
         self.emit("}")
         self.emit("")
@@ -1298,13 +1370,14 @@ def emit_cpp_from_mid(
     module_name: str = "spacelang_aot_mod",
 ) -> CodegenResult:
     """Infer types and emit C++ source code for a `MidModule`."""
+    safe_mod_name = sanitize_module_name(module_name)
     mtypes = infer_module_types(module, target=target, int_mode=int_mode)
     emitter = _CppEmitter(
         module,
         mtypes,
         target=target,
         int_mode=int_mode,
-        module_name=module_name,
+        module_name=safe_mod_name,
     )
     cpp = emitter.generate()
     return CodegenResult(
@@ -1312,5 +1385,5 @@ def emit_cpp_from_mid(
         module_types=mtypes,
         target=target,
         int_mode=int_mode,
-        module_name=module_name,
+        module_name=safe_mod_name,
     )

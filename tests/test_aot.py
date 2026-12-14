@@ -76,7 +76,15 @@ def _build_and_run_standalone(
     )
     if expect_zero_warnings:
         assert result.warnings == [], f"unexpected C++ compiler warnings: {result.warnings}"
-    proc = subprocess.run([str(out_exe)], capture_output=True, text=True, check=False, timeout=30)
+    proc = subprocess.run(
+        [str(out_exe)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
     return proc, result
 
 
@@ -265,5 +273,12 @@ def test_aot_cli_json_and_executable(tmp_path: Path, capsys):
     assert payload["target"] == "standalone"
     assert Path(payload["output_path"]) == out_exe
 
-    run_proc = subprocess.run([str(out_exe)], capture_output=True, text=True, check=True)
+    run_proc = subprocess.run(
+        [str(out_exe)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
     assert run_proc.stdout.strip() == "42"

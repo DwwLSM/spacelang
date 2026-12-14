@@ -7,8 +7,10 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
-import re
+import secrets
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -19,7 +21,7 @@ from typing import Any
 from ..ir import Program
 from ..peephole import optimize as optimize_program
 from .cfg_ir import AOTError, lower_program_to_mid_ir
-from .codegen_cpp import CodegenResult, emit_cpp_from_mid
+from .codegen_cpp import CodegenResult, emit_cpp_from_mid, sanitize_module_name
 
 _VALID_TARGETS = ("standalone", "pyext")
 _VALID_INT_MODES = ("checked", "fast-i64")
@@ -74,8 +76,8 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def find_cxx_compiler(explicit: str | None = None) -> str:
-    """Locate a C++ compiler binary (`explicit`, `$CXX`, or system PATH)."""
+def _resolve_cxx_argv(explicit: str | None = None) -> list[str]:
+    """Locate a C++ compiler invocation (`explicit`, `$CXX`, or system PATH), supporting wrapper flags."""
     candidates: list[str] = []
     if explicit:
         candidates.append(explicit)
@@ -87,11 +89,27 @@ def find_cxx_compiler(explicit: str | None = None) -> str:
     for cand in candidates:
         cand_path = Path(cand)
         if cand_path.is_file():
-            return str(cand_path)
+            return [str(cand_path)]
         found = shutil.which(cand)
         if found:
-            return found
+            return [found]
+        try:
+            parts = shlex.split(cand, posix=(os.name != "nt"))
+        except ValueError:
+            parts = []
+        if len(parts) > 1:
+            exe = parts[0]
+            if Path(exe).is_file():
+                return [str(Path(exe)), *parts[1:]]
+            found_exe = shutil.which(exe)
+            if found_exe:
+                return [found_exe, *parts[1:]]
     raise AOTError("no C++ compiler found (set CXX or install g++/clang++/MSVC)")
+
+
+def find_cxx_compiler(explicit: str | None = None) -> str:
+    """Locate a C++ compiler binary (`explicit`, `$CXX`, or system PATH)."""
+    return _resolve_cxx_argv(explicit)[0]
 
 
 def _is_msvc(compiler: str) -> bool:
@@ -100,10 +118,7 @@ def _is_msvc(compiler: str) -> bool:
 
 
 def _sanitize_module_name(raw: str) -> str:
-    cleaned = re.sub(r"[^0-9A-Za-z_]", "_", raw)
-    if not cleaned or cleaned[0].isdigit():
-        cleaned = "sp_" + cleaned
-    return cleaned
+    return sanitize_module_name(raw)
 
 
 def _validate_options(opts: AOTOptions) -> None:
@@ -132,20 +147,6 @@ def emit_cpp(program: Program, opts: AOTOptions | None = None) -> CodegenResult:
     )
 
 
-def _python_link_flags_gnu() -> list[str]:
-    flags: list[str] = []
-    inc = sysconfig.get_paths().get("include")
-    if inc:
-        flags.extend(["-I", inc])
-    if os.name == "nt":
-        libs_dir = Path(sys.base_prefix) / "libs"
-        ver = f"{sys.version_info.major}{sys.version_info.minor}"
-        flags.extend(["-L", str(libs_dir), f"-lpython{ver}"])
-    elif sys.platform == "darwin":
-        flags.extend(["-undefined", "dynamic_lookup"])
-    return flags
-
-
 def _windows_mingw_static_flags(compiler: str) -> list[str]:
     if os.name != "nt" or _is_msvc(compiler):
         return []
@@ -157,14 +158,17 @@ def _windows_mingw_static_flags(compiler: str) -> list[str]:
 
 
 def _build_compile_command(
-    compiler: str,
+    compiler_argv: list[str],
     cpp_path: Path,
     out_path: Path,
     options: AOTOptions,
+    *,
+    msvc_obj_path: Path | None = None,
 ) -> list[str]:
     root = _repo_root()
     native_dir = root / "native"
     csrc_dir = root / "csrc"
+    compiler = compiler_argv[0]
 
     if _is_msvc(compiler):
         std_flag = {
@@ -173,7 +177,9 @@ def _build_compile_command(
             "c++23": "/std:c++latest",
         }[options.std]
         opt_flag = "/Od" if options.opt_level == 0 else "/O2"
-        cmd = [compiler, "/nologo", "/EHsc", "/W3", std_flag, opt_flag]
+        cmd = [*compiler_argv, "/nologo", "/utf-8", "/EHsc", "/W3", std_flag, opt_flag]
+        if msvc_obj_path is not None:
+            cmd.append(f"/Fo:{msvc_obj_path}")
         if options.target == "standalone":
             cmd.extend([f"/I{native_dir}", str(cpp_path), f"/Fe:{out_path}"])
         else:
@@ -193,7 +199,7 @@ def _build_compile_command(
         return cmd
 
     cmd = [
-        compiler,
+        *compiler_argv,
         f"-O{options.opt_level}",
         f"-std={options.std}",
         "-Wall",
@@ -207,6 +213,9 @@ def _build_compile_command(
         cmd.extend(["-shared"])
         if os.name != "nt":
             cmd.append("-fPIC")
+        if os.name == "nt" and sys.maxsize > 2**32 and sys.version_info < (3, 12):
+            # Python <3.12 pyconfig.h expects MS_WIN64 under MinGW64; 3.12+ defines it unconditionally.
+            cmd.append("-DMS_WIN64")
         cmd.extend(["-I", str(csrc_dir)])
         inc = sysconfig.get_paths().get("include")
         if inc:
@@ -280,14 +289,17 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
             unboxed_range_loops=unboxed_loops,
         )
 
-    compiler = find_cxx_compiler(options.cxx)
+    compiler_argv = _resolve_cxx_argv(options.cxx)
+    compiler = compiler_argv[0]
+    auto_tmp_dir: Path | None = None
     if out_path is None:
-        tmp_dir = Path(tempfile.mkdtemp(prefix="spacelang_aot_"))
-        out_path = default_output_path(mod_name, options.target, tmp_dir)
+        auto_tmp_dir = Path(tempfile.mkdtemp(prefix="spacelang_aot_"))
+        out_path = default_output_path(mod_name, options.target, auto_tmp_dir)
     else:
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
     temp_cpp: Path | None = None
+    msvc_obj: Path | None = None
     if options.emit_cpp_path is not None:
         cpp_path = options.emit_cpp_path
         cpp_path.parent.mkdir(parents=True, exist_ok=True)
@@ -297,22 +309,49 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
         temp_cpp = Path(tmp_name)
         cpp_path = temp_cpp
 
+    if _is_msvc(compiler):
+        obj_fd, obj_name = tempfile.mkstemp(prefix="spacelang_aot_", suffix=".obj")
+        os.close(obj_fd)
+        msvc_obj = Path(obj_name)
+
+    succeeded = False
     try:
         cpp_path.write_text(cg.cpp_source, encoding="utf-8")
-        cmd = _build_compile_command(compiler, cpp_path, out_path, options)
+        cmd = _build_compile_command(
+            compiler_argv,
+            cpp_path,
+            out_path,
+            options,
+            msvc_obj_path=msvc_obj,
+        )
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         elapsed = time.perf_counter() - t0
         if proc.returncode != 0:
             stderr = (proc.stderr or proc.stdout or "").strip()
             raise AOTError(f"C++ compilation failed (exit {proc.returncode}):\n{stderr}")
         warnings = [line for line in (proc.stderr or "").splitlines() if line.strip()]
+        succeeded = True
     finally:
         if temp_cpp is not None:
             try:
                 temp_cpp.unlink(missing_ok=True)
             except OSError:
                 pass
+        if msvc_obj is not None:
+            try:
+                msvc_obj.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not succeeded and auto_tmp_dir is not None:
+            shutil.rmtree(auto_tmp_dir, ignore_errors=True)
 
     return AOTResult(
         target=options.target,
@@ -323,17 +362,113 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
         module_name=mod_name,
         cpp_source=cg.cpp_source,
         compile_seconds=elapsed,
-        compiler=compiler,
+        compiler=" ".join(compiler_argv),
         warnings=warnings,
         unboxed_functions=unboxed_funcs,
         unboxed_range_loops=unboxed_loops,
     )
 
 
+def _aot_toolchain_fingerprint(compiler_argv: list[str]) -> bytes:
+    """Hash AOT compiler Python sources, pyext C++ runtime header, and Python ABI metadata."""
+    h = hashlib.sha256()
+    aot_dir = Path(__file__).resolve().parent
+    for fname in ("cfg_ir.py", "types.py", "codegen_cpp.py", "driver.py"):
+        fpath = aot_dir / fname
+        if fpath.is_file():
+            h.update(fname.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(fpath.read_bytes())
+    runtime_header = _repo_root() / "csrc" / "aot_runtime_py.hpp"
+    if runtime_header.is_file():
+        h.update(b"aot_runtime_py.hpp\x00")
+        h.update(runtime_header.read_bytes())
+    abi = getattr(sys, "abiflags", "")
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
+    h.update(
+        f"|{' '.join(compiler_argv)}|{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}|{abi}|{ext_suffix}".encode(
+            "utf-8"
+        )
+    )
+    return h.digest()
+
+
+def _default_cache_dir_candidates() -> list[Path]:
+    """Return user-private cache directory candidates (never a shared world-writable /tmp path)."""
+    env_override = os.environ.get("SPACELANG_AOT_CACHE_DIR")
+    if env_override:
+        return [Path(env_override)]
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        primary = (Path(base) if base else (Path.home() / "AppData" / "Local")) / "spacelang" / "aot_cache"
+        fallback = Path(tempfile.gettempdir()) / "spacelang_aot_cache"
+        return [primary, fallback]
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    primary = (Path(xdg) if xdg else (Path.home() / ".cache")) / "spacelang" / "aot"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    fallback = Path(tempfile.gettempdir()) / f"spacelang_aot_cache_{uid}"
+    return [primary, fallback]
+
+
+def _default_cache_dir() -> Path:
+    return _default_cache_dir_candidates()[0]
+
+
+def _resolve_cache_dir(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return _ensure_private_cache_dir(explicit, enforce_mode=False)
+    last_os_err: OSError | None = None
+    for cand in _default_cache_dir_candidates():
+        try:
+            return _ensure_private_cache_dir(cand, enforce_mode=True)
+        except PermissionError as exc:
+            last_os_err = exc
+            continue
+        except OSError as exc:
+            last_os_err = exc
+            continue
+    raise AOTError(f"unable to create private AOT cache directory: {last_os_err}")
+
+
+def _ensure_private_cache_dir(cdir: Path, *, enforce_mode: bool) -> Path:
+    if cdir.exists() or cdir.is_symlink():
+        st = os.lstat(cdir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise AOTError(f"AOT cache path is not a regular directory: {cdir}")
+    else:
+        if os.name != "nt":
+            cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(cdir, 0o700)
+        else:
+            cdir.mkdir(parents=True, exist_ok=True)
+    st = os.lstat(cdir)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise AOTError(f"AOT cache path is not a regular directory: {cdir}")
+    if os.name != "nt":
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None and st.st_uid != getuid():
+            raise AOTError(f"AOT cache directory is not owned by current user: {cdir}")
+        if enforce_mode and (st.st_mode & 0o077) != 0:
+            try:
+                os.chmod(cdir, 0o700)
+                st = os.lstat(cdir)
+            except OSError as exc:
+                raise AOTError(f"failed to tighten AOT cache permissions on {cdir}: {exc}") from exc
+            if (st.st_mode & 0o077) != 0:
+                raise AOTError(f"AOT cache directory has unsafe permissions: {cdir}")
+    return cdir
+
+
 def aot_cache_key(program_bytes: bytes, *, target: str, int_mode: str, std: str, opt_level: int) -> str:
     h = hashlib.sha256()
     h.update(program_bytes)
-    h.update(f"|{target}|{int_mode}|{std}|{opt_level}|{sys.version_info.major}.{sys.version_info.minor}".encode("utf-8"))
+    abi = getattr(sys, "abiflags", "")
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
+    h.update(
+        f"|{target}|{int_mode}|{std}|{opt_level}|{sys.version_info.major}.{sys.version_info.minor}|{abi}|{ext_suffix}".encode(
+            "utf-8"
+        )
+    )
     return h.hexdigest()[:16]
 
 
@@ -361,36 +496,54 @@ def run_aot_cached(
     """Compile `program` to a cached CPython extension (`--target=pyext`) and run it."""
     from ..disasm import disassemble
 
+    compiler_argv = _resolve_cxx_argv(cxx)
     ir_prog = optimize_program(program, constant_pool=False) if optimize_ir else program
     ir_sig = disassemble(ir_prog).encode("utf-8")
-    runtime_header = _repo_root() / "csrc" / "aot_runtime_py.hpp"
-    header_bytes = runtime_header.read_bytes() if runtime_header.is_file() else b""
+    toolchain_fp = _aot_toolchain_fingerprint(compiler_argv)
     key = aot_cache_key(
-        ir_sig + b"|" + hashlib.sha256(header_bytes).digest(),
+        ir_sig + b"|" + toolchain_fp,
         target="pyext",
         int_mode=int_mode,
         std=std,
         opt_level=opt_level,
     )
     mod_name = f"spacelang_aot_{key}"
-    cdir = cache_dir or (Path(tempfile.gettempdir()) / "spacelang_aot_cache")
-    cdir.mkdir(parents=True, exist_ok=True)
+    cdir = _resolve_cache_dir(cache_dir)
     ext_path = default_output_path(mod_name, "pyext", cdir)
 
     if not ext_path.is_file():
-        build_aot(
-            ir_prog,
-            AOTOptions(
-                target="pyext",
-                int_mode=int_mode,
-                std=std,
-                opt_level=opt_level,
-                optimize_ir=False,
-                output_path=ext_path,
-                module_name=mod_name,
-                cxx=cxx,
-            ),
-        )
+        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if os.name == "nt" else ".so")
+        stage_path = cdir / f".tmp_{mod_name}_{os.getpid()}_{secrets.token_hex(6)}{ext_suffix}"
+        try:
+            build_aot(
+                ir_prog,
+                AOTOptions(
+                    target="pyext",
+                    int_mode=int_mode,
+                    std=std,
+                    opt_level=opt_level,
+                    optimize_ir=False,
+                    output_path=stage_path,
+                    module_name=mod_name,
+                    cxx=cxx,
+                ),
+            )
+            try:
+                os.replace(stage_path, ext_path)
+            except PermissionError:
+                # On Windows, a concurrent process may have loaded ext_path already.
+                if not ext_path.is_file():
+                    raise
+                try:
+                    stage_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except BaseException:
+            try:
+                stage_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     mod = load_pyext_module(ext_path, mod_name)
     return mod.run(init_globals)

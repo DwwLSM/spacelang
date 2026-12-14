@@ -287,7 +287,8 @@ def test_aot_pyext_try_except_finally_and_return_unwinding(tmp_path: Path):
 
 
 @needs_cxx
-def test_aot_run_engine_aot_cli_and_cache(tmp_path: Path, capsys):
+def test_aot_run_engine_aot_cli_and_cache(tmp_path: Path, capsys, monkeypatch):
+    monkeypatch.setenv("SPACELANG_AOT_CACHE_DIR", str(tmp_path / "cli_cache"))
     src = (
         "def sq(n):\n"
         "    return n * n\n"
