@@ -1138,10 +1138,7 @@ def test_pr1_review_remediation_server_framing_static_concurrency_and_markdown()
             )
             resp_drv = conn.getresponse()
             resp_drv.read()
-            if os.name == "nt":
-                assert resp_drv.status == 400
-            else:
-                assert resp_drv.status in (400, 404, 415)
+            assert resp_drv.status == 400
         finally:
             conn.close()
 

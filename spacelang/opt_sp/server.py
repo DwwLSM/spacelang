@@ -983,6 +983,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             not relative_path
             or relative.is_absolute()
             or bool(relative.drive)
+            or ":" in relative_path
             or relative_path.startswith("/")
             or ".." in relative.parts
             or "\\" in relative_path

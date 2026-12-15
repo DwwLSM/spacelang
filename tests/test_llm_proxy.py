@@ -2014,6 +2014,9 @@ def test_pr1_review_remediation_ssrf_nat64_no_proxy_https_pinning_stream_redact_
         return _FakeSock(ip)
 
     class _FailContext:
+        verify_mode = llm_client.ssl.CERT_REQUIRED
+        check_hostname = True
+
         def wrap_socket(self, sock, server_hostname=None):
             assert server_hostname == "tls.example"
             raise OSError("TLS handshake failed")
