@@ -594,9 +594,10 @@ def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: p
     fake_dir.mkdir(parents=True)
     fake_cxx = fake_dir / "clang++.exe"
     fake_cxx.write_text("", encoding="utf-8")
-    monkeypatch.setattr(aot_driver.os, "name", "nt")
-    assert aot_driver._resolve_cxx_argv(f'"{fake_cxx}"') == [str(fake_cxx)]
-    assert aot_driver._resolve_cxx_argv(f'"{fake_cxx}" -DMACRO=1') == [str(fake_cxx), "-DMACRO=1"]
+    with monkeypatch.context() as mp:
+        mp.setattr(aot_driver, "_is_windows", lambda: True)
+        assert aot_driver._resolve_cxx_argv(f'"{fake_cxx}"') == [str(fake_cxx)]
+        assert aot_driver._resolve_cxx_argv(f'"{fake_cxx}" -DMACRO=1') == [str(fake_cxx), "-DMACRO=1"]
 
     # 3. MSVC /LD command appends /link /IMPLIB:<temp> when msvc_implib_path is given.
     implib = tmp_path / "temp_stage.lib"
@@ -650,6 +651,7 @@ def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: p
     # 5. POSIX _ensure_private_cache_dir never calls os.chmod before os.lstat verifies the path.
     events: list[str] = []
     posix_dir = tmp_path / "new_posix_cache"
+    real_lstat = aot_driver.os.lstat
 
     class _FakeStat:
         def __init__(self, mode: int, uid: int):
@@ -659,6 +661,7 @@ def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: p
     mode_box = [stat_mod.S_IFDIR | 0o755]
 
     def fake_lstat(path):
+        real_lstat(path)  # Raises FileNotFoundError before mkdir (matches real OS for Path.is_symlink).
         events.append("lstat")
         return _FakeStat(mode_box[0], 1000)
 
@@ -666,9 +669,10 @@ def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: p
         events.append("chmod")
         mode_box[0] = stat_mod.S_IFDIR | mode
 
-    monkeypatch.setattr(aot_driver.os, "name", "posix")
-    monkeypatch.setattr(aot_driver.os, "lstat", fake_lstat)
-    monkeypatch.setattr(aot_driver.os, "chmod", fake_chmod)
-    monkeypatch.setattr(aot_driver.os, "getuid", lambda: 1000, raising=False)
-    aot_driver._ensure_private_cache_dir(posix_dir, enforce_mode=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(aot_driver, "_is_windows", lambda: False)
+        mp.setattr(aot_driver.os, "lstat", fake_lstat)
+        mp.setattr(aot_driver.os, "chmod", fake_chmod)
+        mp.setattr(aot_driver.os, "getuid", lambda: 1000, raising=False)
+        aot_driver._ensure_private_cache_dir(posix_dir, enforce_mode=True)
     assert events == ["lstat", "chmod", "lstat"]

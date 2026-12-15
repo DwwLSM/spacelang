@@ -76,6 +76,10 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _unquote_win_token(tok: str) -> str:
     if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
         return tok[1:-1]
@@ -92,6 +96,7 @@ def _resolve_cxx_argv(explicit: str | None = None) -> list[str]:
         candidates.append(env_cxx)
     candidates.extend(["g++", "clang++", "c++", "cl"])
 
+    is_win = _is_windows()
     for cand in candidates:
         cand_path = Path(cand)
         if cand_path.is_file():
@@ -100,10 +105,10 @@ def _resolve_cxx_argv(explicit: str | None = None) -> list[str]:
         if found:
             return [found]
         try:
-            parts = shlex.split(cand, posix=(os.name != "nt"))
+            parts = shlex.split(cand, posix=not is_win)
         except ValueError:
             parts = []
-        if os.name == "nt":
+        if is_win:
             parts = [_unquote_win_token(tok) for tok in parts]
         if parts:
             exe = parts[0]
@@ -156,7 +161,7 @@ def emit_cpp(program: Program, opts: AOTOptions | None = None) -> CodegenResult:
 
 
 def _windows_mingw_static_flags(compiler: str) -> list[str]:
-    if os.name != "nt" or _is_msvc(compiler):
+    if not _is_windows() or _is_msvc(compiler):
         return []
     flags = ["-static-libgcc", "-static-libstdc++"]
     comp_lower = compiler.lower()
@@ -221,10 +226,11 @@ def _build_compile_command(
         cmd.extend(_windows_mingw_static_flags(compiler))
         cmd.extend(["-o", str(out_path)])
     else:
+        is_win = _is_windows()
         cmd.extend(["-shared"])
-        if os.name != "nt":
+        if not is_win:
             cmd.append("-fPIC")
-        if os.name == "nt" and sys.maxsize > 2**32 and sys.version_info < (3, 12):
+        if is_win and sys.maxsize > 2**32 and sys.version_info < (3, 12):
             # Python <3.12 pyconfig.h expects MS_WIN64 under MinGW64; 3.12+ defines it unconditionally.
             cmd.append("-DMS_WIN64")
         cmd.extend(["-I", str(csrc_dir)])
@@ -232,7 +238,7 @@ def _build_compile_command(
         if inc:
             cmd.extend(["-I", inc])
         cmd.append(str(cpp_path))
-        if os.name == "nt":
+        if is_win:
             libs_dir = Path(sys.base_prefix) / "libs"
             ver = f"{sys.version_info.major}{sys.version_info.minor}"
             cmd.extend(["-L", str(libs_dir), f"-lpython{ver}"])
@@ -245,9 +251,9 @@ def _build_compile_command(
 
 def default_output_path(source_stem: str, target: str, directory: Path) -> Path:
     if target == "standalone":
-        suffix = ".exe" if os.name == "nt" else ""
+        suffix = ".exe" if _is_windows() else ""
         return directory / f"{source_stem}{suffix}"
-    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if os.name == "nt" else ".so")
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if _is_windows() else ".so")
     return directory / f"{_sanitize_module_name(source_stem)}{ext_suffix}"
 
 
@@ -414,7 +420,7 @@ def _default_cache_dir_candidates() -> list[Path]:
     env_override = os.environ.get("SPACELANG_AOT_CACHE_DIR")
     if env_override:
         return [Path(env_override)]
-    if os.name == "nt":
+    if _is_windows():
         base = os.environ.get("LOCALAPPDATA")
         primary = (Path(base) if base else (Path.home() / "AppData" / "Local")) / "spacelang" / "aot_cache"
         fallback = Path(tempfile.gettempdir()) / "spacelang_aot_cache"
@@ -454,14 +460,14 @@ def _ensure_private_cache_dir(cdir: Path, *, enforce_mode: bool) -> Path:
             raise AOTError(f"AOT cache path is not a regular directory: {cdir}")
     else:
         created = True
-        if os.name != "nt":
+        if not _is_windows():
             cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         else:
             cdir.mkdir(parents=True, exist_ok=True)
     st = os.lstat(cdir)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise AOTError(f"AOT cache path is not a regular directory: {cdir}")
-    if os.name != "nt":
+    if not _is_windows():
         getuid = getattr(os, "getuid", None)
         if getuid is not None and st.st_uid != getuid():
             raise AOTError(f"AOT cache directory is not owned by current user: {cdir}")
@@ -529,7 +535,7 @@ def run_aot_cached(
     ext_path = default_output_path(mod_name, "pyext", cdir)
 
     if not ext_path.is_file():
-        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if os.name == "nt" else ".so")
+        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if _is_windows() else ".so")
         stage_path = cdir / f".tmp_{mod_name}_{os.getpid()}_{secrets.token_hex(6)}{ext_suffix}"
         try:
             build_aot(
