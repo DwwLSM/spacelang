@@ -50,11 +50,12 @@ S_STEP = 3
 # Integer literals above 32767 do not fit in a single SpaceLang token, so the
 # few large constants this VM needs are parsed from strings at startup.
 SURROGATE_LOW = int("55296")
-SURROGATE_HIGH = int("56320")
-BMP_LIMIT = int("65536")
+SURROGATE_HIGH = int("57344")
+UNICODE_MAX = int("1114111")
 
 SP_MAGIC_PREFIX = 55
-SP_FORMAT_VERSION = 1
+SP_MIN_FORMAT_VERSION = 1
+SP_FORMAT_VERSION = 2
 NAME_TABLE_MARKER = 49
 
 # Fixed operand counts for v1 Core IR opcodes (0..48). PUSH_INT (1), PUSH_STR
@@ -116,14 +117,14 @@ def vm_fail(message):
 
 
 def char_of(code):
-    """Return the one-character string for a Unicode code point."""
-    if code < 0 or code >= BMP_LIMIT:
+    """Return the one-character string for a Unicode scalar value."""
+    if code < 0 or code > UNICODE_MAX:
         return "?"
     if code >= SURROGATE_LOW and code < SURROGATE_HIGH:
         return "?"
     if code < 256:
         return code.to_bytes(1, "big").decode("latin-1")
-    return code.to_bytes(2, "big").decode("utf-16-be")
+    return code.to_bytes(4, "big").decode("utf-32-be")
 
 
 def read_text(path):
@@ -250,12 +251,70 @@ def decode_zigzag(encoded):
     return -(encoded + 1) // 2
 
 
+def decode_utf8_tokens(tokens, start, length):
+    """Decode `length` UTF-8 byte tokens into Unicode scalar code points."""
+    out = []
+    pos = 0
+    while pos < length:
+        b0 = tokens[start + pos]
+        if b0 < 0 or b0 > 255:
+            vm_fail("PUSH_STR UTF-8 byte out of range")
+            return [0, out]
+        if b0 < 128:
+            out.append(b0)
+            pos = pos + 1
+        elif b0 >= 194 and b0 <= 223:
+            if pos + 1 >= length:
+                vm_fail("truncated UTF-8 sequence in PUSH_STR")
+                return [0, out]
+            b1 = tokens[start + pos + 1]
+            if b1 < 128 or b1 > 191:
+                vm_fail("invalid UTF-8 continuation byte in PUSH_STR")
+                return [0, out]
+            out.append((b0 - 192) * 64 + (b1 - 128))
+            pos = pos + 2
+        elif b0 >= 224 and b0 <= 239:
+            if pos + 2 >= length:
+                vm_fail("truncated UTF-8 sequence in PUSH_STR")
+                return [0, out]
+            b1 = tokens[start + pos + 1]
+            b2 = tokens[start + pos + 2]
+            if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191:
+                vm_fail("invalid UTF-8 continuation byte in PUSH_STR")
+                return [0, out]
+            if (b0 == 224 and b1 < 160) or (b0 == 237 and b1 >= 160):
+                vm_fail("overlong or surrogate UTF-8 sequence in PUSH_STR")
+                return [0, out]
+            out.append((b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128))
+            pos = pos + 3
+        elif b0 >= 240 and b0 <= 244:
+            if pos + 3 >= length:
+                vm_fail("truncated UTF-8 sequence in PUSH_STR")
+                return [0, out]
+            b1 = tokens[start + pos + 1]
+            b2 = tokens[start + pos + 2]
+            b3 = tokens[start + pos + 3]
+            if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191 or b3 < 128 or b3 > 191:
+                vm_fail("invalid UTF-8 continuation byte in PUSH_STR")
+                return [0, out]
+            if (b0 == 240 and b1 < 144) or (b0 == 244 and b1 >= 144):
+                vm_fail("overlong or out-of-range UTF-8 sequence in PUSH_STR")
+                return [0, out]
+            cp = (b0 - 240) * 4096 * 64 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            out.append(cp)
+            pos = pos + 4
+        else:
+            vm_fail("invalid UTF-8 leading byte in PUSH_STR")
+            return [0, out]
+    return [1, out]
+
+
 def decode(tokens):
-    """Turn a v1 token stream into (code, names).
+    """Turn a v1/v2 token stream into (code, names).
 
     Each instruction becomes a list whose first slot is the opcode; PUSH_INT
     carries the decoded integer, relative jumps are resolved to absolute IPs,
-    and PUSH_STR carries its length and payload.
+    and PUSH_STR carries its length and decoded code-point payload.
     `names` maps numeric name ids to source identifiers.
     """
     code = []
@@ -263,9 +322,10 @@ def decode(tokens):
     count = len(tokens)
     if count == 0:
         return [code, names]
-    if count < 2 or tokens[0] != SP_MAGIC_PREFIX or tokens[1] != SP_FORMAT_VERSION:
-        vm_fail("expected SpaceLang v1 header (55, 1)")
+    if count < 2 or tokens[0] != SP_MAGIC_PREFIX or tokens[1] < SP_MIN_FORMAT_VERSION or tokens[1] > SP_FORMAT_VERSION:
+        vm_fail("expected SpaceLang v1/v2 header (55, 1|2)")
         return [code, names]
+    version = tokens[1]
     index = 2
     while index < count:
         op = tokens[index]
@@ -302,11 +362,23 @@ def decode(tokens):
             if index + length > count:
                 vm_fail("truncated PUSH_STR instruction")
                 break
-            instruction.append(length)
-            stop = index + length
-            while index < stop:
-                instruction.append(tokens[index])
-                index = index + 1
+            if version == 2:
+                decoded = decode_utf8_tokens(tokens, index, length)
+                index = index + length
+                if decoded[0] == 0:
+                    break
+                cps = decoded[1]
+                instruction.append(len(cps))
+                cp_i = 0
+                while cp_i < len(cps):
+                    instruction.append(cps[cp_i])
+                    cp_i = cp_i + 1
+            else:
+                instruction.append(length)
+                stop = index + length
+                while index < stop:
+                    instruction.append(tokens[index])
+                    index = index + 1
         elif op == 10 or op == 11 or op == 12 or op == 23:
             if index >= count:
                 vm_fail("truncated jump instruction")

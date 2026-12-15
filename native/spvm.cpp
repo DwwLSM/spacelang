@@ -787,7 +787,7 @@ std::string to_text(const Value& value) {
 }
 
 void append_utf8(std::string& out, std::uint32_t code) {
-    if (code > 0x10FFFFU) {
+    if (code > 0x10FFFFU || (code >= 0xD800U && code <= 0xDFFFU)) {
         throw Error("invalid Unicode code point");
     }
     if (code < 0x80) {
@@ -852,7 +852,8 @@ std::string read_file(const std::string& path) {
 // PUSH_INT (1), PUSH_STR (15), jumps (10, 11, 12, 23), and TRY (45) decode
 // signed zigzag/relative values explicitly.
 constexpr long long kMagicPrefix = 55;
-constexpr long long kFormatVersion = 1;
+constexpr long long kMinFormatVersion = 1;
+constexpr long long kFormatVersion = 2;
 constexpr long long kNameTableMarker = 49;
 constexpr long long kClosureFlagVarargs = 1;
 constexpr long long kClosureFlagKwargs = 2;
@@ -990,14 +991,88 @@ std::string sidecar_path(const std::string& path) {
     return path + ".names.json";
 }
 
+std::vector<long long> decode_utf8_tokens(
+    const std::vector<long long>& tokens,
+    std::size_t start,
+    std::size_t byte_len
+) {
+    std::vector<long long> codepoints;
+    codepoints.reserve(byte_len);
+    std::size_t offset = 0;
+    const auto read_byte = [&](std::size_t pos) -> unsigned int {
+        const long long raw = tokens[start + pos];
+        if (raw < 0 || raw > 255) {
+            throw Error("PUSH_STR UTF-8 byte out of range");
+        }
+        return static_cast<unsigned int>(raw);
+    };
+    while (offset < byte_len) {
+        const unsigned int b0 = read_byte(offset);
+        if (b0 < 0x80U) {
+            codepoints.push_back(static_cast<long long>(b0));
+            offset += 1;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (offset + 1 >= byte_len) {
+                throw Error("truncated UTF-8 sequence in PUSH_STR");
+            }
+            const unsigned int b1 = read_byte(offset + 1);
+            if ((b1 & 0xC0U) != 0x80U) {
+                throw Error("invalid UTF-8 continuation byte in PUSH_STR");
+            }
+            const unsigned int cp = ((b0 & 0x1FU) << 6) | (b1 & 0x3FU);
+            codepoints.push_back(static_cast<long long>(cp));
+            offset += 2;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (offset + 2 >= byte_len) {
+                throw Error("truncated UTF-8 sequence in PUSH_STR");
+            }
+            const unsigned int b1 = read_byte(offset + 1);
+            const unsigned int b2 = read_byte(offset + 2);
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) {
+                throw Error("invalid UTF-8 continuation byte in PUSH_STR");
+            }
+            if ((b0 == 0xE0U && b1 < 0xA0U) || (b0 == 0xEDU && b1 >= 0xA0U)) {
+                throw Error("overlong or surrogate UTF-8 sequence in PUSH_STR");
+            }
+            const unsigned int cp = ((b0 & 0x0FU) << 12) | ((b1 & 0x3FU) << 6) | (b2 & 0x3FU);
+            codepoints.push_back(static_cast<long long>(cp));
+            offset += 3;
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (offset + 3 >= byte_len) {
+                throw Error("truncated UTF-8 sequence in PUSH_STR");
+            }
+            const unsigned int b1 = read_byte(offset + 1);
+            const unsigned int b2 = read_byte(offset + 2);
+            const unsigned int b3 = read_byte(offset + 3);
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) {
+                throw Error("invalid UTF-8 continuation byte in PUSH_STR");
+            }
+            if ((b0 == 0xF0U && b1 < 0x90U) || (b0 == 0xF4U && b1 >= 0x90U)) {
+                throw Error("overlong or out-of-range UTF-8 sequence in PUSH_STR");
+            }
+            const unsigned int cp =
+                ((b0 & 0x07U) << 18) | ((b1 & 0x3FU) << 12) | ((b2 & 0x3FU) << 6) | (b3 & 0x3FU);
+            codepoints.push_back(static_cast<long long>(cp));
+            offset += 4;
+        } else {
+            throw Error("invalid UTF-8 leading byte in PUSH_STR");
+        }
+    }
+    return codepoints;
+}
+
 Program decode(const std::vector<long long>& tokens) {
     Program program;
     if (tokens.empty()) {
         return program;
     }
-    if (tokens.size() < 2 || tokens[0] != kMagicPrefix || tokens[1] != kFormatVersion) {
-        throw Error("expected SpaceLang v1 header (55, 1)");
+    if (tokens.size() < 2
+        || tokens[0] != kMagicPrefix
+        || tokens[1] < kMinFormatVersion
+        || tokens[1] > kFormatVersion) {
+        throw Error("expected SpaceLang v1/v2 header (55, 1|2)");
     }
+    const long long version = tokens[1];
     std::size_t index = 2;
     while (index < tokens.size()) {
         const long long op = tokens[index++];
@@ -1036,9 +1111,18 @@ Program decode(const std::vector<long long>& tokens) {
             if (length < 0 || static_cast<std::size_t>(length) > tokens.size() - index) {
                 throw Error("truncated PUSH_STR instruction");
             }
-            instr.args.push_back(length);
-            for (long long offset = 0; offset < length; ++offset) {
-                instr.args.push_back(tokens[index++]);
+            if (version == 2) {
+                const auto cps = decode_utf8_tokens(tokens, index, static_cast<std::size_t>(length));
+                index += static_cast<std::size_t>(length);
+                instr.args.push_back(static_cast<long long>(cps.size()));
+                for (const long long cp : cps) {
+                    instr.args.push_back(cp);
+                }
+            } else {
+                instr.args.push_back(length);
+                for (long long offset = 0; offset < length; ++offset) {
+                    instr.args.push_back(tokens[index++]);
+                }
             }
         } else if (op == 10 || op == 11 || op == 12 || op == 23) {  // JMP/JZ/JNZ/FOR_ITER
             if (index >= tokens.size()) {

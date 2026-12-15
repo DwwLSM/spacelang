@@ -1,0 +1,164 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "aot_runtime_standalone.hpp"
+
+namespace {
+
+constexpr std::int64_t kI64Min = std::numeric_limits<std::int64_t>::min();
+constexpr std::int64_t kI64Max = std::numeric_limits<std::int64_t>::max();
+
+TEST(AotStandaloneArithmetic, CheckedAndFastInt64) {
+    EXPECT_EQ(sp::add_checked(10, 32), 42);
+    EXPECT_EQ(sp::sub_checked(10, 32), -22);
+    EXPECT_EQ(sp::mul_checked(-6, 7), -42);
+    EXPECT_EQ(sp::add_fast(10, 32), 42);
+    EXPECT_EQ(sp::sub_fast(10, 32), -22);
+    EXPECT_EQ(sp::mul_fast(-6, 7), -42);
+
+    EXPECT_THROW(sp::add_checked(kI64Max, 1), sp::Error);
+    EXPECT_THROW(sp::add_checked(kI64Min, -1), sp::Error);
+    EXPECT_THROW(sp::sub_checked(kI64Min, 1), sp::Error);
+    EXPECT_THROW(sp::sub_checked(kI64Max, -1), sp::Error);
+    EXPECT_THROW(sp::mul_checked(kI64Min, -1), sp::Error);
+    EXPECT_THROW(sp::mul_checked(kI64Max, 2), sp::Error);
+}
+
+TEST(AotStandaloneArithmetic, PythonFloorDivModAndTrueDiv) {
+    EXPECT_EQ(sp::floordiv_i64(7, 2), 3);
+    EXPECT_EQ(sp::floordiv_i64(-7, 2), -4);
+    EXPECT_EQ(sp::floordiv_i64(7, -2), -4);
+    EXPECT_EQ(sp::floordiv_i64(-7, -2), 3);
+    EXPECT_EQ(sp::mod_i64(-7, 2), 1);
+    EXPECT_EQ(sp::mod_i64(7, -2), -1);
+    EXPECT_EQ(sp::mod_i64(-7, -2), -1);
+    EXPECT_DOUBLE_EQ(sp::truediv_i64(7, 2), 3.5);
+
+    EXPECT_THROW(sp::floordiv_i64(1, 0), sp::Error);
+    EXPECT_THROW(sp::floordiv_i64(kI64Min, -1), sp::Error);
+    EXPECT_EQ(sp::mod_i64(kI64Min, -1), 0);
+    EXPECT_THROW(sp::mod_i64(1, 0), sp::Error);
+    EXPECT_THROW(sp::truediv_i64(1, 0), sp::Error);
+    EXPECT_THROW(sp::truediv_f64(1.0, 0.0), sp::Error);
+}
+
+TEST(AotStandaloneArithmetic, ShiftsPowersAndMathErrors) {
+    EXPECT_EQ(sp::lshift_checked(1, 62), (std::int64_t{1} << 62));
+    EXPECT_EQ(sp::lshift_checked(-1, 63), kI64Min);
+    EXPECT_EQ(sp::lshift_checked(0, 1000), 0);
+    EXPECT_THROW(sp::lshift_checked(2, 62), sp::Error);
+    EXPECT_THROW(sp::lshift_checked(1, 63), sp::Error);
+    EXPECT_THROW(sp::lshift_checked(1, -1), sp::Error);
+
+    EXPECT_EQ(sp::rshift_i64(16, 2), 4);
+    EXPECT_EQ(sp::rshift_i64(-1, 100), -1);
+    EXPECT_EQ(sp::rshift_i64(42, 100), 0);
+    EXPECT_THROW(sp::rshift_i64(1, -1), sp::Error);
+
+    EXPECT_EQ(sp::invert_i64(0), -1);
+    EXPECT_EQ(sp::invert_i64(-1), 0);
+    EXPECT_EQ(sp::invert_i64(41), -42);
+
+    const sp::Value p_int = sp::binop(17, sp::Value::from_int(2), sp::Value::from_int(10));
+    ASSERT_EQ(p_int.tag, sp::Tag::Int);
+    EXPECT_EQ(p_int.num.i, 1024);
+
+    const sp::Value p_neg = sp::binop(17, sp::Value::from_int(2), sp::Value::from_int(-2));
+    ASSERT_EQ(p_neg.tag, sp::Tag::Float);
+    EXPECT_DOUBLE_EQ(p_neg.num.f, 0.25);
+
+    EXPECT_THROW(sp::binop(17, sp::Value::from_float(0.0), sp::Value::from_float(-1.0)), sp::Error);
+    EXPECT_THROW(sp::binop(17, sp::Value::from_int(2), sp::Value::from_int(63)), sp::Error);
+    EXPECT_THROW(sp::sqrt_checked(-1.0), sp::Error);
+    EXPECT_THROW(sp::log_checked(0.0), sp::Error);
+    EXPECT_THROW(sp::log_checked(-5.0), sp::Error);
+}
+
+TEST(AotStandaloneSequences, EmptySequenceRepetitionIsO1AndBounded) {
+    const sp::Value huge = sp::Value::from_int(std::int64_t{1} << 62);
+    const sp::Value neg = sp::Value::from_int(-5);
+
+    const sp::Value empty_str = sp::binop(3, sp::make_str(""), huge);
+    ASSERT_EQ(empty_str.tag, sp::Tag::Str);
+    EXPECT_TRUE(sp::as_str(empty_str).text.empty());
+
+    const sp::Value empty_list = sp::binop(3, sp::make_list(), huge);
+    ASSERT_EQ(empty_list.tag, sp::Tag::List);
+    EXPECT_TRUE(sp::as_list(empty_list).items.empty());
+
+    const sp::Value empty_tuple = sp::binop(3, sp::make_tuple(), huge);
+    ASSERT_EQ(empty_tuple.tag, sp::Tag::Tuple);
+    EXPECT_TRUE(sp::as_tuple(empty_tuple).items.empty());
+
+    const sp::Value neg_rep = sp::binop(3, sp::make_str("abc"), neg);
+    ASSERT_EQ(neg_rep.tag, sp::Tag::Str);
+    EXPECT_TRUE(sp::as_str(neg_rep).text.empty());
+
+    const sp::Value rep_str = sp::binop(3, sp::make_str("ab"), sp::Value::from_int(3));
+    ASSERT_EQ(rep_str.tag, sp::Tag::Str);
+    EXPECT_EQ(sp::as_str(rep_str).text, "ababab");
+
+    const sp::Value max_i64 = sp::Value::from_int(kI64Max);
+    EXPECT_THROW(sp::binop(3, sp::make_str("abc"), max_i64), sp::Error);
+    EXPECT_THROW(
+        sp::binop(
+            3,
+            sp::make_list({sp::Value::from_int(1), sp::Value::from_int(2), sp::Value::from_int(3)}),
+            max_i64
+        ),
+        sp::Error
+    );
+}
+
+TEST(AotStandaloneContainers, CyclicEqualityTerminatesSafely) {
+    sp::Value a = sp::make_list();
+    sp::as_list(a).items.push_back(a);
+    EXPECT_TRUE(sp::values_equal(a, a));
+
+    sp::Value b = sp::make_list();
+    sp::as_list(b).items.push_back(sp::Value::from_int(1));
+    EXPECT_FALSE(sp::values_equal(a, b));
+
+    // Break self-referential shared_ptr cycle so LeakSanitizer reports zero leaks.
+    sp::as_list(a).items.clear();
+}
+
+TEST(AotStandaloneContainers, SelfMutationsUtf8AndBuiltins) {
+    // list.extend(self) snapshots elements first instead of invalidating iterators.
+    sp::Value xs = sp::make_list({sp::Value::from_int(1), sp::Value::from_int(2)});
+    sp::list_extend(xs, xs);
+    EXPECT_EQ(sp::length_of(xs), 4u);
+    EXPECT_EQ(sp::as_list(xs).items[2].num.i, 1);
+    EXPECT_EQ(sp::as_list(xs).items[3].num.i, 2);
+
+    // dict.update(self) succeeds cleanly.
+    sp::Value d = sp::make_dict();
+    sp::dict_set_val(d, sp::make_str("k"), sp::Value::from_int(9));
+    sp::dict_update(d, d, false);
+    EXPECT_EQ(sp::length_of(d), 1u);
+
+    // UTF-8 codepoint indexing, length, and emoji support.
+    const std::string emoji_utf8 = "a\xE4\xB8\xAD\xF0\x9F\x9A\x80";  // "a中🚀"
+    const sp::Value s = sp::make_str(emoji_utf8);
+    EXPECT_EQ(sp::length_of(s), 3u);
+    EXPECT_EQ(sp::as_str(sp::index_get(s, sp::Value::from_int(1))).text, "\xE4\xB8\xAD");
+    EXPECT_EQ(sp::as_str(sp::index_get(s, sp::Value::from_int(-1))).text, "\xF0\x9F\x9A\x80");
+
+    // Set equality is order-independent.
+    const sp::Value s1 = sp::make_set_from({sp::Value::from_int(1), sp::Value::from_int(2)});
+    const sp::Value s2 = sp::make_set_from({sp::Value::from_int(2), sp::Value::from_int(1)});
+    EXPECT_TRUE(sp::values_equal(s1, s2));
+
+    // Error handling on invalid conversions and bad indices.
+    EXPECT_THROW(sp::builtin_int({sp::make_str("")}), sp::Error);
+    EXPECT_THROW(sp::builtin_float({sp::make_str("")}), sp::Error);
+    EXPECT_THROW(sp::index_get(xs, sp::Value::from_float(1.5)), sp::Error);
+    EXPECT_THROW(sp::call_method(sp::make_str("a,b"), "split", {sp::Value::from_int(123)}), sp::Error);
+}
+
+}  // namespace

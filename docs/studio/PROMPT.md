@@ -1023,7 +1023,7 @@ Must not touch:
 spacelang/pyfront.py  spacelang/asm.py  spacelang/encoder.py  spacelang/decoder.py
 spacelang/disasm.py   spacelang/ir.py   spacelang/vm_*.py     spacelang/lexer.py
 spacelang/parser.py   spacelang/names.py
-csrc/**  native/**  benchmarks/**  remotion/**  tests/test_0*/  tests/test_m*.py
+csrc/**  native/**  benchmarks/**  remotion/**  tests/test_m*.py
 .github/workflows/**
 pyproject.toml        (no new dependencies; scripts section unchanged)
 ```

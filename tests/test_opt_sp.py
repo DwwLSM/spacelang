@@ -912,3 +912,70 @@ def test_batch4_opt_sp_html_and_js_bug_fixes():
         assert res.returncode == 0, res.stdout + res.stderr
 
 
+def test_check_distribution_verifies_license_and_classifiers(tmp_path: Path):
+    import io
+    import tarfile
+    import zipfile
+
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    spec = importlib.util.spec_from_file_location(
+        "_check_distribution", tools / "check_distribution.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    classifiers = mod._expected_classifiers()
+    assert "License :: OSI Approved :: MIT License" in classifiers
+    assert len(classifiers) >= 15
+    license_bytes = (Path(__file__).resolve().parents[1] / "LICENSE").read_bytes()
+    meta_text = (
+        "Metadata-Version: 2.3\nName: spacelanguage\nVersion: 0.2.5\n"
+        + "".join(f"Classifier: {c}\n" for c in classifiers)
+    )
+
+    # 1. Valid wheel passes; wheel missing LICENSE or a classifier fails.
+    good_whl = tmp_path / "spacelanguage-0.2.5-py3-none-any.whl"
+    with zipfile.ZipFile(good_whl, "w") as zf:
+        zf.writestr("spacelang/opt_sp/static/dummy.txt", b"ok")
+        zf.writestr("spacelanguage-0.2.5.dist-info/METADATA", meta_text.encode("utf-8"))
+        zf.writestr("spacelanguage-0.2.5.dist-info/licenses/LICENSE", license_bytes)
+    assert mod.check_archive(good_whl, required_static={"dummy.txt"}, expected_classifiers=classifiers) == []
+
+    bad_whl = tmp_path / "bad-0.2.5-py3-none-any.whl"
+    with zipfile.ZipFile(bad_whl, "w") as zf:
+        zf.writestr("spacelang/opt_sp/static/dummy.txt", b"ok")
+        zf.writestr("spacelanguage-0.2.5.dist-info/METADATA", b"Metadata-Version: 2.3\nName: spacelanguage\n")
+    errs = mod.check_archive(bad_whl, required_static={"dummy.txt"}, expected_classifiers=classifiers)
+    assert any("MIT LICENSE" in e for e in errs)
+    assert any("missing Classifier:" in e for e in errs)
+
+    # 2. Valid sdist passes; sdist bundling excluded tests/cpp/ fails.
+    good_sdist = tmp_path / "spacelanguage-0.2.5.tar.gz"
+    with tarfile.open(good_sdist, "w:gz") as tf:
+        for arcname, payload in (
+            ("spacelanguage-0.2.5/PKG-INFO", meta_text.encode("utf-8")),
+            ("spacelanguage-0.2.5/LICENSE", license_bytes),
+            ("spacelanguage-0.2.5/spacelang/opt_sp/static/dummy.txt", b"ok"),
+        ):
+            info = tarfile.TarInfo(arcname)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    assert mod.check_archive(good_sdist, required_static={"dummy.txt"}, expected_classifiers=classifiers) == []
+
+    bad_sdist = tmp_path / "bad-0.2.5.tar.gz"
+    with tarfile.open(bad_sdist, "w:gz") as tf:
+        for arcname, payload in (
+            ("spacelanguage-0.2.5/PKG-INFO", meta_text.encode("utf-8")),
+            ("spacelanguage-0.2.5/LICENSE", license_bytes),
+            ("spacelanguage-0.2.5/spacelang/opt_sp/static/dummy.txt", b"ok"),
+            ("spacelanguage-0.2.5/tests/cpp/test_exec_ir.cpp", b"// excluded"),
+        ):
+            info = tarfile.TarInfo(arcname)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    sdist_errs = mod.check_archive(bad_sdist, required_static={"dummy.txt"}, expected_classifiers=classifiers)
+    assert any("tests/cpp/" in e for e in sdist_errs)
+
+
+

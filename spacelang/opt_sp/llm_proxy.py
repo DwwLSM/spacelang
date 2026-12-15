@@ -1076,14 +1076,15 @@ def generated_core_reference() -> str:
     modules = ", ".join(f"{mid}:{name}" for mid, name in MODULE_LEGEND.items())
 
     return (
-        "### Generated Core IR v1 Reference (authoritative from spacelang/ir.py)\n\n"
-        f"- `.sp` v1 wire format: starts with magic header `[SP_MAGIC_PREFIX={SP_MAGIC_PREFIX}, "
-        f"SP_FORMAT_VERSION={SP_FORMAT_VERSION}]` (55 spaces, then 1 space). `PUSH_INT` uses "
-        f"zigzag signed ints; jumps (`JMP`, `JZ`, `JNZ`, `FOR_ITER`, `TRY`) use zigzag relative "
-        f"offsets; embedded name table marker is `{NAME_TABLE_MARKER}` (49 spaces). Legacy v0 "
-        "files (without leading 55 spaces, using `USER_FUNC_ID_BASE = 10000` and marker `53`) "
-        "are auto-detected and lifted by `compat_v0.py`.\n"
-        f"- v1 Opcodes (0..{len(OPCODE_SPECS) - 1}): " + "; ".join(op_lines) + ".\n"
+        "### Generated Core IR Reference (authoritative from spacelang/ir.py)\n\n"
+        f"- `.sp` v{SP_FORMAT_VERSION} wire format: starts with magic header `[SP_MAGIC_PREFIX={SP_MAGIC_PREFIX}, "
+        f"SP_FORMAT_VERSION={SP_FORMAT_VERSION}]` (55 spaces, then {SP_FORMAT_VERSION} spaces). `PUSH_STR` encodes "
+        "Unicode scalar strings as UTF-8 byte tokens (`0..255` spaces per byte, supporting full Unicode including "
+        "emoji/astral characters); `PUSH_INT` uses zigzag signed ints; jumps (`JMP`, `JZ`, `JNZ`, `FOR_ITER`, `TRY`) "
+        f"use zigzag relative offsets; embedded name table marker is `{NAME_TABLE_MARKER}` (49 spaces). Earlier `.sp` "
+        "v1 (`[55, 1]`, raw code points) and legacy v0 files (without leading 55 spaces, using "
+        "`USER_FUNC_ID_BASE = 10000` and marker `53`) are auto-detected by `parser.py` / `compat_v0.py`.\n"
+        f"- Opcodes (0..{len(OPCODE_SPECS) - 1}): " + "; ".join(op_lines) + ".\n"
         f"- Binary `OP <code>` (1..22): {binops}.\n"
         f"- Builtins `CALL_BUILTIN <id> <nargs>` (0..30): {builtins}.\n"
         f"- Stack `STACK <code>`: {stack_ops}.\n"

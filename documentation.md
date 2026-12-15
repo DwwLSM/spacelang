@@ -135,9 +135,9 @@ Representing programs or hidden payloads exclusively with whitespace characters 
 
 ### What SpaceLang adds beyond Whitespace
 
-SpaceLang does not claim novelty for encoding instructions in whitespace; in fact, its unary space-count encoding is deliberately simpler and significantly larger per token than Whitespace's binary `{space, tab}` encoding (for instance, integer literals above `32767` and Unicode characters above `U+FFFF` exceed `MAX_LINE = 65535` unless transformed or avoided). SpaceLang's contribution is the **full systems and developer-tooling pipeline** built around the format:
+SpaceLang does not claim novelty for encoding instructions in whitespace; in fact, its unary space-count encoding is deliberately simpler and significantly larger per token than Whitespace's binary `{space, tab}` encoding (for instance, integer literals above `32767` exceed `MAX_LINE = 65535` unless transformed with `--compress-source`, while `.sp` v2 UTF-8 byte-encoding keeps every string payload byte within `0..255` spaces so full Unicode including CJK and astral emoji fits compactly). SpaceLang's contribution is the **full systems and developer-tooling pipeline** built around the format:
 
-1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, bitwise operations, and `*args`/`**kwargs` into a contiguous 49-opcode stack-machine Core IR (`0..48`, with `49` as the embedded name-table trailer and `[55, 1]` as the v1 whitespace magic header; legacy v0 `.sp` files are automatically lifted via `compat_v0.py`), paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
+1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, bitwise operations, and `*args`/`**kwargs` into a contiguous 49-opcode stack-machine Core IR (`0..48`, with `49` as the embedded name-table trailer and `[55, 2]` as the canonical v2 whitespace magic header with UTF-8 `PUSH_STR`; v1 `[55, 1]` and legacy v0 `.sp` files are automatically decoded/lifted), paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
 2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++17 engine (`csrc/`), alongside a standalone Python-free C++17 runner (`native/spvm.cpp`).
 3. **Verified runtime and compiler bootstrapping:** Both a self-hosted interpreter (`bootstrap/sp_vm.sp`, demonstrated to depth 2) and a standalone self-hosting compiler (`native/spc.py` embedded in `compiler.exe`) that reproduces itself to a byte-identical fixed point (`stage2 == stage3`).
 4. **Browser-based visual debugging and verified sync:** The `OPT_SP` web debugger and `/studio` workspace run the reference toolchain in-browser via Pyodide, visualizing stacks, frames, and heap objects step by step and gating optional LLM-assisted Python mirror rewrites behind a two-tier verifier (exact instruction equality first, followed by sandboxed differential behavioral testing on generated inputs).
@@ -491,11 +491,12 @@ this single Core IR by `spacelang/compat_v0.py`.
 
 Marker `49` (`NAME_TABLE_MARKER = 49`) is **not** an executable instruction: it
 marks the optional embedded JSON name-table trailer immediately after `HALT` in
-v1 `.sp` files. Prefix token `55` (`SP_MAGIC_PREFIX = 55`) followed by `1`
-(`SP_FORMAT_VERSION = 1`) is the v1 whitespace-only file header. Legacy v0 files
-(starting directly with a v0 opcode in `0..52` or `54` and using marker `53`)
-are auto-detected by `spacelang/parser.py` and lifted by `spacelang/compat_v0.py`
-(full v0 specification in [LEGACY_V0.md](LEGACY_V0.md)).
+versioned `.sp` files. Prefix token `55` (`SP_MAGIC_PREFIX = 55`) followed by
+`2` (`SP_FORMAT_VERSION = 2`) is the canonical v2 whitespace-only file header
+(UTF-8 byte-encoded `PUSH_STR`); earlier v1 `[55, 1]` files (raw code points)
+and legacy v0 files (starting directly with a v0 opcode in `0..52` or `54` and
+using marker `53`) are auto-detected by `spacelang/parser.py` and lifted by
+`spacelang/compat_v0.py` (full v0 specification in [LEGACY_V0.md](LEGACY_V0.md)).
 
 ### Binary operation IDs
 
@@ -560,9 +561,12 @@ integer value is the number of spaces in that run. The newline terminates a
 token; instructions are reconstructed from opcode IDs and the known number of
 operands for each opcode.
 
-Every canonical v1 `.sp` file begins with the two-token whitespace magic header
-`55, 1` (`SP_MAGIC_PREFIX = 55`, `SP_FORMAT_VERSION = 1`). Files without this
-header are automatically treated as legacy v0 and lifted into v1 Core IR by
+Every canonical v2 `.sp` file begins with the two-token whitespace magic header
+`55, 2` (`SP_MAGIC_PREFIX = 55`, `SP_FORMAT_VERSION = 2`) and encodes `PUSH_STR`
+payloads as UTF-8 bytes (`0..255` spaces per byte, supporting full Unicode
+`U+0000..U+10FFFF` excluding lone surrogates). Earlier v1 `[55, 1]` streams (raw
+code points) are also accepted, and files without the leading `55` header are
+automatically treated as legacy v0 and lifted into Core IR by
 `spacelang/compat_v0.py` (see [LEGACY_V0.md](LEGACY_V0.md) for the complete v0
 token layout and migration details).
 
@@ -587,11 +591,11 @@ STACK 3
 HALT
 ```
 
-has token groups (preceded by the `[55, 1]` header):
+has token groups (preceded by the `[55, 2]` header):
 
 | Assembly | Tokens |
 | --- | --- |
-| *(v1 header)* | `55, 1` |
+| *(v2 header)* | `55, 2` |
 | `PUSH_INT 2` | `1, 4` |
 | `PUSH_INT 3` | `1, 6` |
 | `OP 1` | `6, 1` |
@@ -1282,7 +1286,6 @@ also kept in `test_spaclang/`.
 | `tests/test_main.py` | Command-line behavior and program file handling. |
 | `tests/test_opt_sp.py` | Trace API and debugger server smoke tests. |
 | `tests/test_quine.py` | Python and SpaceLang quine generation. |
-| `tests/test_0/`, `tests/test_quine/`, `test_spaclang/` | Example programs and round-trip/format fixtures. |
 
 ### Continuous integration
 
@@ -1337,9 +1340,10 @@ they are already implemented:
 - Improve diagnostics to identify unsupported syntax and parameter errors with
   precise source spans.
 - Extend native/reference differential tests whenever VM features change.
-- Keep `.sp` wire format evolution explicitly versioned via the `[55, 1]` magic
-  header and isolated entry-point lifters (see [LEGACY_V0.md](LEGACY_V0.md) for
-  how v0 is preserved without complicating VM hot loops).
+- Keep `.sp` wire format evolution explicitly versioned via the `[55, <version>]`
+  magic header (currently v2 `[55, 2]`) and isolated entry-point lifters (see
+  [LEGACY_V0.md](LEGACY_V0.md) for how v0 is preserved without complicating VM
+  hot loops).
 - Expand installed-wheel tests to cover user-facing CLI behavior and execution,
   in addition to the current native-extension and OPT_SP asset smoke checks.
 - Document platform/compiler combinations for the C++ extension and benchmark

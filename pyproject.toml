@@ -69,10 +69,12 @@ sdist.include = [
 sdist.exclude = [
   "remotion/**",
   "build/**",
+  "build-cpp-tests/**",
   "dist/**",
   "wheelhouse/**",
   "benchmarks/**",
   "docs/**",
+  "tests/cpp/**",
   "native/*.exe",
   "native/spvm",
   "native/compiler",

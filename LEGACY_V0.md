@@ -1,8 +1,8 @@
 # SpaceLang Legacy Format Reference (`.sp` v0)
 
-This document preserves the complete specification of **SpaceLang `.sp` v0** (the original wire format and opcode table used in versions `0.1.0` through `0.2.5`) and explains how it maps to the canonical **v1 Core IR** (`[55, 1]`).
+This document preserves the complete specification of **SpaceLang `.sp` v0** (the original wire format and opcode table used in versions `0.1.0` through `0.2.5`) and explains how it maps to the canonical Core IR (encoded as `.sp` v1 `[55, 1]` and v2 `[55, 2]` with UTF-8 `PUSH_STR`).
 
-> **Looking for the current format?** See [documentation.md](documentation.md#instruction-set-reference) for the canonical v1 Core IR (`0..48`), `[55, 1]` magic header, and zig-zag relative jumps.
+> **Looking for the current format?** See [documentation.md](documentation.md#instruction-set-reference) for the canonical Core IR (`0..48`), `[55, 2]` v2 magic header (UTF-8 byte-encoded `PUSH_STR`), and zig-zag relative jumps.
 
 ---
 
@@ -31,10 +31,10 @@ In SpaceLang's unary whitespace encoding, every numeric token `N` is serialized 
 
 The Python toolchain (`spacelang run`, `spacelang disasm`, `decode()`, `parse()`, `assemble()`, OPT_SP, and `verify_behavioral`) continues to load and run legacy v0 `.sp` files and v0 `.spasm` listings automatically:
 
-- **Unambiguous detection:** Every v1 `.sp` file starts with the two-token whitespace magic header `55, 1` (`SP_MAGIC_PREFIX = 55`, `SP_FORMAT_VERSION = 1`). Because every valid v0 `.sp` file begins with an opcode in `0..52` or `54`, any non-empty stream whose first token is not `55` is automatically routed to `spacelang/compat_v0.py`.
-- **Strict error on bad headers:** A truncated `[55]` stream or unknown version `[55, != 1]` raises `ParseError` rather than falling back to v0.
-- **Single-IR isolation:** `spacelang/compat_v0.py` lifts v0 tokens (and v0 `.spasm` mnemonics) into the single canonical v1 `Program` at the entry boundary. Neither `peephole.py`, `vm_py.py`, `equivalence.py`, nor `csrc/vm.cpp` contains any v0 special cases.
-- **Standalone/self-hosted runtimes are v1-only:** `native/spvm.cpp` and `bootstrap/sp_vm.py` intentionally accept only canonical v1 `[55, 1]` files to stay lightweight. To upgrade an old v0 `.sp` file to v1:
+- **Unambiguous detection:** Versioned `.sp` files start with the two-token whitespace magic header `55, <version>` (`SP_MAGIC_PREFIX = 55`; currently v2 `[55, 2]`, with v1 `[55, 1]` also supported). Because every valid v0 `.sp` file begins with an opcode in `0..52` or `54`, any non-empty stream whose first token is not `55` is automatically routed to `spacelang/compat_v0.py`.
+- **Strict error on bad headers:** A truncated `[55]` stream or unknown version `[55, version]` (outside `{1, 2}`) raises `ParseError` rather than falling back to v0.
+- **Single-IR isolation:** `spacelang/compat_v0.py` lifts v0 tokens (and v0 `.spasm` mnemonics) into the single canonical Core IR `Program` at the entry boundary. Neither `peephole.py`, `vm_py.py`, `equivalence.py`, nor `csrc/vm.cpp` contains any v0 special cases.
+- **Standalone/self-hosted runtimes accept v1 and v2 only:** `native/spvm.cpp` and `bootstrap/sp_vm.py` accept `[55, 1]` and `[55, 2]` files to stay lightweight. To upgrade an old v0 `.sp` file to v2:
 
 ```python
 from pathlib import Path
@@ -206,5 +206,5 @@ Backward compatibility is continuously verified against real v0 `.sp` artifacts 
 - `tests/fixtures/v0/fib.sp`
 - `tests/fixtures/v0/collections.sp`
 - `tests/fixtures/v0/closure.sp`
-- `tests/test_quine/quine.sp` (v0 quine with `.names.json` sidecar)
+- `tests/fixtures/v0/quine.sp` (v0 quine with `.names.json` sidecar)
 - `tests/test_compat_v0.py` (covers frozen fixtures, handcrafted v0 opcodes `LOAD_ARG`/`SETUP_WITH`/all 5 `MAKE_CLOSURE*`/`UNARY_INVERT = 54`/`CALL 1000..5000`, `17..30` anti-aliasing, bad magic headers `[55]`/`[55, 2]`, v0 `.spasm` lifting, `py == cpp` parity, and `verify_behavioral` between v0 and v1 builds)

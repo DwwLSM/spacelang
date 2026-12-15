@@ -16,7 +16,7 @@ def test_import_and_ir_basics():
     assert OP.UNARY_INVERT == 34
     assert NAME_TABLE_MARKER == 49
     assert SP_MAGIC_PREFIX == 55
-    assert SP_FORMAT_VERSION == 1
+    assert SP_FORMAT_VERSION == 2
     assert NAME_TABLE_MARKER not in {int(op) for op in OP}
     assert SP_MAGIC_PREFIX not in {int(op) for op in OP}
     assert len(OP) == 49
