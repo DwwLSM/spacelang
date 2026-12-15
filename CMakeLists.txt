@@ -1,15 +1,56 @@
 cmake_minimum_required(VERSION 3.18)
 project(spacelang_cpp LANGUAGES CXX)
 
-find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
-find_package(pybind11 CONFIG REQUIRED)
+option(SPACELANG_BUILD_PYTHON_EXT "Build the _spacelang_cpp Python extension module" ON)
+option(SPACELANG_BUILD_CPP_TESTS "Build standalone GoogleTest C++17 unit tests" OFF)
+option(SPACELANG_CPP_TESTS_SANITIZERS "Enable ASan/UBSan on spacelang_cpp_tests (GCC/Clang)" OFF)
 
-pybind11_add_module(_spacelang_cpp MODULE
-    csrc/binding.cpp
-    csrc/lowering.cpp
-    csrc/sandbox.cpp
-    csrc/vm.cpp
-)
-target_compile_features(_spacelang_cpp PRIVATE cxx_std_17)
-target_include_directories(_spacelang_cpp PRIVATE csrc)
-install(TARGETS _spacelang_cpp LIBRARY DESTINATION spacelang)
+if(SPACELANG_BUILD_PYTHON_EXT)
+    find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
+    find_package(pybind11 CONFIG REQUIRED)
+
+    pybind11_add_module(_spacelang_cpp MODULE
+        csrc/binding.cpp
+        csrc/lowering.cpp
+        csrc/sandbox.cpp
+        csrc/vm.cpp
+    )
+    target_compile_features(_spacelang_cpp PRIVATE cxx_std_17)
+    target_include_directories(_spacelang_cpp PRIVATE csrc)
+    install(TARGETS _spacelang_cpp LIBRARY DESTINATION spacelang)
+endif()
+
+if(SPACELANG_BUILD_CPP_TESTS)
+    include(FetchContent)
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        googletest
+        GIT_REPOSITORY https://github.com/google/googletest.git
+        GIT_TAG v1.15.2
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(googletest)
+
+    enable_testing()
+    include(GoogleTest)
+
+    add_executable(spacelang_cpp_tests
+        tests/cpp/test_aot_standalone.cpp
+        tests/cpp/test_exec_ir.cpp
+        tests/cpp/test_sandbox_helpers.cpp
+    )
+    target_compile_features(spacelang_cpp_tests PRIVATE cxx_std_17)
+    target_include_directories(spacelang_cpp_tests PRIVATE csrc native)
+    if(MSVC)
+        target_compile_options(spacelang_cpp_tests PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(spacelang_cpp_tests PRIVATE -Wall -Wextra)
+        if(SPACELANG_CPP_TESTS_SANITIZERS)
+            target_compile_options(spacelang_cpp_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(spacelang_cpp_tests PRIVATE -fsanitize=address,undefined)
+        endif()
+    endif()
+    target_link_libraries(spacelang_cpp_tests PRIVATE GTest::gtest_main)
+    gtest_discover_tests(spacelang_cpp_tests)
+endif()
