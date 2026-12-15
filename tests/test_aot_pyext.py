@@ -676,3 +676,144 @@ def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: p
         mp.setattr(aot_driver.os, "getuid", lambda: 1000, raising=False)
         aot_driver._ensure_private_cache_dir(posix_dir, enforce_mode=True)
     assert events == ["lstat", "chmod", "lstat"]
+
+
+def test_pr1a_aot_type_inference_runtime_and_cfg_hardening(tmp_path: Path):
+    """PR 1A regressions: UNINIT->ANY widening, re-entrancy, concat, kwargs, long str, CFG checks."""
+    from spacelang.aot.cfg_ir import lower_program_to_mid_ir
+    from spacelang.aot.codegen_cpp import _cpp_str_literal, emit_cpp_from_mid
+    from spacelang.aot.driver import AOTError
+    from spacelang.aot.types import ValType, infer_module_types
+    from spacelang.ir import Instr, OP, Program
+
+    # 1. Post-fixpoint UNINIT -> ANY widening must re-propagate to return_type / reg_types.
+    prog_uninit = compile_py("def f(x):\n    if 0:\n        x = 1\n    return x\n")
+    mid_uninit = lower_program_to_mid_ir(prog_uninit)
+    types_uninit = infer_module_types(mid_uninit, target="pyext", int_mode="fast-i64")
+    fn_info = next(info for fid, info in types_uninit.func_types.items() if fid >= 0)
+    assert fn_info.return_type == ValType.ANY
+
+    if _has_cxx():
+        out_u = default_output_path("sp_pr1a_uninit", "pyext", tmp_path)
+        res_u = build_aot(
+            prog_uninit,
+            AOTOptions(
+                target="pyext",
+                int_mode="fast-i64",
+                optimize_ir=False,
+                output_path=out_u,
+                module_name="sp_pr1a_uninit",
+            ),
+        )
+        assert res_u.warnings == []
+        mod_u = load_pyext_module(out_u, "sp_pr1a_uninit")
+        mod_u.run()
+        assert mod_u.call_fn(0, "hello") == "hello"
+
+        # 2. Re-entrant mod.run() from a Python callback raises RuntimeError instead of corrupting globals.
+        mod_reenter, _ = _build_and_load_pyext(
+            compile_py("x = 1\ncb()\n"),
+            tmp_path,
+            mod_name="sp_pr1a_reenter",
+        )
+        with pytest.raises(RuntimeError, match="re-entrant"):
+            mod_reenter.run({"cb": lambda: mod_reenter.run()})
+        # Subsequent non-reentrant call succeeds cleanly (RAII guard reset).
+        _, g_after = mod_reenter.run({"cb": lambda: None})
+        assert g_after["x"] == 1
+
+        # 3. Duplicate **kwargs raises TypeError; OP.CONCAT preserves bytearray and rejects mixed bytes+bytearray.
+        mod_rt, _ = _build_and_load_pyext(
+            compile_py(
+                "def f(a=0, **kw):\n    return (a, kw)\n"
+                "def call_dup(d):\n    return f(a=1, **d)\n"
+            ),
+            tmp_path,
+            mod_name="sp_pr1a_rt",
+        )
+        mod_rt.run()
+        with pytest.raises(TypeError):
+            mod_rt.call_fn(1, {"a": 2})
+
+        mod_concat, _ = _build_and_load_pyext(
+            assemble(
+                """
+                LOAD_GLOBAL lhs
+                LOAD_GLOBAL rhs
+                CONCAT 2
+                STORE_GLOBAL res
+                HALT
+                """
+            ),
+            tmp_path,
+            mod_name="sp_pr1a_concat",
+        )
+        _, g_ba = mod_concat.run({"lhs": bytearray(b"ab"), "rhs": bytearray(b"cd")})
+        assert type(g_ba["res"]) is bytearray
+        assert g_ba["res"] == bytearray(b"abcd")
+        with pytest.raises(TypeError):
+            mod_concat.run({"lhs": b"ab", "rhs": bytearray(b"cd")})
+
+        # 4. Very long string literal (> 16380 bytes) compiles & round-trips via chunked IIFE.
+        long_str = "A" * 20000
+        mod_long, _ = _build_and_load_pyext(
+            compile_py(f"s = {long_str!r}\n"),
+            tmp_path,
+            mod_name="sp_pr1a_longstr",
+        )
+        _, g_long = mod_long.run()
+        assert g_long["s"] == long_str
+
+    # 5. _cpp_str_literal chunks > 8192B strings and rejects lone surrogates cleanly.
+    chunked = _cpp_str_literal("x" * 10000)
+    assert "s.reserve(" in chunked and "s.append(" in chunked
+    with pytest.raises(AOTError, match="surrogate"):
+        _cpp_str_literal("\ud800")
+
+    # 6. Generated py_sp_run uses sp::PyRef RAII for gdict/rval/out and SpRunGuard.
+    cg = emit_cpp_from_mid(mid_uninit, target="pyext", module_name="sp_pr1a_check")
+    assert "SpRunGuard" in cg.cpp_source
+    assert "sp::PyRef gdict(" in cg.cpp_source
+    assert "sp::PyRef rval(" in cg.cpp_source
+    assert "sp::PyRef out(" in cg.cpp_source
+
+    # 7. sp::call_obj checks !cl->data before dereferencing cleared AotClosureObject.
+    rt_hdr = (Path(__file__).resolve().parents[1] / "csrc" / "aot_runtime_py.hpp").read_text(encoding="utf-8")
+    assert "cannot call cleared closure" in rt_hdr
+    assert "PyUnicode_FromStringAndSize" in rt_hdr
+
+    # 8. CFG hardening: invalid MAKE_CLOSURE bounds and try_enter inside finally rejected.
+    bad_closure_prog = assemble(
+        """
+        DEF 0 1
+            LOAD_LOCAL 0
+            RET
+        PUSH_INT 0
+        MAKE_CLOSURE 0 0 5 1 0 0 0 0
+        STORE_GLOBAL x
+        HALT
+        """
+    )
+    with pytest.raises(AOTError, match="MAKE_CLOSURE"):
+        lower_program_to_mid_ir(bad_closure_prog)
+
+    bad_fin_try = assemble(
+        """
+        TRY 0 fin
+            PUSH_INT 1
+            STACK 3
+            END_TRY
+        .label fin
+            TRY 0 outside
+                END_TRY
+            END_TRY
+            END_TRY
+        .label outside
+            HALT
+        """
+    )
+    mid_fin = lower_program_to_mid_ir(bad_fin_try)
+    assert mid_fin.main_func.try_validation_error is not None
+    assert "finally" in mid_fin.main_func.try_validation_error
+    with pytest.raises(AOTError, match="finally"):
+        emit_cpp_from_mid(mid_fin, target="pyext", module_name="sp_bad_fin")

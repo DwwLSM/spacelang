@@ -10,7 +10,6 @@ against the assembly.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import traceback
 from typing import Any
 
 from .asm import assemble
@@ -27,6 +26,13 @@ from .vm_trace import TracedVM
 _SOURCE_KINDS = ("py", "spasm", "sp")
 VERIFY_MODES = ("behavioral", "exact")
 _STACK_NAME_OPS = frozenset({OP.CALL_BUILTIN_KW, OP.CALL_OBJ_KW, OP.MAKE_CLOSURE})
+
+
+def _format_error(exc: Exception) -> str:
+    """Return a concise, path-free error summary instead of a raw Python traceback."""
+    msg = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {msg}" if msg else name
 
 
 @dataclass(slots=True)
@@ -79,12 +85,12 @@ def trace_program(
             "truncated": vm.truncated,
             "error": None,
         }
-    except Exception:
+    except Exception as exc:
         return {
             "ok": False,
             "trace": [],
             "truncated": False,
-            "error": traceback.format_exc(),
+            "error": _format_error(exc),
         }
 
 
@@ -133,8 +139,8 @@ def convert(source: str, src: str) -> dict[str, Any]:
             program = assemble(source)
         else:
             program = decode(source)
-    except Exception:
-        return {"ok": False, "texts": {}, "error": traceback.format_exc()}
+    except Exception as exc:
+        return {"ok": False, "texts": {}, "error": _format_error(exc)}
 
     texts: dict[str, str] = {}
     try:
@@ -159,8 +165,8 @@ def convert(source: str, src: str) -> dict[str, Any]:
                 program = compressed
         if src != "spasm":
             texts["spasm"] = disassemble(program)
-    except Exception:
-        return {"ok": False, "texts": {}, "error": traceback.format_exc()}
+    except Exception as exc:
+        return {"ok": False, "texts": {}, "error": _format_error(exc)}
     return {"ok": True, "texts": texts, "error": None}
 
 
@@ -173,8 +179,8 @@ def annotate(spasm_src: str) -> dict[str, Any]:
     """
     try:
         text = disassemble(assemble(spasm_src))
-    except Exception:
-        return {"ok": False, "text": None, "error": traceback.format_exc()}
+    except Exception as exc:
+        return {"ok": False, "text": None, "error": _format_error(exc)}
     return {"ok": True, "text": text, "error": None}
 
 
@@ -315,19 +321,19 @@ def verify_py(
         ).to_dict()
     try:
         want_program = assemble(spasm_src)
-    except Exception:
+    except Exception as exc:
         return VerifyReport(
             ok=False,
             error="assembly_unparsable",
-            detail=traceback.format_exc(),
+            detail=_format_error(exc),
         ).to_dict()
     try:
         got_program = compile_py(py_src)
-    except Exception:
+    except Exception as exc:
         return VerifyReport(
             ok=False,
             error="python_unparsable",
-            detail=traceback.format_exc(),
+            detail=_format_error(exc),
         ).to_dict()
 
     return verify_programs(

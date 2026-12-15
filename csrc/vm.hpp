@@ -117,10 +117,12 @@ private:
         std::uint64_t max_int_bits = 16384;
         std::size_t max_call_depth = 256;
         std::size_t max_local_slot = 4096;
+        std::size_t max_stack_depth = 16384;
         bool has_deadline = false;
         std::chrono::steady_clock::time_point deadline;
         std::array<pybind11::object, kTotalBuiltinSlots> builtin_overrides;
         pybind11::object import_override;
+        pybind11::object safe_math_module;
         pybind11::object format_validator;
         bool record_calls = false;
         std::size_t max_recorded_calls = 64;
@@ -197,6 +199,33 @@ private:
     void hydrate_globals_from_dict();
     void flush_globals_to_dict(bool suppress_errors = false);
     void clear_global_slots() noexcept;
+
+    struct GlobalsSyncGuard {
+        VM& vm;
+        bool active = false;
+        GlobalsSyncGuard(VM& owner, bool enable) : vm(owner), active(enable) {
+            if (active) {
+                vm.flush_globals_to_dict(false);
+            }
+        }
+        void finish() {
+            if (active) {
+                active = false;
+                vm.hydrate_globals_from_dict();
+            }
+        }
+        ~GlobalsSyncGuard() {
+            if (active) {
+                active = false;
+                pybind11::error_scope err_scope;
+                try {
+                    vm.hydrate_globals_from_dict();
+                } catch (...) {
+                    PyErr_Clear();
+                }
+            }
+        }
+    };
     void prune_range_stack(std::size_t target_call_depth, std::size_t target_stack_depth) noexcept;
 
     template <bool Sandboxed>

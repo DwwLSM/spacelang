@@ -877,8 +877,26 @@ def _lower_function(
                     nkwdef,
                     flags,
                 ) = [int(x) for x in ins.args]
+                if (
+                    ncells < 0
+                    or nposonly < 0
+                    or npos < 0
+                    or nkwonly < 0
+                    or nposdef < 0
+                    or nkwdef < 0
+                    or flags < 0
+                ):
+                    raise AOTError(f"negative MAKE_CLOSURE metadata at ip={cur_ip} in {name}")
                 module_meta.escaped_funcs.add(target_fid)
                 if flags & CLOSURE_FLAG_LEGACY:
+                    if (
+                        flags != CLOSURE_FLAG_LEGACY
+                        or nposonly != 0
+                        or nkwonly != 0
+                        or nposdef != 0
+                        or nkwdef != 0
+                    ):
+                        raise AOTError(f"invalid legacy MAKE_CLOSURE metadata at ip={cur_ip} in {name}")
                     cells = [pop_op(stack, ins) for _ in range(ncells)]
                     cells.reverse()
                     r = alloc_reg()
@@ -893,6 +911,13 @@ def _lower_function(
                     )
                     stack.append(r)
                     continue
+                if (
+                    flags > (CLOSURE_FLAG_VARARGS | CLOSURE_FLAG_KWARGS)
+                    or nposonly > npos
+                    or nposdef > npos
+                    or nkwdef > nkwonly
+                ):
+                    raise AOTError(f"invalid MAKE_CLOSURE signature metadata at ip={cur_ip} in {name}")
 
                 kwarg_name_op = pop_op(stack, ins) if (flags & CLOSURE_FLAG_KWARGS) else None
                 vararg_name_op = pop_op(stack, ins) if (flags & CLOSURE_FLAG_VARARGS) else None
@@ -1304,6 +1329,32 @@ def _detect_range_loops(fn: MidFunction) -> None:
         if not (1 <= len(range_args) <= 3):
             continue
 
+        # Verify r_range and r_iter are single-use (only consumed by op_iter / op_move)
+        # so eliding them cannot leave dangling nil reads in non-standard bytecode.
+        r_range = op_range.dst
+        r_iter = op_iter.dst
+        single_use = True
+        for ob in blocks:
+            for oidx, mop in enumerate(ob.ops):
+                if ob is blk and oidx in (len(blk.ops) - 2, len(blk.ops) - 1):
+                    continue
+                for used in _iter_operands(mop):
+                    if used == r_range or used == r_iter:
+                        single_use = False
+                        break
+                if not single_use:
+                    break
+            if not single_use:
+                break
+            for used in _iter_term_operands(ob.terminator):
+                if used == r_range or used == r_iter:
+                    single_use = False
+                    break
+            if not single_use:
+                break
+        if not single_use:
+            continue
+
         # Verify no OTHER block writes `iter_slot` as a predecessor of `loop_blk`
         # and `iter_slot` is never read by any MidOp inside the loop except `loop_blk`'s for_iter.
         # (Remember: a nested `for` loop uses a higher slot index `iter_slot + 1`, and a
@@ -1474,7 +1525,7 @@ def _validate_try_regions(
                     f"{tkind} inside finally block ip={blk.start_ip} is unsupported in AOT"
                 )
                 return
-            if tkind in ("jump", "branch", "for_iter"):
+            if tkind in ("jump", "branch", "for_iter", "try_enter"):
                 for succ in blk.succs:
                     if succ not in reg.finally_blocks:
                         fn.try_validation_error = (

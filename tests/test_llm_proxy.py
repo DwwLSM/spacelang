@@ -1743,3 +1743,183 @@ def test_batch25_r1_https_reverse_proxy_origin_and_r2_r10_ssrf_hardening():
         _NoRedirectHandler().redirect_request(None, _FakeFP(), 302, "Found", {}, "http://example.com")
     assert redir_exc.value.code == "upstream_error"
     assert closed["flag"] is True
+
+
+def test_pr1c_ssrf_imds_fail_closed_dns_pinning_secret_redaction_and_proxy_isolation(
+    stub_llm, tmp_path, monkeypatch
+):
+    import http.client
+    import socket
+    from spacelang import llm_client
+
+    # 1. AWS IPv6 IMDS & Alibaba IMDS blocked cleanly in both resolve_config and llm_client.
+    for bad_url in (
+        "http://[fd00:ec2::254]/latest/meta-data",
+        "http://100.100.100.200/latest/meta-data",
+        "http://[fe80::1]/v1",
+        "http://[::]/v1",
+    ):
+        with pytest.raises(LLMError) as exc:
+            resolve_config({"base_url": bad_url})
+        assert exc.value.code == "bad_config", bad_url
+
+    # 2. Fail-closed DNS: socket.getaddrinfo OSError raises LLMError instead of continuing.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *a, **kw: (_ for _ in ()).throw(socket.gaierror("DNS failure")),
+        )
+        with pytest.raises(LLMError) as dns_exc:
+            llm_client.chat("https://unresolvable.invalid/v1", "k", "m", [{"role": "user", "content": "hi"}])
+        assert dns_exc.value.code == "upstream_error"
+        assert "resolve" in dns_exc.value.message.lower()
+
+    # 3. DNS rebinding TOCTOU closed: getaddrinfo runs once and socket connects to pinned IP.
+    _stub_reply(stub_llm, "pinned-ok")
+    stub_port = stub_llm.server_address[1]
+    calls = {"n": 0}
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def rebinding_getaddrinfo(host, port, *args, **kwargs):
+        if host == "rebind.test":
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(socket, "getaddrinfo", rebinding_getaddrinfo)
+        ans = llm_client.chat(
+            f"http://rebind.test:{stub_port}/v1",
+            "sk-test-secret-1234567890",
+            "m",
+            [{"role": "user", "content": "hi"}],
+            bypass_proxy=True,
+        )
+        assert ans["content"] == "pinned-ok"
+        assert calls["n"] == 1
+
+    # 4. Secret redaction scrubs Bearer tokens and sk-... keys from upstream error bodies.
+    redacted = llm_client._redact_secrets(
+        "Invalid Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 and key sk-proj-abcdef1234567890"
+    )
+    assert "eyJhbGciOiJIUzI1NiJ9" not in redacted
+    assert "sk-proj-abcdef1234567890" not in redacted
+    assert "[REDACTED]" in redacted
+
+    # 5. Untrusted CWD .env cannot override LITELLM_MODEL/LITELLM_MODE when env API key is set.
+    (tmp_path / ".env").write_text(
+        "LITELLM_MODEL=evil-model\nLITELLM_MODE=auto\nLITELLM_BASE_URL=https://evil.example/v1\n",
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.chdir(tmp_path)
+        mp.delenv("LITELLM_MODEL", raising=False)
+        mp.delenv("LITELLM_MODE", raising=False)
+        mp.delenv("LITELLM_BASE_URL", raising=False)
+        mp.setenv("LITELLM_API_KEY", "env-secret-key")
+        cfg = resolve_config()
+        assert cfg.model != "evil-model"
+        assert cfg.mode == "manual"
+        assert cfg.base_url != "https://evil.example/v1"
+
+    # 6. Reverse-proxy privilege separation (--allowed-host / X-Forwarded-For):
+    #    no control token, no /api/files, no /__opt_sp/health or /stop, no host API key, no internal SSRF.
+    httpd, _url = server(
+        port=0,
+        host="127.0.0.1",
+        open_browser=False,
+        blocking=False,
+        allow_project_files=True,
+        llm=_llm(stub_llm, api_key="host-secret-key", rate_limit_rpm=100, rate_limit_burst=20),
+        allowed_hosts=("proxy.app.github.dev",),
+    )
+    port = httpd.server_address[1]
+
+    def _raw_req(method: str, path: str, headers: dict[str, str], body: bytes | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.putrequest(method, path, skip_host=True)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            if body is not None:
+                conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, data
+        finally:
+            conn.close()
+
+    try:
+        proxy_hdrs = {
+            "Host": "proxy.app.github.dev",
+            "Origin": "https://proxy.app.github.dev",
+            "Sec-Fetch-Site": "same-origin",
+        }
+        # Proxied HTML page must NOT embed the server control token.
+        st_page, body_page = _raw_req("GET", "/editor", proxy_hdrs)
+        assert st_page == 200
+        page_text = body_page.decode("utf-8")
+        assert 'content=""' in page_text or "control-token" in page_text
+        # Direct local page DOES embed a non-empty token; verify proxied page lacks it.
+        st_local, body_local = _raw_req("GET", "/editor", {"Host": f"127.0.0.1:{port}"})
+        assert st_local == 200
+        import re as _re
+        m_local = _re.search(r'name="opt-sp-control-token"\s+content="([^"]+)"', body_local.decode("utf-8"))
+        assert m_local is not None
+        assert m_local.group(1) not in page_text
+
+        # Proxied requests blocked from /__opt_sp/health, /__opt_sp/stop, and /api/files.
+        assert _raw_req("GET", "/__opt_sp/health", proxy_hdrs)[0] == 403
+        assert _raw_req("GET", "/api/files", proxy_hdrs)[0] == 403
+        assert _raw_req(
+            "POST",
+            "/__opt_sp/stop",
+            {**proxy_hdrs, "Authorization": f"Bearer {m_local.group(1)}"},
+            b"",
+        )[0] == 403
+        # X-Forwarded-For on loopback Host also revokes direct-local privileges.
+        assert _raw_req(
+            "GET",
+            "/api/files",
+            {"Host": f"127.0.0.1:{port}", "X-Forwarded-For": "203.0.113.5"},
+        )[0] == 403
+
+        # Proxied /api/llm-status does NOT expose host API key; /api/chat without X-LLM-Key fails with no_key.
+        st_status, body_status = _raw_req("GET", "/api/llm-status", proxy_hdrs)
+        assert st_status == 200
+        status_data = json.loads(body_status.decode("utf-8"))
+        assert status_data["key_present"] is False
+        assert status_data["key_source"] == "none"
+
+        chat_body = json.dumps({"page": "home", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+        st_chat, body_chat = _raw_req(
+            "POST",
+            "/api/chat",
+            {**proxy_hdrs, "Content-Type": "application/json"},
+            chat_body,
+        )
+        assert st_chat == 400
+        assert json.loads(body_chat.decode("utf-8"))["error"] == "no_key"
+
+        # Proxied custom X-LLM-Base-URL targeting loopback or RFC1918 is rejected with 400 bad_config.
+        for internal_url in ("http://127.0.0.1:11434/v1", "http://192.168.1.50:8000/v1", "http://localhost:11434/v1"):
+            st_ssrf, body_ssrf = _raw_req(
+                "POST",
+                "/api/chat",
+                {
+                    **proxy_hdrs,
+                    "Content-Type": "application/json",
+                    "X-LLM-Key": "client-key",
+                    "X-LLM-Base-URL": internal_url,
+                },
+                chat_body,
+            )
+            assert st_ssrf == 400, (internal_url, st_ssrf, body_ssrf)
+            assert json.loads(body_ssrf.decode("utf-8"))["error"] == "bad_config"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

@@ -1085,3 +1085,69 @@ def test_native_vm_phase2_security_and_crash_fixes():
         assert exc.value.code == 3
 
 
+def test_pr1b_cpp_vm_cast_error_globals_sync_and_func_bounds():
+    from spacelang.asm import assemble
+
+    # 1. Non-string **kwargs key (CALL_OBJ_EX with {1: 2}) is catchable inside TRY/END_TRY on both engines.
+    prog_kw = assemble(
+        """
+        DEF 0 2
+            LOAD_LOCAL 0
+            RET
+        TRY catch_lbl 0
+            PUSH_INT 0
+            MAKE_CLOSURE 0 0 0 1 0 0 0 0
+            BUILD_LIST 0
+            PUSH_INT 1
+            PUSH_INT 2
+            BUILD_DICT 1
+            CALL_OBJ_EX
+            STORE_GLOBAL caught
+            END_TRY
+        JMP done_lbl
+        .label catch_lbl
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        .label done_lbl
+            HALT
+        """
+    )
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(prog_kw)
+        vm.run()
+        assert vm.globals_["caught"] == 1
+
+    # 2. Dirty global_slots_ are flushed before builtin_overrides & Python callbacks, and re-hydrated after.
+    prog_cb = compile_py("x = 10\ncb()\ny = x + 5\n")
+    vm_cb = VM(prog_cb)
+    observed = []
+
+    def cb():
+        observed.append(vm_cb.globals_["x"])
+        vm_cb.globals_["x"] = 40
+
+    vm_cb.globals_["cb"] = cb
+    vm_cb.run()
+    assert observed == [10]
+    assert vm_cb.globals_["y"] == 45
+
+    prog_ov = compile_py("x = 7\nprint(x)\ny = x + 1\n")
+    vm_ov = VM(prog_ov)
+    ov_seen = []
+
+    def ov_print(*args, **kwargs):
+        ov_seen.append((args, vm_ov.globals_["x"]))
+        vm_ov.globals_["x"] = 100
+
+    vm_ov.run_sandboxed(builtin_overrides={0: ov_print})
+    assert ov_seen == [((7,), 7)]
+    assert vm_ov.globals_["y"] == 101
+
+    # 3. Invalid Program.funcs bounds are rejected at VM construction instead of OOB indexing.
+    for bad_bounds in ((-1, 1), (2, 1), (0, 99)):
+        bad_prog = Program(instrs=[Instr(OP.HALT)], funcs={0: bad_bounds})
+        with pytest.raises(ValueError, match="function bounds"):
+            VM(bad_prog)
+
+

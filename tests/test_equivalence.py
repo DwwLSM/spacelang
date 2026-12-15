@@ -364,12 +364,22 @@ def test_cpp_standalone_sandbox_blocks_re_import_and_builtin_without_overrides()
 @pytest.mark.parametrize("engine", ENGINES)
 def test_sandbox_safe_math_module_blocks_factorial_and_mutation(engine: str) -> None:
     backend = select_backend(engine)
-    # math.factorial is omitted from the sandbox math module so huge factorials fail immediately.
+    # Huge math.factorial aborts immediately via pre-call resource_limit check.
     t0 = time.monotonic()
     out_fact = backend.run_toplevel(compile_py("import math\nx = math.factorial(10000000)\n"))
     assert time.monotonic() - t0 < 1.0
     assert out_fact.ok is False
-    assert out_fact.error_type == "RuntimeError"
+    assert out_fact.abort_code == "resource_limit"
+
+    # Small bounded combinatorial helpers work safely and match across engines.
+    out_ok = backend.run_toplevel(
+        compile_py(
+            "import math\n"
+            "res = (math.factorial(10), math.comb(10, 3), math.perm(6, 3), math.lcm(12, 18), math.prod([2, 3, 4]))\n"
+        )
+    )
+    assert out_ok.ok is True
+    assert out_ok.globals_["res"] == (3628800, 120, 120, 36, 24)
 
     # Mutating module attributes is blocked via STORE_ATTR and setattr.
     out_mut = backend.run_toplevel(compile_py("import math\nmath.sqrt = 1\n"))
@@ -1440,6 +1450,149 @@ def test_deep_review_b2_sandbox_parity_and_unsized_iterators(engine: str) -> Non
         lambda: (i for i in range(2, 5)),
     )
     assert g_symdiff["r"] == {1, 3, 4}
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_pr1b_superlinear_sandbox_and_closure_lockdown(engine: str) -> None:
+    """PR 1B regressions: math bombs, DAG repr/str/print/==, %, .format, fromkeys, from_bytes, Closure/Cell, stack cap."""
+    from spacelang.equivalence import SafeVM
+    from spacelang.errors import SandboxAbort
+    from spacelang.ir import Instr, OP, Program
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_steps=5000, max_seq_len=1000, max_int_bits=512, max_seconds=2.0)
+
+    # 1. Superlinear DoS vectors must abort quickly with resource_limit on BOTH py and cpp.
+    resource_bombs = (
+        "import math\nx = math.factorial(500)\n",
+        "import math\nx = math.comb(10000, 5000)\n",
+        "import math\nx = math.perm(10000, 5000)\n",
+        "import math\nx = math.lcm(*range(1, 500))\n",
+        "import math\nx = math.prod([2] * 600)\n",
+        "s = 'a' * 300\nx = ('%s' * 10) % (s, s, s, s, s, s, s, s, s, s)\n",
+        "s = 'a' * 300\nx = ('%(k)s' * 10) % {'k': s}\n",
+        "s = 'a' * 300\nx = ('{0}' * 10).format(s)\n",
+        "s = 'a' * 300\nx = ('{k}' * 10).format_map({'k': s})\n",
+        "x = (1).from_bytes((255).to_bytes(1, 'big') * 100, 'big')\n",
+        "x = type(1).from_bytes((255).to_bytes(1, 'big') * 100, 'big')\n",
+        "x = int('9' * 400, 0)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = repr(a)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = str(a)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nprint(a)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = '%r' % (a,)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = '{}'.format(a)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nx = (a == b)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nx = (a < b)\n",
+    )
+    for src in resource_bombs:
+        t0 = time.monotonic()
+        out = backend.run_toplevel(compile_py(src), config=small_cfg)
+        assert time.monotonic() - t0 < 2.0, (engine, src)
+        assert out.ok is False, (engine, src, out)
+        assert out.abort_code == "resource_limit", (engine, src, out)
+
+    # 1b. bytearray % formatting & dict.fromkeys(gen) abort with resource_limit on both engines.
+    ba_prog = compile_py("x = ba % 'a'.encode('ascii')\n")
+    fk_prog = compile_py("x = type({}).fromkeys(gen)\n")
+    fk_inst_prog = compile_py("x = {}.fromkeys(gen)\n")
+    if engine == "py":
+        vm_ba = SafeVM(ba_prog, config=small_cfg)
+        vm_ba.globals_["ba"] = bytearray(b"%5000s")
+        with pytest.raises(SandboxAbort) as exc_ba:
+            vm_ba.run()
+        assert exc_ba.value.code == "resource_limit"
+        for prog_fk in (fk_prog, fk_inst_prog):
+            vm_fk = SafeVM(prog_fk, config=small_cfg)
+            vm_fk.globals_["gen"] = (i for i in range(10**9))
+            with pytest.raises(SandboxAbort) as exc_fk:
+                vm_fk.run()
+            assert exc_fk.value.code == "resource_limit"
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm_ba = CppVM(ba_prog)
+        vm_ba.globals_["ba"] = bytearray(b"%5000s")
+        with pytest.raises(SandboxAbort) as exc_ba:
+            vm_ba.run_sandboxed(max_seq_len=small_cfg.max_seq_len, max_int_bits=small_cfg.max_int_bits)
+        assert exc_ba.value.code == "resource_limit"
+        for prog_fk in (fk_prog, fk_inst_prog):
+            vm_fk = CppVM(prog_fk)
+            vm_fk.globals_["gen"] = (i for i in range(10**9))
+            with pytest.raises(SandboxAbort) as exc_fk:
+                vm_fk.run_sandboxed(max_seq_len=small_cfg.max_seq_len, max_int_bits=small_cfg.max_int_bits)
+            assert exc_fk.value.code == "resource_limit"
+
+    # 2. Direct cyclic list repr still succeeds cleanly ('[[...]]').
+    out_cyc = backend.run_toplevel(compile_py("a = []\na.append(a)\nr = repr(a)\n"), config=small_cfg)
+    assert out_cyc.ok is True
+    assert out_cyc.globals_["r"] == "[[...]]"
+
+    # 3. Closure/Cell attribute access and method calls are blocked in sandbox.
+    for src in (
+        "def make():\n    x = 1\n    def f():\n        return x\n    return f\nf = make()\nc = f.cells\n",
+        "def make():\n    x = 1\n    def f():\n        return x\n    return f\nf = make()\nc = getattr(f, 'cells')\n",
+        "def make():\n    x = 1\n    def f():\n        return x\n    return f\nf = make()\nc = f.defaults\n",
+    ):
+        out = backend.run_toplevel(compile_py(src), config=small_cfg)
+        assert out.ok is False
+        assert out.abort_code == "unsafe_operation", (engine, src, out)
+
+    # 4. Standalone SafeVM / CppVM.run_sandboxed (no overrides) blocks input() and raw math.factorial.
+    input_prog = compile_py("x = input()\n")
+    fact_prog = compile_py("import math\nx = math.factorial(10000000)\n")
+    if engine == "py":
+        with pytest.raises(SandboxAbort) as exc_in:
+            SafeVM(input_prog).run()
+        assert exc_in.value.code == "unsafe_operation"
+        with pytest.raises(SandboxAbort) as exc_mf:
+            SafeVM(fact_prog).run()
+        assert exc_mf.value.code == "resource_limit"
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        with pytest.raises(SandboxAbort) as exc_in:
+            CppVM(input_prog).run_sandboxed()
+        assert exc_in.value.code == "unsafe_operation"
+        with pytest.raises(SandboxAbort) as exc_mf:
+            CppVM(fact_prog).run_sandboxed()
+        assert exc_mf.value.code == "resource_limit"
+
+    # 5. Operand stack depth ceiling enforced on UNPACK_SEQUENCE.
+    deep_unpack = Program(
+        instrs=[
+            Instr(OP.BUILD_LIST, [0]),
+            Instr(OP.UNPACK_SEQUENCE, [20000]),
+            Instr(OP.HALT),
+        ]
+    )
+    out_unpack = backend.run_toplevel(deep_unpack, config=SandboxConfig(max_seq_len=50000))
+    assert out_unpack.ok is False
+    assert out_unpack.abort_code == "resource_limit"
+
+    # 6. range() calls __index__ at most ONCE in standalone sandboxed VM (no double probe side effect).
+    class _CountingIndex:
+        def __init__(self):
+            self.calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            return 3
+
+    idx_obj = _CountingIndex()
+    range_prog = compile_py("r = [i for i in range(counter)]\n")
+    if engine == "py":
+        vm = SafeVM(range_prog)
+        vm.globals_["counter"] = idx_obj
+        vm.run()
+        assert vm.globals_["r"] == [0, 1, 2]
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm = CppVM(range_prog)
+        vm.globals_["counter"] = idx_obj
+        vm.run_sandboxed()
+        assert vm.globals_["r"] == [0, 1, 2]
+    assert idx_obj.calls == 1
 
 
 

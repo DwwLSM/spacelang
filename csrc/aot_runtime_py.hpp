@@ -931,7 +931,16 @@ inline Value invoke_aot_closure_data(
                 PyErr_Format(PyExc_TypeError, "unexpected keyword argument '%s'", kv.first.c_str());
                 throw_current_py_error();
             }
-            dict_set_val(extra_kw, make_str(kv.first), kv.second);
+            PyRef kw_key(PyUnicode_FromStringAndSize(kv.first.data(), static_cast<Py_ssize_t>(kv.first.size())));
+            if (!kw_key.ptr) throw_current_py_error();
+            const int exists = PyDict_Contains(extra_kw.data.obj, kw_key.ptr);
+            if (exists < 0) throw_current_py_error();
+            if (exists > 0) {
+                PyErr_Format(PyExc_TypeError, "got multiple values for keyword argument '%s'", kv.first.c_str());
+                throw_current_py_error();
+            }
+            PyRef kw_val(kv.second.to_python_new_ref());
+            if (PyDict_SetItem(extra_kw.data.obj, kw_key.ptr, kw_val.ptr) < 0) throw_current_py_error();
             continue;
         }
         if (assigned[idx]) {
@@ -1328,8 +1337,16 @@ inline Value call_py_callable(
     PyRef kw_dict(PyDict_New());
     if (!kw_dict.ptr) throw_current_py_error();
     for (const auto& kv : kwargs) {
+        PyRef key(PyUnicode_FromStringAndSize(kv.first.data(), static_cast<Py_ssize_t>(kv.first.size())));
+        if (!key.ptr) throw_current_py_error();
+        const int exists = PyDict_Contains(kw_dict.ptr, key.ptr);
+        if (exists < 0) throw_current_py_error();
+        if (exists > 0) {
+            PyErr_Format(PyExc_TypeError, "got multiple values for keyword argument '%s'", kv.first.c_str());
+            throw_current_py_error();
+        }
         PyRef val(kv.second.to_python_new_ref());
-        if (PyDict_SetItemString(kw_dict.ptr, kv.first.c_str(), val.ptr) < 0) throw_current_py_error();
+        if (PyDict_SetItem(kw_dict.ptr, key.ptr, val.ptr) < 0) throw_current_py_error();
     }
     PyObject* res = PyObject_Call(callable, pos_tuple.ptr, kw_dict.ptr);
     if (!res) throw_current_py_error();
@@ -1365,6 +1382,10 @@ inline Value call_obj(
 ) {
     if (callee.tag == Value::Tag::PYOBJ && Py_TYPE(callee.data.obj) == &aot_closure_type()) {
         auto* cl = reinterpret_cast<AotClosureObject*>(callee.data.obj);
+        if (!cl->data) {
+            PyErr_SetString(PyExc_RuntimeError, "cannot call cleared closure");
+            throw_current_py_error();
+        }
         return invoke_aot_closure_data(*cl->data, args, kwargs);
     }
     PyRef fn(callee.to_python_new_ref());
@@ -1441,15 +1462,19 @@ inline Value call_method(const Value& recv, const std::string& method, const std
 
 inline Value get_attr(const Value& recv, const std::string& attr) {
     PyRef o(recv.to_python_new_ref());
-    PyObject* res = PyObject_GetAttrString(o.ptr, attr.c_str());
+    PyRef aname(PyUnicode_FromStringAndSize(attr.data(), static_cast<Py_ssize_t>(attr.size())));
+    if (!aname.ptr) throw_current_py_error();
+    PyObject* res = PyObject_GetAttr(o.ptr, aname.ptr);
     if (!res) throw_current_py_error();
     return Value::from_stolen(res);
 }
 
 inline void store_attr(const Value& recv, const std::string& attr, const Value& val) {
     PyRef o(recv.to_python_new_ref());
+    PyRef aname(PyUnicode_FromStringAndSize(attr.data(), static_cast<Py_ssize_t>(attr.size())));
+    if (!aname.ptr) throw_current_py_error();
     PyRef v(val.to_python_new_ref());
-    if (PyObject_SetAttrString(o.ptr, attr.c_str(), v.ptr) < 0) throw_current_py_error();
+    if (PyObject_SetAttr(o.ptr, aname.ptr, v.ptr) < 0) throw_current_py_error();
 }
 
 inline Value index_get(const Value& obj, const Value& key) {
@@ -1601,18 +1626,20 @@ inline Value concat_values(const std::vector<Value>& parts) {
         return Value::from_stolen(res);
     }
     if (PyBytes_Check(first.ptr) || PyByteArray_Check(first.ptr)) {
+        const bool is_bytearray = PyByteArray_Check(first.ptr) != 0;
         PyRef lst(PyList_New(static_cast<Py_ssize_t>(parts.size())));
         if (!lst.ptr) throw_current_py_error();
         for (std::size_t i = 0; i < parts.size(); ++i) {
             PyObject* p = parts[i].to_python_new_ref();
-            if (!PyBytes_Check(p) && !PyByteArray_Check(p)) {
+            const bool ok_type = is_bytearray ? (PyByteArray_Check(p) != 0) : (PyBytes_Check(p) != 0);
+            if (!ok_type) {
                 Py_DECREF(p);
                 PyErr_SetString(PyExc_TypeError, "Concat requires homogeneous types");
                 throw_current_py_error();
             }
             PyList_SET_ITEM(lst.ptr, static_cast<Py_ssize_t>(i), p);
         }
-        PyRef sep(PyBytes_FromString(""));
+        PyRef sep(is_bytearray ? PyByteArray_FromStringAndSize("", 0) : PyBytes_FromString(""));
         if (!sep.ptr) throw_current_py_error();
         PyObject* res = PyObject_CallMethod(sep.ptr, "join", "O", lst.ptr);
         if (!res) throw_current_py_error();

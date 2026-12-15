@@ -331,6 +331,29 @@ def infer_module_types(
                             changed = True
 
         if not changed:
+            # Before concluding convergence, widen any still-UNINIT globals/params or
+            # reassigned parameter locals to ANY and re-propagate so downstream reg_types,
+            # slot_types, and return_type never stay narrowed to a dead-branch type.
+            widened = False
+            for nid, gt in list(mtypes.global_types.items()):
+                if gt == ValType.UNINIT:
+                    mtypes.global_types[nid] = ValType.ANY
+                    widened = True
+            for fn, ft in all_funcs:
+                for p_idx in range(fn.param_count):
+                    if ft.param_types[p_idx] == ValType.UNINIT:
+                        ft.param_types[p_idx] = ValType.ANY
+                        widened = True
+                    target_local = (
+                        ValType.ANY
+                        if p_idx in fn.cellified_locals
+                        else join_type(ft.local_types[p_idx], ft.param_types[p_idx])
+                    )
+                    if target_local != ft.local_types[p_idx]:
+                        ft.local_types[p_idx] = target_local
+                        widened = True
+            if widened:
+                continue
             converged = True
             break
 
@@ -347,27 +370,13 @@ def infer_module_types(
             ft.unboxed_range_loops.clear()
         return mtypes
 
-    # Finalize: replace any remaining UNINIT with ANY, and lock in unboxed range loops.
-    for nid, gt in list(mtypes.global_types.items()):
-        if gt == ValType.UNINIT:
-            mtypes.global_types[nid] = ValType.ANY
-
+    # Finalize: replace any remaining dead-code UNINIT slots with ANY and lock in unboxed range loops.
     for fn, ft in all_funcs:
-        ft.param_types = [ValType.ANY if t == ValType.UNINIT else t for t in ft.param_types]
         if ft.return_type == ValType.UNINIT:
             ft.return_type = ValType.ANY
         ft.local_types = [ValType.ANY if t == ValType.UNINIT else t for t in ft.local_types]
         ft.reg_types = [ValType.ANY if t == ValType.UNINIT else t for t in ft.reg_types]
         ft.slot_types = [ValType.ANY if t == ValType.UNINIT else t for t in ft.slot_types]
-        # Ensure params match local_types[0..param_count-1] (cellified or widened).
-        for p_idx in range(fn.param_count):
-            if p_idx in fn.cellified_locals:
-                ft.local_types[p_idx] = ValType.ANY
-            elif ft.local_types[p_idx] != ft.param_types[p_idx]:
-                # Parameter was reassigned a different type inside body -> keep param_types[p_idx]
-                # and widen local_types[p_idx] to ANY (codegen boxes param into local at entry).
-                ft.local_types[p_idx] = ValType.ANY
-
         for rl in fn.range_loops:
             if all(get_op_type(ft, a) == ValType.INT64 for a in rl.arg_operands):
                 ft.unboxed_range_loops.add(rl.loop_block_id)

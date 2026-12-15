@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import secrets
 from socketserver import TCPServer
@@ -21,7 +22,7 @@ import tempfile
 import time
 from threading import Thread, Timer
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 import webbrowser
 
@@ -95,6 +96,9 @@ _INCLUDE_RE = re.compile(
     r"[ \t]*<!-- #include (partials/[A-Za-z0-9_\-/]+\.html) -->[ \t]*\r?\n?"
 )
 _PARTIAL_RE = re.compile(r"partials/[A-Za-z0-9_\-/]+\.html")
+_DOC_PLACEHOLDER_RE = re.compile(r"\{\{doc_(?:body|toc)\}\}")
+_FORWARDED_HEADERS = ("X-Forwarded-For", "Forwarded", "X-Real-IP")
+_CONNECTION_TIMEOUT_SECONDS = 30.0
 _MAX_INCLUDE_PASSES = 2
 _BACK_LINK = '<a class="back-link" href="/editor">\u2190 Back to editor</a>'
 _NO_BACK_LINK = frozenset({"editor.html", "home.html"})
@@ -219,7 +223,12 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.sync_gate = sync_gate or llm_gate or Gate()
         self.chat_gate = chat_gate or Gate()
         self.llm_gate = self.sync_gate
+        self._csp_sent = False
         super().__init__(*args, **kwargs)
+
+    def setup(self) -> None:
+        self.timeout = _CONNECTION_TIMEOUT_SECONDS
+        super().setup()
 
     def log_message(self, format: str, *args) -> None:
         if os.environ.get("SPACELANG_OPT_SP_VERBOSE") == "1":
@@ -229,12 +238,73 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         # ES module imports carry no cache-busting query, so a stale js/ or css/
         # file would survive a version bump on the page itself. Revalidate them
         # on every load instead (Last-Modified makes it a cheap 304).
-        if urlsplit(self.path).path.startswith(("/js/", "/css/")):
+        req_path = urlsplit(self.path).path
+        if req_path.startswith(("/js/", "/css/")):
             self.send_header("Cache-Control", "no-cache")
+        if not self._csp_sent and req_path.lower().endswith((".html", ".htm")):
+            self.send_header("Content-Security-Policy", _CSP_HTML)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
+        self._csp_sent = False
         super().end_headers()
+
+    def _is_direct_local_request(self) -> bool:
+        """True only for direct loopback clients (not reverse-proxied requests)."""
+        if not is_loopback(self.client_address[0]):
+            return False
+        for header in _FORWARDED_HEADERS:
+            if self.headers.get(header):
+                return False
+        host_info = _normalize_host_header(self.headers.get("Host", ""))
+        if host_info is None:
+            return False
+        hostname, _port = host_info
+        return (hostname == "localhost" or is_loopback(hostname)) and hostname not in self.proxy_hosts
+
+    def _resolve_request_llm_config(self) -> LLMConfig:
+        direct_local = self._is_direct_local_request()
+        return resolve_config(
+            self.llm_config,
+            self.headers,
+            allow_host_key=direct_local,
+            allow_private_custom_urls=direct_local,
+        )
+
+    def list_directory(self, path: str | os.PathLike[str]):
+        del path
+        self.send_error(403, "Directory listing is disabled.")
+        return None
+
+    def _check_static_request(self, raw_path: str) -> bool:
+        decoded = unquote(raw_path)
+        norm = posixpath.normpath(decoded.replace("\\", "/"))
+        parts = [part for part in norm.split("/") if part and part != "."]
+        if any(part == "partials" for part in parts):
+            self.send_error(404)
+            return False
+        static_root = Path(self.directory).resolve()
+        candidate = Path(self.translate_path(self.path))
+        try:
+            rel = candidate.relative_to(Path(self.directory))
+        except ValueError:
+            self.send_error(403)
+            return False
+        walk = static_root
+        for part in rel.parts:
+            walk = walk / part
+            if walk.is_symlink():
+                self.send_error(403)
+                return False
+        try:
+            resolved = candidate.resolve(strict=False)
+        except OSError:
+            self.send_error(403)
+            return False
+        if not resolved.is_relative_to(static_root):
+            self.send_error(403)
+            return False
+        return True
 
     def _check_host(self) -> bool:
         raw_host = self.headers.get("Host", "")
@@ -283,6 +353,22 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 return False
         return True
 
+    def do_HEAD(self) -> None:
+        if not self._check_host():
+            return
+        request = urlsplit(self.path)
+        if request.path.startswith(("/api/", "/__opt_sp/")):
+            if not self._check_same_origin():
+                return
+            self.send_error(405)
+            return
+        if request.path in _PAGES:
+            self._send_controlled_page(_PAGES[request.path], head_only=True)
+            return
+        if not self._check_static_request(request.path):
+            return
+        super().do_HEAD()
+
     def do_GET(self) -> None:
         if not self._check_host():
             return
@@ -302,9 +388,11 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         elif request.path == "/api/llm-status":
             self._send_llm_status()
         else:
+            if not self._check_static_request(request.path):
+                return
             super().do_GET()
 
-    def _send_controlled_page(self, filename: str) -> None:
+    def _send_controlled_page(self, filename: str, *, head_only: bool = False) -> None:
         try:
             body = self._render_page(filename)
         except OSError:
@@ -315,8 +403,10 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", _CSP_HTML)
+        self._csp_sent = True
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            self.wfile.write(body)
 
     def _render_page(self, filename: str) -> bytes:
         """Expand partial includes, then substitute per-page placeholders."""
@@ -337,13 +427,13 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             html.escape(_PAGE_TITLES.get(filename, _DEFAULT_PAGE_TITLE)),
         )
         control_token = (
-            (self.stop_token or "") if is_loopback(self.client_address[0]) else ""
+            (self.stop_token or "") if self._is_direct_local_request() else ""
         )
         text = text.replace("__OPT_SP_CONTROL_TOKEN__", control_token)
         if filename in _DOCUMENTED_PAGES:
             body, toc = _render_documentation()
-            text = text.replace("{{doc_body}}", body)
-            text = text.replace("{{doc_toc}}", toc)
+            doc_slots = {"{{doc_body}}": body, "{{doc_toc}}": toc}
+            text = _DOC_PLACEHOLDER_RE.sub(lambda match: doc_slots[match.group(0)], text)
         return text.encode("utf-8")
 
     @staticmethod
@@ -397,17 +487,14 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.server.server_close()
 
     def _authorized_control_request(self) -> bool:
-        try:
-            is_loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
-        except ValueError:
-            is_loopback = False
+        if not self._is_direct_local_request():
+            return False
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             return False
         provided_token = auth[len("Bearer "):]
         return (
             self.stop_token is not None
-            and is_loopback
             and hmac.compare_digest(provided_token, self.stop_token)
         )
 
@@ -421,11 +508,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         })
 
     def _send_health(self) -> None:
-        try:
-            is_loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
-        except ValueError:
-            is_loopback = False
-        if not is_loopback:
+        if not self._is_direct_local_request():
             self._send_json(403, {"error": "Health information is only available locally."})
             return
 
@@ -453,11 +536,12 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         if not self._local_only():
             return
         try:
-            config = resolve_config(self.llm_config, self.headers)
+            config = self._resolve_request_llm_config()
         except LLMError as error:
             self._send_json(400, {"ok": False, "error": error.code, "message": error.message})
             return
-        self._send_json(200, llm_status(config, self.llm_config))
+        cli_hint = self.llm_config if self._is_direct_local_request() else None
+        self._send_json(200, llm_status(config, cli_hint))
 
     def _refine_py(self) -> None:
         """Ask the model for a new Python mirror, then verify it locally."""
@@ -520,7 +604,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             return
 
         try:
-            config = resolve_config(self.llm_config, self.headers)
+            config = self._resolve_request_llm_config()
             result = refine_py(
                 config,
                 py_src,
@@ -599,7 +683,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         if payload is None:
             return
         try:
-            config = resolve_config(self.llm_config, self.headers)
+            config = self._resolve_request_llm_config()
             result = chat_reply(
                 config,
                 payload.get("page"),
@@ -620,7 +704,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             return
         stream = None
         try:
-            config = resolve_config(self.llm_config, self.headers)
+            config = self._resolve_request_llm_config()
             stream = chat_reply_stream(
                 config,
                 payload.get("page"),
@@ -692,7 +776,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             except OSError:
                 return
         try:
-            config = resolve_config(self.llm_config, self.headers)
+            config = self._resolve_request_llm_config()
             result = test_llm_connection(
                 config,
                 bucket=self.llm_bucket,
@@ -713,7 +797,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def _project_files_allowed(self) -> bool:
-        if self.project_files_enabled:
+        if self.project_files_enabled and self._is_direct_local_request():
             return True
         self._send_json(403, {"error": "Project file browsing is disabled."})
         return False
@@ -811,7 +895,11 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self._send_json(413, {"error": "Request is too large."})
             return None
         try:
-            payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            raw = self.rfile.read(content_length)
+        except OSError:
+            return None
+        try:
+            payload = json.loads(raw.decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError):
             self._send_json(400, {"error": "Invalid JSON request."})
             return None
@@ -847,11 +935,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
     def _overwrite_project_file(self) -> None:
         if not self._project_files_allowed():
             return
-        try:
-            is_loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
-        except ValueError:
-            is_loopback = False
-        if not is_loopback:
+        if not self._is_direct_local_request():
             self._send_json(403, {"error": "Project files can only be overwritten locally."})
             return
         payload = self._read_source_payload()
@@ -912,11 +996,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         """
         if not self._project_files_allowed():
             return
-        try:
-            is_loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
-        except ValueError:
-            is_loopback = False
-        if not is_loopback:
+        if not self._is_direct_local_request():
             self._send_json(403, {"error": "Project files can only be created locally."})
             return
         payload = self._read_source_payload()
@@ -1028,7 +1108,8 @@ def server(
     httpd = _OPTSPHTTPServer((host, port), handler)
     if _ready_file is not None:
         try:
-            _ready_file.touch()
+            fd = os.open(_ready_file, _open_nofollow_flags(os.O_CREAT | os.O_WRONLY), 0o600)
+            os.close(fd)
         except OSError:
             httpd.server_close()
             raise
@@ -1047,6 +1128,10 @@ def server(
     return None
 
 
+def _open_nofollow_flags(flags: int) -> int:
+    return flags | getattr(os, "O_NOFOLLOW", 0)
+
+
 def _management_file(port: int) -> Path:
     if hasattr(os, "getuid"):
         user = str(os.getuid())
@@ -1054,6 +1139,17 @@ def _management_file(port: int) -> Path:
         user = hashlib.sha256(getpass.getuser().encode("utf-8")).hexdigest()[:16]
     directory = Path(tempfile.gettempdir()) / f"spacelang-opt-sp-{user}"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(directory)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"Refusing to use non-directory or symlink management path: {directory}")
+    if hasattr(os, "getuid"):
+        if st.st_uid != os.getuid():
+            raise RuntimeError(f"Refusing to use management directory not owned by current user: {directory}")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.chmod(directory, 0o700)
+            st = os.lstat(directory)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise RuntimeError(f"Unsafe management directory detected: {directory}")
     return directory / f"{port}.json"
 
 
@@ -1095,7 +1191,9 @@ def _control_request(
 
 def _load_management_file(path: Path) -> str:
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, _open_nofollow_flags(os.O_RDONLY))
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            record = json.load(handle)
         token = record["token"]
         if not isinstance(token, str) or len(token) < 32:
             raise ValueError("invalid token")
@@ -1158,7 +1256,11 @@ def _start_background(host: str, port: int, open_browser: bool, llm_flags: list[
             raise RuntimeError(f"OPT_SP is already running on {host}:{port}.")
 
     token = secrets.token_urlsafe(32)
-    descriptor = os.open(state_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    descriptor = os.open(
+        state_file,
+        _open_nofollow_flags(os.O_CREAT | os.O_EXCL | os.O_WRONLY),
+        0o600,
+    )
     with os.fdopen(descriptor, "w", encoding="utf-8") as state:
         json.dump({"token": token}, state)
 
@@ -1189,7 +1291,12 @@ def _start_background(host: str, port: int, open_browser: bool, llm_flags: list[
             }
         else:
             process_options = {"start_new_session": True}
-        with log_file.open("ab") as log:
+        log_fd = os.open(
+            log_file,
+            _open_nofollow_flags(os.O_CREAT | os.O_WRONLY | os.O_APPEND),
+            0o600,
+        )
+        with os.fdopen(log_fd, "ab") as log:
             process = subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,

@@ -314,7 +314,7 @@ def _inline_markup(text: str) -> str:
 
 def _is_safe_target(target: str) -> bool:
     lowered = target.strip().casefold()
-    if lowered.startswith("//"):
+    if lowered.startswith(("//", "/\\", "\\")):
         return False
     if lowered.startswith(("#", "/", "./", "../")):
         return True

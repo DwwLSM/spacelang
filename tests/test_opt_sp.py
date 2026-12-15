@@ -978,4 +978,89 @@ def test_check_distribution_verifies_license_and_classifiers(tmp_path: Path):
     assert any("tests/cpp/" in e for e in sdist_errs)
 
 
+def test_pr1c_static_hardening_head_partials_csp_markdown_and_web_bridge(tmp_path, monkeypatch):
+    import http.client
+    from spacelang.web_bridge import annotate, convert, trace_program, verify_py
+
+    # 1. markdown_doc rejects backslash protocol-relative URLs (/\evil.com, \\evil.com).
+    body, _ = markdown_doc.render_document("[a](/\\evil.example/p) [b](\\\\evil.example/p)")
+    assert "href=" not in body
+
+    # 2. web_bridge errors are concise and never leak Python tracebacks or local file paths.
+    for report in (
+        trace_program("def (bad", is_asm=False),
+        convert("def (bad", "py"),
+        annotate("INVALID_OPCODE 999"),
+        verify_py("def (bad", "HALT"),
+    ):
+        assert report["ok"] is False
+        err_text = report.get("error") or ""
+        detail_text = report.get("detail") or ""
+        combined = f"{err_text}\n{detail_text}"
+        assert "Traceback (most recent call last)" not in combined
+        assert 'File "' not in combined
+
+    # 3. Server static hardening: HEAD Host/Origin checks, /partials/ 404, directory listing 403, direct .html CSP.
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    port = httpd.server_address[1]
+    try:
+        def _req(method: str, path: str, headers: dict[str, str] | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.putrequest(method, path, skip_host=True)
+                hdrs = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+                for k, v in hdrs.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                resp = conn.getresponse()
+                data = resp.read()
+                return resp.status, dict(resp.getheaders()), data
+            finally:
+                conn.close()
+
+        # do_HEAD enforces Host header and blocks /partials/.
+        assert _req("HEAD", "/editor", {"Host": "evil.example"})[0] == 403
+        assert _req("HEAD", "/partials/app-header.html")[0] == 404
+        st_head, hdrs_head, data_head = _req("HEAD", "/editor")
+        assert st_head == 200 and data_head == b""
+        assert "default-src 'self'" in (hdrs_head.get("Content-Security-Policy") or "")
+
+        # Direct GET /partials/* returns 404; directory listing returns 403.
+        assert _req("GET", "/partials/app-header.html")[0] == 404
+        assert _req("GET", "/js/")[0] == 403
+
+        # Direct static .html file gets CSP header too.
+        st_html, hdrs_html, _ = _req("GET", "/home.html")
+        assert st_html == 200
+        assert "default-src 'self'" in (hdrs_html.get("Content-Security-Policy") or "")
+
+        # Single-pass {{doc_body}}/{{doc_toc}} replacement doesn't expand literal {{doc_toc}} inside body.
+        import importlib
+        srv_mod = importlib.import_module("spacelang.opt_sp.server")
+        with monkeypatch.context() as mp:
+            mp.setattr(srv_mod, "_render_documentation", lambda: ("<p>literal {{doc_toc}}</p>", "<li>TOC_ITEM</li>"))
+            st_doc, _, body_doc = _req("GET", "/docs")
+            assert st_doc == 200
+            doc_text = body_doc.decode("utf-8")
+            assert "<p>literal {{doc_toc}}</p>" in doc_text
+            assert doc_text.count("TOC_ITEM") == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 4. _management_file rejects a non-directory / file at the management directory path.
+    import importlib
+    srv_mod = importlib.import_module("spacelang.opt_sp.server")
+    fake_tmp = tmp_path / "tmp_root"
+    fake_tmp.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(srv_mod.tempfile, "gettempdir", lambda: str(fake_tmp))
+        # Pre-create the management path as a regular file -> mkdir/lstat must reject it.
+        expected_dir = _management_file(12345).parent
+        expected_dir.rmdir()
+        expected_dir.write_text("not a dir", encoding="utf-8")
+        with pytest.raises((OSError, RuntimeError)):
+            _management_file(12345)
+
+
 
