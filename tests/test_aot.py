@@ -342,3 +342,33 @@ def test_aot_standalone_hardening_edge_cases(tmp_path: Path):
     ):
         err_proc, _ = _build_and_run_standalone(bad_src, tmp_path, name=f"hardening_err_{idx}")
         assert err_proc.returncode != 0, (idx, bad_src, err_proc.stdout)
+
+
+@needs_cxx
+def test_aot_standalone_m1_intrusive_rc_and_cycles(tmp_path: Path):
+    src = (
+        "def make_fact():\n"
+        "    def f(n):\n"
+        "        if n <= 1:\n"
+        "            return 1\n"
+        "        return n * f(n - 1)\n"
+        "    return f\n"
+        "fact = make_fact()\n"
+        "a = []\n"
+        "t = (a,)\n"
+        "a.append(t)\n"
+        "d = {}\n"
+        "d['self'] = d\n"
+        "v = [[['ok']]]\n"
+        "v = v[0]\n"
+        "v = v[0]\n"
+        "v = v[0]\n"
+        "print(fact(6), v, a is t[0], d['self'] is d)\n"
+    )
+    expected = _run_py_and_vms(src)
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m1_rc_cycles")
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == expected
+    assert "sp::break_all_cycles();" in res.cpp_source
+    assert "sp_reset_globals();" in res.cpp_source
+

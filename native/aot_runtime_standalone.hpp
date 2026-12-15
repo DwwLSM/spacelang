@@ -10,10 +10,10 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
-#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -350,8 +350,173 @@ enum class Tag : std::uint8_t {
     Module,
 };
 
+inline constexpr bool is_obj_tag(Tag t) noexcept {
+    return static_cast<std::uint8_t>(t) >= static_cast<std::uint8_t>(Tag::Str);
+}
+
 struct Obj {
+    std::uint32_t rc = 1;
     virtual ~Obj() = default;
+};
+
+inline void add_ref(Obj* p) noexcept {
+    if (p != nullptr) {
+        ++p->rc;
+    }
+}
+
+inline void release_obj(Obj* p) noexcept {
+    if (p != nullptr && --p->rc == 0) {
+        delete p;
+    }
+}
+
+template <typename T>
+class Rc {
+public:
+    constexpr Rc() noexcept = default;
+    constexpr Rc(std::nullptr_t) noexcept {}
+
+    static Rc adopt(T* raw) noexcept {
+        Rc r;
+        r.ptr_ = raw;
+        return r;
+    }
+
+    static Rc retain(T* raw) noexcept {
+        add_ref(raw);
+        return adopt(raw);
+    }
+
+    Rc(const Rc& other) noexcept : ptr_(other.ptr_) { add_ref(ptr_); }
+    Rc(Rc&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+
+    template <typename U, typename = std::enable_if_t<std::is_convertible_v<U*, T*>>>
+    Rc(const Rc<U>& other) noexcept : ptr_(other.get()) { add_ref(ptr_); }
+
+    template <typename U, typename = std::enable_if_t<std::is_convertible_v<U*, T*>>>
+    Rc(Rc<U>&& other) noexcept : ptr_(other.detach()) {}
+
+    ~Rc() noexcept { release_obj(ptr_); }
+
+    Rc& operator=(const Rc& other) noexcept {
+        if (ptr_ != other.ptr_) {
+            add_ref(other.ptr_);
+            Obj* old = ptr_;
+            ptr_ = other.ptr_;
+            release_obj(old);
+        }
+        return *this;
+    }
+
+    Rc& operator=(Rc&& other) noexcept {
+        if (this != &other) {
+            Obj* old = ptr_;
+            ptr_ = other.ptr_;
+            other.ptr_ = nullptr;
+            release_obj(old);
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        Obj* old = ptr_;
+        ptr_ = nullptr;
+        release_obj(old);
+    }
+
+    T* detach() noexcept {
+        T* raw = ptr_;
+        ptr_ = nullptr;
+        return raw;
+    }
+
+    T* get() const noexcept { return ptr_; }
+    T* operator->() const noexcept { return ptr_; }
+    T& operator*() const noexcept { return *ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    T* ptr_ = nullptr;
+};
+
+template <typename T, typename... Args>
+Rc<T> make_rc(Args&&... args) {
+    return Rc<T>::adopt(new T(std::forward<Args>(args)...));
+}
+
+struct CycleObj;
+
+inline CycleObj*& cycle_list_head() noexcept {
+    static CycleObj* head = nullptr;
+    return head;
+}
+
+inline std::size_t& cycle_live_count() noexcept {
+    static std::size_t count = 0;
+    return count;
+}
+
+struct CycleObj : Obj {
+    CycleObj* cycle_prev = nullptr;
+    CycleObj* cycle_next = nullptr;
+    bool in_cycle_list = false;
+
+    CycleObj() noexcept { link_cycle(); }
+    ~CycleObj() override { unlink_cycle(); }
+
+    CycleObj(const CycleObj&) = delete;
+    CycleObj& operator=(const CycleObj&) = delete;
+
+    void link_cycle() noexcept {
+        if (in_cycle_list) return;
+        CycleObj*& head = cycle_list_head();
+        cycle_prev = nullptr;
+        cycle_next = head;
+        if (head != nullptr) {
+            head->cycle_prev = this;
+        }
+        head = this;
+        in_cycle_list = true;
+        ++cycle_live_count();
+    }
+
+    void unlink_cycle() noexcept {
+        if (!in_cycle_list) return;
+        CycleObj*& head = cycle_list_head();
+        if (cycle_prev != nullptr) {
+            cycle_prev->cycle_next = cycle_next;
+        } else {
+            head = cycle_next;
+        }
+        if (cycle_next != nullptr) {
+            cycle_next->cycle_prev = cycle_prev;
+        }
+        cycle_prev = nullptr;
+        cycle_next = nullptr;
+        in_cycle_list = false;
+        --cycle_live_count();
+    }
+
+    virtual void clear_refs() noexcept = 0;
+};
+
+inline void break_all_cycles() noexcept {
+    CycleObj*& head = cycle_list_head();
+    while (head != nullptr) {
+        CycleObj* node = head;
+        node->unlink_cycle();
+        ++node->rc;
+        node->clear_refs();
+        release_obj(node);
+    }
+}
+
+struct RuntimeGuard {
+    RuntimeGuard() noexcept = default;
+    ~RuntimeGuard() noexcept { break_all_cycles(); }
+    RuntimeGuard(const RuntimeGuard&) = delete;
+    RuntimeGuard& operator=(const RuntimeGuard&) = delete;
 };
 
 struct Value {
@@ -360,10 +525,79 @@ struct Value {
         bool b;
         std::int64_t i;
         double f;
-    } num{false};
-    std::shared_ptr<Obj> obj;
+        Obj* obj;
+    } num{};
 
     Value() noexcept : tag(Tag::Nil) { num.i = 0; }
+
+    Value(const Value& other) noexcept : tag(other.tag), num(other.num) {
+        if (is_obj_tag(tag)) {
+            add_ref(num.obj);
+        }
+    }
+
+    Value(Value&& other) noexcept : tag(other.tag), num(other.num) {
+        if (is_obj_tag(other.tag)) {
+            other.tag = Tag::Nil;
+            other.num.i = 0;
+        }
+    }
+
+    ~Value() noexcept {
+        if (is_obj_tag(tag)) {
+            release_obj(num.obj);
+        }
+    }
+
+    Value& operator=(const Value& other) noexcept {
+        const bool dst_is_obj = is_obj_tag(tag);
+        const bool src_is_obj = is_obj_tag(other.tag);
+        if (!dst_is_obj && !src_is_obj) {
+            tag = other.tag;
+            num = other.num;
+            return *this;
+        }
+        if (dst_is_obj && src_is_obj && num.obj == other.num.obj) {
+            tag = other.tag;
+            return *this;
+        }
+        Obj* old = dst_is_obj ? num.obj : nullptr;
+        if (src_is_obj) {
+            add_ref(other.num.obj);
+        }
+        tag = other.tag;
+        num = other.num;
+        if (old != nullptr) {
+            release_obj(old);
+        }
+        return *this;
+    }
+
+    Value& operator=(Value&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        const bool dst_is_obj = is_obj_tag(tag);
+        const bool src_is_obj = is_obj_tag(other.tag);
+        if (!dst_is_obj && !src_is_obj) {
+            tag = other.tag;
+            num = other.num;
+            return *this;
+        }
+        Obj* old = dst_is_obj ? num.obj : nullptr;
+        tag = other.tag;
+        num = other.num;
+        if (src_is_obj) {
+            other.tag = Tag::Nil;
+            other.num.i = 0;
+        }
+        if (old != nullptr) {
+            release_obj(old);
+        }
+        return *this;
+    }
+
+    Obj* obj_ptr() const noexcept { return is_obj_tag(tag) ? num.obj : nullptr; }
 
     static Value nil() noexcept { return Value(); }
     static Value from_bool(bool v) noexcept {
@@ -384,44 +618,70 @@ struct Value {
         r.num.f = v;
         return r;
     }
-    static Value from_obj(Tag t, std::shared_ptr<Obj> ptr) noexcept {
+    template <typename T>
+    static Value from_obj(Tag t, Rc<T> ptr) noexcept {
         Value r;
         r.tag = t;
-        r.obj = std::move(ptr);
+        r.num.obj = ptr.detach();
         return r;
     }
 };
+
+static_assert(sizeof(Value) <= 16, "sp::Value must fit within 16 bytes");
+static_assert(sizeof(void*) != 8 || sizeof(Value) == 16, "sp::Value must be 16 bytes on 64-bit");
+static_assert(sizeof(Rc<Obj>) == sizeof(void*), "sp::Rc<T> must be pointer-sized");
 
 struct StrObj : Obj {
     std::string text;
     explicit StrObj(std::string s) : text(std::move(s)) {}
 };
 
-struct ListObj : Obj {
+struct ListObj : CycleObj {
     std::vector<Value> items;
     ListObj() = default;
     explicit ListObj(std::vector<Value> v) : items(std::move(v)) {}
+    void clear_refs() noexcept override {
+        std::vector<Value> tmp;
+        tmp.swap(items);
+    }
 };
 
-struct TupleObj : Obj {
+struct TupleObj : CycleObj {
     std::vector<Value> items;
     TupleObj() = default;
     explicit TupleObj(std::vector<Value> v) : items(std::move(v)) {}
+    void clear_refs() noexcept override {
+        std::vector<Value> tmp;
+        tmp.swap(items);
+    }
 };
 
-struct DictObj : Obj {
+struct DictObj : CycleObj {
     std::vector<std::pair<Value, Value>> items;
+    void clear_refs() noexcept override {
+        std::vector<std::pair<Value, Value>> tmp;
+        tmp.swap(items);
+    }
 };
 
-struct SetObj : Obj {
+struct SetObj : CycleObj {
     std::vector<Value> items;
+    void clear_refs() noexcept override {
+        std::vector<Value> tmp;
+        tmp.swap(items);
+    }
 };
 
-struct CellObj : Obj {
+struct CellObj : CycleObj {
     Value value;
     bool initialized = false;
     CellObj() = default;
     CellObj(Value v, bool init) : value(std::move(v)), initialized(init) {}
+    void clear_refs() noexcept override {
+        Value tmp = std::move(value);
+        value = Value::nil();
+        initialized = false;
+    }
 };
 
 struct RangeObj : Obj {
@@ -440,12 +700,16 @@ struct SliceObj : Obj {
     std::int64_t step = 1;
 };
 
-struct IterObj : Obj {
+struct IterObj : CycleObj {
     enum class Kind { List, Tuple, Str, Dict, Set, Range };
     Kind kind = Kind::List;
     Value source;
     std::size_t index = 0;
     RangeState range_state;
+    void clear_refs() noexcept override {
+        Value tmp = std::move(source);
+        source = Value::nil();
+    }
 };
 
 struct FileObj : Obj {
@@ -465,7 +729,7 @@ struct ModuleObj : Obj {
 
 using TrampolineFn = Value (*)(const std::vector<Value>& args, const std::vector<Value>& cells);
 
-struct FuncObj : Obj {
+struct FuncObj : CycleObj {
     TrampolineFn fn = nullptr;
     std::vector<Value> cells;
     bool legacy = false;
@@ -478,36 +742,42 @@ struct FuncObj : Obj {
     std::string vararg_name;
     bool has_kwargs = false;
     std::string kwarg_name;
+    void clear_refs() noexcept override {
+        std::vector<Value> tmp_cells;
+        tmp_cells.swap(cells);
+        std::vector<std::pair<std::string, Value>> tmp_defaults;
+        tmp_defaults.swap(defaults);
+    }
 };
 
-inline Value make_str(std::string s) { return Value::from_obj(Tag::Str, std::make_shared<StrObj>(std::move(s))); }
-inline Value make_list(std::vector<Value> v = {}) { return Value::from_obj(Tag::List, std::make_shared<ListObj>(std::move(v))); }
-inline Value make_tuple(std::vector<Value> v = {}) { return Value::from_obj(Tag::Tuple, std::make_shared<TupleObj>(std::move(v))); }
-inline Value make_dict() { return Value::from_obj(Tag::Dict, std::make_shared<DictObj>()); }
-inline Value make_set() { return Value::from_obj(Tag::Set, std::make_shared<SetObj>()); }
+inline Value make_str(std::string s) { return Value::from_obj(Tag::Str, make_rc<StrObj>(std::move(s))); }
+inline Value make_list(std::vector<Value> v = {}) { return Value::from_obj(Tag::List, make_rc<ListObj>(std::move(v))); }
+inline Value make_tuple(std::vector<Value> v = {}) { return Value::from_obj(Tag::Tuple, make_rc<TupleObj>(std::move(v))); }
+inline Value make_dict() { return Value::from_obj(Tag::Dict, make_rc<DictObj>()); }
+inline Value make_set() { return Value::from_obj(Tag::Set, make_rc<SetObj>()); }
 inline Value make_cell(Value v = Value::nil(), bool init = false) {
-    return Value::from_obj(Tag::Cell, std::make_shared<CellObj>(std::move(v), init));
+    return Value::from_obj(Tag::Cell, make_rc<CellObj>(std::move(v), init));
 }
 inline Value make_range(std::int64_t a, std::int64_t b, std::int64_t c) {
     if (c == 0) throw Error("range() arg 3 must not be zero");
-    return Value::from_obj(Tag::Range, std::make_shared<RangeObj>(a, b, c));
+    return Value::from_obj(Tag::Range, make_rc<RangeObj>(a, b, c));
 }
 inline Value make_module(std::string name) {
-    return Value::from_obj(Tag::Module, std::make_shared<ModuleObj>(std::move(name)));
+    return Value::from_obj(Tag::Module, make_rc<ModuleObj>(std::move(name)));
 }
 
-inline StrObj& as_str(const Value& v) { return *static_cast<StrObj*>(v.obj.get()); }
-inline ListObj& as_list(const Value& v) { return *static_cast<ListObj*>(v.obj.get()); }
-inline TupleObj& as_tuple(const Value& v) { return *static_cast<TupleObj*>(v.obj.get()); }
-inline DictObj& as_dict(const Value& v) { return *static_cast<DictObj*>(v.obj.get()); }
-inline SetObj& as_set(const Value& v) { return *static_cast<SetObj*>(v.obj.get()); }
-inline CellObj& as_cell(const Value& v) { return *static_cast<CellObj*>(v.obj.get()); }
-inline RangeObj& as_range(const Value& v) { return *static_cast<RangeObj*>(v.obj.get()); }
-inline SliceObj& as_slice(const Value& v) { return *static_cast<SliceObj*>(v.obj.get()); }
-inline IterObj& as_iter(const Value& v) { return *static_cast<IterObj*>(v.obj.get()); }
-inline FileObj& as_file(const Value& v) { return *static_cast<FileObj*>(v.obj.get()); }
-inline ModuleObj& as_module(const Value& v) { return *static_cast<ModuleObj*>(v.obj.get()); }
-inline FuncObj& as_func(const Value& v) { return *static_cast<FuncObj*>(v.obj.get()); }
+inline StrObj& as_str(const Value& v) noexcept { return *static_cast<StrObj*>(v.num.obj); }
+inline ListObj& as_list(const Value& v) noexcept { return *static_cast<ListObj*>(v.num.obj); }
+inline TupleObj& as_tuple(const Value& v) noexcept { return *static_cast<TupleObj*>(v.num.obj); }
+inline DictObj& as_dict(const Value& v) noexcept { return *static_cast<DictObj*>(v.num.obj); }
+inline SetObj& as_set(const Value& v) noexcept { return *static_cast<SetObj*>(v.num.obj); }
+inline CellObj& as_cell(const Value& v) noexcept { return *static_cast<CellObj*>(v.num.obj); }
+inline RangeObj& as_range(const Value& v) noexcept { return *static_cast<RangeObj*>(v.num.obj); }
+inline SliceObj& as_slice(const Value& v) noexcept { return *static_cast<SliceObj*>(v.num.obj); }
+inline IterObj& as_iter(const Value& v) noexcept { return *static_cast<IterObj*>(v.num.obj); }
+inline FileObj& as_file(const Value& v) noexcept { return *static_cast<FileObj*>(v.num.obj); }
+inline ModuleObj& as_module(const Value& v) noexcept { return *static_cast<ModuleObj*>(v.num.obj); }
+inline FuncObj& as_func(const Value& v) noexcept { return *static_cast<FuncObj*>(v.num.obj); }
 
 inline bool is_number(const Value& v) noexcept {
     return v.tag == Tag::Int || v.tag == Tag::Float || v.tag == Tag::Bool;
@@ -580,7 +850,7 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
         case Tag::Str: return as_str(left).text == as_str(right).text;
         case Tag::List:
         case Tag::Tuple: {
-            if (left.obj.get() == right.obj.get()) return true;
+            if (left.num.obj == right.num.obj) return true;
             const auto& a = left.tag == Tag::List ? as_list(left).items : as_tuple(left).items;
             const auto& b = right.tag == Tag::List ? as_list(right).items : as_tuple(right).items;
             if (a.size() != b.size()) return false;
@@ -590,7 +860,7 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
             return true;
         }
         case Tag::Set: {
-            if (left.obj.get() == right.obj.get()) return true;
+            if (left.num.obj == right.num.obj) return true;
             const auto& a = as_set(left).items;
             const auto& b = as_set(right).items;
             if (a.size() != b.size()) return false;
@@ -607,7 +877,7 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
             return true;
         }
         case Tag::Dict: {
-            if (left.obj.get() == right.obj.get()) return true;
+            if (left.num.obj == right.num.obj) return true;
             const auto& a = as_dict(left).items;
             const auto& b = as_dict(right).items;
             if (a.size() != b.size()) return false;
@@ -625,7 +895,7 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
             return true;
         }
         default:
-            return left.obj.get() == right.obj.get();
+            return left.num.obj == right.num.obj;
     }
 }
 
@@ -814,7 +1084,7 @@ inline Value make_set_from(const std::vector<Value>& items) {
 }
 
 inline Value make_closure_legacy(TrampolineFn fn, std::vector<Value> cells, std::size_t arity) {
-    auto obj = std::make_shared<FuncObj>();
+    auto obj = make_rc<FuncObj>();
     obj->fn = fn;
     obj->cells = std::move(cells);
     obj->legacy = true;
@@ -834,7 +1104,7 @@ inline Value make_closure(
     bool has_kwargs,
     std::string kwarg_name
 ) {
-    auto obj = std::make_shared<FuncObj>();
+    auto obj = make_rc<FuncObj>();
     obj->fn = fn;
     obj->cells = std::move(cells);
     obj->legacy = false;
@@ -875,10 +1145,10 @@ inline std::size_t length_of(const Value& v) {
 // ------------------------------------------------------------------ Iteration
 
 inline Value get_iter(const Value& iterable) {
-    auto it = std::make_shared<IterObj>();
+    if (iterable.tag == Tag::Iter) return iterable;
+    auto it = make_rc<IterObj>();
     it->source = iterable;
     switch (iterable.tag) {
-        case Tag::Iter: return iterable;
         case Tag::List: it->kind = IterObj::Kind::List; break;
         case Tag::Tuple: it->kind = IterObj::Kind::Tuple; break;
         case Tag::Str: it->kind = IterObj::Kind::Str; break;
@@ -963,7 +1233,7 @@ inline std::vector<Value> unpack_sequence(const Value& iterable, std::size_t cou
 // ------------------------------------------------------------------ Slicing & Indexing
 
 inline Value build_slice(const Value& lower, const Value& upper, const Value& step) {
-    auto s = std::make_shared<SliceObj>();
+    auto s = make_rc<SliceObj>();
     if (lower.tag != Tag::Nil) { s->has_start = true; s->start = as_i64(lower); }
     if (upper.tag != Tag::Nil) { s->has_stop = true; s->stop = as_i64(upper); }
     if (step.tag != Tag::Nil) {
@@ -1124,14 +1394,14 @@ inline void index_set(const Value& obj, const Value& key, Value val) {
 
 inline Value list_extend(const Value& target, const Value& iterable) {
     if (target.tag != Tag::List) throw Error("LIST_EXTEND target must be a list");
-    if (iterable.tag == Tag::List && iterable.obj.get() == target.obj.get()) {
+    if (iterable.tag == Tag::List && iterable.num.obj == target.num.obj) {
         auto& items = as_list(target).items;
         const std::vector<Value> copy = items;
         items.reserve(items.size() + copy.size());
         items.insert(items.end(), copy.begin(), copy.end());
         return target;
     }
-    if (iterable.tag == Tag::Iter && as_iter(iterable).source.obj.get() == target.obj.get()) {
+    if (iterable.tag == Tag::Iter && as_iter(iterable).source.obj_ptr() == target.num.obj) {
         std::vector<Value> staged;
         Value item;
         while (iter_next(iterable, item)) staged.push_back(std::move(item));
@@ -1151,7 +1421,7 @@ inline Value dict_update(const Value& target, const Value& mapping, bool strict_
     if (target.tag != Tag::Dict) throw Error("dict target must be a dictionary");
     if (mapping.tag != Tag::Dict) throw Error("argument after ** must be a mapping");
     auto& dst = as_dict(target);
-    const bool aliased = (target.obj.get() == mapping.obj.get());
+    const bool aliased = (target.num.obj == mapping.num.obj);
     const std::vector<std::pair<Value, Value>> snapshot =
         aliased ? dst.items : std::vector<std::pair<Value, Value>>{};
     const auto& src_items = aliased ? snapshot : as_dict(mapping).items;
@@ -1265,7 +1535,7 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
                 case Tag::Float:
                     identical = left.num.f == right.num.f && std::signbit(left.num.f) == std::signbit(right.num.f);
                     break;
-                default: identical = left.obj.get() == right.obj.get(); break;
+                default: identical = left.num.obj == right.num.obj; break;
             }
         }
         return Value::from_bool(op == 14 ? identical : !identical);
@@ -1575,7 +1845,7 @@ inline Value call_builtin(
             if (args.empty() || args[0].tag != Tag::Str) throw Error("open() expects a path string");
             std::string mode = "r";
             if (args.size() >= 2 && args[1].tag == Tag::Str) mode = as_str(args[1]).text;
-            auto f = std::make_shared<FileObj>();
+            auto f = make_rc<FileObj>();
             f->handle = std::fopen(as_str(args[0]).text.c_str(), mode.c_str());
             if (f->handle == nullptr) throw Error("failed to open file: " + as_str(args[0]).text);
             return Value::from_obj(Tag::File, std::move(f));

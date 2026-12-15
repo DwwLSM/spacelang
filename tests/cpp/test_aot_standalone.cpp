@@ -161,4 +161,112 @@ TEST(AotStandaloneContainers, SelfMutationsUtf8AndBuiltins) {
     EXPECT_THROW(sp::call_method(sp::make_str("a,b"), "split", {sp::Value::from_int(123)}), sp::Error);
 }
 
+TEST(AotStandaloneRcValue, SizeInvariantsAndParentChildAssignment) {
+    EXPECT_LE(sizeof(sp::Value), 16u);
+    if (sizeof(void*) == 8) {
+        EXPECT_EQ(sizeof(sp::Value), 16u);
+    }
+    EXPECT_EQ(sizeof(sp::Rc<sp::Obj>), sizeof(void*));
+
+    const std::size_t baseline = sp::cycle_live_count();
+
+    // Leaf objects (StrObj, RangeObj, SliceObj, ModuleObj) must not join the cycle list.
+    {
+        sp::Value s = sp::make_str("leaf");
+        sp::Value r = sp::make_range(0, 10, 1);
+        sp::Value sl = sp::build_slice(sp::Value::from_int(0), sp::Value::from_int(5), sp::Value::nil());
+        sp::Value m = sp::make_module("math");
+        EXPECT_EQ(sp::cycle_live_count(), baseline);
+        // Self-assignment and scalar transitions.
+        sp::Value& alias = s;
+        s = alias;
+        EXPECT_EQ(sp::as_str(s).text, "leaf");
+        s = sp::Value::from_int(42);
+        EXPECT_EQ(s.tag, sp::Tag::Int);
+        EXPECT_EQ(s.num.i, 42);
+        (void)r;
+        (void)sl;
+        (void)m;
+    }
+
+    // Parent-child copy assignment: v = v[0] must increment child rc before freeing parent.
+    {
+        sp::Value inner = sp::make_list({sp::make_str("deep_copy")});
+        sp::Value mid = sp::make_list({std::move(inner)});
+        sp::Value v = sp::make_list({std::move(mid)});
+        v = sp::as_list(v).items[0];
+        v = sp::as_list(v).items[0];
+        v = sp::as_list(v).items[0];
+        ASSERT_EQ(v.tag, sp::Tag::Str);
+        EXPECT_EQ(sp::as_str(v).text, "deep_copy");
+    }
+    EXPECT_EQ(sp::cycle_live_count(), baseline);
+
+    // Parent-child move assignment: v = std::move(v[0]) must also remain UAF-free.
+    {
+        sp::Value inner = sp::make_list({sp::make_str("deep_move")});
+        sp::Value v = sp::make_list({std::move(inner)});
+        v = std::move(sp::as_list(v).items[0]);
+        v = std::move(sp::as_list(v).items[0]);
+        ASSERT_EQ(v.tag, sp::Tag::Str);
+        EXPECT_EQ(sp::as_str(v).text, "deep_move");
+    }
+    EXPECT_EQ(sp::cycle_live_count(), baseline);
+}
+
+TEST(AotStandaloneRcValue, IntrusiveCycleTeardownZeroLeaks) {
+    sp::break_all_cycles();
+    ASSERT_EQ(sp::cycle_live_count(), 0u);
+
+    {
+        // 1. Self-referential list + iterator cycle.
+        sp::Value lst = sp::make_list();
+        sp::as_list(lst).items.push_back(lst);
+        sp::Value it = sp::get_iter(lst);
+        sp::as_list(lst).items.push_back(std::move(it));
+
+        // 2. Tuple-mediated cycle: a = []; t = (a,); a.append(t).
+        sp::Value a = sp::make_list();
+        sp::Value t = sp::make_tuple({a});
+        sp::as_list(a).items.push_back(std::move(t));
+
+        // 3. Dict self-cycle.
+        sp::Value d = sp::make_dict();
+        sp::dict_set_val(d, sp::make_str("self"), d);
+
+        // 4. Recursive closure cycle: FuncObj -> CellObj -> FuncObj + default referencing FuncObj.
+        sp::Value cell = sp::make_cell();
+        sp::Value fn = sp::make_closure(
+            nullptr,
+            {cell},
+            {"x"},
+            {},
+            1,
+            0,
+            false,
+            "",
+            false,
+            ""
+        );
+        sp::as_cell(cell).value = fn;
+        sp::as_cell(cell).initialized = true;
+        sp::as_func(fn).defaults.emplace_back("x", fn);
+    }
+
+    // All cycles are now unreachable but still ref-held until break_all_cycles().
+    EXPECT_GT(sp::cycle_live_count(), 0u);
+    sp::break_all_cycles();
+    EXPECT_EQ(sp::cycle_live_count(), 0u);
+
+    // break_all_cycles() must also stay safe when a live stack Value still holds a cyclic object.
+    {
+        sp::Value live = sp::make_list();
+        sp::as_list(live).items.push_back(live);
+        sp::break_all_cycles();
+        EXPECT_EQ(sp::cycle_live_count(), 0u);
+        EXPECT_EQ(sp::length_of(live), 0u);
+    }
+    EXPECT_EQ(sp::cycle_live_count(), 0u);
+}
+
 }  // namespace

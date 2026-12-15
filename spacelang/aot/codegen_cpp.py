@@ -326,6 +326,13 @@ class _CppEmitter:
             gty = self.mtypes.global_types.get(gid, ValType.ANY)
             self.emit(f"static {_cpp_type(gty)} g_{gid} = {_cpp_default(gty)};")
             self.emit(f"static bool g_{gid}_init = false;")
+        if self.target == "standalone":
+            self.emit("static void sp_reset_globals() noexcept {")
+            for gid in sorted_gids:
+                gty = self.mtypes.global_types.get(gid, ValType.ANY)
+                self.emit(f"    g_{gid} = {_cpp_default(gty)};")
+                self.emit(f"    g_{gid}_init = false;")
+            self.emit("}")
         if self.target == "pyext":
             if self._method_name_ids:
                 self.emit(f"static PyObject* sp_mnames[{len(self._method_name_ids)}] = {{}};")
@@ -1248,6 +1255,12 @@ class _CppEmitter:
 
     def _emit_standalone_main(self) -> None:
         self.emit("int main() {")
+        self.emit("    struct StandaloneGuard {")
+        self.emit("        ~StandaloneGuard() noexcept {")
+        self.emit("            sp_reset_globals();")
+        self.emit("            sp::break_all_cycles();")
+        self.emit("        }")
+        self.emit("    } sp_runtime_guard;")
         self.emit("    try {")
         self.emit("        (void)sp_main_entry();")
         self.emit("        return 0;")
