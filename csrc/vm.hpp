@@ -117,10 +117,12 @@ private:
         std::uint64_t max_int_bits = 16384;
         std::size_t max_call_depth = 256;
         std::size_t max_local_slot = 4096;
+        std::size_t max_stack_depth = 16384;
         bool has_deadline = false;
         std::chrono::steady_clock::time_point deadline;
         std::array<pybind11::object, kTotalBuiltinSlots> builtin_overrides;
         pybind11::object import_override;
+        pybind11::object safe_math_module;
         pybind11::object format_validator;
         bool record_calls = false;
         std::size_t max_recorded_calls = 64;
@@ -155,7 +157,7 @@ private:
     std::vector<pybind11::object> builtins_;
     pybind11::object cell_value_name_;
     pybind11::object cell_initialized_name_;
-    pybind11::object bit_length_name_;
+    pybind11::object int_bit_length_fn_;
 
     enum class ClosureField {
         FuncId,
@@ -177,6 +179,7 @@ private:
     std::unordered_map<std::int64_t, std::uint16_t> global_slot_by_name_id_;
     std::vector<Value> global_slots_;
     std::vector<std::uint8_t> global_dirty_;
+    bool any_global_dirty_ = false;
 
     LoweredProgram sandbox_prog_;
     LoweredProgram fast_prog_;
@@ -197,6 +200,33 @@ private:
     void hydrate_globals_from_dict();
     void flush_globals_to_dict(bool suppress_errors = false);
     void clear_global_slots() noexcept;
+
+    struct GlobalsSyncGuard {
+        VM& vm;
+        bool active = false;
+        GlobalsSyncGuard(VM& owner, bool enable) : vm(owner), active(enable) {
+            if (active && vm.any_global_dirty_) {
+                vm.flush_globals_to_dict(false);
+            }
+        }
+        void finish() {
+            if (active) {
+                active = false;
+                vm.hydrate_globals_from_dict();
+            }
+        }
+        ~GlobalsSyncGuard() {
+            if (active) {
+                active = false;
+                pybind11::error_scope err_scope;
+                try {
+                    vm.hydrate_globals_from_dict();
+                } catch (...) {
+                    PyErr_Clear();
+                }
+            }
+        }
+    };
     void prune_range_stack(std::size_t target_call_depth, std::size_t target_stack_depth) noexcept;
 
     template <bool Sandboxed>
@@ -239,6 +269,7 @@ private:
     );
     void cache_python_objects();
     bool is_cell(const Value& value) const;
+    bool is_restricted_introspection_obj(PyObject* obj) const;
     static const FuncBounds* find_func(const LoweredProgram& prog, std::int64_t func_id) noexcept;
     PyObject* name_object(std::int64_t name_id) const;
     pybind11::object closure_field(PyObject* closure, ClosureField field) const;

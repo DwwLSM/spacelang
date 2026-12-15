@@ -978,4 +978,251 @@ def test_check_distribution_verifies_license_and_classifiers(tmp_path: Path):
     assert any("tests/cpp/" in e for e in sdist_errs)
 
 
+def test_pr1c_static_hardening_head_partials_csp_markdown_and_web_bridge(tmp_path, monkeypatch):
+    import http.client
+    from spacelang.web_bridge import annotate, convert, trace_program, verify_py
+
+    # 1. markdown_doc rejects backslash protocol-relative URLs (/\evil.com, \\evil.com).
+    body, _ = markdown_doc.render_document("[a](/\\evil.example/p) [b](\\\\evil.example/p)")
+    assert "href=" not in body
+
+    # 2. web_bridge errors are concise and never leak Python tracebacks or local file paths.
+    for report in (
+        trace_program("def (bad", is_asm=False),
+        convert("def (bad", "py"),
+        annotate("INVALID_OPCODE 999"),
+        verify_py("def (bad", "HALT"),
+    ):
+        assert report["ok"] is False
+        err_text = report.get("error") or ""
+        detail_text = report.get("detail") or ""
+        combined = f"{err_text}\n{detail_text}"
+        assert "Traceback (most recent call last)" not in combined
+        assert 'File "' not in combined
+
+    # 3. Server static hardening: HEAD Host/Origin checks, /partials/ 404, directory listing 403, direct .html CSP.
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    port = httpd.server_address[1]
+    try:
+        def _req(method: str, path: str, headers: dict[str, str] | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.putrequest(method, path, skip_host=True)
+                hdrs = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+                for k, v in hdrs.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                resp = conn.getresponse()
+                data = resp.read()
+                return resp.status, dict(resp.getheaders()), data
+            finally:
+                conn.close()
+
+        # do_HEAD enforces Host header and blocks /partials/.
+        assert _req("HEAD", "/editor", {"Host": "evil.example"})[0] == 403
+        assert _req("HEAD", "/partials/app-header.html")[0] == 404
+        st_head, hdrs_head, data_head = _req("HEAD", "/editor")
+        assert st_head == 200 and data_head == b""
+        assert "default-src 'self'" in (hdrs_head.get("Content-Security-Policy") or "")
+
+        # Direct GET /partials/* returns 404; directory listing returns 403.
+        assert _req("GET", "/partials/app-header.html")[0] == 404
+        assert _req("GET", "/js/")[0] == 403
+
+        # Direct static .html file gets CSP header too.
+        st_html, hdrs_html, _ = _req("GET", "/home.html")
+        assert st_html == 200
+        assert "default-src 'self'" in (hdrs_html.get("Content-Security-Policy") or "")
+
+        # Single-pass {{doc_body}}/{{doc_toc}} replacement doesn't expand literal {{doc_toc}} inside body.
+        import importlib
+        srv_mod = importlib.import_module("spacelang.opt_sp.server")
+        with monkeypatch.context() as mp:
+            mp.setattr(srv_mod, "_render_documentation", lambda: ("<p>literal {{doc_toc}}</p>", "<li>TOC_ITEM</li>"))
+            st_doc, _, body_doc = _req("GET", "/docs")
+            assert st_doc == 200
+            doc_text = body_doc.decode("utf-8")
+            assert "<p>literal {{doc_toc}}</p>" in doc_text
+            assert doc_text.count("TOC_ITEM") == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 4. _management_file rejects a non-directory / file at the management directory path.
+    import importlib
+    srv_mod = importlib.import_module("spacelang.opt_sp.server")
+    fake_tmp = tmp_path / "tmp_root"
+    fake_tmp.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(srv_mod.tempfile, "gettempdir", lambda: str(fake_tmp))
+        # Pre-create the management path as a regular file -> mkdir/lstat must reject it.
+        expected_dir = _management_file(12345).parent
+        expected_dir.rmdir()
+        expected_dir.write_text("not a dir", encoding="utf-8")
+        with pytest.raises((OSError, RuntimeError)):
+            _management_file(12345)
+
+
+def test_pr1_review_remediation_server_framing_static_concurrency_and_markdown():
+    import http.client
+    import socket
+
+    # 1. markdown_doc rejects C0 control characters in link targets ([x](\x01//evil.com)).
+    body_ctrl, _ = markdown_doc.render_document("[x](\x01//evil.com) [y](\x7f//evil.com)")
+    assert "href=" not in body_ctrl
+
+    httpd, url = server(open_browser=False, blocking=False, port=0, allow_project_files=True)
+    port = httpd.server_address[1]
+    try:
+        def _send_raw(raw_req: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(raw_req)
+                chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                return b"".join(chunks)
+
+        # 2. Case-insensitive /Partials/* -> 404; NUL byte /%00 -> 400 (no 500 traceback).
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", "/Partials/app-header.html")
+            resp_p = conn.getresponse()
+            resp_p.read()
+            assert resp_p.status == 404
+        finally:
+            conn.close()
+
+        raw_nul = _send_raw(f"GET /%00 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        assert raw_nul.startswith(b"HTTP/1.0 400") or raw_nul.startswith(b"HTTP/1.1 400"), raw_nul[:80]
+
+        # 3. Duplicate Host, duplicate Content-Length, and Transfer-Encoding rejected with 400.
+        raw_dup_host = _send_raw(
+            f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_dup_host.splitlines()[0], raw_dup_host[:80]
+
+        raw_dup_cl = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii")
+        )
+        assert b" 400 " in raw_dup_cl.splitlines()[0], raw_dup_cl[:80]
+
+        raw_te = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_te.splitlines()[0], raw_te[:80]
+
+        # 4. /api/llm-test invalid non-integer Content-Length -> 400 bad_request_size.
+        raw_bad_cl = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_bad_cl.splitlines()[0] and b"bad_request_size" in raw_bad_cl
+
+        # 5. Huge Content-Length on /api/chat returns 413 immediately without draining > 64 KiB.
+        raw_huge = _send_raw(
+            f"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 500000\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 413 " in raw_huge.splitlines()[0] and b"input_too_large" in raw_huge
+
+        # 6. Windows drive-relative path ("C:foo.py") rejected cleanly with 400 on /api/file/new.
+        drive_body = json.dumps({"path": "C:foo.py", "code": "x = 1\n"}).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                "/api/file/new",
+                body=drive_body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(drive_body))},
+            )
+            resp_drv = conn.getresponse()
+            resp_drv.read()
+            assert resp_drv.status == 400
+        finally:
+            conn.close()
+
+        # 7. _OPTSPHTTPServer returns 503 when concurrency semaphore is saturated.
+        import time as _time
+        from spacelang.opt_sp.server import _MAX_CONCURRENT_REQUESTS
+
+        deadline = _time.monotonic() + 2.0
+        acquired = 0
+        while acquired < _MAX_CONCURRENT_REQUESTS and _time.monotonic() < deadline:
+            if httpd._req_semaphore.acquire(blocking=False):
+                acquired += 1
+            else:
+                _time.sleep(0.01)
+        assert acquired == _MAX_CONCURRENT_REQUESTS
+        try:
+            raw_503 = _send_raw(
+                f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            assert b" 503 " in raw_503.splitlines()[0] and b"server_overloaded" in raw_503
+        finally:
+            for _ in range(acquired):
+                httpd._req_semaphore.release()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_pr1_round2_server_ipv6_and_fast_413():
+    import socket
+    import time as _time
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    # 2.4 Header-only huge Content-Length returns 413 immediately (no drain timeout stall).
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    port = httpd.server_address[1]
+    try:
+        t0 = _time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(
+                f"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: 500000\r\n"
+                f"Connection: close\r\n\r\n".encode("ascii")
+            )
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        elapsed = _time.monotonic() - t0
+        raw_resp = b"".join(chunks)
+        assert elapsed < 0.5, f"413 response stalled for {elapsed:.2f}s"
+        assert b" 413 " in raw_resp.splitlines()[0] and b"input_too_large" in raw_resp
+
+        # Real oversized body (> 64 KiB) via urlopen also receives clean 413.
+        big_body = json.dumps({"messages": [{"role": "user", "content": "a" * 70_000}]}).encode("utf-8")
+        req = Request(f"{url}/api/chat", data=big_body, headers={"Content-Type": "application/json"}, method="POST")
+        with pytest.raises(HTTPError) as exc_413:
+            urlopen(req, timeout=5)
+        assert exc_413.value.code == 413
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 2.5 server(host="::1") and server(host="[::1]") bind AF_INET6 and serve pages.
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported in this Python build")
+    for ipv6_host in ("::1", "[::1]"):
+        try:
+            httpd6, url6 = server(host=ipv6_host, port=0, blocking=False, open_browser=False)
+        except OSError as exc:
+            pytest.skip(f"IPv6 loopback unavailable: {exc}")
+        try:
+            assert httpd6.address_family == socket.AF_INET6
+            assert url6.startswith("http://[::1]:")
+            with urlopen(f"{url6}/editor", timeout=5) as resp:
+                assert resp.status == 200
+        finally:
+            httpd6.shutdown()
+            httpd6.server_close()
+
+
+
+
 

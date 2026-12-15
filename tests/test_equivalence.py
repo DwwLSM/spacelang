@@ -364,12 +364,22 @@ def test_cpp_standalone_sandbox_blocks_re_import_and_builtin_without_overrides()
 @pytest.mark.parametrize("engine", ENGINES)
 def test_sandbox_safe_math_module_blocks_factorial_and_mutation(engine: str) -> None:
     backend = select_backend(engine)
-    # math.factorial is omitted from the sandbox math module so huge factorials fail immediately.
+    # Huge math.factorial aborts immediately via pre-call resource_limit check.
     t0 = time.monotonic()
     out_fact = backend.run_toplevel(compile_py("import math\nx = math.factorial(10000000)\n"))
     assert time.monotonic() - t0 < 1.0
     assert out_fact.ok is False
-    assert out_fact.error_type == "RuntimeError"
+    assert out_fact.abort_code == "resource_limit"
+
+    # Small bounded combinatorial helpers work safely and match across engines.
+    out_ok = backend.run_toplevel(
+        compile_py(
+            "import math\n"
+            "res = (math.factorial(10), math.comb(10, 3), math.perm(6, 3), math.lcm(12, 18), math.prod([2, 3, 4]))\n"
+        )
+    )
+    assert out_ok.ok is True
+    assert out_ok.globals_["res"] == (3628800, 120, 120, 36, 24)
 
     # Mutating module attributes is blocked via STORE_ATTR and setattr.
     out_mut = backend.run_toplevel(compile_py("import math\nmath.sqrt = 1\n"))
@@ -1440,6 +1450,457 @@ def test_deep_review_b2_sandbox_parity_and_unsized_iterators(engine: str) -> Non
         lambda: (i for i in range(2, 5)),
     )
     assert g_symdiff["r"] == {1, 3, 4}
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_pr1b_superlinear_sandbox_and_closure_lockdown(engine: str) -> None:
+    """PR 1B regressions: math bombs, DAG repr/str/print/==, %, .format, fromkeys, from_bytes, Closure/Cell, stack cap."""
+    from spacelang.equivalence import SafeVM
+    from spacelang.errors import SandboxAbort
+    from spacelang.ir import Instr, OP, Program
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_steps=5000, max_seq_len=1000, max_int_bits=512, max_seconds=2.0)
+
+    # 1. Superlinear DoS vectors must abort quickly with resource_limit on BOTH py and cpp.
+    resource_bombs = (
+        "import math\nx = math.factorial(500)\n",
+        "import math\nx = math.comb(10000, 5000)\n",
+        "import math\nx = math.perm(10000, 5000)\n",
+        "import math\nx = math.lcm(*range(1, 500))\n",
+        "import math\nx = math.prod([2] * 600)\n",
+        "s = 'a' * 300\nx = ('%s' * 10) % (s, s, s, s, s, s, s, s, s, s)\n",
+        "s = 'a' * 300\nx = ('%(k)s' * 10) % {'k': s}\n",
+        "s = 'a' * 300\nx = ('{0}' * 10).format(s)\n",
+        "s = 'a' * 300\nx = ('{k}' * 10).format_map({'k': s})\n",
+        "x = (1).from_bytes((255).to_bytes(1, 'big') * 100, 'big')\n",
+        "x = type(1).from_bytes((255).to_bytes(1, 'big') * 100, 'big')\n",
+        "x = int('9' * 400, 0)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = repr(a)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = str(a)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nprint(a)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = '%r' % (a,)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = '{}'.format(a)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nx = (a == b)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nx = (a < b)\n",
+    )
+    for src in resource_bombs:
+        t0 = time.monotonic()
+        out = backend.run_toplevel(compile_py(src), config=small_cfg)
+        assert time.monotonic() - t0 < 2.0, (engine, src)
+        assert out.ok is False, (engine, src, out)
+        assert out.abort_code == "resource_limit", (engine, src, out)
+
+    # 1b. bytearray % formatting & dict.fromkeys(gen) abort with resource_limit on both engines.
+    ba_prog = compile_py("x = ba % 'a'.encode('ascii')\n")
+    fk_prog = compile_py("x = type({}).fromkeys(gen)\n")
+    fk_inst_prog = compile_py("x = {}.fromkeys(gen)\n")
+    if engine == "py":
+        vm_ba = SafeVM(ba_prog, config=small_cfg)
+        vm_ba.globals_["ba"] = bytearray(b"%5000s")
+        with pytest.raises(SandboxAbort) as exc_ba:
+            vm_ba.run()
+        assert exc_ba.value.code == "resource_limit"
+        for prog_fk in (fk_prog, fk_inst_prog):
+            vm_fk = SafeVM(prog_fk, config=small_cfg)
+            vm_fk.globals_["gen"] = (i for i in range(10**9))
+            with pytest.raises(SandboxAbort) as exc_fk:
+                vm_fk.run()
+            assert exc_fk.value.code == "resource_limit"
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm_ba = CppVM(ba_prog)
+        vm_ba.globals_["ba"] = bytearray(b"%5000s")
+        with pytest.raises(SandboxAbort) as exc_ba:
+            vm_ba.run_sandboxed(max_seq_len=small_cfg.max_seq_len, max_int_bits=small_cfg.max_int_bits)
+        assert exc_ba.value.code == "resource_limit"
+        for prog_fk in (fk_prog, fk_inst_prog):
+            vm_fk = CppVM(prog_fk)
+            vm_fk.globals_["gen"] = (i for i in range(10**9))
+            with pytest.raises(SandboxAbort) as exc_fk:
+                vm_fk.run_sandboxed(max_seq_len=small_cfg.max_seq_len, max_int_bits=small_cfg.max_int_bits)
+            assert exc_fk.value.code == "resource_limit"
+
+    # 2. Direct cyclic list repr still succeeds cleanly ('[[...]]').
+    out_cyc = backend.run_toplevel(compile_py("a = []\na.append(a)\nr = repr(a)\n"), config=small_cfg)
+    assert out_cyc.ok is True
+    assert out_cyc.globals_["r"] == "[[...]]"
+
+    # 3. Closure/Cell attribute access and method calls are blocked in sandbox.
+    for src in (
+        "def make():\n    x = 1\n    def f():\n        return x\n    return f\nf = make()\nc = f.cells\n",
+        "def make():\n    x = 1\n    def f():\n        return x\n    return f\nf = make()\nc = getattr(f, 'cells')\n",
+        "def make():\n    x = 1\n    def f():\n        return x\n    return f\nf = make()\nc = f.defaults\n",
+    ):
+        out = backend.run_toplevel(compile_py(src), config=small_cfg)
+        assert out.ok is False
+        assert out.abort_code == "unsafe_operation", (engine, src, out)
+
+    # 4. Standalone SafeVM / CppVM.run_sandboxed (no overrides) blocks input() and raw math.factorial.
+    input_prog = compile_py("x = input()\n")
+    fact_prog = compile_py("import math\nx = math.factorial(10000000)\n")
+    if engine == "py":
+        with pytest.raises(SandboxAbort) as exc_in:
+            SafeVM(input_prog).run()
+        assert exc_in.value.code == "unsafe_operation"
+        with pytest.raises(SandboxAbort) as exc_mf:
+            SafeVM(fact_prog).run()
+        assert exc_mf.value.code == "resource_limit"
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        with pytest.raises(SandboxAbort) as exc_in:
+            CppVM(input_prog).run_sandboxed()
+        assert exc_in.value.code == "unsafe_operation"
+        with pytest.raises(SandboxAbort) as exc_mf:
+            CppVM(fact_prog).run_sandboxed()
+        assert exc_mf.value.code == "resource_limit"
+
+    # 5. Operand stack depth ceiling enforced on UNPACK_SEQUENCE.
+    deep_unpack = Program(
+        instrs=[
+            Instr(OP.BUILD_LIST, [0]),
+            Instr(OP.UNPACK_SEQUENCE, [20000]),
+            Instr(OP.HALT),
+        ]
+    )
+    out_unpack = backend.run_toplevel(deep_unpack, config=SandboxConfig(max_seq_len=50000))
+    assert out_unpack.ok is False
+    assert out_unpack.abort_code == "resource_limit"
+
+    # 6. range() calls __index__ at most ONCE in standalone sandboxed VM (no double probe side effect).
+    class _CountingIndex:
+        def __init__(self):
+            self.calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            return 3
+
+    idx_obj = _CountingIndex()
+    range_prog = compile_py("r = [i for i in range(counter)]\n")
+    if engine == "py":
+        vm = SafeVM(range_prog)
+        vm.globals_["counter"] = idx_obj
+        vm.run()
+        assert vm.globals_["r"] == [0, 1, 2]
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm = CppVM(range_prog)
+        vm.globals_["counter"] = idx_obj
+        vm.run_sandboxed()
+        assert vm.globals_["r"] == [0, 1, 2]
+    assert idx_obj.calls == 1
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_pr1_review_remediation_sandbox_parity_bypasses_and_regressions(engine: str) -> None:
+    from spacelang.equivalence import SafeVM, SandboxConfig, SandboxEnv, select_backend
+    from spacelang.errors import SandboxAbort
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_steps=10_000, max_seq_len=1000, max_int_bits=512, max_seconds=2.0)
+
+    # 1. Unicode isdigit() format bypass ("{²}{0}".format(dag, **{"²": ""})) blocked on both engines.
+    uni_fmt_src = (
+        "a = [0]\n"
+        "for _ in range(25):\n"
+        "    a = [a, a]\n"
+        "x = '{\\u00b2}{0}'.format(a, **{'\\u00b2': ''})\n"
+    )
+    out_uni = backend.run_toplevel(compile_py(uni_fmt_src), config=small_cfg)
+    assert out_uni.ok is False and out_uni.abort_code == "resource_limit", (engine, out_uni)
+
+    # 2. Multi-arg print(*xs) OOM bomb blocked before formatting; standalone print(1, file=...) blocked.
+    multi_print_src = "xs = ['a' * 100] * 50\nprint(*xs)\n"
+    out_mp = backend.run_toplevel(compile_py(multi_print_src), config=small_cfg)
+    assert out_mp.ok is False and out_mp.abort_code == "resource_limit", (engine, out_mp)
+
+    import io
+
+    file_print_prog = compile_py("print(1, file=buf)\n")
+    if engine == "py":
+        vm_fp = SafeVM(file_print_prog, config=small_cfg)
+        vm_fp.globals_["buf"] = io.StringIO()
+        with pytest.raises(SandboxAbort) as exc_fp:
+            vm_fp.run()
+        assert exc_fp.value.code == "unsafe_operation"
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm_fp = CppVM(file_print_prog)
+        vm_fp.globals_["buf"] = io.StringIO()
+        with pytest.raises(SandboxAbort) as exc_fp:
+            vm_fp.run_sandboxed(max_seq_len=small_cfg.max_seq_len)
+        assert exc_fp.value.code == "unsafe_operation"
+
+    # 3. k in dict / k in set does NOT false-reject large dicts/sets under max_seq_len=1000.
+    in_dict_src = "d = {i: i for i in range(600)}\nfound = (0 in d)\nmissing = (999 not in d)\n"
+    out_in = backend.run_toplevel(compile_py(in_dict_src), config=small_cfg)
+    assert out_in.ok is True and out_in.globals_["found"] is True and out_in.globals_["missing"] is True, (engine, out_in)
+
+    # 4. Keyword-arg constructors, DAG list/tuple methods, tuple_dag hashing, %.0r DAG bomb all abort.
+    dag_bombs = (
+        "x = type((0).to_bytes(1, 'big'))(source=10 ** 9)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = str(object=a)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nx = [a].count(b)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nx = [a].index(b)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nxs = [a]\nxs.remove(b)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nxs = [a, b]\nxs.sort()\n",
+        "t = (0,)\nfor _ in range(25):\n    t = (t, t)\nd = {t: 1}\n",
+        "t = (0,)\nfor _ in range(25):\n    t = (t, t)\ns = {t}\n",
+        "t = (0,)\nfor _ in range(25):\n    t = (t, t)\nd = {}\nd[t] = 1\n",
+        "t = (0,)\nfor _ in range(25):\n    t = (t, t)\ns = set()\ns.add(t)\n",
+        "a = [0]\nfor _ in range(10):\n    a = [a, a]\nx = ('%.0r' * 20) % type(())([a] * 20)\n",
+    )
+    for src in dag_bombs:
+        t0 = time.monotonic()
+        out = backend.run_toplevel(compile_py(src), config=small_cfg)
+        assert time.monotonic() - t0 < 2.0, (engine, src)
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, src, out)
+
+    # 5. Non-underscore generator introspection blocked via attr and getattr on both engines.
+    for src in ("x = g.gi_frame\n", "x = getattr(g, 'gi_frame')\n"):
+        prog = compile_py(src)
+        env = SandboxEnv.create(config=small_cfg)
+        if engine == "py":
+            vm_g = SafeVM(prog, config=small_cfg, builtin_overrides=env.builtin_overrides, import_override=env.import_override, format_validator=env.format_validator)
+            vm_g.globals_["g"] = (i for i in range(3))
+            with pytest.raises(SandboxAbort) as exc_g:
+                vm_g.run()
+            assert exc_g.value.code == "unsafe_operation"
+        else:
+            from spacelang.vm_cpp import VM as CppVM
+
+            vm_g = CppVM(prog)
+            vm_g.globals_["g"] = (i for i in range(3))
+            with pytest.raises(SandboxAbort) as exc_g:
+                vm_g.run_sandboxed(builtin_overrides=env.builtin_overrides, import_override=env.import_override, format_validator=env.format_validator)
+            assert exc_g.value.code == "unsafe_operation"
+
+    # 6. comb/perm float precision threshold: comb((1<<60)-65, 1) succeeds while comb(1<<60, 64) aborts.
+    comb_ok = backend.run_toplevel(
+        compile_py("import math\na = math.comb((1 << 60) - 65, 1)\nb = math.perm((1 << 60) - 65, 1)\n"),
+        config=small_cfg,
+    )
+    assert comb_ok.ok is True and comb_ok.globals_["a"] == (1 << 60) - 65 and comb_ok.globals_["b"] == (1 << 60) - 65
+    for bomb_math in (
+        "import math\nx = math.comb(1 << 60, 64)\n",
+        "import math\nx = math.perm(1 << 60, 64)\n",
+    ):
+        out_m = backend.run_toplevel(compile_py(bomb_math), config=small_cfg)
+        assert out_m.ok is False and out_m.abort_code == "resource_limit", (engine, bomb_math, out_m)
+
+    # 7. int.from_bytes(bytes=gen) works identically on py & cpp (no silent 0 from exhausted generator)
+    #    and does NOT mutate caller **kw dict.
+    for src in (
+        "res = type(1).from_bytes(bytes=gen, byteorder='big')\n",
+        "kw = {'bytes': gen, 'byteorder': 'big'}\nres = type(1).from_bytes(**kw)\nmutated = (type(kw['bytes']) is type([]))\n",
+    ):
+        prog = compile_py(src)
+        env = SandboxEnv.create(config=small_cfg)
+        if engine == "py":
+            vm_fb = SafeVM(prog, config=small_cfg, builtin_overrides=env.builtin_overrides, import_override=env.import_override, format_validator=env.format_validator)
+            vm_fb.globals_["gen"] = (b for b in (1, 2))
+            vm_fb.run()
+            g_out = vm_fb.globals_
+        else:
+            from spacelang.vm_cpp import VM as CppVM
+
+            vm_fb = CppVM(prog)
+            vm_fb.globals_["gen"] = (b for b in (1, 2))
+            vm_fb.run_sandboxed(builtin_overrides=env.builtin_overrides, import_override=env.import_override, format_validator=env.format_validator)
+            g_out = vm_fb.globals_
+        assert g_out["res"] == 258, (engine, src, g_out)
+        if "mutated" in g_out:
+            assert g_out["mutated"] is False, (engine, src)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_pr1_round2_sandbox_parity_polish(engine: str) -> None:
+    """Round 2 polish regressions across both py and cpp sandboxes."""
+    from spacelang.equivalence import SafeVM, SandboxConfig, SandboxEnv, select_backend
+    from spacelang.errors import SandboxAbort
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_steps=20_000, max_seq_len=1000, max_int_bits=512, max_seconds=2.0)
+
+    # 1.1 print(*args, sep=...) quadratic amplification blocked; sep="" and sep=None work cleanly.
+    t0 = time.monotonic()
+    out_sep_bomb = backend.run_toplevel(
+        compile_py("print(*([1] * 400), sep='a' * 50)\n"),
+        config=small_cfg,
+    )
+    assert time.monotonic() - t0 < 1.0, engine
+    assert out_sep_bomb.ok is False and out_sep_bomb.abort_code == "resource_limit", (engine, out_sep_bomb)
+
+    # Standalone (no overrides) print sep bomb also aborts with resource_limit.
+    sep_prog = compile_py("print(*([1] * 400), sep='a' * 50)\n")
+    if engine == "py":
+        with pytest.raises(SandboxAbort) as exc_sp:
+            SafeVM(sep_prog, config=small_cfg).run()
+        assert exc_sp.value.code == "resource_limit"
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        with pytest.raises(SandboxAbort) as exc_sp:
+            CppVM(sep_prog).run_sandboxed(max_seq_len=small_cfg.max_seq_len, max_int_bits=small_cfg.max_int_bits)
+        assert exc_sp.value.code == "resource_limit"
+
+    out_empty_sep = backend.run_toplevel(
+        compile_py("print(*([1] * 100), sep='')\n"),
+        config=small_cfg,
+    )
+    assert out_empty_sep.ok is True and out_empty_sep.stdout == ("1" * 100 + "\n"), (engine, out_empty_sep)
+
+    out_none_sep = backend.run_toplevel(
+        compile_py("print(1, 2, sep=None, end=None)\n"),
+        config=small_cfg,
+    )
+    assert out_none_sep.ok is True and out_none_sep.stdout == "1 2\n", (engine, out_none_sep)
+
+    # 1.2 Shared hash-key budget blocks O(N^2) repeated tuple hashing in O(1) while allowing small
+    #     distinct tuples and repeated frozenset keys (which cache their hash in CPython).
+    for hash_bomb in (
+        "t = type(())(range(400))\ns = set([t] * 400)\n",
+        "t = type(())(range(400))\nd = {}.fromkeys([t] * 400)\n",
+        "t = type(())(range(400))\nd = type({})([(t, 1)] * 400)\n",
+    ):
+        t0 = time.monotonic()
+        out_hb = backend.run_toplevel(compile_py(hash_bomb), config=small_cfg)
+        assert time.monotonic() - t0 < 0.5, (engine, hash_bomb)
+        assert out_hb.ok is False and out_hb.abort_code == "resource_limit", (engine, hash_bomb, out_hb)
+
+    out_small_tuples = backend.run_toplevel(
+        compile_py("r = len(set([(i, i + 1) for i in range(100)]))\n"),
+        config=small_cfg,
+    )
+    assert out_small_tuples.ok is True and out_small_tuples.globals_["r"] == 100, (engine, out_small_tuples)
+
+    fs_prog = compile_py("r = len(set([fs] * 100))\n")
+    env_fs = SandboxEnv.create(config=small_cfg)
+    if engine == "py":
+        vm_fs = SafeVM(
+            fs_prog,
+            config=small_cfg,
+            builtin_overrides=env_fs.builtin_overrides,
+            import_override=env_fs.import_override,
+            format_validator=env_fs.format_validator,
+        )
+        vm_fs.globals_["fs"] = frozenset(range(300))
+        vm_fs.run()
+        assert vm_fs.globals_["r"] == 1
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm_fs = CppVM(fs_prog)
+        vm_fs.globals_["fs"] = frozenset(range(300))
+        vm_fs.run_sandboxed(
+            max_seq_len=small_cfg.max_seq_len,
+            max_int_bits=small_cfg.max_int_bits,
+            builtin_overrides=env_fs.builtin_overrides,
+            import_override=env_fs.import_override,
+            format_validator=env_fs.format_validator,
+        )
+        assert vm_fs.globals_["r"] == 1
+
+    # 1.3 All 7 set/frozenset algebra methods + dict.update block tuple DAGs and huge generators,
+    #     while non-growing operations on large sets (600 + 600 > 1000) do NOT false-reject.
+    for method in (
+        "intersection",
+        "intersection_update",
+        "difference",
+        "difference_update",
+        "issubset",
+        "issuperset",
+        "isdisjoint",
+    ):
+        dag_src = f"t = (0,)\nfor _ in range(25):\n    t = (t, t)\ns = {{1}}\nr = s.{method}([t])\n"
+        t0 = time.monotonic()
+        out_m = backend.run_toplevel(compile_py(dag_src), config=small_cfg)
+        assert time.monotonic() - t0 < 1.0, (engine, method)
+        assert out_m.ok is False and out_m.abort_code == "resource_limit", (engine, method, out_m)
+
+        gen_prog = compile_py(f"s = {{1}}\nr = s.{method}(gen)\n")
+        if engine == "py":
+            vm_g = SafeVM(gen_prog, config=small_cfg)
+            vm_g.globals_["gen"] = (i for i in range(10**9))
+            with pytest.raises(SandboxAbort) as exc_g:
+                vm_g.run()
+            assert exc_g.value.code == "resource_limit", (engine, method)
+        else:
+            from spacelang.vm_cpp import VM as CppVM
+
+            vm_g = CppVM(gen_prog)
+            vm_g.globals_["gen"] = (i for i in range(10**9))
+            with pytest.raises(SandboxAbort) as exc_g:
+                vm_g.run_sandboxed(max_seq_len=small_cfg.max_seq_len, max_int_bits=small_cfg.max_int_bits)
+            assert exc_g.value.code == "resource_limit", (engine, method)
+
+    out_diff_ok = backend.run_toplevel(
+        compile_py("a = {i for i in range(600)}\nb = {i for i in range(600)}\nr = len(a.difference(b))\n"),
+        config=small_cfg,
+    )
+    assert out_diff_ok.ok is True and out_diff_ok.globals_["r"] == 0, (engine, out_diff_ok)
+
+    out_du = backend.run_toplevel(
+        compile_py("t = (0,)\nfor _ in range(25):\n    t = (t, t)\nd = {}\nd.update([(t, 1)])\n"),
+        config=small_cfg,
+    )
+    assert out_du.ok is False and out_du.abort_code == "resource_limit", (engine, out_du)
+
+    # 2.1 >4300-digit ASCII format field index does not crash with int-str-digits ValueError.
+    wide_cfg = SandboxConfig(max_steps=10_000, max_seq_len=10_000, max_int_bits=512, max_seconds=2.0)
+    out_zeros = backend.run_toplevel(
+        compile_py("x = ('{' + '0' * 5000 + '}').format(42)\n"),
+        config=wide_cfg,
+    )
+    assert out_zeros.ok is True and out_zeros.globals_["x"] == "42", (engine, out_zeros)
+
+    out_big_idx = backend.run_toplevel(
+        compile_py("x = ('{' + '1' + '0' * 5000 + '}').format(42)\n"),
+        config=wide_cfg,
+    )
+    assert out_big_idx.ok is False and out_big_idx.abort_code is None, (engine, out_big_idx)
+
+    # 2.2 Native Python types.CellType is locked down on both py and cpp.
+    py_cell = (lambda val: (lambda: val))(99).__closure__[0]
+    for cell_src in (
+        "x = c.cell_contents\n",
+        "x = getattr(c, 'cell_contents')\n",
+        "c.cell_contents = 1\n",
+        "setattr(c, 'cell_contents', 1)\n",
+    ):
+        c_prog = compile_py(cell_src)
+        env_c = SandboxEnv.create(config=small_cfg)
+        if engine == "py":
+            vm_c = SafeVM(
+                c_prog,
+                config=small_cfg,
+                builtin_overrides=env_c.builtin_overrides,
+                import_override=env_c.import_override,
+                format_validator=env_c.format_validator,
+            )
+            vm_c.globals_["c"] = py_cell
+            with pytest.raises(SandboxAbort) as exc_c:
+                vm_c.run()
+            assert exc_c.value.code == "unsafe_operation", (engine, cell_src)
+        else:
+            from spacelang.vm_cpp import VM as CppVM
+
+            vm_c = CppVM(c_prog)
+            vm_c.globals_["c"] = py_cell
+            with pytest.raises(SandboxAbort) as exc_c:
+                vm_c.run_sandboxed(
+                    builtin_overrides=env_c.builtin_overrides,
+                    import_override=env_c.import_override,
+                    format_validator=env_c.format_validator,
+                )
+            assert exc_c.value.code == "unsafe_operation", (engine, cell_src)
+
+
 
 
 

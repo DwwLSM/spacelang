@@ -342,25 +342,61 @@ def _lower_function(
                 return 1
             if sub == 3:
                 return -1
-            return 0
+            if sub in (2, 5):
+                return 0
+            raise AOTError(f"unsupported STACK subop {sub} in {name}")
         if op in (OP.BUILD_LIST, OP.BUILD_TUPLE, OP.BUILD_SET, OP.CONCAT):
-            return 1 - int(ins.args[0])
+            cnt = int(ins.args[0])
+            if cnt < 0:
+                raise AOTError(f"negative count {cnt} for {op.name} in {name}")
+            return 1 - cnt
         if op == OP.BUILD_DICT:
-            return 1 - 2 * int(ins.args[0])
+            cnt = int(ins.args[0])
+            if cnt < 0:
+                raise AOTError(f"negative count {cnt} for {op.name} in {name}")
+            return 1 - 2 * cnt
         if op == OP.UNPACK_SEQUENCE:
-            return int(ins.args[0]) - 1
+            cnt = int(ins.args[0])
+            if cnt < 0:
+                raise AOTError(f"negative count {cnt} for {op.name} in {name}")
+            return cnt - 1
         if op in (OP.CALL_USER, OP.CALL_BUILTIN):
-            return 1 - int(ins.args[1])
+            nargs = int(ins.args[1])
+            if nargs < 0:
+                raise AOTError(f"negative arg count {nargs} for {op.name} in {name}")
+            return 1 - nargs
         if op == OP.CALL_BUILTIN_KW:
-            return 1 - int(ins.args[1]) - 2 * int(ins.args[2])
+            npos, nkw = int(ins.args[1]), int(ins.args[2])
+            if npos < 0 or nkw < 0:
+                raise AOTError(f"negative arg count ({npos}, {nkw}) for {op.name} in {name}")
+            return 1 - npos - 2 * nkw
         if op == OP.CALL_METHOD:
-            return -int(ins.args[1])
+            nargs = int(ins.args[1])
+            if nargs < 0:
+                raise AOTError(f"negative arg count {nargs} for {op.name} in {name}")
+            return -nargs
         if op == OP.CALL_OBJ:
-            return -int(ins.args[0])
+            nargs = int(ins.args[0])
+            if nargs < 0:
+                raise AOTError(f"negative arg count {nargs} for {op.name} in {name}")
+            return -nargs
         if op == OP.CALL_OBJ_KW:
-            return -int(ins.args[0]) - 2 * int(ins.args[1])
+            npos, nkw = int(ins.args[0]), int(ins.args[1])
+            if npos < 0 or nkw < 0:
+                raise AOTError(f"negative arg count ({npos}, {nkw}) for {op.name} in {name}")
+            return -npos - 2 * nkw
         if op == OP.MAKE_CLOSURE:
-            _, ncells, _nposonly, npos, nkwonly, nposdef, nkwdef, flags = [int(x) for x in ins.args]
+            _, ncells, nposonly, npos, nkwonly, nposdef, nkwdef, flags = [int(x) for x in ins.args]
+            if (
+                ncells < 0
+                or nposonly < 0
+                or npos < 0
+                or nkwonly < 0
+                or nposdef < 0
+                or nkwdef < 0
+                or flags < 0
+            ):
+                raise AOTError(f"negative MAKE_CLOSURE metadata in {name}")
             if flags & CLOSURE_FLAG_LEGACY:
                 return 1 - ncells
             pops = (
@@ -464,6 +500,13 @@ def _lower_function(
             if op in (OP.RET, OP.HALT, OP.RAISE):
                 terminated = True
                 break
+            if op == OP.STACK:
+                sub = int(ins.args[0])
+                req = {1: 1, 2: 2, 3: 1, 4: 2, 5: 3}.get(sub)
+                if req is None:
+                    raise AOTError(f"unsupported STACK subop {sub} at ip={cur_ip} in {name}")
+                if depth < req:
+                    raise AOTError(f"stack underflow at ip={cur_ip} (STACK {sub}) in {name}")
             depth += instr_stack_delta(ins)
             if depth < 0:
                 raise AOTError(f"stack underflow at ip={cur_ip} ({op.name}) in {name}")
@@ -547,6 +590,8 @@ def _lower_function(
 
             if op == OP.LOAD_LOCAL:
                 slot = int(ins.args[0])
+                if slot < 0:
+                    raise AOTError(f"negative local slot {slot} at ip={cur_ip} in {name}")
                 if slot > max_local_seen:
                     max_local_seen = slot
                 r = alloc_reg()
@@ -556,6 +601,8 @@ def _lower_function(
 
             if op == OP.STORE_LOCAL:
                 slot = int(ins.args[0])
+                if slot < 0:
+                    raise AOTError(f"negative local slot {slot} at ip={cur_ip} in {name}")
                 if slot > max_local_seen:
                     max_local_seen = slot
                 val_op = pop_op(stack, ins)
@@ -599,6 +646,11 @@ def _lower_function(
 
             if op == OP.STACK:
                 sub = int(ins.args[0])
+                req = {1: 1, 2: 2, 3: 1, 4: 2, 5: 3}.get(sub)
+                if req is None:
+                    raise AOTError(f"unsupported STACK subop {sub} at ip={cur_ip}")
+                if len(stack) < req:
+                    raise AOTError(f"stack underflow at ip={cur_ip} (STACK {sub}) in {name}")
                 if sub == 1:  # DUP
                     stack.append(stack[-1])
                 elif sub == 2:  # SWAP
@@ -612,8 +664,6 @@ def _lower_function(
                     b = stack.pop()
                     a = stack.pop()
                     stack.extend([b, c, a])
-                else:
-                    raise AOTError(f"unsupported STACK subop {sub} at ip={cur_ip}")
                 continue
 
             if op == OP.INDEX:
@@ -655,6 +705,8 @@ def _lower_function(
 
             if op == OP.BUILD_LIST:
                 cnt = int(ins.args[0])
+                if cnt < 0 or cnt > len(stack):
+                    raise AOTError(f"invalid BUILD_LIST count {cnt} at ip={cur_ip} in {name}")
                 elems = tuple(stack[len(stack) - cnt :]) if cnt else ()
                 if cnt:
                     del stack[len(stack) - cnt :]
@@ -665,6 +717,8 @@ def _lower_function(
 
             if op == OP.BUILD_TUPLE:
                 cnt = int(ins.args[0])
+                if cnt < 0 or cnt > len(stack):
+                    raise AOTError(f"invalid BUILD_TUPLE count {cnt} at ip={cur_ip} in {name}")
                 elems = tuple(stack[len(stack) - cnt :]) if cnt else ()
                 if cnt:
                     del stack[len(stack) - cnt :]
@@ -675,6 +729,8 @@ def _lower_function(
 
             if op == OP.BUILD_SET:
                 cnt = int(ins.args[0])
+                if cnt < 0 or cnt > len(stack):
+                    raise AOTError(f"invalid BUILD_SET count {cnt} at ip={cur_ip} in {name}")
                 elems = tuple(stack[len(stack) - cnt :]) if cnt else ()
                 if cnt:
                     del stack[len(stack) - cnt :]
@@ -685,6 +741,8 @@ def _lower_function(
 
             if op == OP.BUILD_DICT:
                 cnt = int(ins.args[0])
+                if cnt < 0 or 2 * cnt > len(stack):
+                    raise AOTError(f"invalid BUILD_DICT count {cnt} at ip={cur_ip} in {name}")
                 pairs: list[tuple[Operand, Operand]] = []
                 for _ in range(cnt):
                     v = pop_op(stack, ins)
@@ -707,6 +765,8 @@ def _lower_function(
 
             if op == OP.CONCAT:
                 cnt = int(ins.args[0])
+                if cnt < 0 or cnt > len(stack):
+                    raise AOTError(f"invalid CONCAT count {cnt} at ip={cur_ip} in {name}")
                 elems = tuple(stack[len(stack) - cnt :]) if cnt else ()
                 if cnt:
                     del stack[len(stack) - cnt :]
@@ -717,6 +777,8 @@ def _lower_function(
 
             if op == OP.UNPACK_SEQUENCE:
                 cnt = int(ins.args[0])
+                if cnt < 0:
+                    raise AOTError(f"invalid UNPACK_SEQUENCE count {cnt} at ip={cur_ip} in {name}")
                 iterable = pop_op(stack, ins)
                 dsts = tuple(alloc_reg() for _ in range(cnt))
                 ops.append(MidOp("unpack_sequence", dst=None, args=(iterable, dsts), line=ln, core_ip=cur_ip))
@@ -752,6 +814,10 @@ def _lower_function(
             if op == OP.CALL_USER:
                 callee_fid = int(ins.args[0])
                 nargs = int(ins.args[1])
+                if callee_fid not in program.funcs:
+                    raise AOTError(f"undefined user function {callee_fid} at ip={cur_ip} in {name}")
+                if nargs < 0 or nargs > len(stack):
+                    raise AOTError(f"invalid CALL_USER arg count {nargs} at ip={cur_ip} in {name}")
                 cargs = tuple(stack[len(stack) - nargs :]) if nargs else ()
                 if nargs:
                     del stack[len(stack) - nargs :]
@@ -763,6 +829,8 @@ def _lower_function(
             if op == OP.CALL_BUILTIN:
                 bid_val = int(ins.args[0])
                 nargs = int(ins.args[1])
+                if nargs < 0 or nargs > len(stack):
+                    raise AOTError(f"invalid CALL_BUILTIN arg count {nargs} at ip={cur_ip} in {name}")
                 module_meta.used_builtins.add(bid_val)
                 cargs = tuple(stack[len(stack) - nargs :]) if nargs else ()
                 if nargs:
@@ -774,6 +842,8 @@ def _lower_function(
 
             if op == OP.CALL_BUILTIN_KW:
                 bid_val, npos, nkw = int(ins.args[0]), int(ins.args[1]), int(ins.args[2])
+                if npos < 0 or nkw < 0 or npos + 2 * nkw > len(stack):
+                    raise AOTError(f"invalid CALL_BUILTIN_KW counts ({npos}, {nkw}) at ip={cur_ip} in {name}")
                 module_meta.used_builtins.add(bid_val)
                 # CALL_BUILTIN_KW pops positional FIRST, then keywords!
                 cargs = tuple(stack[len(stack) - npos :]) if npos else ()
@@ -811,6 +881,8 @@ def _lower_function(
             if op == OP.CALL_METHOD:
                 name_id = int(ins.args[0])
                 nargs = int(ins.args[1])
+                if nargs < 0 or nargs + 1 > len(stack):
+                    raise AOTError(f"invalid CALL_METHOD arg count {nargs} at ip={cur_ip} in {name}")
                 cargs = tuple(stack[len(stack) - nargs :]) if nargs else ()
                 if nargs:
                     del stack[len(stack) - nargs :]
@@ -822,6 +894,8 @@ def _lower_function(
 
             if op == OP.CALL_OBJ:
                 nargs = int(ins.args[0])
+                if nargs < 0 or nargs + 1 > len(stack):
+                    raise AOTError(f"invalid CALL_OBJ arg count {nargs} at ip={cur_ip} in {name}")
                 cargs = tuple(stack[len(stack) - nargs :]) if nargs else ()
                 if nargs:
                     del stack[len(stack) - nargs :]
@@ -833,6 +907,8 @@ def _lower_function(
 
             if op == OP.CALL_OBJ_KW:
                 npos, nkw = int(ins.args[0]), int(ins.args[1])
+                if npos < 0 or nkw < 0 or npos + 2 * nkw + 1 > len(stack):
+                    raise AOTError(f"invalid CALL_OBJ_KW counts ({npos}, {nkw}) at ip={cur_ip} in {name}")
                 # CALL_OBJ_KW pops keywords FIRST, then positional, then callable!
                 kw_pairs_raw = []
                 for _ in range(nkw):
@@ -877,8 +953,28 @@ def _lower_function(
                     nkwdef,
                     flags,
                 ) = [int(x) for x in ins.args]
+                if (
+                    ncells < 0
+                    or nposonly < 0
+                    or npos < 0
+                    or nkwonly < 0
+                    or nposdef < 0
+                    or nkwdef < 0
+                    or flags < 0
+                ):
+                    raise AOTError(f"negative MAKE_CLOSURE metadata at ip={cur_ip} in {name}")
+                if target_fid not in program.funcs:
+                    raise AOTError(f"undefined closure function {target_fid} at ip={cur_ip} in {name}")
                 module_meta.escaped_funcs.add(target_fid)
                 if flags & CLOSURE_FLAG_LEGACY:
+                    if (
+                        flags != CLOSURE_FLAG_LEGACY
+                        or nposonly != 0
+                        or nkwonly != 0
+                        or nposdef != 0
+                        or nkwdef != 0
+                    ):
+                        raise AOTError(f"invalid legacy MAKE_CLOSURE metadata at ip={cur_ip} in {name}")
                     cells = [pop_op(stack, ins) for _ in range(ncells)]
                     cells.reverse()
                     r = alloc_reg()
@@ -893,6 +989,13 @@ def _lower_function(
                     )
                     stack.append(r)
                     continue
+                if (
+                    flags > (CLOSURE_FLAG_VARARGS | CLOSURE_FLAG_KWARGS)
+                    or nposonly > npos
+                    or nposdef > npos
+                    or nkwdef > nkwonly
+                ):
+                    raise AOTError(f"invalid MAKE_CLOSURE signature metadata at ip={cur_ip} in {name}")
 
                 kwarg_name_op = pop_op(stack, ins) if (flags & CLOSURE_FLAG_KWARGS) else None
                 vararg_name_op = pop_op(stack, ins) if (flags & CLOSURE_FLAG_VARARGS) else None
@@ -933,6 +1036,8 @@ def _lower_function(
 
             if op == OP.CELLIFY:
                 slot = int(ins.args[0])
+                if slot < 0:
+                    raise AOTError(f"negative CELLIFY slot {slot} at ip={cur_ip} in {name}")
                 if slot > max_local_seen:
                     max_local_seen = slot
                 cellified_locals.add(slot)
@@ -941,6 +1046,8 @@ def _lower_function(
 
             if op == OP.LOAD_CELL_REF:
                 slot = int(ins.args[0])
+                if slot < 0:
+                    raise AOTError(f"negative LOAD_CELL_REF slot {slot} at ip={cur_ip} in {name}")
                 if slot > max_local_seen:
                     max_local_seen = slot
                 cellified_locals.add(slot)
@@ -951,6 +1058,8 @@ def _lower_function(
 
             if op == OP.LOAD_DEREF:
                 idx = int(ins.args[0])
+                if idx < 0:
+                    raise AOTError(f"negative LOAD_DEREF index {idx} at ip={cur_ip} in {name}")
                 uses_closure_cells = True
                 if idx > max_deref_index:
                     max_deref_index = idx
@@ -1304,6 +1413,32 @@ def _detect_range_loops(fn: MidFunction) -> None:
         if not (1 <= len(range_args) <= 3):
             continue
 
+        # Verify r_range and r_iter are single-use (only consumed by op_iter / op_move)
+        # so eliding them cannot leave dangling nil reads in non-standard bytecode.
+        r_range = op_range.dst
+        r_iter = op_iter.dst
+        single_use = True
+        for ob in blocks:
+            for oidx, mop in enumerate(ob.ops):
+                if ob is blk and oidx in (len(blk.ops) - 2, len(blk.ops) - 1):
+                    continue
+                for used in _iter_operands(mop):
+                    if used == r_range or used == r_iter:
+                        single_use = False
+                        break
+                if not single_use:
+                    break
+            if not single_use:
+                break
+            for used in _iter_term_operands(ob.terminator):
+                if used == r_range or used == r_iter:
+                    single_use = False
+                    break
+            if not single_use:
+                break
+        if not single_use:
+            continue
+
         # Verify no OTHER block writes `iter_slot` as a predecessor of `loop_blk`
         # and `iter_slot` is never read by any MidOp inside the loop except `loop_blk`'s for_iter.
         # (Remember: a nested `for` loop uses a higher slot index `iter_slot + 1`, and a
@@ -1395,6 +1530,24 @@ def _validate_try_regions(
         try_bid = ip_to_block[try_ip]
         if try_bid not in reachable_bids:
             continue
+        if end_ip <= try_ip:
+            fn.try_validation_error = f"invalid TRY region end_ip={end_ip} <= try_ip={try_ip}"
+            return
+        if catch_ip != 0 and not (try_ip < catch_ip < end_ip):
+            fn.try_validation_error = (
+                f"invalid TRY catch_ip={catch_ip} outside ({try_ip}, {end_ip})"
+            )
+            return
+        if finally_ip != 0 and not (try_ip < finally_ip < end_ip):
+            fn.try_validation_error = (
+                f"invalid TRY finally_ip={finally_ip} outside ({try_ip}, {end_ip})"
+            )
+            return
+        if catch_ip != 0 and finally_ip != 0 and not (catch_ip < finally_ip):
+            fn.try_validation_error = (
+                f"invalid TRY handler order catch_ip={catch_ip} >= finally_ip={finally_ip}"
+            )
+            return
         end_bid = get_fallthrough_block(end_ip)
         reg = TryRegion(
             region_id=idx,
@@ -1465,6 +1618,15 @@ def _validate_try_regions(
                         f"unstructured jump from TRY body ip={blk.start_ip} directly into handler"
                     )
                     return
+        # Reject jumps from catch back into body or directly into finally (except structured END_TRY).
+        for bid in reg.catch_blocks:
+            blk = fn.blocks[bid]
+            for succ in blk.succs:
+                if succ in reg.body_blocks or succ in reg.finally_blocks:
+                    fn.try_validation_error = (
+                        f"unstructured jump from TRY catch ip={blk.start_ip} into body/finally"
+                    )
+                    return
         # Reject return or outward jump/branch from inside finally_blocks (emitted inside a C++ lambda).
         for bid in reg.finally_blocks:
             blk = fn.blocks[bid]
@@ -1474,7 +1636,7 @@ def _validate_try_regions(
                     f"{tkind} inside finally block ip={blk.start_ip} is unsupported in AOT"
                 )
                 return
-            if tkind in ("jump", "branch", "for_iter"):
+            if tkind in ("jump", "branch", "for_iter", "try_enter"):
                 for succ in blk.succs:
                     if succ not in reg.finally_blocks:
                         fn.try_validation_error = (

@@ -144,10 +144,19 @@ VM::VM(pybind11::object program) {
     std::int64_t max_dense_func_id = -1;
     std::vector<std::pair<std::int64_t, FuncBounds>> loaded_funcs;
     loaded_funcs.reserve(static_cast<std::size_t>(source_funcs.size()));
+    const auto max_core_ip = static_cast<std::int64_t>(core_instrs_.size());
     for (const auto item : source_funcs) {
         const auto func_id = pybind11::cast<std::int64_t>(item.first);
         const auto bounds = item.second.cast<pybind11::sequence>();
-        const FuncBounds fb{bounds[0].cast<std::int64_t>(), bounds[1].cast<std::int64_t>(), 0};
+        if (bounds.size() != 2) {
+            throw pybind11::value_error("invalid function bounds entry");
+        }
+        const auto entry = bounds[0].cast<std::int64_t>();
+        const auto end = bounds[1].cast<std::int64_t>();
+        if (entry < 0 || end < entry || end > max_core_ip) {
+            throw pybind11::value_error("function bounds out of range");
+        }
+        const FuncBounds fb{entry, end, 0};
         if (func_id >= 0 && func_id < kDenseTableLimit && func_id > max_dense_func_id) {
             max_dense_func_id = func_id;
         }
@@ -214,7 +223,14 @@ void VM::cache_python_objects() {
     }
     cell_value_name_ = intern_unicode("value");
     cell_initialized_name_ = intern_unicode("initialized");
-    bit_length_name_ = intern_unicode("bit_length");
+    PyObject* raw_bit_length = PyObject_GetAttrString(
+        reinterpret_cast<PyObject*>(&PyLong_Type),
+        "bit_length"
+    );
+    if (raw_bit_length == nullptr) {
+        throw pybind11::error_already_set();
+    }
+    int_bit_length_fn_ = pybind11::reinterpret_steal<pybind11::object>(raw_bit_length);
 
     static const char* const closure_field_names[] = {
         "func_id",

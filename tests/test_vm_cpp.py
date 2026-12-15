@@ -1085,3 +1085,387 @@ def test_native_vm_phase2_security_and_crash_fixes():
         assert exc.value.code == 3
 
 
+def test_pr1b_cpp_vm_cast_error_globals_sync_and_func_bounds():
+    from spacelang.asm import assemble
+
+    # 1. Non-string **kwargs key (CALL_OBJ_EX with {1: 2}) is catchable inside TRY/END_TRY on both engines.
+    prog_kw = assemble(
+        """
+        DEF 0 2
+            LOAD_LOCAL 0
+            RET
+        TRY catch_lbl 0
+            PUSH_INT 0
+            MAKE_CLOSURE 0 0 0 1 0 0 0 0
+            BUILD_LIST 0
+            PUSH_INT 1
+            PUSH_INT 2
+            BUILD_DICT 1
+            CALL_OBJ_EX
+            STORE_GLOBAL caught
+            END_TRY
+        JMP done_lbl
+        .label catch_lbl
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        .label done_lbl
+            HALT
+        """
+    )
+    for vm_type in (PythonVM, VM):
+        vm = vm_type(prog_kw)
+        vm.run()
+        assert vm.globals_["caught"] == 1
+
+    # 2. Dirty global_slots_ are flushed before builtin_overrides & Python callbacks, and re-hydrated after.
+    prog_cb = compile_py("x = 10\ncb()\ny = x + 5\n")
+    vm_cb = VM(prog_cb)
+    observed = []
+
+    def cb():
+        observed.append(vm_cb.globals_["x"])
+        vm_cb.globals_["x"] = 40
+
+    vm_cb.globals_["cb"] = cb
+    vm_cb.run()
+    assert observed == [10]
+    assert vm_cb.globals_["y"] == 45
+
+    prog_ov = compile_py("x = 7\nprint(x)\ny = x + 1\n")
+    vm_ov = VM(prog_ov)
+    ov_seen = []
+
+    def ov_print(*args, **kwargs):
+        ov_seen.append((args, vm_ov.globals_["x"]))
+        vm_ov.globals_["x"] = 100
+
+    vm_ov.run_sandboxed(builtin_overrides={0: ov_print})
+    assert ov_seen == [((7,), 7)]
+    assert vm_ov.globals_["y"] == 101
+
+    # 3. Invalid Program.funcs bounds are rejected at VM construction instead of OOB indexing.
+    for bad_bounds in ((-1, 1), (2, 1), (0, 99)):
+        bad_prog = Program(instrs=[Instr(OP.HALT)], funcs={0: bad_bounds})
+        with pytest.raises(ValueError, match="function bounds"):
+            VM(bad_prog)
+
+
+def test_pr1_review_remediation_cpp_vm_uaf_lying_int_kw_sync_and_closure_bounds():
+    from spacelang.equivalence import validate_format_string
+    from spacelang.errors import SandboxAbort, StackUnderflow
+    from spacelang.vm_py import Cell, Closure
+
+    # 1. Keyword-argument constructor bombs: bytes(source=10**9), bytearray(source=10**9), str(object=dag).
+    for src in (
+        "x = type((0).to_bytes(1, 'big'))(source=10 ** 9)\n",
+        "x = ba_type(source=10 ** 9)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = str(object=a)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = type('')(object=a)\n",
+    ):
+        vm = VM(compile_py(src))
+        vm.globals_["ba_type"] = bytearray
+        with pytest.raises(SandboxAbort) as exc:
+            vm.run_sandboxed(max_seq_len=500, max_int_bits=512)
+        assert exc.value.code == "resource_limit", (src, exc.value)
+
+    # 2. Bare validate_format_string passed directly respects custom max_seq_len=100.
+    vm_fmt = VM(compile_py("s = '{0}{0}{0}'.format('a' * 60)\n"))
+    with pytest.raises(SandboxAbort) as exc_fmt:
+        vm_fmt.run_sandboxed(max_seq_len=100, format_validator=validate_format_string)
+    assert exc_fmt.value.code == "resource_limit"
+
+    # 3. Generator/frame/code/traceback introspection AND Closure/Cell subclasses blocked.
+    gen_prog = compile_py("x = g.gi_frame\n")
+    vm_gen = VM(gen_prog)
+    vm_gen.globals_["g"] = (i for i in range(3))
+    with pytest.raises(SandboxAbort) as exc_gen:
+        vm_gen.run_sandboxed()
+    assert exc_gen.value.code == "unsafe_operation"
+
+    class SubClosure(Closure):
+        pass
+
+    class SubCell(Cell):
+        pass
+
+    for sub_obj, attr in ((SubClosure(0, (), (), {}), "cells"), (SubCell(1, True), "value")):
+        vm_sub = VM(compile_py(f"x = obj.{attr}\n"))
+        vm_sub.globals_["obj"] = sub_obj
+        with pytest.raises(SandboxAbort) as exc_sub:
+            vm_sub.run_sandboxed()
+        assert exc_sub.value.code == "unsafe_operation"
+
+        vm_sub_m = VM(compile_py("x = obj.foo()\n"))
+        vm_sub_m.globals_["obj"] = sub_obj
+        with pytest.raises(SandboxAbort) as exc_sub_m:
+            vm_sub_m.run_sandboxed()
+        assert exc_sub_m.value.code == "unsafe_operation"
+
+    # 4. LyingInt.bit_length() spoofing & mutating container subclasses do not crash or bypass limits.
+    class LyingInt(int):
+        def bit_length(self):
+            return 1
+
+    vm_lying = VM(compile_py("r = repr(x)\n"))
+    vm_lying.globals_["x"] = LyingInt(1 << 2000)
+    with pytest.raises(SandboxAbort) as exc_lying:
+        vm_lying.run_sandboxed(max_seq_len=500, max_int_bits=256)
+    assert exc_lying.value.code == "resource_limit"
+
+    evil_list: list = []
+
+    class MutatingLen(str):
+        def __len__(self):
+            evil_list.clear()
+            return 5
+
+    evil_list.extend([MutatingLen("abcde"), "x" * 200, "y" * 200])
+    vm_mut_list = VM(compile_py("r = repr(xs)\n"))
+    vm_mut_list.globals_["xs"] = evil_list
+    vm_mut_list.run_sandboxed(max_seq_len=500)
+
+    evil_dict: dict = {}
+
+    class MutatingDictKey(str):
+        def __len__(self):
+            evil_dict.clear()
+            return 3
+
+    evil_dict[MutatingDictKey("abc")] = "val"
+    evil_dict["other"] = "val2"
+    vm_mut_dict = VM(compile_py("r = repr(d)\n"))
+    vm_mut_dict.globals_["d"] = evil_dict
+    vm_mut_dict.run_sandboxed(max_seq_len=500)
+
+    # 5. int.from_bytes(bytes=gen) returns real int AND does NOT mutate caller **kw dict.
+    vm_fb_kw = VM(compile_py("res = type(1).from_bytes(bytes=gen, byteorder='big')\n"))
+    vm_fb_kw.globals_["gen"] = (b for b in (1, 2))
+    vm_fb_kw.run_sandboxed(max_seq_len=500)
+    assert vm_fb_kw.globals_["res"] == 258
+
+    kw_src = "kw = {'bytes': gen, 'byteorder': 'big'}\nres = type(1).from_bytes(**kw)\norig_is_list = (type(kw['bytes']) is type([]))\n"
+    vm_fb_ex = VM(compile_py(kw_src))
+    vm_fb_ex.globals_["gen"] = (b for b in (1, 2))
+    vm_fb_ex.run_sandboxed(max_seq_len=500)
+    assert vm_fb_ex.globals_["res"] == 258
+    assert vm_fb_ex.globals_["orig_is_list"] is False
+
+    # 6. GlobalsSyncGuard covers CALL_METHOD (obj.cb, list.sort, dict.get, list.clear __del__) & CALL_OBJ (MyClass, sorted).
+    # 6a. obj.cb() method call
+    vm_mcb = VM(compile_py("x = 10\nobj.cb()\ny = x + 1\n"))
+    seen_mcb = []
+
+    class _ObjCb:
+        def cb(self):
+            seen_mcb.append(vm_mcb.globals_["x"])
+            vm_mcb.globals_["x"] = 99
+
+    vm_mcb.globals_["obj"] = _ObjCb()
+    vm_mcb.run()
+    assert seen_mcb == [10]
+    assert vm_mcb.globals_["y"] == 100
+
+    # 6b. list.sort(key=cb) via CALL_OBJ_KW and sorted(xs, key=cb) via CALL_BUILTIN_KW
+    vm_sort = VM(compile_py("x = 5\nxs = [3, 1, 2]\nxs.sort(key=key_fn)\ny = x\n"))
+    seen_sort = []
+
+    def key_fn(v):
+        seen_sort.append(vm_sort.globals_["x"])
+        vm_sort.globals_["x"] = 77
+        return v
+
+    vm_sort.globals_["key_fn"] = key_fn
+    vm_sort.run()
+    assert seen_sort[0] == 5
+    assert vm_sort.globals_["y"] == 77
+
+    vm_sorted = VM(compile_py("x = 8\nxs = sorted([3, 1, 2], key=key_fn)\ny = x\n"))
+    seen_sorted = []
+
+    def key_fn2(v):
+        seen_sorted.append(vm_sorted.globals_["x"])
+        vm_sorted.globals_["x"] = 88
+        return v
+
+    vm_sorted.globals_["sorted"] = sorted
+    vm_sorted.globals_["key_fn"] = key_fn2
+    vm_sorted.run()
+    assert seen_sorted[0] == 8
+    assert vm_sorted.globals_["y"] == 88
+
+    # 6c. dict.get(key_with_hash_cb)
+    vm_dget = VM(compile_py("x = 11\nd = {1: 'a'}\nr = d.get(k)\ny = x\n"))
+    seen_dget = []
+
+    class _HashCb:
+        def __hash__(self):
+            seen_dget.append(vm_dget.globals_["x"])
+            vm_dget.globals_["x"] = 22
+            return hash(1)
+
+        def __eq__(self, other):
+            return other == 1
+
+    vm_dget.globals_["k"] = _HashCb()
+    vm_dget.run()
+    assert seen_dget == [11]
+    assert vm_dget.globals_["r"] == "a"
+    assert vm_dget.globals_["y"] == 22
+
+    # 6d. list.clear() triggering __del__
+    vm_clr = VM(compile_py("x = 3\nxs.clear()\ny = x\n"))
+    seen_clr = []
+
+    class _DelCb:
+        def __del__(self):
+            seen_clr.append(vm_clr.globals_["x"])
+            vm_clr.globals_["x"] = 33
+
+    vm_clr.globals_["xs"] = [_DelCb()]
+    vm_clr.run()
+    assert seen_clr == [3]
+    assert vm_clr.globals_["y"] == 33
+
+    # 6e. User class constructor MyClass() via CALL_OBJ
+    vm_cls = VM(compile_py("x = 4\ninst = MyClass()\ny = x\n"))
+    seen_cls = []
+
+    class _MyClass:
+        def __init__(self):
+            seen_cls.append(vm_cls.globals_["x"])
+            vm_cls.globals_["x"] = 44
+
+    vm_cls.globals_["MyClass"] = _MyClass
+    vm_cls.run()
+    assert seen_cls == [4]
+    assert vm_cls.globals_["y"] == 44
+
+    # 7. Malformed MAKE_CLOSURE counts (negative and huge) rejected before allocation.
+    for bad_args, exc_type in (
+        ([0, -1, 0, 0, 0, 0, 0, 0], (ValueError, SpaceRuntimeError)),
+        ([0, 10**9, 0, 0, 0, 0, 0, 0], StackUnderflow),
+        ([0, 0, 0, 10**9, 0, 0, 0, 0], StackUnderflow),
+    ):
+        bad_mc = Program(
+            instrs=[
+                Instr(OP.DEF, [0, 0]),
+                Instr(OP.PUSH_NONE),
+                Instr(OP.RET),
+                Instr(OP.MAKE_CLOSURE, bad_args),
+                Instr(OP.HALT),
+            ],
+            funcs={0: (1, 3)},
+        )
+        with pytest.raises(exc_type):
+            VM(bad_mc).run()
+
+
+def test_pr1_round2_cpp_vm_sandbox_and_globals_sync_polish():
+    """Round 2 C++ VM regressions: bytearray % UAF, lying dict len, narrowed GlobalsSyncGuard."""
+    import codecs
+    from spacelang.errors import SandboxAbort
+
+    # 1.5 Mutable bytearray format string reallocated/cleared by custom arg.__len__ during % check -> no UAF.
+    ba = bytearray(b"%s%s")
+    mutated_ba = [False]
+
+    class _MutatingBytes(bytes):
+        def __len__(self):
+            if not mutated_ba[0]:
+                mutated_ba[0] = True
+                ba.extend(b"x" * 4096)
+                ba.clear()
+                ba.extend(b"%s%s")
+            return super().__len__()
+
+    vm_ba = VM(compile_py("r = ba % (arg, z)\n"))
+    vm_ba.globals_["ba"] = ba
+    vm_ba.globals_["arg"] = _MutatingBytes(b"ok")
+    vm_ba.globals_["z"] = b"z"
+    vm_ba.run_sandboxed(max_seq_len=1000)
+    assert mutated_ba[0] is True
+    assert vm_ba.globals_["r"] == b"okz"
+
+    # 1.6 Lying dict subclass returning len(d) == 0 with 2000 real entries aborts cleanly.
+    class _LyingDict(dict):
+        def __len__(self):
+            return 0
+
+    ld = _LyingDict({i: i for i in range(2000)})
+    vm_ld = VM(compile_py("r = str(d)\n"))
+    vm_ld.globals_["d"] = ld
+    with pytest.raises(SandboxAbort) as exc_ld:
+        vm_ld.run_sandboxed(max_seq_len=100)
+    assert exc_ld.value.code == "resource_limit"
+
+    # 1.4a dict.get(exact_int) colliding with custom key __eq__ sees & propagates globals_ mutations.
+    vm_dg = VM(compile_py("x = 10\nr = d.get(1)\ny = x\n"))
+    seen_dg: list[int] = []
+
+    class _CollidingKey:
+        def __hash__(self):
+            return hash(1)
+
+        def __eq__(self, other):
+            seen_dg.append(vm_dg.globals_["x"])
+            vm_dg.globals_["x"] = 99
+            return other == 1
+
+    vm_dg.globals_["d"] = {_CollidingKey(): "hit"}
+    vm_dg.run()
+    assert seen_dg == [10]
+    assert vm_dg.globals_["r"] == "hit"
+    assert vm_dg.globals_["y"] == 99
+
+    # 1.4b str.encode / bytes.decode custom error handler sees & propagates globals_ mutations.
+    err_name = "spacelang_r2_sync_err"
+    seen_codec: list[int] = []
+    active_vm: list[VM] = []
+
+    def _codec_cb(exc):
+        seen_codec.append(active_vm[0].globals_["x"])
+        active_vm[0].globals_["x"] = active_vm[0].globals_["x"] + 50
+        return ("?", exc.end)
+
+    codecs.register_error(err_name, _codec_cb)
+
+    vm_enc = VM(compile_py(f"x = 7\nr = s.encode('ascii', '{err_name}')\ny = x\n"))
+    vm_enc.globals_["s"] = "\u00e9"
+    active_vm[:] = [vm_enc]
+    vm_enc.run()
+    assert seen_codec == [7]
+    assert vm_enc.globals_["r"] == b"?"
+    assert vm_enc.globals_["y"] == 57
+
+    seen_codec.clear()
+    vm_dec = VM(compile_py(f"x = 8\nr = b.decode('ascii', '{err_name}')\ny = x\n"))
+    vm_dec.globals_["b"] = b"\xff"
+    active_vm[:] = [vm_dec]
+    vm_dec.run()
+    assert seen_codec == [8]
+    assert vm_dec.globals_["r"] == "?"
+    assert vm_dec.globals_["y"] == 58
+
+    # 1.4c isinstance(1, MetaCls) triggering __instancecheck__ sees & propagates globals_ mutations.
+    vm_isi = VM(compile_py("x = 12\nr = isinstance(1, Target)\ny = x\n"))
+    seen_isi: list[int] = []
+
+    class _CheckMeta(type):
+        def __instancecheck__(cls, instance):
+            seen_isi.append(vm_isi.globals_["x"])
+            vm_isi.globals_["x"] = 123
+            return True
+
+    class _Target(metaclass=_CheckMeta):
+        pass
+
+    vm_isi.globals_["Target"] = _Target
+    vm_isi.run()
+    assert seen_isi == [12]
+    assert vm_isi.globals_["r"] is True
+    assert vm_isi.globals_["y"] == 123
+
+
+
+

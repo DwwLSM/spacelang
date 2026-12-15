@@ -83,11 +83,7 @@ def _cpp_i64(val: int) -> str:
     return f"static_cast<std::int64_t>({val}LL)"
 
 
-def _cpp_str_literal(text: str) -> str:
-    """Emit a lossless UTF-8 `std::string(data, len)` expression."""
-    raw = text.encode("utf-8")
-    if not raw:
-        return 'std::string()'
+def _escape_c_bytes(raw: bytes) -> str:
     parts: list[str] = ['"']
     prev_hex = False
     for b in raw:
@@ -116,7 +112,26 @@ def _cpp_str_literal(text: str) -> str:
             parts.append(f"\\x{b:02x}")
             prev_hex = True
     parts.append('"')
-    return f"std::string({''.join(parts)}, {len(raw)}u)"
+    return "".join(parts)
+
+
+def _cpp_str_literal(text: str) -> str:
+    """Emit a lossless UTF-8 `std::string` expression (chunked under MSVC C2026 limit)."""
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise AOTError(f"lone surrogate in string literal is unsupported in AOT: {exc}") from exc
+    if not raw:
+        return "std::string()"
+    # MSVC rejects single string literals longer than 16,380 bytes (C2026);
+    # chunk long literals into std::string::append calls inside an IIFE.
+    if len(raw) <= 8192:
+        return f"std::string({_escape_c_bytes(raw)}, {len(raw)}u)"
+    chunk_stmts = [f"s.reserve({len(raw)}u);"]
+    for offset in range(0, len(raw), 8192):
+        chunk = raw[offset : offset + 8192]
+        chunk_stmts.append(f"s.append({_escape_c_bytes(chunk)}, {len(chunk)}u);")
+    return "[]() { std::string s; " + " ".join(chunk_stmts) + " return s; }()"
 
 
 def _op_name(opnd: Operand) -> str:
@@ -1250,6 +1265,12 @@ class _CppEmitter:
         self.emit("    (void)self;")
         self.emit("    PyObject* init_globals = nullptr;")
         self.emit("    if (!PyArg_ParseTuple(args, \"|O\", &init_globals)) return nullptr;")
+        self.emit("    static bool sp_running = false;")
+        self.emit("    if (sp_running) {")
+        self.emit('        PyErr_SetString(PyExc_RuntimeError, "re-entrant invocation of AOT module run() is unsupported");')
+        self.emit("        return nullptr;")
+        self.emit("    }")
+        self.emit("    struct SpRunGuard { bool& f; SpRunGuard(bool& b) : f(b) { f = true; } ~SpRunGuard() { f = false; } } sp_run_guard(sp_running);")
         self.emit("    sp::TlsOverrideSaveRestore sp_tls_guard;")
         self.emit("    try {")
         self.emit("        sp_reset_globals();")
@@ -1266,15 +1287,15 @@ class _CppEmitter:
         self.emit("            ov_exc.restore();")
         self.emit("            return nullptr;")
         self.emit("        }")
-        self.emit("        PyObject* gdict = sp_export_globals();")
-        self.emit("        if (!gdict) return nullptr;")
-        self.emit("        PyObject* rval = ret.to_python_new_ref();")
-        self.emit("        if (!rval) { Py_DECREF(gdict); return nullptr; }")
-        self.emit("        PyObject* out = PyTuple_New(2);")
-        self.emit("        if (!out) { Py_DECREF(gdict); Py_DECREF(rval); return nullptr; }")
-        self.emit("        PyTuple_SET_ITEM(out, 0, rval);")
-        self.emit("        PyTuple_SET_ITEM(out, 1, gdict);")
-        self.emit("        return out;")
+        self.emit("        sp::PyRef gdict(sp_export_globals());")
+        self.emit("        if (!gdict.ptr) return nullptr;")
+        self.emit("        sp::PyRef rval(ret.to_python_new_ref());")
+        self.emit("        if (!rval.ptr) return nullptr;")
+        self.emit("        sp::PyRef out(PyTuple_New(2));")
+        self.emit("        if (!out.ptr) return nullptr;")
+        self.emit("        PyTuple_SET_ITEM(out.ptr, 0, rval.release());")
+        self.emit("        PyTuple_SET_ITEM(out.ptr, 1, gdict.release());")
+        self.emit("        return out.release();")
         self.emit("    } catch (const sp::PyBaseException& exc) {")
         self.emit("        sp::PyException ov_exc; bool ov_base = false;")
         self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) ov_exc.restore();")

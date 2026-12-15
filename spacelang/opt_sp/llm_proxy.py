@@ -36,7 +36,14 @@ from ..ir import (
     SP_FORMAT_VERSION,
     SP_MAGIC_PREFIX,
 )
-from ..llm_client import LLMError, chat, chat_stream, test_connection
+from ..llm_client import (
+    LLMError,
+    _BLOCKED_METADATA_HOSTS,
+    _is_disallowed_ip,
+    chat,
+    chat_stream,
+    test_connection,
+)
 from ..pyfront import compile_py
 from ..web_bridge import VERIFY_MODES, convert, verify_py
 
@@ -93,6 +100,8 @@ class LLMConfig:
     rate_limit_burst: int = 4
     disable_thinking: bool = True
     max_repairs: int = 1
+    allow_private_ips: bool = True
+    custom_base_url: bool = False
 
     def merged(self, overrides: "LLMConfig | Mapping[str, Any] | None") -> "LLMConfig":
         """Return a copy with every non-None override applied."""
@@ -120,7 +129,7 @@ class LLMConfig:
         verify_mode = self.verify_mode if self.verify_mode in VERIFY_MODES else "behavioral"
         base_url = (self.base_url or "").strip()
         if base_url:
-            base_url = _validate_base_url(base_url)
+            base_url = _validate_base_url(base_url, allow_private=self.allow_private_ips)
         return replace(
             self,
             mode=mode,
@@ -133,15 +142,11 @@ class LLMConfig:
             rate_limit_burst=max(1, int(self.rate_limit_burst)),
             disable_thinking=bool(self.disable_thinking),
             max_repairs=_parse_int_clamped(self.max_repairs, 1, 0, MAX_REPAIRS_LIMIT),
+            allow_private_ips=bool(self.allow_private_ips),
+            custom_base_url=bool(self.custom_base_url),
         )
 
 
-_BLOCKED_METADATA_HOSTS = frozenset({
-    "metadata.google.internal",
-    "metadata.goog",
-    "metadata.azure.internal",
-    "instance-data",
-})
 _OBFUSCATED_NUMERIC_HOST_RE = re.compile(
     r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$",
     re.IGNORECASE,
@@ -149,7 +154,7 @@ _OBFUSCATED_NUMERIC_HOST_RE = re.compile(
 _ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
 
 
-def _validate_base_url(raw_url: str) -> str:
+def _validate_base_url(raw_url: str, *, allow_private: bool = True) -> str:
     """Validate an LLM endpoint URL while keeping localhost/LAN Ollama/LM Studio working."""
     text = raw_url.strip()
     parsed = urlsplit(text)
@@ -178,16 +183,20 @@ def _validate_base_url(raw_url: str) -> str:
             "bad_config",
             "cloud metadata hostnames are disallowed for LLM base URLs",
         )
+    if not allow_private and host_lower == "localhost":
+        raise LLMError(
+            "bad_config",
+            "loopback and private network LLM base URLs are disallowed for proxied requests",
+        )
     try:
-        ip = ipaddress.ip_address(parsed.hostname)
+        ip = ipaddress.ip_address(parsed.hostname.split("%", 1)[0])
     except ValueError:
         ip = None
     if ip is not None:
-        effective_ip = getattr(ip, "ipv4_mapped", None) or ip
-        if effective_ip.is_link_local or effective_ip.is_unspecified:
+        if _is_disallowed_ip(parsed.hostname, allow_private=allow_private):
             raise LLMError(
                 "bad_config",
-                "link-local and unspecified IP addresses are disallowed for LLM base URLs",
+                "disallowed IP address for LLM base URL",
             )
     elif _OBFUSCATED_NUMERIC_HOST_RE.fullmatch(host_lower):
         raise LLMError(
@@ -264,19 +273,25 @@ def _cli_has_field(cli: "LLMConfig | Mapping[str, Any] | None", field_name: str)
 def resolve_config(
     cli: "LLMConfig | Mapping[str, Any] | None" = None,
     headers: Mapping[str, str] | None = None,
+    *,
+    allow_host_key: bool = True,
+    allow_private_custom_urls: bool = True,
+    redact_private_base_url: bool = False,
 ) -> LLMConfig:
     """defaults < environment/.env < CLI < per-request headers."""
-    dotenv = _read_dotenv()
     env_base = os.environ.get("LITELLM_BASE_URL")
     env_key = os.environ.get("LITELLM_API_KEY")
     cli_has_base = _cli_has_field(cli, "base_url")
     cli_has_key = _cli_has_field(cli, "api_key")
 
-    # Never allow an untrusted CWD .env/.env.local file to redirect a higher-trust
-    # API key (from os.environ or --llm-api-key-file) to a different base_url.
+    # Never allow an untrusted CWD .env/.env.local file to override base_url,
+    # model, or mode when a higher-trust API key (os.environ or CLI) is active.
+    trust_dotenv = not (env_key or cli_has_key)
+    dotenv = _read_dotenv() if trust_dotenv else {}
+
     if env_base:
         initial_base = env_base
-    elif not cli_has_base and (env_key or cli_has_key):
+    elif not cli_has_base and not trust_dotenv:
         initial_base = DEFAULT_BASE_URL
     else:
         initial_base = dotenv.get("LITELLM_BASE_URL") or DEFAULT_BASE_URL
@@ -293,10 +308,20 @@ def resolve_config(
         ),
     ).normalised()
     config = config.merged(cli).normalised()
+    if not allow_host_key:
+        config = replace(config, api_key=None)
+    server_endpoint = _canonical_endpoint(config.base_url)
+    header_base_url = headers.get(HEADER_BASE_URL) if headers else None
+    header_key = headers.get(HEADER_KEY) if headers else None
+    has_custom_base = bool(header_base_url and header_base_url.strip())
+    if not allow_private_custom_urls:
+        config = replace(config, allow_private_ips=False, custom_base_url=True)
+        if not has_custom_base and redact_private_base_url and config.base_url:
+            try:
+                _validate_base_url(config.base_url, allow_private=False)
+            except LLMError:
+                config = replace(config, base_url=DEFAULT_BASE_URL)
     if headers:
-        server_endpoint = _canonical_endpoint(config.base_url)
-        header_base_url = headers.get(HEADER_BASE_URL)
-        header_key = headers.get(HEADER_KEY)
         overrides: dict[str, Any] = {
             "base_url": header_base_url,
             "model": headers.get(HEADER_MODEL),
@@ -304,6 +329,10 @@ def resolve_config(
             "mode": headers.get(HEADER_MODE),
             "verify_mode": headers.get(HEADER_VERIFY_MODE),
         }
+        if has_custom_base:
+            overrides["custom_base_url"] = True
+            if not allow_private_custom_urls:
+                overrides["allow_private_ips"] = False
         if headers.get(HEADER_MAX_REPAIRS) is not None:
             overrides["max_repairs"] = _parse_int_clamped(
                 headers.get(HEADER_MAX_REPAIRS), config.max_repairs, 0, MAX_REPAIRS_LIMIT
@@ -313,21 +342,28 @@ def resolve_config(
                 headers.get(HEADER_DISABLE_THINKING), config.disable_thinking
             )
         config = config.merged(overrides).normalised()
+        is_off_origin = has_custom_base and _canonical_endpoint(config.base_url) != server_endpoint
+        if has_custom_base and not is_off_origin and allow_private_custom_urls:
+            config = replace(config, custom_base_url=False)
         # Never forward the server's configured API key unless the caller's
         # X-LLM-Base-URL matches the server's exact canonical endpoint
         # (scheme, host, port, normalized_path) or the caller supplies X-LLM-Key.
-        if (
-            header_base_url
-            and header_base_url.strip()
-            and not (header_key and header_key.strip())
-            and _canonical_endpoint(config.base_url) != server_endpoint
-        ):
+        if is_off_origin and not (header_key and header_key.strip()):
             config = replace(config, api_key=None)
+    elif not allow_private_custom_urls:
+        config = config.normalised()
     return config
 
 
-def key_source(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None) -> str:
+def key_source(
+    config: LLMConfig,
+    cli: "LLMConfig | Mapping[str, Any] | None" = None,
+    *,
+    key_source_override: str | None = None,
+) -> str:
     """Where the effective key came from; used by the status endpoint only."""
+    if key_source_override is not None:
+        return key_source_override
     if not config.api_key:
         return "none"
     cli_key = None
@@ -645,9 +681,13 @@ class Gate:
 
 def is_loopback(address: str) -> bool:
     try:
-        return ipaddress.ip_address(address).is_loopback
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        return mapped.is_loopback
+    return ip.is_loopback
 
 
 _REPAIRABLE_ERRORS = frozenset({"python_unparsable", "not_equivalent"})
@@ -775,6 +815,8 @@ def refine_py(
                 temperature=config.temperature,
                 timeout=call_timeout,
                 disable_thinking=config.disable_thinking,
+                allow_private_ips=config.allow_private_ips,
+                bypass_proxy=config.custom_base_url,
             )
             attempts_run = attempt
             last_model = answer["model"]
@@ -1716,6 +1758,8 @@ def chat_reply(
             timeout=config.timeout,
             disable_thinking=config.disable_thinking,
             allow_truncation=True,
+            allow_private_ips=config.allow_private_ips,
+            bypass_proxy=config.custom_base_url,
         )
 
     content = _postprocess_chat_answer(
@@ -1780,6 +1824,8 @@ def chat_reply_stream(
                 timeout=config.timeout,
                 disable_thinking=config.disable_thinking,
                 allow_truncation=True,
+                allow_private_ips=config.allow_private_ips,
+                bypass_proxy=config.custom_base_url,
             )
             try:
                 yield ("ready", None)
@@ -1835,10 +1881,17 @@ def test_llm_connection(
             config.model,
             timeout=min(config.timeout, 25.0),
             disable_thinking=config.disable_thinking,
+            allow_private_ips=config.allow_private_ips,
+            bypass_proxy=config.custom_base_url,
         )
 
 
-def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None) -> dict[str, Any]:
+def status(
+    config: LLMConfig,
+    cli: "LLMConfig | Mapping[str, Any] | None" = None,
+    *,
+    key_source_override: str | None = None,
+) -> dict[str, Any]:
     return {
         "base_url": config.base_url,
         "model": config.model,
@@ -1847,7 +1900,7 @@ def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None
         "max_repairs": config.max_repairs,
         "disable_thinking": config.disable_thinking,
         "key_present": bool(config.api_key),
-        "key_source": key_source(config, cli),
+        "key_source": key_source(config, cli, key_source_override=key_source_override),
         "limits": {
             "rpm": config.rate_limit_rpm,
             "burst": config.rate_limit_burst,
