@@ -246,7 +246,7 @@ class _CppEmitter:
             if self.module.uses_try or self.module.uses_raise:
                 raise AOTError("TRY/END_TRY/RAISE are not supported in --target=standalone; use --target=pyext")
             for mod_id in sorted(self.module.used_modules):
-                if mod_id != int(ModuleID.MATH):
+                if mod_id not in (int(ModuleID.MATH), int(ModuleID.STD)):
                     raise AOTError(
                         f"IMPORT of module id {mod_id} is not supported in --target=standalone; use --target=pyext"
                     )
@@ -1128,11 +1128,14 @@ class _CppEmitter:
         if kind == "import_module":
             mod_id = mop.args[0]
             if self.target == "standalone":
-                self.emit(f'{indent}{dst_name} = sp::make_module("math");')
-                if "math" in self.module.program.names:
-                    mgid = self.module.program.names["math"]
-                    if mgid in self.module.used_globals:
-                        self.emit(f"{indent}if (!g_{mgid}_init) {{ g_{mgid} = {dst_name}; g_{mgid}_init = true; }}")
+                if mod_id == int(ModuleID.STD):
+                    self.emit(f'{indent}{dst_name} = sp::make_module("spacelang.std");')
+                else:
+                    self.emit(f'{indent}{dst_name} = sp::make_module("math");')
+                    if "math" in self.module.program.names:
+                        mgid = self.module.program.names["math"]
+                        if mgid in self.module.used_globals:
+                            self.emit(f"{indent}if (!g_{mgid}_init) {{ g_{mgid} = {dst_name}; g_{mgid}_init = true; }}")
             else:
                 self.emit(f"{indent}{{ sp::PyRef sp_imp_g(sp_export_globals());")
                 self.emit(f"{indent}  if (!sp_imp_g.ptr) sp::throw_current_py_error();")

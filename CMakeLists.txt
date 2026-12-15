@@ -18,6 +18,13 @@ if(SPACELANG_BUILD_PYTHON_EXT)
     target_compile_features(_spacelang_cpp PRIVATE cxx_std_17)
     target_include_directories(_spacelang_cpp PRIVATE csrc)
     install(TARGETS _spacelang_cpp LIBRARY DESTINATION spacelang)
+
+    pybind11_add_module(_spacelang_std MODULE
+        csrc/std_binding.cpp
+    )
+    target_compile_features(_spacelang_std PRIVATE cxx_std_17)
+    target_include_directories(_spacelang_std PRIVATE csrc)
+    install(TARGETS _spacelang_std LIBRARY DESTINATION spacelang)
 endif()
 
 if(SPACELANG_BUILD_CPP_TESTS)
@@ -39,6 +46,7 @@ if(SPACELANG_BUILD_CPP_TESTS)
         tests/cpp/test_aot_standalone.cpp
         tests/cpp/test_exec_ir.cpp
         tests/cpp/test_sandbox_helpers.cpp
+        tests/cpp/test_std_kernels.cpp
     )
     target_compile_features(spacelang_cpp_tests PRIVATE cxx_std_17)
     target_include_directories(spacelang_cpp_tests PRIVATE csrc native)

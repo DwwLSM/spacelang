@@ -44,6 +44,7 @@ MODULE_IDS = {
     "os": int(ModuleID.OS),
     "re": int(ModuleID.RE),
     "sys": int(ModuleID.SYS),
+    "spacelang.std": int(ModuleID.STD),
 }
 
 
@@ -938,26 +939,58 @@ class PyFront:
             return
 
         if isinstance(node, ast.Import):
+            line = getattr(node, "lineno", 0)
             for alias in node.names:
+                mid = MODULE_IDS.get(alias.name)
+                if mid is not None:
+                    if "." in alias.name and not alias.asname:
+                        raise ParseError(
+                            line=line,
+                            ip=0,
+                            msg=f"use 'import {alias.name} as <alias>' or 'from spacelang import std'",
+                        )
+                    _emit(self.instrs, OP.IMPORT, mid, line=line)
+                    self._store_name(alias.asname or alias.name, line)
+                    continue
                 module_name = alias.name.split(".", 1)[0]
                 mid = MODULE_IDS.get(module_name)
                 if mid is None:
-                    raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg=f"unsupported module: {module_name}")
-                _emit(self.instrs, OP.IMPORT, mid, line=getattr(node, "lineno", 0))
+                    raise ParseError(line=line, ip=0, msg=f"unsupported module: {alias.name}")
+                _emit(self.instrs, OP.IMPORT, mid, line=line)
                 bound_name = alias.asname or module_name
-                self._store_name(bound_name, getattr(node, "lineno", 0))
+                self._store_name(bound_name, line)
             return
 
         if isinstance(node, ast.ImportFrom):
-            mid = MODULE_IDS.get(node.module or "") if node.level == 0 else None
+            line = getattr(node, "lineno", 0)
+            mod_name = node.module or ""
+            if node.level != 0:
+                raise ParseError(line=line, ip=0, msg="relative imports are unsupported")
+            if mod_name == "spacelang":
+                for alias in node.names:
+                    if alias.name != "std":
+                        raise ParseError(line=line, ip=0, msg=f"unsupported spacelang import: {alias.name}")
+                    _emit(self.instrs, OP.IMPORT, int(ModuleID.STD), line=line)
+                    self._store_name(alias.asname or alias.name, line)
+                return
+            if mod_name == "spacelang.std.hints":
+                for alias in node.names:
+                    if alias.name == "*":
+                        raise ParseError(line=line, ip=0, msg="star imports are unsupported")
+                    _emit(self.instrs, OP.IMPORT, int(ModuleID.STD), line=line)
+                    _emit(self.instrs, OP.GET_ATTR, self._name_id("hints"), line=line)
+                    _emit(self.instrs, OP.GET_ATTR, self._name_id(alias.name), line=line)
+                    self._store_name(alias.asname or alias.name, line)
+                return
+            mid = MODULE_IDS.get(mod_name)
             if mid is None:
-                raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg="unsupported import module")
+                raise ParseError(line=line, ip=0, msg="unsupported import module")
             for alias in node.names:
                 if alias.name == "*":
-                    raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg="star imports are unsupported")
-                _emit(self.instrs, OP.IMPORT, mid, line=getattr(node, "lineno", 0))
-                _emit(self.instrs, OP.GET_ATTR, self._name_id(alias.name), line=getattr(node, "lineno", 0))
-                self._store_name(alias.asname or alias.name, getattr(node, "lineno", 0))
+                    raise ParseError(line=line, ip=0, msg="star imports are unsupported")
+                _emit(self.instrs, OP.IMPORT, mid, line=line)
+                _emit(self.instrs, OP.GET_ATTR, self._name_id(alias.name), line=line)
+                self._store_name(alias.asname or alias.name, line)
             return
 
         if isinstance(node, ast.Return):

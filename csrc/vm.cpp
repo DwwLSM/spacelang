@@ -4000,7 +4000,7 @@ pybind11::object VM::run_impl(
                 const std::int64_t module_id = instr.imm.i64;
                 if constexpr (Sandboxed) {
                     if (!sandbox->import_override || sandbox->import_override.is_none()) {
-                        if (module_id != 0) {
+                        if (module_id != 0 && module_id != 5) {
                             throw SandboxAbort(
                                 "unsafe_operation",
                                 "module id " + std::to_string(module_id) + " is disallowed in sandbox"
@@ -4014,6 +4014,15 @@ pybind11::object VM::run_impl(
                 if constexpr (Sandboxed) {
                     if (sandbox->import_override && !sandbox->import_override.is_none()) {
                         result = sandbox->import_override(module_id, globals_);
+                    } else if (module_id == 5) {
+                        if (!sandbox->safe_std_module || sandbox->safe_std_module.is_none()) {
+                            const auto eq_mod = pybind11::module_::import("spacelang.equivalence");
+                            sandbox->safe_std_module = eq_mod.attr("_build_safe_std_module")(
+                                sandbox->max_seq_len,
+                                sandbox->max_int_bits
+                            );
+                        }
+                        result = sandbox->safe_std_module;
                     } else {
                         if (!sandbox->safe_math_module || sandbox->safe_math_module.is_none()) {
                             const auto eq_mod = pybind11::module_::import("spacelang.equivalence");

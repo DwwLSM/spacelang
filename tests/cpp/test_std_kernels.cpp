@@ -1,0 +1,125 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+#include "std_kernels.hpp"
+
+namespace {
+
+TEST(StdKernelsBits, PopcountClzCtzAndRotates) {
+    EXPECT_EQ(sp::std_k::popcount_u64(0ULL), 0);
+    EXPECT_EQ(sp::std_k::popcount_u64(1ULL), 1);
+    EXPECT_EQ(sp::std_k::popcount_u64(0xF0F0F0F0F0F0F0F0ULL), 32);
+    EXPECT_EQ(sp::std_k::popcount_u64(std::numeric_limits<std::uint64_t>::max()), 64);
+
+    EXPECT_EQ(sp::std_k::clz_u64(0ULL), 64);
+    EXPECT_EQ(sp::std_k::clz_u64(1ULL), 63);
+    EXPECT_EQ(sp::std_k::clz_u64(1ULL << 63), 0);
+    EXPECT_EQ(sp::std_k::clz_u64(0x00FF000000000000ULL), 8);
+
+    EXPECT_EQ(sp::std_k::ctz_u64(0ULL), 64);
+    EXPECT_EQ(sp::std_k::ctz_u64(1ULL), 0);
+    EXPECT_EQ(sp::std_k::ctz_u64(1ULL << 63), 63);
+    EXPECT_EQ(sp::std_k::ctz_u64(0x00100000ULL), 20);
+
+    EXPECT_EQ(sp::std_k::rotl64(0x0123456789ABCDEFULL, 0), 0x0123456789ABCDEFULL);
+    EXPECT_EQ(sp::std_k::rotl64(0x0123456789ABCDEFULL, 64), 0x0123456789ABCDEFULL);
+    EXPECT_EQ(sp::std_k::rotl64(0x8000000000000001ULL, 1), 0x0000000000000003ULL);
+    EXPECT_EQ(sp::std_k::rotr64(0x0000000000000003ULL, 1), 0x8000000000000001ULL);
+    EXPECT_EQ(sp::std_k::rotr64(0x0123456789ABCDEFULL, 64), 0x0123456789ABCDEFULL);
+}
+
+TEST(StdKernelsMath, PowmodMulmodGcdIsqrtAndIsPrime) {
+    EXPECT_EQ(sp::std_k::powmod_u64(2ULL, 10ULL, 1000ULL), 24ULL);
+    EXPECT_EQ(sp::std_k::powmod_u64(5ULL, 0ULL, 1ULL), 0ULL);
+    EXPECT_EQ(sp::std_k::powmod_u64(0ULL, 0ULL, 7ULL), 1ULL);
+    // Large 64-bit modulus near UINT64_MAX (verifies 128-bit / overflow-safe mulmod).
+    const std::uint64_t big_p = 18446744073709551557ULL;  // largest 64-bit prime (2^64 - 59)
+    EXPECT_EQ(sp::std_k::powmod_u64(2ULL, big_p - 1ULL, big_p), 1ULL);
+    EXPECT_TRUE(sp::std_k::is_prime_u64(big_p));
+    EXPECT_FALSE(sp::std_k::is_prime_u64(big_p - 2ULL));
+
+    // Classic primes, small numbers, and Carmichael numbers (561, 1105, 1729, 341550071728321).
+    EXPECT_FALSE(sp::std_k::is_prime_u64(0ULL));
+    EXPECT_FALSE(sp::std_k::is_prime_u64(1ULL));
+    EXPECT_TRUE(sp::std_k::is_prime_u64(2ULL));
+    EXPECT_TRUE(sp::std_k::is_prime_u64(3ULL));
+    EXPECT_TRUE(sp::std_k::is_prime_u64(1000000007ULL));
+    EXPECT_FALSE(sp::std_k::is_prime_u64(561ULL));
+    EXPECT_FALSE(sp::std_k::is_prime_u64(1729ULL));
+    EXPECT_FALSE(sp::std_k::is_prime_u64(341550071728321ULL));
+
+    // isqrt exactness up to UINT64_MAX.
+    EXPECT_EQ(sp::std_k::isqrt_u64(0ULL), 0ULL);
+    EXPECT_EQ(sp::std_k::isqrt_u64(1ULL), 1ULL);
+    EXPECT_EQ(sp::std_k::isqrt_u64(99ULL), 9ULL);
+    EXPECT_EQ(sp::std_k::isqrt_u64(100ULL), 10ULL);
+    EXPECT_EQ(sp::std_k::isqrt_u64(std::numeric_limits<std::uint64_t>::max()), 4294967295ULL);
+
+    // gcd handles INT64_MIN magnitude cleanly without signed overflow UB.
+    const auto kMin = std::numeric_limits<std::int64_t>::min();
+    EXPECT_EQ(sp::std_k::gcd_u64(sp::std_k::abs_to_u64(kMin), 0ULL), (1ULL << 63));
+    EXPECT_EQ(sp::std_k::gcd_u64(48ULL, 18ULL), 6ULL);
+}
+
+TEST(StdKernelsRng, DeterministicXoshiro256StarStar) {
+    sp::std_k::FastRng r1(42ULL);
+    sp::std_k::FastRng r2(42ULL);
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(r1.next_u64(), r2.next_u64());
+    }
+    const double f = r1.next_f64();
+    EXPECT_GE(f, 0.0);
+    EXPECT_LT(f, 1.0);
+    for (int i = 0; i < 64; ++i) {
+        const std::int64_t x = r1.randint(-5, 5);
+        EXPECT_GE(x, -5);
+        EXPECT_LE(x, 5);
+    }
+    EXPECT_THROW(r1.randint(5, 4), std::invalid_argument);
+}
+
+TEST(StdKernelsSlices, NumericReductionsSortAndBounds) {
+    std::vector<std::int64_t> iv = {5, -2, 10, -2, 7};
+    std::int64_t sum_i = 0;
+    EXPECT_TRUE(sp::std_k::sum_i64_checked(iv.data(), iv.size(), sum_i));
+    EXPECT_EQ(sum_i, 18);
+    EXPECT_EQ(sp::std_k::min_i64(iv.data(), iv.size()), -2);
+    EXPECT_EQ(sp::std_k::max_i64(iv.data(), iv.size()), 10);
+    EXPECT_EQ(sp::std_k::argmin_i64(iv.data(), iv.size()), 1);
+    EXPECT_EQ(sp::std_k::argmax_i64(iv.data(), iv.size()), 2);
+
+    std::vector<std::int64_t> iv2 = {1, 2, 3, 4, 5};
+    std::int64_t dot_i = 0;
+    EXPECT_TRUE(sp::std_k::dot_i64_checked(iv.data(), iv2.data(), iv.size(), dot_i));
+    EXPECT_EQ(dot_i, 5 - 4 + 30 - 8 + 35);
+
+    std::vector<std::int64_t> psum(iv.size());
+    EXPECT_TRUE(sp::std_k::prefix_sum_i64_checked(iv.data(), psum.data(), iv.size()));
+    EXPECT_EQ(psum[4], 18);
+
+    sp::std_k::sort_i64(iv.data(), iv.size());
+    EXPECT_EQ(sp::std_k::lower_bound_i64(iv.data(), iv.size(), 5), 2);
+    EXPECT_EQ(sp::std_k::lower_bound_i64(iv.data(), iv.size(), 6), 3);
+
+    // Overflow detection on sum_i64_checked.
+    const std::int64_t ovf_arr[2] = {std::numeric_limits<std::int64_t>::max(), 1};
+    EXPECT_FALSE(sp::std_k::sum_i64_checked(ovf_arr, 2, sum_i));
+
+    // NaN-safe float sort & empty-slice error checks.
+    std::vector<double> fv = {3.0, std::numeric_limits<double>::quiet_NaN(), 1.0, 2.0};
+    sp::std_k::sort_f64(fv.data(), fv.size());
+    EXPECT_DOUBLE_EQ(fv[0], 1.0);
+    EXPECT_DOUBLE_EQ(fv[1], 2.0);
+    EXPECT_DOUBLE_EQ(fv[2], 3.0);
+    EXPECT_TRUE(std::isnan(fv[3]));
+
+    EXPECT_THROW(sp::std_k::min_i64(nullptr, 0), std::invalid_argument);
+    EXPECT_THROW(sp::std_k::argmax_f64(nullptr, 0), std::invalid_argument);
+}
+
+}  // namespace

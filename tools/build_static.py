@@ -138,7 +138,7 @@ def _check() -> int:
         if not module.is_file() or module.stat().st_size == 0:
             print(f"Missing or empty: {_display_path(module)}")
             return 1
-        if module.name in PYODIDE_EXCLUDED_MODULES:
+        if module.name in PYODIDE_EXCLUDED_MODULES and module.parent == pkg_dir:
             print(f"Excluded module listed in manifest: {_display_path(module)}")
             return 1
         expected_sha = entry.get("sha256")
@@ -149,27 +149,32 @@ def _check() -> int:
         if actual_sha != expected_sha:
             print(f"SHA-256 mismatch for {_display_path(module)}; rerun tools/build_static.py.")
             return 1
-        if module.name != "__init__.py":
-            live_source = PACKAGE / module.name
+        rel_in_pkg = module.relative_to(pkg_dir).as_posix()
+        if rel_in_pkg != "__init__.py":
+            live_source = PACKAGE / rel_in_pkg
             if not live_source.is_file() or module.read_bytes() != live_source.read_bytes():
                 print(
                     f"Stale: {_display_path(module)} no longer matches "
-                    f"spacelang/{module.name}; rerun tools/build_static.py."
+                    f"spacelang/{rel_in_pkg}; rerun tools/build_static.py."
                 )
                 return 1
         listed_paths.add(module.resolve())
     if pkg_dir.is_dir():
-        for existing in sorted(pkg_dir.glob("*.py")):
+        for existing in sorted(pkg_dir.rglob("*.py")):
             if existing.resolve() not in listed_paths:
                 print(f"Unreferenced module in spacelang_pkg: {_display_path(existing)}")
                 return 1
-    expected_names = {
+    expected_rel_paths = {
         source.name
         for source in PACKAGE.glob("*.py")
         if source.name not in PYODIDE_EXCLUDED_MODULES
     }
-    listed_names = {path.name for path in listed_paths}
-    missing_modules = sorted(expected_names - listed_names)
+    std_dir = PACKAGE / "std"
+    if std_dir.is_dir():
+        for source in sorted(std_dir.glob("*.py")):
+            expected_rel_paths.add(f"std/{source.name}")
+    listed_rel_paths = {path.relative_to(pkg_dir.resolve()).as_posix() for path in listed_paths}
+    missing_modules = sorted(expected_rel_paths - listed_rel_paths)
     if missing_modules:
         print(
             "Missing modules in spacelang_pkg manifest: "
@@ -243,6 +248,20 @@ def _copy_spacelang_modules() -> None:
             "url": f"spacelang_pkg/{relative}",
             "sha256": _sha256_bytes(raw),
         })
+    std_dir = PACKAGE / "std"
+    if std_dir.is_dir():
+        std_dest = destination / "std"
+        std_dest.mkdir(parents=True, exist_ok=True)
+        for source in sorted(std_dir.glob("*.py")):
+            raw = source.read_bytes()
+            target = std_dest / source.name
+            target.write_bytes(raw)
+            relative = f"spacelang/std/{source.name}"
+            manifest.append({
+                "path": relative,
+                "url": f"spacelang_pkg/{relative}",
+                "sha256": _sha256_bytes(raw),
+            })
     manifest_path = STATIC / "spacelang_pkg" / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 

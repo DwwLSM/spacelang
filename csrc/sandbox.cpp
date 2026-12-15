@@ -729,6 +729,42 @@ pybind11::object check_and_materialize_iterable(
     return materialized;
 }
 
+inline bool is_std_typed_container_pyobj(PyObject* obj) noexcept {
+    if (obj == nullptr) {
+        return false;
+    }
+    const char* tp_name = Py_TYPE(obj)->tp_name;
+    if (tp_name == nullptr) {
+        return false;
+    }
+    if (std::strncmp(tp_name, "spacelang._spacelang_std.", 25) == 0) {
+        const char* tail = tp_name + 25;
+        return std::strcmp(tail, "IntArray") == 0
+            || std::strcmp(tail, "FloatArray") == 0
+            || std::strcmp(tail, "ByteBuffer") == 0
+            || std::strcmp(tail, "IntView") == 0
+            || std::strcmp(tail, "FloatView") == 0
+            || std::strcmp(tail, "ByteView") == 0;
+    }
+    if (std::strcmp(tp_name, "IntArray") == 0
+        || std::strcmp(tp_name, "FloatArray") == 0
+        || std::strcmp(tp_name, "ByteBuffer") == 0
+        || std::strcmp(tp_name, "IntView") == 0
+        || std::strcmp(tp_name, "FloatView") == 0
+        || std::strcmp(tp_name, "ByteView") == 0) {
+        PyObject* mod = PyObject_GetAttrString(reinterpret_cast<PyObject*>(Py_TYPE(obj)), "__module__");
+        if (mod == nullptr) {
+            PyErr_Clear();
+            return false;
+        }
+        const bool ok = PyUnicode_Check(mod)
+            && PyUnicode_CompareWithASCIIString(mod, "spacelang.std._pyfallback") == 0;
+        Py_DECREF(mod);
+        return ok;
+    }
+    return false;
+}
+
 void check_sandbox_pyobj_size(
     PyObject* obj,
     PyObject* int_bit_length_fn,
@@ -747,7 +783,8 @@ void check_sandbox_pyobj_size(
     }
     if (PyUnicode_Check(obj) || PyBytes_Check(obj) || PyByteArray_Check(obj)
         || PyList_Check(obj) || PyTuple_Check(obj) || PyDict_Check(obj)
-        || PyAnySet_Check(obj) || PyObject_TypeCheck(obj, &PyRange_Type)) {
+        || PyAnySet_Check(obj) || PyObject_TypeCheck(obj, &PyRange_Type)
+        || is_std_typed_container_pyobj(obj)) {
         Py_ssize_t size = 0;
         if (try_sized_len(obj, size, "container length")
             && static_cast<std::size_t>(size) > max_seq_len) {
@@ -1787,7 +1824,41 @@ pybind11::object check_sandbox_method_call(
         }
         return pybind11::object();
     }
-    if ((method_name == "append" || method_name == "insert") && (PyList_Check(recv) || PyByteArray_Check(recv))) {
+    if (method_name == "resize" && is_std_typed_container_pyobj(recv)) {
+        if (!positional.empty()) {
+            std::uint64_t new_len = 0;
+            bool overflowed = false;
+            if (extract_pyobj_positive_int(positional[0].ptr(), new_len, overflowed)
+                && (overflowed || new_len > max_seq_len)) {
+                throw SandboxAbort("resource_limit", "resize exceeds sandbox limit");
+            }
+        }
+        return pybind11::object();
+    }
+    if (method_name == "extend" && is_std_typed_container_pyobj(recv)) {
+        const Py_ssize_t recv_len = PyObject_Size(recv);
+        if (recv_len < 0) {
+            PyErr_Clear();
+        } else {
+            std::size_t total = static_cast<std::size_t>(recv_len);
+            for (auto& arg : positional) {
+                const std::size_t remaining = total >= max_seq_len ? 0 : (max_seq_len - total);
+                arg = check_and_materialize_iterable(arg, remaining, "container growth", false);
+                Py_ssize_t other_len = 0;
+                if (!try_sized_len(arg.ptr(), other_len, "container growth")) {
+                    continue;
+                }
+                const std::size_t uother = static_cast<std::size_t>(other_len);
+                if (uother > max_seq_len || total > max_seq_len - uother) {
+                    throw SandboxAbort("resource_limit", "container growth exceeds sandbox limit");
+                }
+                total += uother;
+            }
+        }
+        return pybind11::object();
+    }
+    if ((method_name == "append" || method_name == "insert")
+        && (PyList_Check(recv) || PyByteArray_Check(recv) || is_std_typed_container_pyobj(recv))) {
         const Py_ssize_t recv_len = PyObject_Size(recv);
         if (recv_len < 0) {
             PyErr_Clear();

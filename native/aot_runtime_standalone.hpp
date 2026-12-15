@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "std_kernels.hpp"
+
 #if __cplusplus >= 202302L
 #define SP_UNREACHABLE() std::unreachable()
 #elif defined(__GNUC__) || defined(__clang__)
@@ -348,6 +350,13 @@ enum class Tag : std::uint8_t {
     Slice,
     File,
     Module,
+    IntArray,
+    FloatArray,
+    ByteBuffer,
+    IntView,
+    FloatView,
+    ByteView,
+    FastRng,
 };
 
 inline constexpr bool is_obj_tag(Tag t) noexcept {
@@ -701,7 +710,10 @@ struct SliceObj : Obj {
 };
 
 struct IterObj : CycleObj {
-    enum class Kind { List, Tuple, Str, Dict, Set, Range };
+    enum class Kind {
+        List, Tuple, Str, Dict, Set, Range,
+        IntArray, FloatArray, ByteBuffer, IntView, FloatView, ByteView
+    };
     Kind kind = Kind::List;
     Value source;
     std::size_t index = 0;
@@ -727,12 +739,52 @@ struct ModuleObj : Obj {
     explicit ModuleObj(std::string n) : name(std::move(n)) {}
 };
 
+template <typename T>
+struct StdArrayObj : Obj {
+    std::vector<T> data;
+    std::size_t export_count = 0;
+    StdArrayObj() = default;
+    explicit StdArrayObj(std::vector<T> v) : data(std::move(v)) {}
+    StdArrayObj(std::size_t n, T val) : data(n, val) {}
+};
+
+template <typename T>
+struct StdViewObj : Obj {
+    Rc<StdArrayObj<T>> owner;
+    std::size_t offset = 0;
+    std::size_t length = 0;
+    StdViewObj(Rc<StdArrayObj<T>> o, std::size_t off, std::size_t len) noexcept
+        : owner(std::move(o)), offset(off), length(len) {
+        if (owner) {
+            ++owner->export_count;
+        }
+    }
+    ~StdViewObj() override {
+        if (owner && owner->export_count > 0) {
+            --owner->export_count;
+        }
+    }
+};
+
+using IntArrayObj = StdArrayObj<std::int64_t>;
+using FloatArrayObj = StdArrayObj<double>;
+using ByteBufferObj = StdArrayObj<std::uint8_t>;
+using IntViewObj = StdViewObj<std::int64_t>;
+using FloatViewObj = StdViewObj<double>;
+using ByteViewObj = StdViewObj<std::uint8_t>;
+
+struct FastRngObj : Obj {
+    std_k::FastRng rng;
+    explicit FastRngObj(std::uint64_t seed = 0ULL) noexcept : rng(seed) {}
+};
+
 using TrampolineFn = Value (*)(const std::vector<Value>& args, const std::vector<Value>& cells);
 
 struct FuncObj : CycleObj {
     TrampolineFn fn = nullptr;
     std::vector<Value> cells;
     bool legacy = false;
+    bool variadic_builtin = false;
     std::size_t legacy_arity = 0;
     std::vector<std::string> parameter_names;
     std::vector<std::pair<std::string, Value>> defaults;
@@ -778,6 +830,71 @@ inline IterObj& as_iter(const Value& v) noexcept { return *static_cast<IterObj*>
 inline FileObj& as_file(const Value& v) noexcept { return *static_cast<FileObj*>(v.num.obj); }
 inline ModuleObj& as_module(const Value& v) noexcept { return *static_cast<ModuleObj*>(v.num.obj); }
 inline FuncObj& as_func(const Value& v) noexcept { return *static_cast<FuncObj*>(v.num.obj); }
+inline IntArrayObj& as_int_array(const Value& v) noexcept { return *static_cast<IntArrayObj*>(v.num.obj); }
+inline FloatArrayObj& as_float_array(const Value& v) noexcept { return *static_cast<FloatArrayObj*>(v.num.obj); }
+inline ByteBufferObj& as_byte_buffer(const Value& v) noexcept { return *static_cast<ByteBufferObj*>(v.num.obj); }
+inline IntViewObj& as_int_view(const Value& v) noexcept { return *static_cast<IntViewObj*>(v.num.obj); }
+inline FloatViewObj& as_float_view(const Value& v) noexcept { return *static_cast<FloatViewObj*>(v.num.obj); }
+inline ByteViewObj& as_byte_view(const Value& v) noexcept { return *static_cast<ByteViewObj*>(v.num.obj); }
+inline FastRngObj& as_fast_rng(const Value& v) noexcept { return *static_cast<FastRngObj*>(v.num.obj); }
+
+inline Value make_int_array(std::vector<std::int64_t> v = {}) {
+    return Value::from_obj(Tag::IntArray, make_rc<IntArrayObj>(std::move(v)));
+}
+inline Value make_float_array(std::vector<double> v = {}) {
+    return Value::from_obj(Tag::FloatArray, make_rc<FloatArrayObj>(std::move(v)));
+}
+inline Value make_byte_buffer(std::vector<std::uint8_t> v = {}) {
+    return Value::from_obj(Tag::ByteBuffer, make_rc<ByteBufferObj>(std::move(v)));
+}
+inline Value make_fast_rng(std::uint64_t seed = 0ULL) {
+    return Value::from_obj(Tag::FastRng, make_rc<FastRngObj>(seed));
+}
+
+template <typename T>
+inline bool std_slice(const Value& v, T*& ptr, std::size_t& len) noexcept {
+    if constexpr (std::is_same_v<T, std::int64_t>) {
+        if (v.tag == Tag::IntArray) {
+            auto& a = as_int_array(v);
+            ptr = a.data.data();
+            len = a.data.size();
+            return true;
+        }
+        if (v.tag == Tag::IntView) {
+            auto& vw = as_int_view(v);
+            ptr = vw.owner->data.data() + vw.offset;
+            len = vw.length;
+            return true;
+        }
+    } else if constexpr (std::is_same_v<T, double>) {
+        if (v.tag == Tag::FloatArray) {
+            auto& a = as_float_array(v);
+            ptr = a.data.data();
+            len = a.data.size();
+            return true;
+        }
+        if (v.tag == Tag::FloatView) {
+            auto& vw = as_float_view(v);
+            ptr = vw.owner->data.data() + vw.offset;
+            len = vw.length;
+            return true;
+        }
+    } else if constexpr (std::is_same_v<T, std::uint8_t>) {
+        if (v.tag == Tag::ByteBuffer) {
+            auto& a = as_byte_buffer(v);
+            ptr = a.data.data();
+            len = a.data.size();
+            return true;
+        }
+        if (v.tag == Tag::ByteView) {
+            auto& vw = as_byte_view(v);
+            ptr = vw.owner->data.data() + vw.offset;
+            len = vw.length;
+            return true;
+        }
+    }
+    return false;
+}
 
 inline bool is_number(const Value& v) noexcept {
     return v.tag == Tag::Int || v.tag == Tag::Float || v.tag == Tag::Bool;
@@ -800,6 +917,14 @@ inline double as_f64(const Value& v) {
     }
 }
 
+inline std::uint8_t as_u8(const Value& v) {
+    const std::int64_t x = as_i64(v);
+    if (x < 0 || x > 255) {
+        throw Error("ValueError: byte must be in range(0, 256)");
+    }
+    return static_cast<std::uint8_t>(x);
+}
+
 inline bool truthy(const Value& v) noexcept {
     switch (v.tag) {
         case Tag::Nil: return false;
@@ -815,6 +940,12 @@ inline bool truthy(const Value& v) noexcept {
             const auto& r = as_range(v);
             return range_count_u64(r.start, r.stop, r.step) > 0;
         }
+        case Tag::IntArray: return !as_int_array(v).data.empty();
+        case Tag::FloatArray: return !as_float_array(v).data.empty();
+        case Tag::ByteBuffer: return !as_byte_buffer(v).data.empty();
+        case Tag::IntView: return as_int_view(v).length > 0;
+        case Tag::FloatView: return as_float_view(v).length > 0;
+        case Tag::ByteView: return as_byte_view(v).length > 0;
         default: return true;
     }
 }
@@ -840,6 +971,24 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
             return compare_int_double(as_i64(left), right.num.f) == PartialOrder::Equal;
         }
         return as_i64(left) == as_i64(right);
+    }
+    {
+        std::int64_t* ai = nullptr; std::int64_t* bi = nullptr;
+        std::size_t na = 0, nb = 0;
+        if (std_slice<std::int64_t>(left, ai, na) && std_slice<std::int64_t>(right, bi, nb)) {
+            if (na != nb) return false;
+            return na == 0 || std::equal(ai, ai + na, bi);
+        }
+        double* af = nullptr; double* bf = nullptr;
+        if (std_slice<double>(left, af, na) && std_slice<double>(right, bf, nb)) {
+            if (na != nb) return false;
+            return na == 0 || std::equal(af, af + na, bf);
+        }
+        std::uint8_t* ab = nullptr; std::uint8_t* bb = nullptr;
+        if (std_slice<std::uint8_t>(left, ab, na) && std_slice<std::uint8_t>(right, bb, nb)) {
+            if (na != nb) return false;
+            return na == 0 || std::equal(ab, ab + na, bb);
+        }
     }
     if (left.tag != right.tag) return false;
     switch (left.tag) {
@@ -1033,6 +1182,46 @@ inline std::string format_value(const Value& v, bool repr_mode = false, int dept
         case Tag::Func: return "<function>";
         case Tag::Cell: return "<cell>";
         case Tag::Module: return "<module '" + as_module(v).name + "'>";
+        case Tag::IntArray:
+        case Tag::IntView: {
+            std::int64_t* p = nullptr; std::size_t n = 0;
+            std_slice<std::int64_t>(v, p, n);
+            std::string out = (v.tag == Tag::IntArray ? "IntArray([" : "IntView([");
+            const std::size_t lim = std::min<std::size_t>(n, 16);
+            for (std::size_t i = 0; i < lim; ++i) {
+                if (i > 0) out += ", ";
+                out += std::to_string(p[i]);
+            }
+            if (n > lim) out += ", ...";
+            return out + "])";
+        }
+        case Tag::FloatArray:
+        case Tag::FloatView: {
+            double* p = nullptr; std::size_t n = 0;
+            std_slice<double>(v, p, n);
+            std::string out = (v.tag == Tag::FloatArray ? "FloatArray([" : "FloatView([");
+            const std::size_t lim = std::min<std::size_t>(n, 16);
+            for (std::size_t i = 0; i < lim; ++i) {
+                if (i > 0) out += ", ";
+                out += format_double(p[i]);
+            }
+            if (n > lim) out += ", ...";
+            return out + "])";
+        }
+        case Tag::ByteBuffer:
+        case Tag::ByteView: {
+            std::uint8_t* p = nullptr; std::size_t n = 0;
+            std_slice<std::uint8_t>(v, p, n);
+            std::string out = (v.tag == Tag::ByteBuffer ? "ByteBuffer([" : "ByteView([");
+            const std::size_t lim = std::min<std::size_t>(n, 16);
+            for (std::size_t i = 0; i < lim; ++i) {
+                if (i > 0) out += ", ";
+                out += std::to_string(p[i]);
+            }
+            if (n > lim) out += ", ...";
+            return out + "])";
+        }
+        case Tag::FastRng: return "<FastRng>";
         default: return "<object>";
     }
 }
@@ -1138,6 +1327,12 @@ inline std::size_t length_of(const Value& v) {
             }
             return static_cast<std::size_t>(cnt);
         }
+        case Tag::IntArray: return as_int_array(v).data.size();
+        case Tag::FloatArray: return as_float_array(v).data.size();
+        case Tag::ByteBuffer: return as_byte_buffer(v).data.size();
+        case Tag::IntView: return as_int_view(v).length;
+        case Tag::FloatView: return as_float_view(v).length;
+        case Tag::ByteView: return as_byte_view(v).length;
         default: throw Error("object has no len()");
     }
 }
@@ -1160,6 +1355,12 @@ inline Value get_iter(const Value& iterable) {
             it->range_state = make_range_state(r.start, r.stop, r.step);
             break;
         }
+        case Tag::IntArray: it->kind = IterObj::Kind::IntArray; break;
+        case Tag::FloatArray: it->kind = IterObj::Kind::FloatArray; break;
+        case Tag::ByteBuffer: it->kind = IterObj::Kind::ByteBuffer; break;
+        case Tag::IntView: it->kind = IterObj::Kind::IntView; break;
+        case Tag::FloatView: it->kind = IterObj::Kind::FloatView; break;
+        case Tag::ByteView: it->kind = IterObj::Kind::ByteView; break;
         default: throw Error("object is not iterable");
     }
     return Value::from_obj(Tag::Iter, std::move(it));
@@ -1207,6 +1408,30 @@ inline bool iter_next(const Value& iter_val, Value& out) {
             std::int64_t val = 0;
             if (!range_next(it.range_state, val)) return false;
             out = Value::from_int(val);
+            return true;
+        }
+        case IterObj::Kind::IntArray:
+        case IterObj::Kind::IntView: {
+            std::int64_t* p = nullptr; std::size_t n = 0;
+            std_slice<std::int64_t>(it.source, p, n);
+            if (it.index >= n) return false;
+            out = Value::from_int(p[it.index++]);
+            return true;
+        }
+        case IterObj::Kind::FloatArray:
+        case IterObj::Kind::FloatView: {
+            double* p = nullptr; std::size_t n = 0;
+            std_slice<double>(it.source, p, n);
+            if (it.index >= n) return false;
+            out = Value::from_float(p[it.index++]);
+            return true;
+        }
+        case IterObj::Kind::ByteBuffer:
+        case IterObj::Kind::ByteView: {
+            std::uint8_t* p = nullptr; std::size_t n = 0;
+            std_slice<std::uint8_t>(it.source, p, n);
+            if (it.index >= n) return false;
+            out = Value::from_int(static_cast<std::int64_t>(p[it.index++]));
             return true;
         }
     }
@@ -1303,6 +1528,51 @@ inline Value index_get(const Value& obj, const Value& key) {
             }
             return make_str(std::move(out));
         }
+        if (obj.tag == Tag::IntArray || obj.tag == Tag::IntView) {
+            std::int64_t* p = nullptr; std::size_t n = 0;
+            std_slice<std::int64_t>(obj, p, n);
+            std::int64_t start = 0, stop = 0, step = 1;
+            adjust_slice(sl, static_cast<std::int64_t>(n), start, stop, step);
+            const std::uint64_t count = range_count_u64(start, stop, step);
+            std::vector<std::int64_t> out;
+            out.reserve(static_cast<std::size_t>(count));
+            std::int64_t cur = start;
+            for (std::uint64_t k = 0; k < count; ++k) {
+                out.push_back(p[static_cast<std::size_t>(cur)]);
+                if (k + 1 < count) cur += step;
+            }
+            return make_int_array(std::move(out));
+        }
+        if (obj.tag == Tag::FloatArray || obj.tag == Tag::FloatView) {
+            double* p = nullptr; std::size_t n = 0;
+            std_slice<double>(obj, p, n);
+            std::int64_t start = 0, stop = 0, step = 1;
+            adjust_slice(sl, static_cast<std::int64_t>(n), start, stop, step);
+            const std::uint64_t count = range_count_u64(start, stop, step);
+            std::vector<double> out;
+            out.reserve(static_cast<std::size_t>(count));
+            std::int64_t cur = start;
+            for (std::uint64_t k = 0; k < count; ++k) {
+                out.push_back(p[static_cast<std::size_t>(cur)]);
+                if (k + 1 < count) cur += step;
+            }
+            return make_float_array(std::move(out));
+        }
+        if (obj.tag == Tag::ByteBuffer || obj.tag == Tag::ByteView) {
+            std::uint8_t* p = nullptr; std::size_t n = 0;
+            std_slice<std::uint8_t>(obj, p, n);
+            std::int64_t start = 0, stop = 0, step = 1;
+            adjust_slice(sl, static_cast<std::int64_t>(n), start, stop, step);
+            const std::uint64_t count = range_count_u64(start, stop, step);
+            std::vector<std::uint8_t> out;
+            out.reserve(static_cast<std::size_t>(count));
+            std::int64_t cur = start;
+            for (std::uint64_t k = 0; k < count; ++k) {
+                out.push_back(p[static_cast<std::size_t>(cur)]);
+                if (k + 1 < count) cur += step;
+            }
+            return make_byte_buffer(std::move(out));
+        }
         throw Error("object is not sliceable");
     }
     if (obj.tag == Tag::Dict) {
@@ -1342,6 +1612,33 @@ inline Value index_get(const Value& obj, const Value& key) {
         const std::uint64_t val_u = static_cast<std::uint64_t>(r.start)
             + uidx * static_cast<std::uint64_t>(r.step);
         return Value::from_int(static_cast<std::int64_t>(val_u));
+    }
+    if (obj.tag == Tag::IntArray || obj.tag == Tag::IntView) {
+        std::int64_t* p = nullptr; std::size_t n = 0;
+        std_slice<std::int64_t>(obj, p, n);
+        std::int64_t idx = as_i64(key);
+        const auto len = static_cast<std::int64_t>(n);
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("index out of range");
+        return Value::from_int(p[static_cast<std::size_t>(idx)]);
+    }
+    if (obj.tag == Tag::FloatArray || obj.tag == Tag::FloatView) {
+        double* p = nullptr; std::size_t n = 0;
+        std_slice<double>(obj, p, n);
+        std::int64_t idx = as_i64(key);
+        const auto len = static_cast<std::int64_t>(n);
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("index out of range");
+        return Value::from_float(p[static_cast<std::size_t>(idx)]);
+    }
+    if (obj.tag == Tag::ByteBuffer || obj.tag == Tag::ByteView) {
+        std::uint8_t* p = nullptr; std::size_t n = 0;
+        std_slice<std::uint8_t>(obj, p, n);
+        std::int64_t idx = as_i64(key);
+        const auto len = static_cast<std::int64_t>(n);
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("index out of range");
+        return Value::from_int(static_cast<std::int64_t>(p[static_cast<std::size_t>(idx)]));
     }
     throw Error("object is not subscriptable");
 }
@@ -1387,6 +1684,36 @@ inline void index_set(const Value& obj, const Value& key, Value val) {
         if (idx < 0) idx += len;
         if (idx < 0 || idx >= len) throw Error("list assignment index out of range");
         items[static_cast<std::size_t>(idx)] = std::move(val);
+        return;
+    }
+    if (obj.tag == Tag::IntArray || obj.tag == Tag::IntView) {
+        std::int64_t* p = nullptr; std::size_t n = 0;
+        std_slice<std::int64_t>(obj, p, n);
+        std::int64_t idx = as_i64(key);
+        const auto len = static_cast<std::int64_t>(n);
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("index out of range");
+        p[static_cast<std::size_t>(idx)] = as_i64(val);
+        return;
+    }
+    if (obj.tag == Tag::FloatArray || obj.tag == Tag::FloatView) {
+        double* p = nullptr; std::size_t n = 0;
+        std_slice<double>(obj, p, n);
+        std::int64_t idx = as_i64(key);
+        const auto len = static_cast<std::int64_t>(n);
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("index out of range");
+        p[static_cast<std::size_t>(idx)] = as_f64(val);
+        return;
+    }
+    if (obj.tag == Tag::ByteBuffer || obj.tag == Tag::ByteView) {
+        std::uint8_t* p = nullptr; std::size_t n = 0;
+        std_slice<std::uint8_t>(obj, p, n);
+        std::int64_t idx = as_i64(key);
+        const auto len = static_cast<std::int64_t>(n);
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("index out of range");
+        p[static_cast<std::size_t>(idx)] = as_u8(val);
         return;
     }
     throw Error("object does not support item assignment");
@@ -1886,6 +2213,326 @@ inline Value call_builtin(
     }
 }
 
+// ------------------------------------------------------------------ spacelang.std Helpers
+
+template <typename T, typename CoerceFn>
+inline void std_append_iterable(std::vector<T>& dst, const Value& iterable, CoerceFn coerce) {
+    T* src_ptr = nullptr;
+    std::size_t src_len = 0;
+    if (std_slice<T>(iterable, src_ptr, src_len)) {
+        if (src_len > 0) {
+            if (src_ptr >= dst.data() && src_ptr < dst.data() + dst.size()) {
+                std::vector<T> copy(src_ptr, src_ptr + src_len);
+                dst.insert(dst.end(), copy.begin(), copy.end());
+            } else {
+                dst.insert(dst.end(), src_ptr, src_ptr + src_len);
+            }
+        }
+        return;
+    }
+    Value it = get_iter(iterable);
+    Value item;
+    std::vector<T> staged;
+    while (iter_next(it, item)) {
+        staged.push_back(coerce(item));
+    }
+    dst.insert(dst.end(), staged.begin(), staged.end());
+}
+
+inline Value std_hints_call(const std::string& method, const std::vector<Value>& args) {
+    if (method == "likely" || method == "unlikely") {
+        if (args.size() != 1) throw Error(method + "() takes exactly 1 argument");
+        return Value::from_bool(truthy(args[0]));
+    }
+    if (method == "unroll") {
+        if (args.size() != 1) throw Error("unroll() takes exactly 1 argument");
+        return make_range(0, as_i64(args[0]), 1);
+    }
+    throw Error("unsupported spacelang.std.hints function '" + method + "'");
+}
+
+inline Value std_module_call(const std::string& method, const std::vector<Value>& args) {
+    if (method == "IntArray") {
+        if (args.empty()) return make_int_array();
+        if (args.size() > 2) throw Error("IntArray() expects at most 2 arguments");
+        if (args[0].tag == Tag::Int) {
+            const std::int64_t n = args[0].num.i;
+            if (n < 0) throw Error("ValueError: array length must be non-negative");
+            const std::int64_t fill = args.size() == 2 ? as_i64(args[1]) : 0;
+            return Value::from_obj(Tag::IntArray, make_rc<IntArrayObj>(static_cast<std::size_t>(n), fill));
+        }
+        if (args.size() == 2) throw Error("fill value is only accepted with integer length");
+        Value out = make_int_array();
+        std_append_iterable<std::int64_t>(as_int_array(out).data, args[0], [](const Value& x) { return as_i64(x); });
+        return out;
+    }
+    if (method == "FloatArray") {
+        if (args.empty()) return make_float_array();
+        if (args.size() > 2) throw Error("FloatArray() expects at most 2 arguments");
+        if (args[0].tag == Tag::Int) {
+            const std::int64_t n = args[0].num.i;
+            if (n < 0) throw Error("ValueError: array length must be non-negative");
+            const double fill = args.size() == 2 ? as_f64(args[1]) : 0.0;
+            return Value::from_obj(Tag::FloatArray, make_rc<FloatArrayObj>(static_cast<std::size_t>(n), fill));
+        }
+        if (args.size() == 2) throw Error("fill value is only accepted with integer length");
+        Value out = make_float_array();
+        std_append_iterable<double>(as_float_array(out).data, args[0], [](const Value& x) { return as_f64(x); });
+        return out;
+    }
+    if (method == "ByteBuffer") {
+        if (args.empty()) return make_byte_buffer();
+        if (args.size() > 2) throw Error("ByteBuffer() expects at most 2 arguments");
+        if (args[0].tag == Tag::Int) {
+            const std::int64_t n = args[0].num.i;
+            if (n < 0) throw Error("ValueError: array length must be non-negative");
+            const std::uint8_t fill = args.size() == 2 ? as_u8(args[1]) : 0U;
+            return Value::from_obj(Tag::ByteBuffer, make_rc<ByteBufferObj>(static_cast<std::size_t>(n), fill));
+        }
+        if (args.size() == 2) throw Error("fill value is only accepted with integer length");
+        Value out = make_byte_buffer();
+        std_append_iterable<std::uint8_t>(as_byte_buffer(out).data, args[0], [](const Value& x) { return as_u8(x); });
+        return out;
+    }
+    if (method == "FastRng") {
+        if (args.size() > 1) throw Error("FastRng() expects at most 1 argument");
+        const std::uint64_t seed = args.empty() ? 0ULL : static_cast<std::uint64_t>(as_i64(args[0]));
+        return make_fast_rng(seed);
+    }
+    if (method == "view") {
+        if (args.empty() || args.size() > 3) throw Error("view() expects 1 to 3 arguments");
+        const auto clamp = [&](std::size_t base_len, std::size_t& out_s, std::size_t& out_len) {
+            const auto bl = static_cast<std::int64_t>(base_len);
+            std::int64_t s = (args.size() >= 2 && args[1].tag != Tag::Nil) ? as_i64(args[1]) : 0;
+            std::int64_t e = (args.size() >= 3 && args[2].tag != Tag::Nil) ? as_i64(args[2]) : bl;
+            if (s < 0) s += bl;
+            if (e < 0) e += bl;
+            if (s < 0) s = 0;
+            if (s > bl) s = bl;
+            if (e < s) e = s;
+            if (e > bl) e = bl;
+            out_s = static_cast<std::size_t>(s);
+            out_len = static_cast<std::size_t>(e - s);
+        };
+        const Value& src = args[0];
+        std::size_t s = 0, len = 0;
+        if (src.tag == Tag::IntArray) {
+            clamp(as_int_array(src).data.size(), s, len);
+            return Value::from_obj(Tag::IntView, make_rc<IntViewObj>(Rc<IntArrayObj>::retain(&as_int_array(src)), s, len));
+        }
+        if (src.tag == Tag::IntView) {
+            auto& v = as_int_view(src);
+            clamp(v.length, s, len);
+            return Value::from_obj(Tag::IntView, make_rc<IntViewObj>(v.owner, v.offset + s, len));
+        }
+        if (src.tag == Tag::FloatArray) {
+            clamp(as_float_array(src).data.size(), s, len);
+            return Value::from_obj(Tag::FloatView, make_rc<FloatViewObj>(Rc<FloatArrayObj>::retain(&as_float_array(src)), s, len));
+        }
+        if (src.tag == Tag::FloatView) {
+            auto& v = as_float_view(src);
+            clamp(v.length, s, len);
+            return Value::from_obj(Tag::FloatView, make_rc<FloatViewObj>(v.owner, v.offset + s, len));
+        }
+        if (src.tag == Tag::ByteBuffer) {
+            clamp(as_byte_buffer(src).data.size(), s, len);
+            return Value::from_obj(Tag::ByteView, make_rc<ByteViewObj>(Rc<ByteBufferObj>::retain(&as_byte_buffer(src)), s, len));
+        }
+        if (src.tag == Tag::ByteView) {
+            auto& v = as_byte_view(src);
+            clamp(v.length, s, len);
+            return Value::from_obj(Tag::ByteView, make_rc<ByteViewObj>(v.owner, v.offset + s, len));
+        }
+        throw Error("view() expects IntArray, FloatArray, ByteBuffer, or view");
+    }
+    if (method == "sum") {
+        if (args.size() != 1) throw Error("sum() takes 1 argument");
+        std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
+        if (std_slice<std::int64_t>(args[0], pi, n)) {
+            std::int64_t out = 0;
+            if (!std_k::sum_i64_checked(pi, n, out)) throw Error("integer overflow");
+            return Value::from_int(out);
+        }
+        if (std_slice<double>(args[0], pf, n)) return Value::from_float(std_k::sum_f64(pf, n));
+        if (std_slice<std::uint8_t>(args[0], pb, n)) {
+            std::int64_t out = 0;
+            for (std::size_t i = 0; i < n; ++i) out += pb[i];
+            return Value::from_int(out);
+        }
+        throw Error("sum() expects typed array or view");
+    }
+    if (method == "dot") {
+        if (args.size() != 2) throw Error("dot() takes 2 arguments");
+        std::int64_t* ai = nullptr; std::int64_t* bi = nullptr;
+        double* af = nullptr; double* bf = nullptr;
+        std::size_t na = 0, nb = 0;
+        if (std_slice<std::int64_t>(args[0], ai, na) && std_slice<std::int64_t>(args[1], bi, nb)) {
+            if (na != nb) throw Error("ValueError: dot() arguments must have equal length");
+            std::int64_t out = 0;
+            if (!std_k::dot_i64_checked(ai, bi, na, out)) throw Error("integer overflow");
+            return Value::from_int(out);
+        }
+        if (std_slice<double>(args[0], af, na) && std_slice<double>(args[1], bf, nb)) {
+            if (na != nb) throw Error("ValueError: dot() arguments must have equal length");
+            return Value::from_float(std_k::dot_f64(af, bf, na));
+        }
+        throw Error("dot() expects two IntArray/IntView or two FloatArray/FloatView arguments");
+    }
+    if (method == "min" || method == "max" || method == "argmin" || method == "argmax") {
+        if (args.size() != 1) throw Error(method + "() takes 1 argument");
+        std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
+        try {
+            if (std_slice<std::int64_t>(args[0], pi, n)) {
+                if (method == "min") return Value::from_int(std_k::min_i64(pi, n));
+                if (method == "max") return Value::from_int(std_k::max_i64(pi, n));
+                if (method == "argmin") return Value::from_int(std_k::argmin_i64(pi, n));
+                return Value::from_int(std_k::argmax_i64(pi, n));
+            }
+            if (std_slice<double>(args[0], pf, n)) {
+                if (method == "min") return Value::from_float(std_k::min_f64(pf, n));
+                if (method == "max") return Value::from_float(std_k::max_f64(pf, n));
+                if (method == "argmin") return Value::from_int(std_k::argmin_f64(pf, n));
+                return Value::from_int(std_k::argmax_f64(pf, n));
+            }
+            if (std_slice<std::uint8_t>(args[0], pb, n)) {
+                if (n == 0) throw Error("ValueError: empty sequence");
+                std::size_t best_i = 0;
+                std::uint8_t best_v = pb[0];
+                const bool is_min = (method == "min" || method == "argmin");
+                for (std::size_t i = 1; i < n; ++i) {
+                    if (is_min ? (pb[i] < best_v) : (pb[i] > best_v)) {
+                        best_v = pb[i];
+                        best_i = i;
+                    }
+                }
+                if (method == "min" || method == "max") return Value::from_int(static_cast<std::int64_t>(best_v));
+                return Value::from_int(static_cast<std::int64_t>(best_i));
+            }
+        } catch (const std::invalid_argument& exc) {
+            throw Error(std::string("ValueError: ") + exc.what());
+        }
+        throw Error(method + "() expects typed array or view");
+    }
+    if (method == "sort") {
+        if (args.size() != 1) throw Error("sort() takes 1 argument");
+        std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
+        if (std_slice<std::int64_t>(args[0], pi, n)) { std_k::sort_i64(pi, n); return Value::nil(); }
+        if (std_slice<double>(args[0], pf, n)) { std_k::sort_f64(pf, n); return Value::nil(); }
+        if (std_slice<std::uint8_t>(args[0], pb, n)) { std::sort(pb, pb + n); return Value::nil(); }
+        throw Error("sort() expects typed array or view");
+    }
+    if (method == "lower_bound") {
+        if (args.size() != 2) throw Error("lower_bound() takes 2 arguments");
+        std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
+        if (std_slice<std::int64_t>(args[0], pi, n)) return Value::from_int(std_k::lower_bound_i64(pi, n, as_i64(args[1])));
+        if (std_slice<double>(args[0], pf, n)) return Value::from_int(std_k::lower_bound_f64(pf, n, as_f64(args[1])));
+        if (std_slice<std::uint8_t>(args[0], pb, n)) {
+            const auto target = as_u8(args[1]);
+            return Value::from_int(static_cast<std::int64_t>(std::lower_bound(pb, pb + n, target) - pb));
+        }
+        throw Error("lower_bound() expects typed array or view");
+    }
+    if (method == "prefix_sum") {
+        if (args.size() != 1) throw Error("prefix_sum() takes 1 argument");
+        std::int64_t* pi = nullptr; double* pf = nullptr; std::size_t n = 0;
+        if (std_slice<std::int64_t>(args[0], pi, n)) {
+            std::vector<std::int64_t> out(n);
+            if (!std_k::prefix_sum_i64_checked(pi, out.data(), n)) throw Error("integer overflow");
+            return make_int_array(std::move(out));
+        }
+        if (std_slice<double>(args[0], pf, n)) {
+            std::vector<double> out(n);
+            std_k::prefix_sum_f64(pf, out.data(), n);
+            return make_float_array(std::move(out));
+        }
+        throw Error("prefix_sum() expects IntArray, FloatArray, or view");
+    }
+    if (method == "fill") {
+        if (args.size() != 2) throw Error("fill() takes 2 arguments");
+        std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
+        if (std_slice<std::int64_t>(args[0], pi, n)) { std_k::fill_i64(pi, n, as_i64(args[1])); return Value::nil(); }
+        if (std_slice<double>(args[0], pf, n)) { std_k::fill_f64(pf, n, as_f64(args[1])); return Value::nil(); }
+        if (std_slice<std::uint8_t>(args[0], pb, n)) { std_k::fill_u8(pb, n, as_u8(args[1])); return Value::nil(); }
+        throw Error("fill() expects typed array or view");
+    }
+    if (method == "popcount") {
+        if (args.size() != 1) throw Error("popcount() takes 1 argument");
+        const std::int64_t x = as_i64(args[0]);
+        if (x < 0) throw Error("ValueError: popcount() requires a non-negative integer");
+        return Value::from_int(std_k::popcount_u64(static_cast<std::uint64_t>(x)));
+    }
+    if (method == "clz") {
+        if (args.size() != 1) throw Error("clz() takes 1 argument");
+        const std::int64_t x = as_i64(args[0]);
+        if (x < 0) throw Error("ValueError: clz() requires a non-negative integer");
+        return Value::from_int(std_k::clz_u64(static_cast<std::uint64_t>(x)));
+    }
+    if (method == "ctz") {
+        if (args.size() != 1) throw Error("ctz() takes 1 argument");
+        const std::int64_t x = as_i64(args[0]);
+        if (x < 0) throw Error("ValueError: ctz() requires a non-negative integer");
+        return Value::from_int(std_k::ctz_u64(static_cast<std::uint64_t>(x)));
+    }
+    if (method == "rotl64") {
+        if (args.size() != 2) throw Error("rotl64() takes 2 arguments");
+        return Value::from_int(static_cast<std::int64_t>(std_k::rotl64(static_cast<std::uint64_t>(as_i64(args[0])), as_i64(args[1]))));
+    }
+    if (method == "rotr64") {
+        if (args.size() != 2) throw Error("rotr64() takes 2 arguments");
+        return Value::from_int(static_cast<std::int64_t>(std_k::rotr64(static_cast<std::uint64_t>(as_i64(args[0])), as_i64(args[1]))));
+    }
+    if (method == "gcd") {
+        if (args.size() != 2) throw Error("gcd() takes 2 arguments");
+        const std::uint64_t g = std_k::gcd_u64(std_k::abs_to_u64(as_i64(args[0])), std_k::abs_to_u64(as_i64(args[1])));
+        if (g > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) throw Error("integer overflow");
+        return Value::from_int(static_cast<std::int64_t>(g));
+    }
+    if (method == "isqrt") {
+        if (args.size() != 1) throw Error("isqrt() takes 1 argument");
+        const std::int64_t n = as_i64(args[0]);
+        if (n < 0) throw Error("ValueError: isqrt() requires a non-negative integer");
+        return Value::from_int(static_cast<std::int64_t>(std_k::isqrt_u64(static_cast<std::uint64_t>(n))));
+    }
+    if (method == "powmod") {
+        if (args.size() != 3) throw Error("powmod() takes 3 arguments");
+        const std::int64_t base = as_i64(args[0]);
+        const std::int64_t exp = as_i64(args[1]);
+        const std::int64_t mod = as_i64(args[2]);
+        if (exp < 0 || mod <= 0) throw Error("ValueError: powmod() requires exp >= 0 and mod > 0");
+        const auto umod = static_cast<std::uint64_t>(mod);
+        std::uint64_t norm = 0ULL;
+        if (base >= 0) norm = static_cast<std::uint64_t>(base) % umod;
+        else {
+            const std::uint64_t mag = std_k::abs_to_u64(base) % umod;
+            norm = (mag == 0ULL) ? 0ULL : (umod - mag);
+        }
+        return Value::from_int(static_cast<std::int64_t>(std_k::powmod_u64(norm, static_cast<std::uint64_t>(exp), umod)));
+    }
+    if (method == "is_prime") {
+        if (args.size() != 1) throw Error("is_prime() takes 1 argument");
+        const std::int64_t n = as_i64(args[0]);
+        if (n < 2) return Value::from_bool(false);
+        return Value::from_bool(std_k::is_prime_u64(static_cast<std::uint64_t>(n)));
+    }
+    throw Error("unsupported spacelang.std function '" + method + "'");
+}
+
+inline Value std_callable_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
+    return std_module_call(as_str(cells[0]).text, args);
+}
+
+inline Value std_hints_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
+    return std_hints_call(as_str(cells[0]).text, args);
+}
+
+inline Value make_variadic_builtin(TrampolineFn fn, std::string name) {
+    auto obj = make_rc<FuncObj>();
+    obj->fn = fn;
+    obj->variadic_builtin = true;
+    obj->cells.push_back(make_str(std::move(name)));
+    return Value::from_obj(Tag::Func, std::move(obj));
+}
+
 // ------------------------------------------------------------------ Methods
 
 inline Value call_method(const Value& recv, const std::string& method, const std::vector<Value>& args) {
@@ -1902,7 +2549,136 @@ inline Value call_method(const Value& recv, const std::string& method, const std
             if (method == "exp") return call_builtin(24, args);
             if (method == "log") return call_builtin(25, args);
         }
+        if (m == "spacelang.std") {
+            return std_module_call(method, args);
+        }
+        if (m == "spacelang.std.hints") {
+            return std_hints_call(method, args);
+        }
         throw Error("unsupported module method '" + m + "." + method + "' in standalone AOT");
+    }
+    if (recv.tag == Tag::FastRng) {
+        auto& r = as_fast_rng(recv).rng;
+        if (method == "reseed") {
+            if (args.size() != 1) throw Error("reseed() takes 1 argument");
+            r.reseed(static_cast<std::uint64_t>(as_i64(args[0])));
+            return Value::nil();
+        }
+        if (method == "next_u64") {
+            return Value::from_int(static_cast<std::int64_t>(r.next_u64()));
+        }
+        if (method == "next_f64") {
+            return Value::from_float(r.next_f64());
+        }
+        if (method == "randint") {
+            if (args.size() != 2) throw Error("randint() takes 2 arguments");
+            try {
+                return Value::from_int(r.randint(as_i64(args[0]), as_i64(args[1])));
+            } catch (const std::invalid_argument& exc) {
+                throw Error(std::string("ValueError: ") + exc.what());
+            }
+        }
+        throw Error("unsupported FastRng method '" + method + "'");
+    }
+    if (recv.tag == Tag::IntArray || recv.tag == Tag::FloatArray || recv.tag == Tag::ByteBuffer) {
+        auto handle_arr = [&](auto& arr, auto coerce, auto box, auto make_copy, auto sort_fn, auto zero_val) -> Value {
+            auto check_unexported = [&]() {
+                if (arr.export_count > 0) {
+                    throw Error("BufferError: Existing exports of data: object cannot be re-sized");
+                }
+            };
+            if (method == "append") {
+                if (args.size() != 1) throw Error("append() takes 1 argument");
+                check_unexported();
+                arr.data.push_back(coerce(args[0]));
+                return Value::nil();
+            }
+            if (method == "extend") {
+                if (args.size() != 1) throw Error("extend() takes 1 argument");
+                check_unexported();
+                using ElemT = typename std::decay_t<decltype(arr.data)>::value_type;
+                std_append_iterable<ElemT>(arr.data, args[0], coerce);
+                return Value::nil();
+            }
+            if (method == "pop") {
+                check_unexported();
+                if (arr.data.empty()) throw Error("IndexError: pop from empty array");
+                std::int64_t idx = args.empty() ? static_cast<std::int64_t>(arr.data.size()) - 1 : as_i64(args[0]);
+                if (idx < 0) idx += static_cast<std::int64_t>(arr.data.size());
+                if (idx < 0 || idx >= static_cast<std::int64_t>(arr.data.size())) throw Error("IndexError: index out of range");
+                auto v = arr.data[static_cast<std::size_t>(idx)];
+                arr.data.erase(arr.data.begin() + idx);
+                return box(v);
+            }
+            if (method == "clear") {
+                check_unexported();
+                arr.data.clear();
+                return Value::nil();
+            }
+            if (method == "resize") {
+                if (args.empty() || args.size() > 2) throw Error("resize() takes 1 or 2 arguments");
+                check_unexported();
+                const std::int64_t n = as_i64(args[0]);
+                if (n < 0) throw Error("ValueError: resize length must be non-negative");
+                auto fv = args.size() == 2 ? coerce(args[1]) : zero_val;
+                arr.data.resize(static_cast<std::size_t>(n), fv);
+                return Value::nil();
+            }
+            if (method == "copy") return make_copy(arr.data);
+            if (method == "fill") {
+                if (args.size() != 1) throw Error("fill() takes 1 argument");
+                std::fill(arr.data.begin(), arr.data.end(), coerce(args[0]));
+                return Value::nil();
+            }
+            if (method == "sort") { sort_fn(arr.data.data(), arr.data.size()); return Value::nil(); }
+            if (method == "to_list") {
+                std::vector<Value> out;
+                out.reserve(arr.data.size());
+                for (auto x : arr.data) out.push_back(box(x));
+                return make_list(std::move(out));
+            }
+            throw Error("unsupported typed array method '" + method + "'");
+        };
+        if (recv.tag == Tag::IntArray) {
+            return handle_arr(
+                as_int_array(recv),
+                [](const Value& v) { return as_i64(v); },
+                [](std::int64_t x) { return Value::from_int(x); },
+                [](const std::vector<std::int64_t>& d) { return make_int_array(d); },
+                [](std::int64_t* p, std::size_t n) { std_k::sort_i64(p, n); },
+                std::int64_t{0}
+            );
+        }
+        if (recv.tag == Tag::FloatArray) {
+            return handle_arr(
+                as_float_array(recv),
+                [](const Value& v) { return as_f64(v); },
+                [](double x) { return Value::from_float(x); },
+                [](const std::vector<double>& d) { return make_float_array(d); },
+                [](double* p, std::size_t n) { std_k::sort_f64(p, n); },
+                0.0
+            );
+        }
+        return handle_arr(
+            as_byte_buffer(recv),
+            [](const Value& v) { return as_u8(v); },
+            [](std::uint8_t x) { return Value::from_int(static_cast<std::int64_t>(x)); },
+            [](const std::vector<std::uint8_t>& d) { return make_byte_buffer(d); },
+            [](std::uint8_t* p, std::size_t n) { std::sort(p, p + n); },
+            std::uint8_t{0}
+        );
+    }
+    if (recv.tag == Tag::IntView || recv.tag == Tag::FloatView || recv.tag == Tag::ByteView) {
+        if (method == "fill") return std_module_call("fill", {recv, args.at(0)});
+        if (method == "sort") return std_module_call("sort", {recv});
+        if (method == "to_list") {
+            std::vector<Value> out;
+            Value it = get_iter(recv);
+            Value item;
+            while (iter_next(it, item)) out.push_back(std::move(item));
+            return make_list(std::move(out));
+        }
+        throw Error("unsupported typed view method '" + method + "'");
     }
     if (recv.tag == Tag::List) {
         auto& items = as_list(recv).items;
@@ -2274,12 +3050,23 @@ inline Value call_method(const Value& recv, const std::string& method, const std
 }
 
 inline Value get_attr(const Value& recv, const std::string& attr) {
-    if (recv.tag == Tag::Module && as_module(recv).name == "math") {
-        if (attr == "pi") return Value::from_float(3.14159265358979323846);
-        if (attr == "e") return Value::from_float(2.71828182845904523536);
-        if (attr == "inf") return Value::from_float(std::numeric_limits<double>::infinity());
-        if (attr == "nan") return Value::from_float(std::numeric_limits<double>::quiet_NaN());
-        if (attr == "tau") return Value::from_float(6.28318530717958647692);
+    if (recv.tag == Tag::Module) {
+        const std::string& m = as_module(recv).name;
+        if (m == "math") {
+            if (attr == "pi") return Value::from_float(3.14159265358979323846);
+            if (attr == "e") return Value::from_float(2.71828182845904523536);
+            if (attr == "inf") return Value::from_float(std::numeric_limits<double>::infinity());
+            if (attr == "nan") return Value::from_float(std::numeric_limits<double>::quiet_NaN());
+            if (attr == "tau") return Value::from_float(6.28318530717958647692);
+        }
+        if (m == "spacelang.std") {
+            if (attr == "hints") return make_module("spacelang.std.hints");
+            if (attr == "USING_NATIVE") return Value::from_bool(true);
+            return make_variadic_builtin(&std_callable_trampoline, attr);
+        }
+        if (m == "spacelang.std.hints") {
+            return make_variadic_builtin(&std_hints_trampoline, attr);
+        }
     }
     throw Error("attribute '" + attr + "' is not supported in standalone AOT; use --target=pyext");
 }
@@ -2295,6 +3082,12 @@ inline Value call_obj(
         throw Error("object is not callable");
     }
     const auto& fn = as_func(callee);
+    if (fn.variadic_builtin) {
+        if (!keywords.empty()) {
+            throw Error("keyword arguments are unsupported for this standalone std callable");
+        }
+        return fn.fn(positional, fn.cells);
+    }
     if (fn.legacy) {
         if (!keywords.empty()) {
             throw Error("keyword arguments are unavailable for this legacy closure");

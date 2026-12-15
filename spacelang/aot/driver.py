@@ -195,7 +195,7 @@ def _build_compile_command(
         if msvc_obj_path is not None:
             cmd.append(f"/Fo:{msvc_obj_path}")
         if options.target == "standalone":
-            cmd.extend([f"/I{native_dir}", str(cpp_path), f"/Fe:{out_path}"])
+            cmd.extend([f"/I{native_dir}", f"/I{csrc_dir}", str(cpp_path), f"/Fe:{out_path}"])
         else:
             inc = sysconfig.get_paths().get("include", "")
             ver = f"{sys.version_info.major}{sys.version_info.minor}"
@@ -222,7 +222,7 @@ def _build_compile_command(
         "-Wextra",
     ]
     if options.target == "standalone":
-        cmd.extend(["-I", str(native_dir), str(cpp_path)])
+        cmd.extend(["-I", str(native_dir), "-I", str(csrc_dir), str(cpp_path)])
         cmd.extend(_windows_mingw_static_flags(compiler))
         cmd.extend(["-o", str(out_path)])
     else:
