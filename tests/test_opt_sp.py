@@ -1170,5 +1170,62 @@ def test_pr1_review_remediation_server_framing_static_concurrency_and_markdown()
         httpd.server_close()
 
 
+def test_pr1_round2_server_ipv6_and_fast_413():
+    import socket
+    import time as _time
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    # 2.4 Header-only huge Content-Length returns 413 immediately (no drain timeout stall).
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    port = httpd.server_address[1]
+    try:
+        t0 = _time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(
+                f"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: 500000\r\n"
+                f"Connection: close\r\n\r\n".encode("ascii")
+            )
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        elapsed = _time.monotonic() - t0
+        raw_resp = b"".join(chunks)
+        assert elapsed < 0.5, f"413 response stalled for {elapsed:.2f}s"
+        assert b" 413 " in raw_resp.splitlines()[0] and b"input_too_large" in raw_resp
+
+        # Real oversized body (> 64 KiB) via urlopen also receives clean 413.
+        big_body = json.dumps({"messages": [{"role": "user", "content": "a" * 70_000}]}).encode("utf-8")
+        req = Request(f"{url}/api/chat", data=big_body, headers={"Content-Type": "application/json"}, method="POST")
+        with pytest.raises(HTTPError) as exc_413:
+            urlopen(req, timeout=5)
+        assert exc_413.value.code == 413
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 2.5 server(host="::1") and server(host="[::1]") bind AF_INET6 and serve pages.
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported in this Python build")
+    for ipv6_host in ("::1", "[::1]"):
+        try:
+            httpd6, url6 = server(host=ipv6_host, port=0, blocking=False, open_browser=False)
+        except OSError as exc:
+            pytest.skip(f"IPv6 loopback unavailable: {exc}")
+        try:
+            assert httpd6.address_family == socket.AF_INET6
+            assert url6.startswith("http://[::1]:")
+            with urlopen(f"{url6}/editor", timeout=5) as resp:
+                assert resp.status == 200
+        finally:
+            httpd6.shutdown()
+            httpd6.server_close()
+
+
+
 
 

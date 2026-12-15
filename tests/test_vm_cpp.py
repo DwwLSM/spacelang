@@ -1361,4 +1361,111 @@ def test_pr1_review_remediation_cpp_vm_uaf_lying_int_kw_sync_and_closure_bounds(
             VM(bad_mc).run()
 
 
+def test_pr1_round2_cpp_vm_sandbox_and_globals_sync_polish():
+    """Round 2 C++ VM regressions: bytearray % UAF, lying dict len, narrowed GlobalsSyncGuard."""
+    import codecs
+    from spacelang.errors import SandboxAbort
+
+    # 1.5 Mutable bytearray format string reallocated/cleared by custom arg.__len__ during % check -> no UAF.
+    ba = bytearray(b"%s%s")
+    mutated_ba = [False]
+
+    class _MutatingBytes(bytes):
+        def __len__(self):
+            if not mutated_ba[0]:
+                mutated_ba[0] = True
+                ba.extend(b"x" * 4096)
+                ba.clear()
+                ba.extend(b"%s%s")
+            return super().__len__()
+
+    vm_ba = VM(compile_py("r = ba % (arg, z)\n"))
+    vm_ba.globals_["ba"] = ba
+    vm_ba.globals_["arg"] = _MutatingBytes(b"ok")
+    vm_ba.globals_["z"] = b"z"
+    vm_ba.run_sandboxed(max_seq_len=1000)
+    assert mutated_ba[0] is True
+    assert vm_ba.globals_["r"] == b"okz"
+
+    # 1.6 Lying dict subclass returning len(d) == 0 with 2000 real entries aborts cleanly.
+    class _LyingDict(dict):
+        def __len__(self):
+            return 0
+
+    ld = _LyingDict({i: i for i in range(2000)})
+    vm_ld = VM(compile_py("r = str(d)\n"))
+    vm_ld.globals_["d"] = ld
+    with pytest.raises(SandboxAbort) as exc_ld:
+        vm_ld.run_sandboxed(max_seq_len=100)
+    assert exc_ld.value.code == "resource_limit"
+
+    # 1.4a dict.get(exact_int) colliding with custom key __eq__ sees & propagates globals_ mutations.
+    vm_dg = VM(compile_py("x = 10\nr = d.get(1)\ny = x\n"))
+    seen_dg: list[int] = []
+
+    class _CollidingKey:
+        def __hash__(self):
+            return hash(1)
+
+        def __eq__(self, other):
+            seen_dg.append(vm_dg.globals_["x"])
+            vm_dg.globals_["x"] = 99
+            return other == 1
+
+    vm_dg.globals_["d"] = {_CollidingKey(): "hit"}
+    vm_dg.run()
+    assert seen_dg == [10]
+    assert vm_dg.globals_["r"] == "hit"
+    assert vm_dg.globals_["y"] == 99
+
+    # 1.4b str.encode / bytes.decode custom error handler sees & propagates globals_ mutations.
+    err_name = "spacelang_r2_sync_err"
+    seen_codec: list[int] = []
+    active_vm: list[VM] = []
+
+    def _codec_cb(exc):
+        seen_codec.append(active_vm[0].globals_["x"])
+        active_vm[0].globals_["x"] = active_vm[0].globals_["x"] + 50
+        return ("?", exc.end)
+
+    codecs.register_error(err_name, _codec_cb)
+
+    vm_enc = VM(compile_py(f"x = 7\nr = s.encode('ascii', '{err_name}')\ny = x\n"))
+    vm_enc.globals_["s"] = "\u00e9"
+    active_vm[:] = [vm_enc]
+    vm_enc.run()
+    assert seen_codec == [7]
+    assert vm_enc.globals_["r"] == b"?"
+    assert vm_enc.globals_["y"] == 57
+
+    seen_codec.clear()
+    vm_dec = VM(compile_py(f"x = 8\nr = b.decode('ascii', '{err_name}')\ny = x\n"))
+    vm_dec.globals_["b"] = b"\xff"
+    active_vm[:] = [vm_dec]
+    vm_dec.run()
+    assert seen_codec == [8]
+    assert vm_dec.globals_["r"] == "?"
+    assert vm_dec.globals_["y"] == 58
+
+    # 1.4c isinstance(1, MetaCls) triggering __instancecheck__ sees & propagates globals_ mutations.
+    vm_isi = VM(compile_py("x = 12\nr = isinstance(1, Target)\ny = x\n"))
+    seen_isi: list[int] = []
+
+    class _CheckMeta(type):
+        def __instancecheck__(cls, instance):
+            seen_isi.append(vm_isi.globals_["x"])
+            vm_isi.globals_["x"] = 123
+            return True
+
+    class _Target(metaclass=_CheckMeta):
+        pass
+
+    vm_isi.globals_["Target"] = _Target
+    vm_isi.run()
+    assert seen_isi == [12]
+    assert vm_isi.globals_["r"] is True
+    assert vm_isi.globals_["y"] == 123
+
+
+
 

@@ -92,6 +92,7 @@ _RESTRICTED_INTROSPECTION_TYPES: tuple[type, ...] = (
     types.FrameType,
     types.TracebackType,
     types.CodeType,
+    types.CellType,
 )
 
 _POST_CHECK_OPS = POST_CHECK_OPS
@@ -548,6 +549,89 @@ def _check_hashable_key(
         )
 
 
+def _check_hashable_keys(
+    keys: Sequence[Any],
+    *,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    max_int_bits: int = DEFAULT_MAX_INT_BITS,
+    budget: list[int] | None = None,
+    seen: dict[int, int] | None = None,
+) -> None:
+    shared_budget = budget if budget is not None else [max_seq_len + 16]
+    seen_costs = seen if seen is not None else {}
+    for key in keys:
+        if not isinstance(key, (tuple, frozenset, list, dict, set)):
+            continue
+        key_id = id(key)
+        cached = seen_costs.get(key_id)
+        if cached is not None:
+            cost = 1 if isinstance(key, frozenset) else cached
+            if cost > shared_budget[0]:
+                raise SandboxAbort("resource_limit", "hashable container key exceeds sandbox limit")
+            shared_budget[0] -= cost
+            continue
+        cost = _check_container_graph(
+            key,
+            max_seq_len=max_seq_len,
+            max_int_bits=max_int_bits,
+            what="hashable container key",
+            for_repr=False,
+            budget=shared_budget,
+        )
+        seen_costs[key_id] = cost
+
+
+def _check_print_args(
+    args: Sequence[Any],
+    kwargs: Mapping[str, Any] | None = None,
+    *,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    max_int_bits: int = DEFAULT_MAX_INT_BITS,
+) -> None:
+    budget = [max_seq_len]
+    has_sep = kwargs is not None and "sep" in kwargs and kwargs["sep"] is not None
+    per_gap = 1
+    if has_sep:
+        sep_val = kwargs["sep"]  # type: ignore[index]
+        sep_cost = _check_container_graph(
+            sep_val,
+            max_seq_len=max_seq_len,
+            max_int_bits=max_int_bits,
+            what="print output",
+            for_repr=True,
+            budget=budget,
+        )
+        per_gap = len(sep_val) if type(sep_val) is str else sep_cost
+    if len(args) > 1:
+        gaps = (len(args) - 2) if has_sep else (len(args) - 1)
+        if per_gap > 0 and gaps > 0:
+            extra = gaps * per_gap
+            if extra > budget[0]:
+                raise SandboxAbort("resource_limit", "print output exceeds sandbox limit")
+            budget[0] -= extra
+    for item in args:
+        _check_container_graph(
+            item,
+            max_seq_len=max_seq_len,
+            max_int_bits=max_int_bits,
+            what="print output",
+            for_repr=True,
+            budget=budget,
+        )
+    if kwargs:
+        for kname, item in kwargs.items():
+            if kname == "sep" and has_sep:
+                continue
+            _check_container_graph(
+                item,
+                max_seq_len=max_seq_len,
+                max_int_bits=max_int_bits,
+                what="print output",
+                for_repr=True,
+                budget=budget,
+            )
+
+
 def validate_format_string(
     fmt: str,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
@@ -613,9 +697,11 @@ def validate_format_string(
                     if args is not None and idx < len(args):
                         val = args[idx]
                 elif field_name.isascii() and field_name.isdigit():
-                    idx = int(field_name)
-                    if args is not None and idx < len(args):
-                        val = args[idx]
+                    digits = field_name.lstrip("0")
+                    if len(digits) <= 18:
+                        idx = int(digits) if digits else 0
+                        if args is not None and idx < len(args):
+                            val = args[idx]
                 elif kwargs is not None and field_name in kwargs:
                     val = kwargs[field_name]
             if val is not _MISSING_FMT_ARG:
@@ -816,17 +902,24 @@ def _make_sandbox_builtins(
     stdout_len = 0
     stdin_pos = 0
 
-    def safe_print(*args: Any, sep: str = " ", end: str = "\n", file: Any = None, flush: bool = False) -> None:
+    def safe_print(*args: Any, sep: str | None = " ", end: str | None = "\n", file: Any = None, flush: bool = False) -> None:
         nonlocal stdout_len
         del flush
         if file is not None:
             raise SandboxAbort("unsafe_operation", "print(file=...) is disallowed in sandbox")
-        budget = [max_seq_len]
-        _check_container_graph(sep, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True, budget=budget)
-        _check_container_graph(end, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True, budget=budget)
-        for item in args:
-            _check_container_graph(item, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True, budget=budget)
-        text = str(sep).join(str(item) for item in args) + str(end)
+        eff_sep: Any = " " if sep is None else sep
+        eff_end: Any = "\n" if end is None else end
+        _check_print_args(
+            args,
+            {"sep": eff_sep, "end": eff_end},
+            max_seq_len=max_seq_len,
+            max_int_bits=max_int_bits,
+        )
+        if not isinstance(eff_sep, str):
+            raise TypeError(f"sep must be None or a string, not {type(eff_sep).__name__}")
+        if not isinstance(eff_end, str):
+            raise TypeError(f"end must be None or a string, not {type(eff_end).__name__}")
+        text = eff_sep.join(str(item) for item in args) + eff_end
         if stdout_len + len(text) > max_output_chars:
             raise SandboxAbort("output_limit", "printed output exceeded sandbox limit")
         stdout_len += len(text)
@@ -882,8 +975,11 @@ def _make_sandbox_builtins(
         if args:
             checked = _check_and_materialize_iterable(args[0], max_seq_len, "set input length")
             if isinstance(checked, (list, tuple, set, frozenset, dict)):
-                for elem in list(checked):
-                    _check_hashable_key(elem, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
+                _check_hashable_keys(
+                    list(checked),
+                    max_seq_len=max_seq_len,
+                    max_int_bits=max_int_bits,
+                )
             args = (checked, *args[1:])
         result = set(*args, **kwargs)
         _check_value_size(result, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
@@ -1252,8 +1348,11 @@ def _check_method_call(
             )
             positional[0] = checked
             if isinstance(checked, (list, tuple, set, frozenset, dict)):
-                for elem in list(checked):
-                    _check_hashable_key(elem, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
+                _check_hashable_keys(
+                    list(checked),
+                    max_seq_len=max_seq_len,
+                    max_int_bits=max_int_bits,
+                )
         return
 
     if method_name == "from_bytes" and (
@@ -1404,6 +1503,8 @@ def _check_method_call(
     ):
         total = len(receiver)
         is_dict = isinstance(receiver, dict)
+        hash_budget = [max_seq_len + 16]
+        hash_seen: dict[int, int] = {}
         for idx, arg in enumerate(positional):
             remaining = max(0, max_seq_len - total)
             checked = _check_and_materialize_iterable(
@@ -1415,16 +1516,35 @@ def _check_method_call(
             positional[idx] = checked
             if isinstance(receiver, (set, frozenset)):
                 if isinstance(checked, (list, tuple, set, frozenset, dict)):
-                    for elem in list(checked):
-                        _check_hashable_key(elem, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
+                    _check_hashable_keys(
+                        list(checked),
+                        max_seq_len=max_seq_len,
+                        max_int_bits=max_int_bits,
+                        budget=hash_budget,
+                        seen=hash_seen,
+                    )
             elif is_dict:
                 if isinstance(checked, dict):
-                    for key in list(checked.keys()):
-                        _check_hashable_key(key, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
-                elif isinstance(checked, (list, tuple)):
-                    for entry in list(checked):
-                        if isinstance(entry, (tuple, list)) and len(entry) == 2:
-                            _check_hashable_key(entry[0], max_seq_len=max_seq_len, max_int_bits=max_int_bits)
+                    _check_hashable_keys(
+                        list(checked.keys()),
+                        max_seq_len=max_seq_len,
+                        max_int_bits=max_int_bits,
+                        budget=hash_budget,
+                        seen=hash_seen,
+                    )
+                elif isinstance(checked, (list, tuple, set, frozenset)):
+                    pair_keys = [
+                        entry[0]
+                        for entry in list(checked)
+                        if isinstance(entry, (tuple, list)) and len(entry) == 2
+                    ]
+                    _check_hashable_keys(
+                        pair_keys,
+                        max_seq_len=max_seq_len,
+                        max_int_bits=max_int_bits,
+                        budget=hash_budget,
+                        seen=hash_seen,
+                    )
             other_len = _try_sized_len(checked, "container growth")
             if other_len is not None:
                 total += other_len
@@ -1433,6 +1553,36 @@ def _check_method_call(
         if keywords and is_dict:
             if total + len(keywords) > max_seq_len:
                 raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
+        return
+    if (
+        method_name in (
+            "intersection",
+            "intersection_update",
+            "difference",
+            "difference_update",
+            "issubset",
+            "issuperset",
+            "isdisjoint",
+        )
+        and isinstance(receiver, (set, frozenset))
+    ):
+        hash_budget = [max_seq_len + 16]
+        hash_seen = {}
+        for idx, arg in enumerate(positional):
+            checked = _check_and_materialize_iterable(
+                arg,
+                max_seq_len,
+                "set operation",
+            )
+            positional[idx] = checked
+            if isinstance(checked, (list, tuple, set, frozenset, dict)):
+                _check_hashable_keys(
+                    list(checked),
+                    max_seq_len=max_seq_len,
+                    max_int_bits=max_int_bits,
+                    budget=hash_budget,
+                    seen=hash_seen,
+                )
         return
     if method_name in ("count", "index", "remove", "sort") and isinstance(receiver, (list, tuple)):
         _check_container_graph(
@@ -1603,16 +1753,29 @@ class SafeVM(PythonVM):
                 )
                 positional[0] = checked
                 if ctor in (set, frozenset) and isinstance(checked, (list, tuple, set, frozenset, dict)):
-                    for elem in list(checked):
-                        _check_hashable_key(elem, max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
+                    _check_hashable_keys(
+                        list(checked),
+                        max_seq_len=self._max_seq_len,
+                        max_int_bits=self._max_int_bits,
+                    )
                 elif ctor is dict:
                     if isinstance(checked, dict):
-                        for key in list(checked.keys()):
-                            _check_hashable_key(key, max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
-                    elif isinstance(checked, (list, tuple)):
-                        for entry in list(checked):
-                            if isinstance(entry, (tuple, list)) and len(entry) == 2:
-                                _check_hashable_key(entry[0], max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
+                        _check_hashable_keys(
+                            list(checked.keys()),
+                            max_seq_len=self._max_seq_len,
+                            max_int_bits=self._max_int_bits,
+                        )
+                    elif isinstance(checked, (list, tuple, set, frozenset)):
+                        pair_keys = [
+                            entry[0]
+                            for entry in list(checked)
+                            if isinstance(entry, (tuple, list)) and len(entry) == 2
+                        ]
+                        _check_hashable_keys(
+                            pair_keys,
+                            max_seq_len=self._max_seq_len,
+                            max_int_bits=self._max_int_bits,
+                        )
             return
         if ctor is str:
             target_obj = positional[0] if positional else keywords.get("object", _MISSING_FMT_ARG)
@@ -1846,9 +2009,11 @@ class SafeVM(PythonVM):
             if isinstance(target, dict) and isinstance(mapping, dict):
                 if len(target) + len(mapping) > self._max_seq_len:
                     raise SandboxAbort("resource_limit", "dict merge exceeds sandbox limit")
-                if OP(instr.op) == OP.DICT_UPDATE:
-                    for key in list(mapping.keys()):
-                        _check_hashable_key(key, max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
+                _check_hashable_keys(
+                    list(mapping.keys()),
+                    max_seq_len=self._max_seq_len,
+                    max_int_bits=self._max_int_bits,
+                )
 
     def _guard_build_container(self, instr: Instr) -> None:
         if not instr.args:
@@ -1859,20 +2024,18 @@ class SafeVM(PythonVM):
         op = OP(instr.op)
         if op == OP.BUILD_DICT and count > 0 and len(self.stack) >= 2 * count:
             start = len(self.stack) - 2 * count
-            for idx in range(start, len(self.stack), 2):
-                _check_hashable_key(
-                    self.stack[idx],
-                    max_seq_len=self._max_seq_len,
-                    max_int_bits=self._max_int_bits,
-                )
+            _check_hashable_keys(
+                self.stack[start::2],
+                max_seq_len=self._max_seq_len,
+                max_int_bits=self._max_int_bits,
+            )
         elif op == OP.BUILD_SET and count > 0 and len(self.stack) >= count:
             start = len(self.stack) - count
-            for idx in range(start, len(self.stack)):
-                _check_hashable_key(
-                    self.stack[idx],
-                    max_seq_len=self._max_seq_len,
-                    max_int_bits=self._max_int_bits,
-                )
+            _check_hashable_keys(
+                self.stack[start:],
+                max_seq_len=self._max_seq_len,
+                max_int_bits=self._max_int_bits,
+            )
 
     def _guard_unpack_sequence(self, instr: Instr) -> None:
         if instr.args:
@@ -2062,7 +2225,14 @@ class SafeVM(PythonVM):
                 )
         if func_id == BuiltinID.PRINT and kwargs and kwargs.get("file") is not None:
             raise SandboxAbort("unsafe_operation", "print(file=...) is disallowed in sandbox")
-        if func_id in (BuiltinID.PRINT, BuiltinID.STR, BuiltinID.REPR):
+        if func_id == BuiltinID.PRINT:
+            _check_print_args(
+                args,
+                kwargs,
+                max_seq_len=self._max_seq_len,
+                max_int_bits=self._max_int_bits,
+            )
+        elif func_id in (BuiltinID.STR, BuiltinID.REPR):
             what = "repr output" if func_id == BuiltinID.REPR else "str conversion"
             budget = [self._max_seq_len]
             for item in args:

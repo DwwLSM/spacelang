@@ -1966,19 +1966,24 @@ def test_pr1_review_remediation_ssrf_nat64_no_proxy_https_pinning_stream_redact_
             llm_client._resolve_and_validate_url("https://weird.example/v1")
         assert bad_gai.value.code == "bad_config"
 
-    # 2. HTTP_PROXY + NO_PROXY keeps DNS pinning active instead of bypassing to _OPENER.
+    # 2. HTTP_PROXY + NO_PROXY (including host:port) keeps DNS pinning active instead of _OPENER.
     _stub_reply(stub_llm, "no-proxy-pinned")
     stub_port = stub_llm.server_address[1]
     pinned_used = {"called": False}
+    seen_bypass_hosts: list[str] = []
     orig_build_pinned = llm_client._build_pinned_opener
 
     def spy_build_pinned(*args, **kwargs):
         pinned_used["called"] = True
         return orig_build_pinned(*args, **kwargs)
 
+    def spy_proxy_bypass(host: str) -> bool:
+        seen_bypass_hosts.append(host)
+        return host == f"127.0.0.1:{stub_port}"
+
     with monkeypatch.context() as mp:
         mp.setattr(urllib.request, "getproxies", lambda: {"http": "http://127.0.0.1:9999"})
-        mp.setattr(urllib.request, "proxy_bypass", lambda host: host == "127.0.0.1")
+        mp.setattr(urllib.request, "proxy_bypass", spy_proxy_bypass)
         mp.setattr(llm_client, "_build_pinned_opener", spy_build_pinned)
         ans = llm_client.chat(
             f"http://127.0.0.1:{stub_port}/v1",
@@ -1988,6 +1993,7 @@ def test_pr1_review_remediation_ssrf_nat64_no_proxy_https_pinning_stream_redact_
         )
         assert ans["content"] == "no-proxy-pinned"
         assert pinned_used["called"] is True
+        assert seen_bypass_hosts == [f"127.0.0.1:{stub_port}"]
 
     # 3. _PinnedHTTPSConnection closes raw_sock if wrap_socket fails AND tries multi-IP fallback.
     closed_socks: list[str] = []

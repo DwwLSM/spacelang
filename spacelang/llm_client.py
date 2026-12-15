@@ -266,7 +266,7 @@ def _open_validated(
     use_ambient_proxy = (
         (not bypass_proxy)
         and bool(urllib.request.getproxies().get(scheme))
-        and not urllib.request.proxy_bypass(orig_host)
+        and not urllib.request.proxy_bypass(request.host)
     )
     if use_ambient_proxy:
         return _OPENER.open(request, timeout=timeout)

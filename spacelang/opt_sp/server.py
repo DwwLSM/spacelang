@@ -59,8 +59,6 @@ _IGNORED_DIRECTORIES = {
 _MAX_SOURCE_FILE_SIZE = 1024 * 1024
 _MAX_LLM_REQUEST = 64 * 1024
 _MAX_CHAT_REQUEST = 64 * 1024
-_MAX_DRAIN = 64 * 1024
-_DRAIN_TIMEOUT_SECONDS = 1.0
 _MAX_CONCURRENT_REQUESTS = 64
 _LLM_STATUS = {
     "bad_config": 400,
@@ -284,29 +282,34 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             redact_private_base_url=redact_private_base_url and not direct_local,
         )
 
-    def _reject_too_large(self, length: int, payload: dict) -> None:
+    def _reject_too_large(self, payload: dict) -> None:
         self.close_connection = True
-        if 0 < length <= _MAX_DRAIN:
-            sock = getattr(self, "connection", None)
-            prev_timeout = None
-            try:
-                if sock is not None:
-                    prev_timeout = sock.gettimeout()
-                    sock.settimeout(_DRAIN_TIMEOUT_SECONDS)
-                self.rfile.read(length)
-            except OSError:
-                pass
-            finally:
-                if sock is not None:
-                    try:
-                        sock.settimeout(prev_timeout)
-                    except OSError:
-                        pass
         self._send_json(413, payload)
         try:
             self.wfile.flush()
         except OSError:
             pass
+        sock = getattr(self, "connection", None)
+        if sock is not None:
+            prev_timeout = None
+            try:
+                sock.shutdown(socket.SHUT_WR)
+                prev_timeout = sock.gettimeout()
+                sock.settimeout(0.05)
+                drained = 0
+                deadline = time.monotonic() + 0.15
+                while drained < 262_144 and time.monotonic() < deadline:
+                    chunk = sock.recv(8192)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
 
     def list_directory(self, path: str | os.PathLike[str]):
         del path
@@ -611,7 +614,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "bad_request_size"})
             return
         if length < 0 or length > _MAX_LLM_REQUEST:
-            self._reject_too_large(length, {"ok": False, "error": "input_too_large"})
+            self._reject_too_large({"ok": False, "error": "input_too_large"})
             return
         try:
             body = self.rfile.read(length)
@@ -696,7 +699,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "bad_request_size"})
             return None
         if length < 0 or length > _MAX_CHAT_REQUEST:
-            self._reject_too_large(length, {"ok": False, "error": "input_too_large"})
+            self._reject_too_large({"ok": False, "error": "input_too_large"})
             return None
         try:
             body = self.rfile.read(length)
@@ -823,7 +826,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "bad_request_size"})
                 return
         if length < 0 or length > _MAX_LLM_REQUEST:
-            self._reject_too_large(length, {"ok": False, "error": "input_too_large"})
+            self._reject_too_large({"ok": False, "error": "input_too_large"})
             return
         if length > 0:
             try:
@@ -947,7 +950,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"error": "Invalid request size."})
             return None
         if content_length < 0 or content_length > _MAX_SOURCE_FILE_SIZE + 8192:
-            self._reject_too_large(content_length, {"error": "Request is too large."})
+            self._reject_too_large({"error": "Request is too large."})
             return None
         try:
             raw = self.rfile.read(content_length)
@@ -1106,12 +1109,19 @@ class _QuietHandler(SimpleHTTPRequestHandler):
 class _OPTSPHTTPServer(ThreadingHTTPServer):
     def __init__(
         self,
+        server_address,
         *args,
         max_concurrent_requests: int = _MAX_CONCURRENT_REQUESTS,
         **kwargs,
     ) -> None:
+        bind_host = str(server_address[0]).strip().strip("[]")
+        try:
+            if ipaddress.ip_address(bind_host).version == 6:
+                self.address_family = socket.AF_INET6
+        except ValueError:
+            pass
         self._req_semaphore = BoundedSemaphore(max_concurrent_requests)
-        super().__init__(*args, **kwargs)
+        super().__init__((bind_host, server_address[1]), *args, **kwargs)
 
     def server_bind(self) -> None:
         TCPServer.server_bind(self)
@@ -1169,18 +1179,19 @@ def server(
 ) -> tuple[ThreadingHTTPServer, str] | None:
     if _stop_token is None:
         _stop_token = secrets.token_urlsafe(32)
+    bind_host = host.strip().strip("[]")
     if allow_project_files is None:
         try:
-            allow_project_files = ipaddress.ip_address(host).is_loopback
+            allow_project_files = ipaddress.ip_address(bind_host).is_loopback
         except ValueError:
-            allow_project_files = host.lower() == "localhost"
+            allow_project_files = bind_host.lower() == "localhost"
     try:
         effective_llm = resolve_config(llm)
     except LLMError:
         effective_llm = LLMConfig()
     normalized_allowed: set[str] = set()
-    if host and host not in ("0.0.0.0", "::"):
-        normalized_allowed.add(host.strip().lower().strip("[]"))
+    if bind_host and bind_host not in ("0.0.0.0", "::"):
+        normalized_allowed.add(bind_host.lower())
     explicit_proxy_hosts: set[str] = set()
     for item in allowed_hosts or ():
         parsed_allowed = _normalize_host_header(item)
@@ -1205,7 +1216,7 @@ def server(
         sync_gate=sync_gate,
         chat_gate=chat_gate,
     )
-    httpd = _OPTSPHTTPServer((host, port), handler)
+    httpd = _OPTSPHTTPServer((bind_host, port), handler)
     if _ready_file is not None:
         try:
             fd = os.open(_ready_file, _open_nofollow_flags(os.O_CREAT | os.O_WRONLY), 0o600)
@@ -1214,10 +1225,10 @@ def server(
             httpd.server_close()
             raise
     try:
-        host_ip = ipaddress.ip_address(host.strip("[]"))
+        host_ip = ipaddress.ip_address(bind_host)
         url_host = f"[{host_ip}]" if host_ip.version == 6 else str(host_ip)
     except ValueError:
-        url_host = host
+        url_host = bind_host
     url = f"http://{url_host}:{httpd.server_address[1]}"
     if open_browser:
         Timer(0.8, webbrowser.open, args=(url + "/",)).start()

@@ -1718,6 +1718,190 @@ def test_pr1_review_remediation_sandbox_parity_bypasses_and_regressions(engine: 
             assert g_out["mutated"] is False, (engine, src)
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_pr1_round2_sandbox_parity_polish(engine: str) -> None:
+    """Round 2 polish regressions across both py and cpp sandboxes."""
+    from spacelang.equivalence import SafeVM, SandboxConfig, SandboxEnv, select_backend
+    from spacelang.errors import SandboxAbort
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_steps=20_000, max_seq_len=1000, max_int_bits=512, max_seconds=2.0)
+
+    # 1.1 print(*args, sep=...) quadratic amplification blocked; sep="" and sep=None work cleanly.
+    t0 = time.monotonic()
+    out_sep_bomb = backend.run_toplevel(
+        compile_py("print(*([1] * 400), sep='a' * 50)\n"),
+        config=small_cfg,
+    )
+    assert time.monotonic() - t0 < 1.0, engine
+    assert out_sep_bomb.ok is False and out_sep_bomb.abort_code == "resource_limit", (engine, out_sep_bomb)
+
+    # Standalone (no overrides) print sep bomb also aborts with resource_limit.
+    sep_prog = compile_py("print(*([1] * 400), sep='a' * 50)\n")
+    if engine == "py":
+        with pytest.raises(SandboxAbort) as exc_sp:
+            SafeVM(sep_prog, config=small_cfg).run()
+        assert exc_sp.value.code == "resource_limit"
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        with pytest.raises(SandboxAbort) as exc_sp:
+            CppVM(sep_prog).run_sandboxed(max_seq_len=small_cfg.max_seq_len, max_int_bits=small_cfg.max_int_bits)
+        assert exc_sp.value.code == "resource_limit"
+
+    out_empty_sep = backend.run_toplevel(
+        compile_py("print(*([1] * 100), sep='')\n"),
+        config=small_cfg,
+    )
+    assert out_empty_sep.ok is True and out_empty_sep.stdout == ("1" * 100 + "\n"), (engine, out_empty_sep)
+
+    out_none_sep = backend.run_toplevel(
+        compile_py("print(1, 2, sep=None, end=None)\n"),
+        config=small_cfg,
+    )
+    assert out_none_sep.ok is True and out_none_sep.stdout == "1 2\n", (engine, out_none_sep)
+
+    # 1.2 Shared hash-key budget blocks O(N^2) repeated tuple hashing in O(1) while allowing small
+    #     distinct tuples and repeated frozenset keys (which cache their hash in CPython).
+    for hash_bomb in (
+        "t = type(())(range(400))\ns = set([t] * 400)\n",
+        "t = type(())(range(400))\nd = {}.fromkeys([t] * 400)\n",
+        "t = type(())(range(400))\nd = type({})([(t, 1)] * 400)\n",
+    ):
+        t0 = time.monotonic()
+        out_hb = backend.run_toplevel(compile_py(hash_bomb), config=small_cfg)
+        assert time.monotonic() - t0 < 0.5, (engine, hash_bomb)
+        assert out_hb.ok is False and out_hb.abort_code == "resource_limit", (engine, hash_bomb, out_hb)
+
+    out_small_tuples = backend.run_toplevel(
+        compile_py("r = len(set([(i, i + 1) for i in range(100)]))\n"),
+        config=small_cfg,
+    )
+    assert out_small_tuples.ok is True and out_small_tuples.globals_["r"] == 100, (engine, out_small_tuples)
+
+    fs_prog = compile_py("r = len(set([fs] * 100))\n")
+    env_fs = SandboxEnv.create(config=small_cfg)
+    if engine == "py":
+        vm_fs = SafeVM(
+            fs_prog,
+            config=small_cfg,
+            builtin_overrides=env_fs.builtin_overrides,
+            import_override=env_fs.import_override,
+            format_validator=env_fs.format_validator,
+        )
+        vm_fs.globals_["fs"] = frozenset(range(300))
+        vm_fs.run()
+        assert vm_fs.globals_["r"] == 1
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm_fs = CppVM(fs_prog)
+        vm_fs.globals_["fs"] = frozenset(range(300))
+        vm_fs.run_sandboxed(
+            max_seq_len=small_cfg.max_seq_len,
+            max_int_bits=small_cfg.max_int_bits,
+            builtin_overrides=env_fs.builtin_overrides,
+            import_override=env_fs.import_override,
+            format_validator=env_fs.format_validator,
+        )
+        assert vm_fs.globals_["r"] == 1
+
+    # 1.3 All 7 set/frozenset algebra methods + dict.update block tuple DAGs and huge generators,
+    #     while non-growing operations on large sets (600 + 600 > 1000) do NOT false-reject.
+    for method in (
+        "intersection",
+        "intersection_update",
+        "difference",
+        "difference_update",
+        "issubset",
+        "issuperset",
+        "isdisjoint",
+    ):
+        dag_src = f"t = (0,)\nfor _ in range(25):\n    t = (t, t)\ns = {{1}}\nr = s.{method}([t])\n"
+        t0 = time.monotonic()
+        out_m = backend.run_toplevel(compile_py(dag_src), config=small_cfg)
+        assert time.monotonic() - t0 < 1.0, (engine, method)
+        assert out_m.ok is False and out_m.abort_code == "resource_limit", (engine, method, out_m)
+
+        gen_prog = compile_py(f"s = {{1}}\nr = s.{method}(gen)\n")
+        if engine == "py":
+            vm_g = SafeVM(gen_prog, config=small_cfg)
+            vm_g.globals_["gen"] = (i for i in range(10**9))
+            with pytest.raises(SandboxAbort) as exc_g:
+                vm_g.run()
+            assert exc_g.value.code == "resource_limit", (engine, method)
+        else:
+            from spacelang.vm_cpp import VM as CppVM
+
+            vm_g = CppVM(gen_prog)
+            vm_g.globals_["gen"] = (i for i in range(10**9))
+            with pytest.raises(SandboxAbort) as exc_g:
+                vm_g.run_sandboxed(max_seq_len=small_cfg.max_seq_len, max_int_bits=small_cfg.max_int_bits)
+            assert exc_g.value.code == "resource_limit", (engine, method)
+
+    out_diff_ok = backend.run_toplevel(
+        compile_py("a = {i for i in range(600)}\nb = {i for i in range(600)}\nr = len(a.difference(b))\n"),
+        config=small_cfg,
+    )
+    assert out_diff_ok.ok is True and out_diff_ok.globals_["r"] == 0, (engine, out_diff_ok)
+
+    out_du = backend.run_toplevel(
+        compile_py("t = (0,)\nfor _ in range(25):\n    t = (t, t)\nd = {}\nd.update([(t, 1)])\n"),
+        config=small_cfg,
+    )
+    assert out_du.ok is False and out_du.abort_code == "resource_limit", (engine, out_du)
+
+    # 2.1 >4300-digit ASCII format field index does not crash with int-str-digits ValueError.
+    wide_cfg = SandboxConfig(max_steps=10_000, max_seq_len=10_000, max_int_bits=512, max_seconds=2.0)
+    out_zeros = backend.run_toplevel(
+        compile_py("x = ('{' + '0' * 5000 + '}').format(42)\n"),
+        config=wide_cfg,
+    )
+    assert out_zeros.ok is True and out_zeros.globals_["x"] == "42", (engine, out_zeros)
+
+    out_big_idx = backend.run_toplevel(
+        compile_py("x = ('{' + '1' + '0' * 5000 + '}').format(42)\n"),
+        config=wide_cfg,
+    )
+    assert out_big_idx.ok is False and out_big_idx.abort_code is None, (engine, out_big_idx)
+
+    # 2.2 Native Python types.CellType is locked down on both py and cpp.
+    py_cell = (lambda val: (lambda: val))(99).__closure__[0]
+    for cell_src in (
+        "x = c.cell_contents\n",
+        "x = getattr(c, 'cell_contents')\n",
+        "c.cell_contents = 1\n",
+        "setattr(c, 'cell_contents', 1)\n",
+    ):
+        c_prog = compile_py(cell_src)
+        env_c = SandboxEnv.create(config=small_cfg)
+        if engine == "py":
+            vm_c = SafeVM(
+                c_prog,
+                config=small_cfg,
+                builtin_overrides=env_c.builtin_overrides,
+                import_override=env_c.import_override,
+                format_validator=env_c.format_validator,
+            )
+            vm_c.globals_["c"] = py_cell
+            with pytest.raises(SandboxAbort) as exc_c:
+                vm_c.run()
+            assert exc_c.value.code == "unsafe_operation", (engine, cell_src)
+        else:
+            from spacelang.vm_cpp import VM as CppVM
+
+            vm_c = CppVM(c_prog)
+            vm_c.globals_["c"] = py_cell
+            with pytest.raises(SandboxAbort) as exc_c:
+                vm_c.run_sandboxed(
+                    builtin_overrides=env_c.builtin_overrides,
+                    import_override=env_c.import_override,
+                    format_validator=env_c.format_validator,
+                )
+            assert exc_c.value.code == "unsafe_operation", (engine, cell_src)
+
+
+
 
 
 

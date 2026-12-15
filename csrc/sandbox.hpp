@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <Python.h>
@@ -59,6 +60,24 @@ std::size_t check_sandbox_container_graph(
 
 void check_sandbox_hashable_key(
     PyObject* key,
+    PyObject* int_bit_length_fn,
+    std::size_t max_seq_len,
+    std::uint64_t max_int_bits
+);
+
+void check_sandbox_hashable_key_budget(
+    PyObject* key,
+    PyObject* int_bit_length_fn,
+    std::size_t& remaining,
+    std::unordered_map<PyObject*, std::size_t>& seen,
+    std::size_t max_seq_len,
+    std::uint64_t max_int_bits
+);
+
+void check_sandbox_print_args(
+    PyObject* const* pos_args,
+    std::size_t pos_count,
+    const pybind11::dict* keywords,
     PyObject* int_bit_length_fn,
     std::size_t max_seq_len,
     std::uint64_t max_int_bits
