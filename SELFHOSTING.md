@@ -121,8 +121,8 @@ is what everything here supports.
 ### 3.2 The `.sp` format
 
 A `.sp` file is **not** text in any readable sense. Each integer token is written
-as that many **spaces** followed by a newline, preceded by the two-token v1
-whitespace magic header `55, 1`:
+as that many **spaces** followed by a newline, preceded by the two-token v2
+whitespace magic header `55, 2` (v1 `[55, 1]` is also accepted by all decoders):
 
 ```
 PUSH_INT 2      →  tokens 1, 4      →  " \n    \n"       (1 space, 4 spaces)
@@ -131,14 +131,15 @@ PUSH_INT 2      →  tokens 1, 4      →  " \n    \n"       (1 space, 4 spaces)
 * `PUSH_INT` values and branch offsets (`JMP`, `JZ`, `JNZ`, `FOR_ITER`, `TRY`)
   are **zig-zag** encoded (`2v` for `v ≥ 0`, `−2v−1` otherwise), so `2 → 4`,
   `−1 → 1`; branch operands store relative offsets `target - ip`.
-* `PUSH_STR` is a length followed by the character codes.
+* `PUSH_STR` is a byte length followed by UTF-8 byte values (`0..255`) in v2
+  (or raw Unicode code points in v1).
 * The name table is appended after `HALT` as marker `49`, a length, and the JSON
   payload `{"name":0,…}` as character codes.
 * `MAX_LINE = 65535` per token, which is why integer literals above **32767**
   cannot be encoded directly.
-* `native/` and `bootstrap/` operate strictly on v1 `.sp` files, while the main
-  Python CLI (`spacelang/parser.py`) automatically lifts legacy v0 `.sp` files
-  via `spacelang/compat_v0.py`.
+* `native/` and `bootstrap/` operate on versioned v1/v2 `.sp` files (emitting
+  v2 `[55, 2]`), while the main Python CLI (`spacelang/parser.py`) also
+  automatically lifts legacy v0 `.sp` files via `spacelang/compat_v0.py`.
 
 ### 3.3 Stage-0 bootstrapping
 
@@ -569,8 +570,8 @@ STACK 3                  ; drop the return value
 HALT
 ```
 
-Encoded with the v1 header `[55, 1]`, that is the token list
-`55, 1, 17, 0, 1, 2, 0, 1, 4, 6, 3, 16, …` — with 0-based `func_id`s, this
+Encoded with the v2 header `[55, 2]`, that is the token list
+`55, 2, 17, 0, 1, 2, 0, 1, 4, 6, 3, 16, …` — with 0-based `func_id`s, this
 4-line program shrinks by an order of magnitude compared to v0's `10000`-space
 function IDs.
 
@@ -579,7 +580,7 @@ function IDs.
 All three runtimes do the same four steps:
 
 1. read bytes; reject anything that is not a space, newline or CRLF;
-2. count spaces per line → integer tokens; verify v1 magic header `[55, 1]`
+2. count spaces per line → integer tokens; verify magic header `[55, 1]` or `[55, 2]`
    (the Python CLI additionally lifts headerless v0 streams via `compat_v0.py`);
 3. decode by opcode shape: fixed arity table, `PUSH_INT` zig-zag, relative
    jumps (`JMP`/`JZ`/`JNZ`/`FOR_ITER`/`TRY`), `PUSH_STR` length + payload,

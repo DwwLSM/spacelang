@@ -194,7 +194,7 @@ def test_v0_compacted_functions_align_with_verify_behavioral() -> None:
 def test_malformed_and_future_magic_headers_fail_strictly() -> None:
     with pytest.raises(ParseError, match="truncated"):
         parse([SP_MAGIC_PREFIX])
-    for bad_version in (0, 2, 99):
+    for bad_version in (0, 3, 99):
         with pytest.raises(ParseError, match="unsupported SpaceLang format version"):
             parse([SP_MAGIC_PREFIX, bad_version, OP.HALT])
 

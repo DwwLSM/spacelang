@@ -11,8 +11,8 @@ from .ir import (
     OP,
     OPCODE_BY_ID,
     Program,
-    SP_FORMAT_VERSION,
     SP_MAGIC_PREFIX,
+    SP_SUPPORTED_FORMAT_VERSIONS,
     build_program_tables,
     decode_zigzag,
 )
@@ -48,11 +48,11 @@ def _normalize_tokens(token_stream):
     return values, lines
 
 
-def _parse_v1_tokens(values: list[int], lines: list[int]) -> Program:
+def _parse_versioned_tokens(values: list[int], lines: list[int]) -> Program:
     if len(values) < 2:
         raise ParseError(line=lines[0], ip=0, msg="truncated SpaceLang format header")
     version = values[1]
-    if version != SP_FORMAT_VERSION:
+    if version not in SP_SUPPORTED_FORMAT_VERSIONS:
         raise ParseError(
             line=lines[1],
             ip=1,
@@ -104,13 +104,37 @@ def _parse_v1_tokens(values: list[int], lines: list[int]) -> Program:
         args: list[int | str] = []
         if spec.is_varlen_str:
             length, i = _parse_int_value(values, i, op_line)
-            chars: list[int] = []
-            for _ in range(length):
-                if i >= len(values):
-                    raise ParseError(line=op_line, ip=op_index, msg="incomplete PUSH_STR payload")
-                chars.append(values[i])
-                i += 1
-            args = [length, *chars]
+            if i + length > len(values):
+                raise ParseError(line=op_line, ip=op_index, msg="incomplete PUSH_STR payload")
+            raw_payload = values[i : i + length]
+            i += length
+            if version == 2:
+                for byte_val in raw_payload:
+                    if not isinstance(byte_val, int) or byte_val < 0 or byte_val > 255:
+                        raise ParseError(
+                            line=op_line,
+                            ip=op_index,
+                            msg=f"PUSH_STR UTF-8 byte {byte_val} out of range 0..255",
+                        )
+                try:
+                    decoded = bytes(raw_payload).decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ParseError(
+                        line=op_line,
+                        ip=op_index,
+                        msg=f"invalid UTF-8 in PUSH_STR: {exc}",
+                    ) from exc
+                chars = [ord(ch) for ch in decoded]
+                args = [len(chars), *chars]
+            else:
+                for cp in raw_payload:
+                    if not isinstance(cp, int) or cp < 0 or cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                        raise ParseError(
+                            line=op_line,
+                            ip=op_index,
+                            msg=f"invalid Unicode scalar value {cp} in v1 PUSH_STR",
+                        )
+                args = [length, *raw_payload]
         else:
             for kind in spec.arg_kinds:
                 raw_value, i = _parse_int_value(values, i, op_line)
@@ -147,17 +171,18 @@ def _parse_v1_tokens(values: list[int], lines: list[int]) -> Program:
 
 
 def parse(token_stream) -> Program:
-    """Parse SpaceLang tokens (v1 or legacy v0) into a v1 Core IR Program.
+    """Parse SpaceLang tokens (v2, v1, or legacy v0) into a Core IR Program.
 
     Streams starting with ``SP_MAGIC_PREFIX`` (55) are decoded strictly as the
-    versioned wire format (rejecting truncated or unknown versions). All other
-    non-empty streams are parsed as legacy v0 and lifted cleanly into v1 Core IR.
+    versioned wire format (v1 raw code points or v2 UTF-8 byte-encoded strings,
+    rejecting truncated or unknown versions). All other non-empty streams are
+    parsed as legacy v0 and lifted cleanly into Core IR.
     """
     values, lines = _normalize_tokens(token_stream)
     if not values:
         return Program(instrs=[], names={}, labels={}, funcs={}, try_table=[])
     if values[0] == SP_MAGIC_PREFIX:
-        return _parse_v1_tokens(values, lines)
+        return _parse_versioned_tokens(values, lines)
     return parse_v0_tokens(values, lines)
 
 

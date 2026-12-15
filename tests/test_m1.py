@@ -188,7 +188,7 @@ def test_unknown_opcode_and_missing_arg():
     with pytest.raises(ParseError, match="truncated"):
         parse([SP_MAGIC_PREFIX])
     with pytest.raises(ParseError, match="unsupported SpaceLang format version"):
-        parse([SP_MAGIC_PREFIX, 2])
+        parse([SP_MAGIC_PREFIX, 3])
 
 
 def test_encoder_appends_halt_and_enforces_token_limits():
@@ -198,9 +198,72 @@ def test_encoder_appends_halt_and_enforces_token_limits():
     with pytest.raises(EncodingError):
         encode(Program(instrs=[Instr(OP.PUSH_INT, [32768])]))
     with pytest.raises(EncodingError):
-        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 65536])]))
+        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 0x110000])]))
+    with pytest.raises(EncodingError, match="surrogate"):
+        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 0xD800])]))
+    with pytest.raises(EncodingError, match="surrogate"):
+        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 0xDFFF])]))
     with pytest.raises(EncodingError):
         encode(Program(instrs=[Instr(OP.OP, [1.5])]))
 
     with pytest.raises(EncodingError, match="TRY handler target"):
         encode(Program(instrs=[Instr(OP.NOP), Instr(OP.TRY, [1, 0]), Instr(OP.HALT)]))
+
+
+def test_v2_utf8_push_str_emoji_cjk_and_v1_compat():
+    from spacelang import assemble, compile_py
+    from spacelang.vm_py import VM as PythonVM
+
+    try:
+        from spacelang.vm_cpp import VM as CppVM
+    except ImportError:
+        CppVM = None  # type: ignore[assignment]
+
+    # 1. Astral emoji, CJK, and U+10FFFF round-trip cleanly through encode -> decode -> VMs.
+    sample = "Hello 🚀😀 你好" + chr(0x10FFFF)
+    prog = compile_py(f"s = {sample!r}\n")
+    encoded = encode(prog, include_names=True)
+    assert encoded.startswith(" " * SP_MAGIC_PREFIX + "\n" + " " * 2 + "\n")
+    # CJK/emoji wire tokens are UTF-8 bytes (<= 255 spaces), dramatically smaller than raw code points.
+    max_token = max(val for val, _ in tokenize(encoded))
+    assert max_token <= 255
+    assert len(encode(compile_py('s = "你好世界"\n'))) < 4000
+
+    reparsed = decode(encoded)
+    vms = (PythonVM, CppVM) if CppVM is not None else (PythonVM,)
+    for vm_cls in vms:
+        vm = vm_cls(reparsed)
+        vm.run()
+        assert vm.globals_["s"] == sample
+
+    # 2. .spasm \UHHHHHHHH escape round-trips astral code points cleanly.
+    asm_prog = assemble('PUSH_STR "Hi \\U0001F680\\U0010FFFF"\nHALT\n')
+    asm_roundtrip = decode(encode(asm_prog))
+    for vm_cls in vms:
+        assert vm_cls(asm_roundtrip).run() == "Hi \U0001F680\U0010FFFF"
+
+    # 3. C++ VM rejects code points > 0x10FFFF directly in Core IR (matching Python chr()).
+    if CppVM is not None:
+        with pytest.raises(ValueError):
+            CppVM(Program(instrs=[Instr(OP.PUSH_STR, [1, 0x110000]), Instr(OP.HALT)]))
+
+    # 4. v2 parser strictly rejects bytes > 255 and malformed UTF-8 sequences.
+    bad_v2_payloads = (
+        [256],  # byte > 255
+        [0x80],  # orphan continuation byte
+        [0xC3],  # truncated 2-byte sequence
+        [0xE4, 0xB8],  # truncated 3-byte sequence
+        [0xF0, 0x9F, 0x9A],  # truncated 4-byte sequence
+        [0xC0, 0xAF],  # overlong '/'
+        [0xED, 0xA0, 0x80],  # UTF-8 encoded surrogate U+D800
+        [0xF4, 0x90, 0x80, 0x80],  # > U+10FFFF
+    )
+    for bad in bad_v2_payloads:
+        with pytest.raises(ParseError):
+            parse([SP_MAGIC_PREFIX, 2, OP.PUSH_STR, len(bad), *bad, OP.HALT])
+
+    # 5. v1 [55, 1] raw code-point streams remain backward compatible.
+    v1_chars = [ord(ch) for ch in "Hi 中"]
+    v1_prog = parse([SP_MAGIC_PREFIX, 1, OP.PUSH_STR, len(v1_chars), *v1_chars, OP.HALT])
+    for vm_cls in vms:
+        assert vm_cls(v1_prog).run() == "Hi 中"

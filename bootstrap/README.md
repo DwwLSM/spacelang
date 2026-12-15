@@ -93,7 +93,7 @@ performance one.
 cannot express (classes, exceptions, generators):
 
 * **Loading** — `read_text` → `tokenize` (space runs become integer tokens) →
-  `decode` (validates the `[55, 1]` v1 header, opcode shapes from `ARITY`,
+  `decode` (validates the `[55, 1]`/`[55, 2]` header, UTF-8 `PUSH_STR` in v2, opcode shapes from `ARITY`,
   zig-zag `PUSH_INT` and relative jump offsets, `PUSH_STR` payloads, marker 49
   name-table JSON, or the `*.names.json` sidecar the CLI loader also accepts) →
   `build_funcs` (same DEF-range rule as `spacelang/parser.py`). Legacy v0 `.sp`

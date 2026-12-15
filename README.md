@@ -30,10 +30,12 @@ Experimental and actively developed. This project does not claim completion beyo
 - **Tools:** a Python reference VM, an experimental C++ engine, optimizer, CLI, tests, and browser visualizer.
 - **Native tools:** [native/](native/README.md) for native execution and compiler work.
 - **Self-hosting:** the runtime and compiler guide in [SELFHOSTING.md](SELFHOSTING.md).
-- **The `.sp` format:** canonical v1 (`[55, 1]` magic header, 0-based IDs, and
-  zig-zag relative jumps) encodes integer tokens as runs of spaces terminated by
-  newlines; `.spz` is the gzip-compressed form. Legacy v0 `.sp` files are
-  automatically lifted by `spacelang/compat_v0.py` (see [LEGACY_V0.md](LEGACY_V0.md)).
+- **The `.sp` format:** canonical v2 (`[55, 2]` magic header, 0-based IDs,
+  zig-zag relative jumps, and UTF-8 byte-encoded `PUSH_STR` supporting full
+  Unicode including emoji) encodes integer tokens as runs of spaces terminated
+  by newlines; `.spz` is the gzip-compressed form. Earlier v1 (`[55, 1]`) and
+  legacy v0 `.sp` files are automatically supported (see
+  [LEGACY_V0.md](LEGACY_V0.md)).
 - **Language features:** functions, `lambda` expressions, `@decorator` syntax,
   closures, walrus `:=` expressions, bitwise operators (`<<`, `>>`, `&`, `|`,
   `^`, `~`), loops, collections, comprehensions, argument binding, and imports
