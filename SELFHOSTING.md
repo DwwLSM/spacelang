@@ -366,7 +366,7 @@ rebuild takes ~5 s.
 
 ```powershell
 native\spvm.exe bootstrap\demos\fib.sp
-native\spvm.exe tests\test_quine\quine.sp
+native\spvm.exe tests\fixtures\v0\quine.sp
 native\spvm.exe program.sp arg1 arg2      # args appear as __argv__[1:]
 ```
 

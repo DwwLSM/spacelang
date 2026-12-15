@@ -103,7 +103,7 @@ compiler from the artifacts the first one produces.
 Identical stdout to the Python reference VM (`spacelang run`) for:
 
 - `bootstrap/demos/{hello,fib,collections,closure}.sp`
-- `tests/test_quine/quine.sp` (exercises the `*.names.json` sidecar path)
+- `tests/fixtures/v0/quine.sp` (exercises the `*.names.json` sidecar path)
 
 Rough speed on a 20,000-iteration arithmetic loop (same `.sp`, same machine):
 

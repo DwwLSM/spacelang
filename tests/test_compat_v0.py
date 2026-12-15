@@ -74,7 +74,7 @@ def test_frozen_v0_demo_fixtures_lift_and_match_v1_on_both_vms(name: str) -> Non
 
 
 def test_frozen_v0_quine_with_sidecar_runs_on_cli_and_both_vms() -> None:
-    quine_path = ROOT / "tests" / "test_quine" / "quine.sp"
+    quine_path = V0_FIXTURES / "quine.sp"
     sidecar = json.loads(quine_path.with_suffix(".names.json").read_text(encoding="utf-8"))
     lifted = decode(quine_path.read_text(encoding="ascii"))
     lifted.names = sidecar

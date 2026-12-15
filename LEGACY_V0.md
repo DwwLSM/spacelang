@@ -206,5 +206,5 @@ Backward compatibility is continuously verified against real v0 `.sp` artifacts 
 - `tests/fixtures/v0/fib.sp`
 - `tests/fixtures/v0/collections.sp`
 - `tests/fixtures/v0/closure.sp`
-- `tests/test_quine/quine.sp` (v0 quine with `.names.json` sidecar)
+- `tests/fixtures/v0/quine.sp` (v0 quine with `.names.json` sidecar)
 - `tests/test_compat_v0.py` (covers frozen fixtures, handcrafted v0 opcodes `LOAD_ARG`/`SETUP_WITH`/all 5 `MAKE_CLOSURE*`/`UNARY_INVERT = 54`/`CALL 1000..5000`, `17..30` anti-aliasing, bad magic headers `[55]`/`[55, 2]`, v0 `.spasm` lifting, `py == cpp` parity, and `verify_behavioral` between v0 and v1 builds)

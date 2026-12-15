@@ -1282,7 +1282,6 @@ also kept in `test_spaclang/`.
 | `tests/test_main.py` | Command-line behavior and program file handling. |
 | `tests/test_opt_sp.py` | Trace API and debugger server smoke tests. |
 | `tests/test_quine.py` | Python and SpaceLang quine generation. |
-| `tests/test_0/`, `tests/test_quine/`, `test_spaclang/` | Example programs and round-trip/format fixtures. |
 
 ### Continuous integration
 

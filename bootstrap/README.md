@@ -149,8 +149,8 @@ each VM consumes one path and forwards the remainder.
 | `bootstrap/bootstrap.py` | `build` / `check` / `run` / `selfhost` / `all` driver |
 | `tests/test_selfhost.py` | Pytest coverage: level-1 parity, depth-2 chain, argv plumbing, sidecar names |
 
-Beyond the demo programs, the repository's own quine
-(`tests/test_quine/quine.sp`, which keeps its names in `quine.names.json`) also
+Beyond the demo programs, the repository's own frozen v0 quine fixture
+(`tests/fixtures/v0/quine.sp`, which keeps its names in `quine.names.json`) also
 produces identical output under the self-hosted VM and the reference VM.
 
 Why is `sp_vm.sp` 2.7 MB for 1,315 lines of source? Each user-function call
