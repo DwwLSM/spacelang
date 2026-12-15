@@ -1,7 +1,7 @@
 #pragma once
 
-#include <cstdint>
 #include <cmath>
+#include <cstdint>
 #include <utility>
 
 #include <Python.h>
@@ -12,7 +12,7 @@ namespace spacelang {
 namespace py = pybind11;
 
 struct Value {
-    enum class Tag : std::uint8_t { INT, FLOAT, BOOL, NONE, PYOBJ };
+    enum class Tag : std::uint8_t { INT, FLOAT, BOOL, NONE, PYOBJ, UNINIT };
 
     union Payload {
         std::int64_t i;
@@ -20,16 +20,22 @@ struct Value {
         bool b;
         PyObject* obj;
 
-        Payload() : i(0) {}
+        Payload() noexcept : i(0) {}
     };
 
     Tag tag = Tag::NONE;
     Payload data;
 
-    Value() = default;
-    explicit Value(std::int64_t value) : tag(Tag::INT) { data.i = value; }
-    explicit Value(double value) : tag(Tag::FLOAT) { data.f = value; }
-    explicit Value(bool value) : tag(Tag::BOOL) { data.b = value; }
+    Value() noexcept = default;
+    explicit Value(std::int64_t value) noexcept : tag(Tag::INT) { data.i = value; }
+    explicit Value(double value) noexcept : tag(Tag::FLOAT) { data.f = value; }
+    explicit Value(bool value) noexcept : tag(Tag::BOOL) { data.b = value; }
+
+    static Value uninit() noexcept {
+        Value result;
+        result.tag = Tag::UNINIT;
+        return result;
+    }
 
     static Value from_borrowed_pyobj(PyObject* obj) noexcept {
         Value result;
@@ -71,35 +77,36 @@ struct Value {
         return result;
     }
 
-    static Value from_python(py::handle value) {
-        if (value.is_none()) {
+    static Value from_python(py::handle value) noexcept {
+        PyObject* ptr = value.ptr();
+        if (ptr == Py_None) {
             return Value();
         }
-        if (PyBool_Check(value.ptr())) {
-            return Value(value.ptr() == Py_True);
+        if (PyBool_Check(ptr)) {
+            return Value(ptr == Py_True);
         }
-        if (PyLong_CheckExact(value.ptr())) {
-            const auto integer = PyLong_AsLongLong(value.ptr());
+        if (PyLong_CheckExact(ptr)) {
+            const auto integer = PyLong_AsLongLong(ptr);
             if (PyErr_Occurred()) {
                 PyErr_Clear();
             } else {
                 return Value(static_cast<std::int64_t>(integer));
             }
         }
-        if (PyFloat_CheckExact(value.ptr())) {
-            const auto floating = PyFloat_AS_DOUBLE(value.ptr());
+        if (PyFloat_CheckExact(ptr)) {
+            const auto floating = PyFloat_AS_DOUBLE(ptr);
             if (!std::isnan(floating)) {
                 return Value(floating);
             }
         }
         Value result;
         result.tag = Tag::PYOBJ;
-        result.data.obj = value.ptr();
-        Py_INCREF(result.data.obj);
+        result.data.obj = ptr;
+        Py_INCREF(ptr);
         return result;
     }
 
-    Value(const Value& other) : tag(other.tag), data(other.data) {
+    Value(const Value& other) noexcept : tag(other.tag), data(other.data) {
         if (tag == Tag::PYOBJ) {
             Py_INCREF(data.obj);
         }
@@ -109,14 +116,44 @@ struct Value {
         other.tag = Tag::NONE;
     }
 
-    Value& operator=(Value other) noexcept {
-        swap(other);
+    // Explicit copy/move assignment avoids copy-and-swap overhead when both
+    // operands are unboxed primitives.
+    Value& operator=(const Value& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        if (tag != Tag::PYOBJ && other.tag != Tag::PYOBJ) {
+            tag = other.tag;
+            data = other.data;
+            return *this;
+        }
+        PyObject* old_obj = (tag == Tag::PYOBJ) ? data.obj : nullptr;
+        if (other.tag == Tag::PYOBJ) {
+            Py_INCREF(other.data.obj);
+        }
+        tag = other.tag;
+        data = other.data;
+        Py_XDECREF(old_obj);
+        return *this;
+    }
+
+    Value& operator=(Value&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        PyObject* old_obj = (tag == Tag::PYOBJ) ? data.obj : nullptr;
+        tag = other.tag;
+        data = other.data;
+        other.tag = Tag::NONE;
+        Py_XDECREF(old_obj);
         return *this;
     }
 
     ~Value() {
         if (tag == Tag::PYOBJ) {
-            Py_DECREF(data.obj);
+            PyObject* old_obj = data.obj;
+            tag = Tag::NONE;
+            Py_XDECREF(old_obj);
         }
     }
 
@@ -156,6 +193,8 @@ struct Value {
             case Tag::PYOBJ:
                 Py_INCREF(data.obj);
                 return data.obj;
+            case Tag::UNINIT:
+                throw py::value_error("attempted to convert uninitialized SpaceLang Value");
         }
         throw py::type_error("invalid SpaceLang Value tag");
     }
@@ -172,6 +211,8 @@ struct Value {
                 return py::none();
             case Tag::PYOBJ:
                 return py::reinterpret_borrow<py::object>(data.obj);
+            case Tag::UNINIT:
+                throw py::value_error("attempted to convert uninitialized SpaceLang Value");
         }
         throw py::type_error("invalid SpaceLang Value tag");
     }
@@ -193,9 +234,13 @@ struct Value {
                 }
                 return result != 0;
             }
+            case Tag::UNINIT:
+                throw py::value_error("attempted truthiness test on uninitialized SpaceLang Value");
         }
         return false;
     }
 };
+
+static_assert(sizeof(Value) == 16, "Value must remain 16 bytes");
 
 }  // namespace spacelang

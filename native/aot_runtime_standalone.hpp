@@ -1,0 +1,2148 @@
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if __cplusplus >= 202302L
+#define SP_UNREACHABLE() std::unreachable()
+#elif defined(__GNUC__) || defined(__clang__)
+#define SP_UNREACHABLE() __builtin_unreachable()
+#elif defined(_MSC_VER)
+#define SP_UNREACHABLE() __assume(0)
+#else
+#define SP_UNREACHABLE() std::abort()
+#endif
+
+namespace sp {
+
+struct Error : std::runtime_error {
+    explicit Error(const std::string& msg) : std::runtime_error(msg) {}
+};
+
+struct ExitSignal {
+    int code = 0;
+};
+
+[[noreturn]] inline void throw_error(const std::string& msg) {
+    throw Error(msg);
+}
+
+// ------------------------------------------------------------------ Checked & fast int64 ops
+
+inline std::int64_t add_checked(std::int64_t a, std::int64_t b) {
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if ((b > 0 && a > kMax - b) || (b < 0 && a < kMin - b)) {
+        throw Error("integer overflow");
+    }
+    return a + b;
+}
+
+inline std::int64_t sub_checked(std::int64_t a, std::int64_t b) {
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if ((b < 0 && a > kMax + b) || (b > 0 && a < kMin + b)) {
+        throw Error("integer overflow");
+    }
+    return a - b;
+}
+
+inline std::int64_t mul_checked(std::int64_t a, std::int64_t b) {
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    if ((a == -1 && b == kMin) || (b == -1 && a == kMin)) {
+        throw Error("integer overflow");
+    }
+    if (a > 0) {
+        if ((b > 0 && a > kMax / b) || (b < 0 && b < kMin / a)) {
+            throw Error("integer overflow");
+        }
+    } else {
+        if ((b > 0 && a < kMin / b) || (b < 0 && a < kMax / b)) {
+            throw Error("integer overflow");
+        }
+    }
+    return a * b;
+}
+
+inline std::int64_t add_fast(std::int64_t a, std::int64_t b) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) + static_cast<std::uint64_t>(b));
+}
+inline std::int64_t sub_fast(std::int64_t a, std::int64_t b) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) - static_cast<std::uint64_t>(b));
+}
+inline std::int64_t mul_fast(std::int64_t a, std::int64_t b) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) * static_cast<std::uint64_t>(b));
+}
+inline std::int64_t abs_fast(std::int64_t a) noexcept {
+    return a < 0 ? static_cast<std::int64_t>(0ULL - static_cast<std::uint64_t>(a)) : a;
+}
+inline double sqrt_checked(double x) {
+    if (x < 0.0) throw Error("math domain error");
+    return std::sqrt(x);
+}
+inline double log_checked(double x) {
+    if (x <= 0.0) throw Error("math domain error");
+    return std::log(x);
+}
+
+inline std::int64_t floordiv_i64(std::int64_t a, std::int64_t b) {
+    if (b == 0) {
+        throw Error("integer division or modulo by zero");
+    }
+    if (a == std::numeric_limits<std::int64_t>::min() && b == -1) {
+        throw Error("integer overflow");
+    }
+    std::int64_t q = a / b;
+    const std::int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        --q;
+    }
+    return q;
+}
+
+inline std::int64_t mod_i64(std::int64_t a, std::int64_t b) {
+    if (b == 0) {
+        throw Error("integer division or modulo by zero");
+    }
+    if (a == std::numeric_limits<std::int64_t>::min() && b == -1) {
+        return 0;
+    }
+    std::int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        r += b;
+    }
+    return r;
+}
+
+inline double truediv_i64(std::int64_t a, std::int64_t b) {
+    if (b == 0) {
+        throw Error("division by zero");
+    }
+    return static_cast<double>(a) / static_cast<double>(b);
+}
+
+inline double truediv_f64(double a, double b) {
+    if (b == 0.0) {
+        throw Error("float division by zero");
+    }
+    return a / b;
+}
+
+inline std::int64_t lshift_checked(std::int64_t a, std::int64_t b) {
+    if (b < 0) {
+        throw Error("negative shift count");
+    }
+    if (a == 0 || b == 0) {
+        return a;
+    }
+    if (b >= 64) {
+        throw Error("integer shift overflow");
+    }
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if (b == 63) {
+        if (a == -1) return kMin;
+        throw Error("integer shift overflow");
+    }
+    if (a > 0 && a > (kMax >> b)) {
+        throw Error("integer shift overflow");
+    }
+    if (a < 0 && a < (kMin / (1LL << b))) {
+        throw Error("integer shift overflow");
+    }
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) << b);
+}
+
+inline std::int64_t rshift_i64(std::int64_t a, std::int64_t b) {
+    if (b < 0) {
+        throw Error("negative shift count");
+    }
+    if (b >= 63) {
+        return a < 0 ? -1 : 0;
+    }
+    return a >= 0 ? (a >> b) : ~((~a) >> b);
+}
+
+inline std::int64_t invert_i64(std::int64_t a) noexcept {
+    return ~a;
+}
+
+inline std::int64_t double_to_i64_checked(double v) {
+    if (!std::isfinite(v)) {
+        throw Error("cannot convert non-finite float to int");
+    }
+    const double t = std::trunc(v);
+    constexpr double kMinDouble = -9223372036854775808.0;
+    constexpr double kMaxExclusive = 9223372036854775808.0;
+    if (t < kMinDouble || t >= kMaxExclusive) {
+        throw Error("float out of 64-bit integer range");
+    }
+    return static_cast<std::int64_t>(t);
+}
+
+enum class PartialOrder { Less, Equal, Greater, Unordered };
+
+inline PartialOrder compare_int_double(std::int64_t integer, double floating) noexcept {
+    if (std::isnan(floating)) {
+        return PartialOrder::Unordered;
+    }
+    constexpr double kMinDouble = -9223372036854775808.0;
+    constexpr double kMaxExclusive = 9223372036854775808.0;
+    if (floating <= kMinDouble) {
+        if (floating == kMinDouble && integer == std::numeric_limits<std::int64_t>::min()) {
+            return PartialOrder::Equal;
+        }
+        return PartialOrder::Greater;
+    }
+    if (floating >= kMaxExclusive) {
+        return PartialOrder::Less;
+    }
+    const double truncated = std::trunc(floating);
+    const auto trunc_int = static_cast<std::int64_t>(truncated);
+    if (integer < trunc_int) return PartialOrder::Less;
+    if (integer > trunc_int) return PartialOrder::Greater;
+    if (floating > truncated) return PartialOrder::Less;
+    if (floating < truncated) return PartialOrder::Greater;
+    return PartialOrder::Equal;
+}
+
+// ------------------------------------------------------------------ Native range loop state
+
+struct RangeState {
+    std::int64_t cur = 0;
+    std::int64_t step = 1;
+    std::uint64_t remaining = 0;
+};
+
+inline std::uint64_t range_count_u64(std::int64_t start, std::int64_t stop, std::int64_t step) noexcept {
+    if (step > 0) {
+        if (start >= stop) return 0;
+        const std::uint64_t span = static_cast<std::uint64_t>(stop) - static_cast<std::uint64_t>(start);
+        return (span - 1ULL) / static_cast<std::uint64_t>(step) + 1ULL;
+    }
+    if (start <= stop) return 0;
+    const std::uint64_t span = static_cast<std::uint64_t>(start) - static_cast<std::uint64_t>(stop);
+    const std::uint64_t ustep = 0ULL - static_cast<std::uint64_t>(step);
+    return (span - 1ULL) / ustep + 1ULL;
+}
+
+inline RangeState make_range_state(std::int64_t stop) noexcept {
+    return RangeState{0, 1, range_count_u64(0, stop, 1)};
+}
+
+inline RangeState make_range_state(std::int64_t start, std::int64_t stop) noexcept {
+    return RangeState{start, 1, range_count_u64(start, stop, 1)};
+}
+
+inline RangeState make_range_state(std::int64_t start, std::int64_t stop, std::int64_t step) {
+    if (step == 0) {
+        throw Error("range() arg 3 must not be zero");
+    }
+    return RangeState{start, step, range_count_u64(start, stop, step)};
+}
+
+inline bool range_next(RangeState& r, std::int64_t& out) noexcept {
+    if (r.remaining == 0) {
+        return false;
+    }
+    out = r.cur;
+    --r.remaining;
+    if (r.remaining > 0) {
+        r.cur += r.step;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ UTF-8 helpers
+
+inline std::size_t utf8_char_width(const std::string& text, std::size_t byte_index) noexcept {
+    const unsigned char lead = static_cast<unsigned char>(text[byte_index]);
+    std::size_t width = 1;
+    if (lead < 0x80) width = 1;
+    else if ((lead & 0xE0) == 0xC0) width = 2;
+    else if ((lead & 0xF0) == 0xE0) width = 3;
+    else if ((lead & 0xF8) == 0xF0) width = 4;
+    if (byte_index + width > text.size()) return 1;
+    for (std::size_t off = 1; off < width; ++off) {
+        if ((static_cast<unsigned char>(text[byte_index + off]) & 0xC0) != 0x80) return 1;
+    }
+    return width;
+}
+
+inline std::size_t utf8_codepoint_len(const std::string& text) noexcept {
+    std::size_t count = 0;
+    for (std::size_t idx = 0; idx < text.size();) {
+        idx += utf8_char_width(text, idx);
+        ++count;
+    }
+    return count;
+}
+
+inline std::string utf8_codepoint_at(const std::string& text, std::size_t cp_index) {
+    std::size_t cur = 0;
+    for (std::size_t idx = 0; idx < text.size();) {
+        const std::size_t w = utf8_char_width(text, idx);
+        if (cur == cp_index) return text.substr(idx, w);
+        idx += w;
+        ++cur;
+    }
+    throw Error("string index out of range");
+}
+
+inline std::size_t utf8_cp_to_byte(const std::string& text, std::size_t cp_index) noexcept {
+    std::size_t cur = 0;
+    std::size_t idx = 0;
+    while (idx < text.size() && cur < cp_index) {
+        idx += utf8_char_width(text, idx);
+        ++cur;
+    }
+    return idx;
+}
+
+inline std::size_t utf8_byte_to_cp(const std::string& text, std::size_t byte_off) noexcept {
+    const std::size_t limit = std::min(byte_off, text.size());
+    std::size_t count = 0;
+    for (std::size_t idx = 0; idx < limit;) {
+        const std::size_t w = utf8_char_width(text, idx);
+        if (idx + w > limit) break;
+        idx += w;
+        ++count;
+    }
+    return count;
+}
+
+// ------------------------------------------------------------------ Dynamic Value & Objects
+
+enum class Tag : std::uint8_t {
+    Nil,
+    Bool,
+    Int,
+    Float,
+    Str,
+    List,
+    Tuple,
+    Dict,
+    Set,
+    Func,
+    Cell,
+    Iter,
+    Range,
+    Slice,
+    File,
+    Module,
+};
+
+struct Obj {
+    virtual ~Obj() = default;
+};
+
+struct Value {
+    Tag tag = Tag::Nil;
+    union {
+        bool b;
+        std::int64_t i;
+        double f;
+    } num{false};
+    std::shared_ptr<Obj> obj;
+
+    Value() noexcept : tag(Tag::Nil) { num.i = 0; }
+
+    static Value nil() noexcept { return Value(); }
+    static Value from_bool(bool v) noexcept {
+        Value r;
+        r.tag = Tag::Bool;
+        r.num.b = v;
+        return r;
+    }
+    static Value from_int(std::int64_t v) noexcept {
+        Value r;
+        r.tag = Tag::Int;
+        r.num.i = v;
+        return r;
+    }
+    static Value from_float(double v) noexcept {
+        Value r;
+        r.tag = Tag::Float;
+        r.num.f = v;
+        return r;
+    }
+    static Value from_obj(Tag t, std::shared_ptr<Obj> ptr) noexcept {
+        Value r;
+        r.tag = t;
+        r.obj = std::move(ptr);
+        return r;
+    }
+};
+
+struct StrObj : Obj {
+    std::string text;
+    explicit StrObj(std::string s) : text(std::move(s)) {}
+};
+
+struct ListObj : Obj {
+    std::vector<Value> items;
+    ListObj() = default;
+    explicit ListObj(std::vector<Value> v) : items(std::move(v)) {}
+};
+
+struct TupleObj : Obj {
+    std::vector<Value> items;
+    TupleObj() = default;
+    explicit TupleObj(std::vector<Value> v) : items(std::move(v)) {}
+};
+
+struct DictObj : Obj {
+    std::vector<std::pair<Value, Value>> items;
+};
+
+struct SetObj : Obj {
+    std::vector<Value> items;
+};
+
+struct CellObj : Obj {
+    Value value;
+    bool initialized = false;
+    CellObj() = default;
+    CellObj(Value v, bool init) : value(std::move(v)), initialized(init) {}
+};
+
+struct RangeObj : Obj {
+    std::int64_t start = 0;
+    std::int64_t stop = 0;
+    std::int64_t step = 1;
+    RangeObj(std::int64_t a, std::int64_t b, std::int64_t c) : start(a), stop(b), step(c) {}
+};
+
+struct SliceObj : Obj {
+    bool has_start = false;
+    bool has_stop = false;
+    bool has_step = false;
+    std::int64_t start = 0;
+    std::int64_t stop = 0;
+    std::int64_t step = 1;
+};
+
+struct IterObj : Obj {
+    enum class Kind { List, Tuple, Str, Dict, Set, Range };
+    Kind kind = Kind::List;
+    Value source;
+    std::size_t index = 0;
+    RangeState range_state;
+};
+
+struct FileObj : Obj {
+    std::FILE* handle = nullptr;
+    bool closed = false;
+    ~FileObj() override {
+        if (handle != nullptr && !closed) {
+            std::fclose(handle);
+        }
+    }
+};
+
+struct ModuleObj : Obj {
+    std::string name;
+    explicit ModuleObj(std::string n) : name(std::move(n)) {}
+};
+
+using TrampolineFn = Value (*)(const std::vector<Value>& args, const std::vector<Value>& cells);
+
+struct FuncObj : Obj {
+    TrampolineFn fn = nullptr;
+    std::vector<Value> cells;
+    bool legacy = false;
+    std::size_t legacy_arity = 0;
+    std::vector<std::string> parameter_names;
+    std::vector<std::pair<std::string, Value>> defaults;
+    std::size_t positional_count = 0;
+    std::size_t positional_only_count = 0;
+    bool has_varargs = false;
+    std::string vararg_name;
+    bool has_kwargs = false;
+    std::string kwarg_name;
+};
+
+inline Value make_str(std::string s) { return Value::from_obj(Tag::Str, std::make_shared<StrObj>(std::move(s))); }
+inline Value make_list(std::vector<Value> v = {}) { return Value::from_obj(Tag::List, std::make_shared<ListObj>(std::move(v))); }
+inline Value make_tuple(std::vector<Value> v = {}) { return Value::from_obj(Tag::Tuple, std::make_shared<TupleObj>(std::move(v))); }
+inline Value make_dict() { return Value::from_obj(Tag::Dict, std::make_shared<DictObj>()); }
+inline Value make_set() { return Value::from_obj(Tag::Set, std::make_shared<SetObj>()); }
+inline Value make_cell(Value v = Value::nil(), bool init = false) {
+    return Value::from_obj(Tag::Cell, std::make_shared<CellObj>(std::move(v), init));
+}
+inline Value make_range(std::int64_t a, std::int64_t b, std::int64_t c) {
+    if (c == 0) throw Error("range() arg 3 must not be zero");
+    return Value::from_obj(Tag::Range, std::make_shared<RangeObj>(a, b, c));
+}
+inline Value make_module(std::string name) {
+    return Value::from_obj(Tag::Module, std::make_shared<ModuleObj>(std::move(name)));
+}
+
+inline StrObj& as_str(const Value& v) { return *static_cast<StrObj*>(v.obj.get()); }
+inline ListObj& as_list(const Value& v) { return *static_cast<ListObj*>(v.obj.get()); }
+inline TupleObj& as_tuple(const Value& v) { return *static_cast<TupleObj*>(v.obj.get()); }
+inline DictObj& as_dict(const Value& v) { return *static_cast<DictObj*>(v.obj.get()); }
+inline SetObj& as_set(const Value& v) { return *static_cast<SetObj*>(v.obj.get()); }
+inline CellObj& as_cell(const Value& v) { return *static_cast<CellObj*>(v.obj.get()); }
+inline RangeObj& as_range(const Value& v) { return *static_cast<RangeObj*>(v.obj.get()); }
+inline SliceObj& as_slice(const Value& v) { return *static_cast<SliceObj*>(v.obj.get()); }
+inline IterObj& as_iter(const Value& v) { return *static_cast<IterObj*>(v.obj.get()); }
+inline FileObj& as_file(const Value& v) { return *static_cast<FileObj*>(v.obj.get()); }
+inline ModuleObj& as_module(const Value& v) { return *static_cast<ModuleObj*>(v.obj.get()); }
+inline FuncObj& as_func(const Value& v) { return *static_cast<FuncObj*>(v.obj.get()); }
+
+inline bool is_number(const Value& v) noexcept {
+    return v.tag == Tag::Int || v.tag == Tag::Float || v.tag == Tag::Bool;
+}
+
+inline std::int64_t as_i64(const Value& v) {
+    switch (v.tag) {
+        case Tag::Int: return v.num.i;
+        case Tag::Bool: return v.num.b ? 1 : 0;
+        default: throw Error("TypeError: expected an integer");
+    }
+}
+
+inline double as_f64(const Value& v) {
+    switch (v.tag) {
+        case Tag::Int: return static_cast<double>(v.num.i);
+        case Tag::Float: return v.num.f;
+        case Tag::Bool: return v.num.b ? 1.0 : 0.0;
+        default: throw Error("expected a number");
+    }
+}
+
+inline bool truthy(const Value& v) noexcept {
+    switch (v.tag) {
+        case Tag::Nil: return false;
+        case Tag::Bool: return v.num.b;
+        case Tag::Int: return v.num.i != 0;
+        case Tag::Float: return v.num.f != 0.0;
+        case Tag::Str: return !as_str(v).text.empty();
+        case Tag::List: return !as_list(v).items.empty();
+        case Tag::Tuple: return !as_tuple(v).items.empty();
+        case Tag::Dict: return !as_dict(v).items.empty();
+        case Tag::Set: return !as_set(v).items.empty();
+        case Tag::Range: {
+            const auto& r = as_range(v);
+            return range_count_u64(r.start, r.stop, r.step) > 0;
+        }
+        default: return true;
+    }
+}
+
+inline bool truthy(std::int64_t v) noexcept { return v != 0; }
+inline bool truthy(double v) noexcept { return v != 0.0; }
+inline bool truthy(bool v) noexcept { return v; }
+
+// ------------------------------------------------------------------ Equality & Ordering
+
+inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
+    if (depth > 64) {
+        throw Error("maximum comparison recursion depth exceeded");
+    }
+    if (is_number(left) && is_number(right)) {
+        if (left.tag == Tag::Float && right.tag == Tag::Float) {
+            return left.num.f == right.num.f;
+        }
+        if (left.tag == Tag::Float) {
+            return compare_int_double(as_i64(right), left.num.f) == PartialOrder::Equal;
+        }
+        if (right.tag == Tag::Float) {
+            return compare_int_double(as_i64(left), right.num.f) == PartialOrder::Equal;
+        }
+        return as_i64(left) == as_i64(right);
+    }
+    if (left.tag != right.tag) return false;
+    switch (left.tag) {
+        case Tag::Nil: return true;
+        case Tag::Bool: return left.num.b == right.num.b;
+        case Tag::Int: return left.num.i == right.num.i;
+        case Tag::Float: return left.num.f == right.num.f;
+        case Tag::Str: return as_str(left).text == as_str(right).text;
+        case Tag::List:
+        case Tag::Tuple: {
+            if (left.obj.get() == right.obj.get()) return true;
+            const auto& a = left.tag == Tag::List ? as_list(left).items : as_tuple(left).items;
+            const auto& b = right.tag == Tag::List ? as_list(right).items : as_tuple(right).items;
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (!values_equal(a[i], b[i], depth + 1)) return false;
+            }
+            return true;
+        }
+        case Tag::Set: {
+            if (left.obj.get() == right.obj.get()) return true;
+            const auto& a = as_set(left).items;
+            const auto& b = as_set(right).items;
+            if (a.size() != b.size()) return false;
+            for (const auto& item : a) {
+                bool found = false;
+                for (const auto& cand : b) {
+                    if (values_equal(item, cand, depth + 1)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
+        }
+        case Tag::Dict: {
+            if (left.obj.get() == right.obj.get()) return true;
+            const auto& a = as_dict(left).items;
+            const auto& b = as_dict(right).items;
+            if (a.size() != b.size()) return false;
+            for (const auto& kv : a) {
+                bool found = false;
+                for (const auto& cand : b) {
+                    if (values_equal(kv.first, cand.first, depth + 1)
+                        && values_equal(kv.second, cand.second, depth + 1)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
+        }
+        default:
+            return left.obj.get() == right.obj.get();
+    }
+}
+
+inline PartialOrder compare_values(const Value& left, const Value& right, int depth = 0) {
+    if (depth > 64) {
+        throw Error("maximum comparison recursion depth exceeded");
+    }
+    if (is_number(left) && is_number(right)) {
+        if (left.tag == Tag::Float && right.tag == Tag::Float) {
+            if (std::isnan(left.num.f) || std::isnan(right.num.f)) return PartialOrder::Unordered;
+            return left.num.f < right.num.f ? PartialOrder::Less
+                : (left.num.f > right.num.f ? PartialOrder::Greater : PartialOrder::Equal);
+        }
+        if (left.tag == Tag::Float) {
+            const PartialOrder rev = compare_int_double(as_i64(right), left.num.f);
+            if (rev == PartialOrder::Less) return PartialOrder::Greater;
+            if (rev == PartialOrder::Greater) return PartialOrder::Less;
+            return rev;
+        }
+        if (right.tag == Tag::Float) {
+            return compare_int_double(as_i64(left), right.num.f);
+        }
+        const std::int64_t a = as_i64(left);
+        const std::int64_t b = as_i64(right);
+        return a < b ? PartialOrder::Less : (a > b ? PartialOrder::Greater : PartialOrder::Equal);
+    }
+    if (left.tag == Tag::Str && right.tag == Tag::Str) {
+        const int c = as_str(left).text.compare(as_str(right).text);
+        return c < 0 ? PartialOrder::Less : (c > 0 ? PartialOrder::Greater : PartialOrder::Equal);
+    }
+    if ((left.tag == Tag::List && right.tag == Tag::List)
+        || (left.tag == Tag::Tuple && right.tag == Tag::Tuple)) {
+        const auto& a = left.tag == Tag::List ? as_list(left).items : as_tuple(left).items;
+        const auto& b = right.tag == Tag::List ? as_list(right).items : as_tuple(right).items;
+        const std::size_t n = std::min(a.size(), b.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!values_equal(a[i], b[i], depth + 1)) {
+                return compare_values(a[i], b[i], depth + 1);
+            }
+        }
+        return a.size() < b.size() ? PartialOrder::Less
+            : (a.size() > b.size() ? PartialOrder::Greater : PartialOrder::Equal);
+    }
+    throw Error("values are not orderable");
+}
+
+// ------------------------------------------------------------------ Formatting (str / repr)
+
+inline std::string format_double(double v) {
+    if (std::isnan(v)) return "nan";
+    if (std::isinf(v)) return std::signbit(v) ? "-inf" : "inf";
+    std::ostringstream oss;
+    oss.precision(16);
+    oss << v;
+    std::string out = oss.str();
+    if (out.find('.') == std::string::npos && out.find('e') == std::string::npos && out.find('E') == std::string::npos) {
+        out += ".0";
+    }
+    return out;
+}
+
+inline std::string repr_string(const std::string& text) {
+    std::string out = "'";
+    for (unsigned char ch : text) {
+        if (ch == '\\') out += "\\\\";
+        else if (ch == '\'') out += "\\'";
+        else if (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else if (ch == '\t') out += "\\t";
+        else out.push_back(static_cast<char>(ch));
+    }
+    out += "'";
+    return out;
+}
+
+inline std::string format_value(const Value& v, bool repr_mode = false, int depth = 0) {
+    if (depth > 32) return "...";
+    switch (v.tag) {
+        case Tag::Nil: return "None";
+        case Tag::Bool: return v.num.b ? "True" : "False";
+        case Tag::Int: return std::to_string(v.num.i);
+        case Tag::Float: return format_double(v.num.f);
+        case Tag::Str: return repr_mode ? repr_string(as_str(v).text) : as_str(v).text;
+        case Tag::List: {
+            std::string out = "[";
+            const auto& items = as_list(v).items;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += format_value(items[i], true, depth + 1);
+            }
+            out += "]";
+            return out;
+        }
+        case Tag::Tuple: {
+            std::string out = "(";
+            const auto& items = as_tuple(v).items;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += format_value(items[i], true, depth + 1);
+            }
+            if (items.size() == 1) out += ",";
+            out += ")";
+            return out;
+        }
+        case Tag::Dict: {
+            std::string out = "{";
+            const auto& items = as_dict(v).items;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += format_value(items[i].first, true, depth + 1);
+                out += ": ";
+                out += format_value(items[i].second, true, depth + 1);
+            }
+            out += "}";
+            return out;
+        }
+        case Tag::Set: {
+            const auto& items = as_set(v).items;
+            if (items.empty()) return "set()";
+            std::string out = "{";
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += format_value(items[i], true, depth + 1);
+            }
+            out += "}";
+            return out;
+        }
+        case Tag::Range: {
+            const auto& r = as_range(v);
+            if (r.step == 1) {
+                return "range(" + std::to_string(r.start) + ", " + std::to_string(r.stop) + ")";
+            }
+            return "range(" + std::to_string(r.start) + ", " + std::to_string(r.stop) + ", " + std::to_string(r.step) + ")";
+        }
+        case Tag::Func: return "<function>";
+        case Tag::Cell: return "<cell>";
+        case Tag::Module: return "<module '" + as_module(v).name + "'>";
+        default: return "<object>";
+    }
+}
+
+// ------------------------------------------------------------------ Container helpers
+
+inline Value* dict_find(DictObj& d, const Value& key) {
+    for (auto& kv : d.items) {
+        if (values_equal(kv.first, key)) return &kv.second;
+    }
+    return nullptr;
+}
+
+inline void dict_set(DictObj& d, const Value& key, Value val) {
+    for (auto& kv : d.items) {
+        if (values_equal(kv.first, key)) {
+            kv.second = std::move(val);
+            return;
+        }
+    }
+    d.items.emplace_back(key, std::move(val));
+}
+
+inline void set_add(SetObj& s, const Value& item) {
+    for (const auto& existing : s.items) {
+        if (values_equal(existing, item)) return;
+    }
+    s.items.push_back(item);
+}
+
+inline bool set_contains(const SetObj& s, const Value& item) {
+    for (const auto& existing : s.items) {
+        if (values_equal(existing, item)) return true;
+    }
+    return false;
+}
+
+inline void dict_set_val(const Value& d, const Value& key, Value val) {
+    dict_set(as_dict(d), key, std::move(val));
+}
+
+inline Value make_set_from(const std::vector<Value>& items) {
+    Value res = make_set();
+    auto& s = as_set(res);
+    for (const auto& item : items) {
+        set_add(s, item);
+    }
+    return res;
+}
+
+inline Value make_closure_legacy(TrampolineFn fn, std::vector<Value> cells, std::size_t arity) {
+    auto obj = std::make_shared<FuncObj>();
+    obj->fn = fn;
+    obj->cells = std::move(cells);
+    obj->legacy = true;
+    obj->legacy_arity = arity;
+    return Value::from_obj(Tag::Func, std::move(obj));
+}
+
+inline Value make_closure(
+    TrampolineFn fn,
+    std::vector<Value> cells,
+    std::vector<std::string> parameter_names,
+    std::vector<std::pair<std::string, Value>> defaults,
+    std::size_t positional_count,
+    std::size_t positional_only_count,
+    bool has_varargs,
+    std::string vararg_name,
+    bool has_kwargs,
+    std::string kwarg_name
+) {
+    auto obj = std::make_shared<FuncObj>();
+    obj->fn = fn;
+    obj->cells = std::move(cells);
+    obj->legacy = false;
+    obj->parameter_names = std::move(parameter_names);
+    obj->defaults = std::move(defaults);
+    obj->positional_count = positional_count;
+    obj->positional_only_count = positional_only_count;
+    obj->has_varargs = has_varargs;
+    obj->vararg_name = std::move(vararg_name);
+    obj->has_kwargs = has_kwargs;
+    obj->kwarg_name = std::move(kwarg_name);
+    return Value::from_obj(Tag::Func, std::move(obj));
+}
+
+inline void store_attr(const Value&, const std::string& attr, const Value&) {
+    throw Error("setting attribute '" + attr + "' is not supported in standalone AOT; use --target=pyext");
+}
+
+inline std::size_t length_of(const Value& v) {
+    switch (v.tag) {
+        case Tag::Str: return utf8_codepoint_len(as_str(v).text);
+        case Tag::List: return as_list(v).items.size();
+        case Tag::Tuple: return as_tuple(v).items.size();
+        case Tag::Dict: return as_dict(v).items.size();
+        case Tag::Set: return as_set(v).items.size();
+        case Tag::Range: {
+            const auto& r = as_range(v);
+            const std::uint64_t cnt = range_count_u64(r.start, r.stop, r.step);
+            if (cnt > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                throw Error("OverflowError: Python int too large to convert to C ssize_t");
+            }
+            return static_cast<std::size_t>(cnt);
+        }
+        default: throw Error("object has no len()");
+    }
+}
+
+// ------------------------------------------------------------------ Iteration
+
+inline Value get_iter(const Value& iterable) {
+    auto it = std::make_shared<IterObj>();
+    it->source = iterable;
+    switch (iterable.tag) {
+        case Tag::Iter: return iterable;
+        case Tag::List: it->kind = IterObj::Kind::List; break;
+        case Tag::Tuple: it->kind = IterObj::Kind::Tuple; break;
+        case Tag::Str: it->kind = IterObj::Kind::Str; break;
+        case Tag::Dict: it->kind = IterObj::Kind::Dict; break;
+        case Tag::Set: it->kind = IterObj::Kind::Set; break;
+        case Tag::Range: {
+            it->kind = IterObj::Kind::Range;
+            const auto& r = as_range(iterable);
+            it->range_state = make_range_state(r.start, r.stop, r.step);
+            break;
+        }
+        default: throw Error("object is not iterable");
+    }
+    return Value::from_obj(Tag::Iter, std::move(it));
+}
+
+inline bool iter_next(const Value& iter_val, Value& out) {
+    if (iter_val.tag != Tag::Iter) {
+        throw Error("FOR_ITER target is not an iterator");
+    }
+    auto& it = as_iter(iter_val);
+    switch (it.kind) {
+        case IterObj::Kind::List: {
+            const auto& items = as_list(it.source).items;
+            if (it.index >= items.size()) return false;
+            out = items[it.index++];
+            return true;
+        }
+        case IterObj::Kind::Tuple: {
+            const auto& items = as_tuple(it.source).items;
+            if (it.index >= items.size()) return false;
+            out = items[it.index++];
+            return true;
+        }
+        case IterObj::Kind::Str: {
+            const auto& s = as_str(it.source).text;
+            if (it.index >= s.size()) return false;
+            const std::size_t w = utf8_char_width(s, it.index);
+            out = make_str(s.substr(it.index, w));
+            it.index += w;
+            return true;
+        }
+        case IterObj::Kind::Dict: {
+            const auto& items = as_dict(it.source).items;
+            if (it.index >= items.size()) return false;
+            out = items[it.index++].first;
+            return true;
+        }
+        case IterObj::Kind::Set: {
+            const auto& items = as_set(it.source).items;
+            if (it.index >= items.size()) return false;
+            out = items[it.index++];
+            return true;
+        }
+        case IterObj::Kind::Range: {
+            std::int64_t val = 0;
+            if (!range_next(it.range_state, val)) return false;
+            out = Value::from_int(val);
+            return true;
+        }
+    }
+    return false;
+}
+
+inline std::vector<Value> unpack_sequence(const Value& iterable, std::size_t count) {
+    Value it = get_iter(iterable);
+    std::vector<Value> out;
+    out.reserve(count);
+    Value item;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!iter_next(it, item)) {
+            throw Error("not enough values to unpack");
+        }
+        out.push_back(std::move(item));
+    }
+    if (iter_next(it, item)) {
+        throw Error("too many values to unpack");
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ Slicing & Indexing
+
+inline Value build_slice(const Value& lower, const Value& upper, const Value& step) {
+    auto s = std::make_shared<SliceObj>();
+    if (lower.tag != Tag::Nil) { s->has_start = true; s->start = as_i64(lower); }
+    if (upper.tag != Tag::Nil) { s->has_stop = true; s->stop = as_i64(upper); }
+    if (step.tag != Tag::Nil) {
+        s->has_step = true;
+        s->step = as_i64(step);
+        if (s->step == 0) throw Error("slice step cannot be zero");
+    }
+    return Value::from_obj(Tag::Slice, std::move(s));
+}
+
+inline void adjust_slice(const SliceObj& sl, std::int64_t len, std::int64_t& start, std::int64_t& stop, std::int64_t& step) noexcept {
+    step = sl.has_step ? sl.step : 1;
+    if (step > 0) {
+        start = sl.has_start ? sl.start : 0;
+        stop = sl.has_stop ? sl.stop : len;
+        if (start < 0) start += len;
+        if (stop < 0) stop += len;
+        if (start < 0) start = 0;
+        if (start > len) start = len;
+        if (stop < 0) stop = 0;
+        if (stop > len) stop = len;
+    } else {
+        start = sl.has_start ? sl.start : (len - 1);
+        stop = sl.has_stop ? sl.stop : -1;
+        if (start < 0) start += len;
+        if (sl.has_stop && stop < 0) stop += len;
+        if (start < -1) start = -1;
+        if (start >= len) start = len - 1;
+        if (stop < -1) stop = -1;
+        if (stop >= len) stop = len - 1;
+    }
+}
+
+inline Value index_get(const Value& obj, const Value& key) {
+    if (key.tag == Tag::Slice) {
+        const auto& sl = as_slice(key);
+        if (obj.tag == Tag::List || obj.tag == Tag::Tuple) {
+            const auto& src = obj.tag == Tag::List ? as_list(obj).items : as_tuple(obj).items;
+            std::int64_t start = 0, stop = 0, step = 1;
+            adjust_slice(sl, static_cast<std::int64_t>(src.size()), start, stop, step);
+            const std::uint64_t count = range_count_u64(start, stop, step);
+            std::vector<Value> out;
+            out.reserve(static_cast<std::size_t>(count));
+            std::int64_t cur = start;
+            for (std::uint64_t k = 0; k < count; ++k) {
+                out.push_back(src[static_cast<std::size_t>(cur)]);
+                if (k + 1 < count) cur += step;
+            }
+            return obj.tag == Tag::List ? make_list(std::move(out)) : make_tuple(std::move(out));
+        }
+        if (obj.tag == Tag::Str) {
+            const auto& text = as_str(obj).text;
+            std::vector<std::string> cps;
+            for (std::size_t idx = 0; idx < text.size();) {
+                const std::size_t w = utf8_char_width(text, idx);
+                cps.push_back(text.substr(idx, w));
+                idx += w;
+            }
+            std::int64_t start = 0, stop = 0, step = 1;
+            adjust_slice(sl, static_cast<std::int64_t>(cps.size()), start, stop, step);
+            const std::uint64_t count = range_count_u64(start, stop, step);
+            std::string out;
+            std::int64_t cur = start;
+            for (std::uint64_t k = 0; k < count; ++k) {
+                out += cps[static_cast<std::size_t>(cur)];
+                if (k + 1 < count) cur += step;
+            }
+            return make_str(std::move(out));
+        }
+        throw Error("object is not sliceable");
+    }
+    if (obj.tag == Tag::Dict) {
+        Value* found = dict_find(as_dict(obj), key);
+        if (found == nullptr) throw Error("KeyError: " + format_value(key, true));
+        return *found;
+    }
+    if (obj.tag == Tag::List || obj.tag == Tag::Tuple) {
+        const auto& src = obj.tag == Tag::List ? as_list(obj).items : as_tuple(obj).items;
+        std::int64_t idx = as_i64(key);
+        const auto len = static_cast<std::int64_t>(src.size());
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("index out of range");
+        return src[static_cast<std::size_t>(idx)];
+    }
+    if (obj.tag == Tag::Str) {
+        const auto& text = as_str(obj).text;
+        const auto len = static_cast<std::int64_t>(utf8_codepoint_len(text));
+        std::int64_t idx = as_i64(key);
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("string index out of range");
+        return make_str(utf8_codepoint_at(text, static_cast<std::size_t>(idx)));
+    }
+    if (obj.tag == Tag::Range) {
+        const auto& r = as_range(obj);
+        const std::uint64_t cnt = range_count_u64(r.start, r.stop, r.step);
+        const std::int64_t raw_idx = as_i64(key);
+        std::uint64_t uidx = 0;
+        if (raw_idx >= 0) {
+            uidx = static_cast<std::uint64_t>(raw_idx);
+            if (uidx >= cnt) throw Error("range object index out of range");
+        } else {
+            const std::uint64_t mag = 0ULL - static_cast<std::uint64_t>(raw_idx);
+            if (mag > cnt) throw Error("range object index out of range");
+            uidx = cnt - mag;
+        }
+        const std::uint64_t val_u = static_cast<std::uint64_t>(r.start)
+            + uidx * static_cast<std::uint64_t>(r.step);
+        return Value::from_int(static_cast<std::int64_t>(val_u));
+    }
+    throw Error("object is not subscriptable");
+}
+
+inline void index_set(const Value& obj, const Value& key, Value val) {
+    if (obj.tag == Tag::Dict) {
+        dict_set(as_dict(obj), key, std::move(val));
+        return;
+    }
+    if (obj.tag == Tag::List) {
+        auto& items = as_list(obj).items;
+        if (key.tag == Tag::Slice) {
+            const auto& sl = as_slice(key);
+            std::int64_t start = 0, stop = 0, step = 1;
+            adjust_slice(sl, static_cast<std::int64_t>(items.size()), start, stop, step);
+            Value it = get_iter(val);
+            std::vector<Value> repl;
+            Value item;
+            while (iter_next(it, item)) repl.push_back(std::move(item));
+            if (step == 1) {
+                items.erase(items.begin() + start, items.begin() + std::max(start, stop));
+                items.insert(items.begin() + start, repl.begin(), repl.end());
+                return;
+            }
+            const std::uint64_t count = range_count_u64(start, stop, step);
+            std::vector<std::size_t> positions;
+            positions.reserve(static_cast<std::size_t>(count));
+            std::int64_t cur = start;
+            for (std::uint64_t k = 0; k < count; ++k) {
+                positions.push_back(static_cast<std::size_t>(cur));
+                if (k + 1 < count) cur += step;
+            }
+            if (positions.size() != repl.size()) {
+                throw Error("attempt to assign sequence of wrong size to extended slice");
+            }
+            for (std::size_t i = 0; i < positions.size(); ++i) {
+                items[positions[i]] = std::move(repl[i]);
+            }
+            return;
+        }
+        std::int64_t idx = as_i64(key);
+        const auto len = static_cast<std::int64_t>(items.size());
+        if (idx < 0) idx += len;
+        if (idx < 0 || idx >= len) throw Error("list assignment index out of range");
+        items[static_cast<std::size_t>(idx)] = std::move(val);
+        return;
+    }
+    throw Error("object does not support item assignment");
+}
+
+inline Value list_extend(const Value& target, const Value& iterable) {
+    if (target.tag != Tag::List) throw Error("LIST_EXTEND target must be a list");
+    if (iterable.tag == Tag::List && iterable.obj.get() == target.obj.get()) {
+        auto& items = as_list(target).items;
+        const std::vector<Value> copy = items;
+        items.reserve(items.size() + copy.size());
+        items.insert(items.end(), copy.begin(), copy.end());
+        return target;
+    }
+    if (iterable.tag == Tag::Iter && as_iter(iterable).source.obj.get() == target.obj.get()) {
+        std::vector<Value> staged;
+        Value item;
+        while (iter_next(iterable, item)) staged.push_back(std::move(item));
+        auto& items = as_list(target).items;
+        items.reserve(items.size() + staged.size());
+        for (auto& v : staged) items.push_back(std::move(v));
+        return target;
+    }
+    Value it = get_iter(iterable);
+    Value item;
+    auto& items = as_list(target).items;
+    while (iter_next(it, item)) items.push_back(std::move(item));
+    return target;
+}
+
+inline Value dict_update(const Value& target, const Value& mapping, bool strict_keywords) {
+    if (target.tag != Tag::Dict) throw Error("dict target must be a dictionary");
+    if (mapping.tag != Tag::Dict) throw Error("argument after ** must be a mapping");
+    auto& dst = as_dict(target);
+    const bool aliased = (target.obj.get() == mapping.obj.get());
+    const std::vector<std::pair<Value, Value>> snapshot =
+        aliased ? dst.items : std::vector<std::pair<Value, Value>>{};
+    const auto& src_items = aliased ? snapshot : as_dict(mapping).items;
+    for (const auto& kv : src_items) {
+        if (strict_keywords) {
+            if (kv.first.tag != Tag::Str) throw Error("keywords must be strings");
+            if (dict_find(dst, kv.first) != nullptr) {
+                throw Error("got multiple values for keyword argument '" + as_str(kv.first).text + "'");
+            }
+        }
+        dict_set(dst, kv.first, kv.second);
+    }
+    return target;
+}
+
+inline Value concat_values(const std::vector<Value>& parts) {
+    if (parts.empty()) return make_str("");
+    const Tag kind = parts[0].tag;
+    if (kind == Tag::Str) {
+        std::string out;
+        for (const auto& p : parts) {
+            if (p.tag != Tag::Str) throw Error("Concat requires homogeneous types");
+            out += as_str(p).text;
+        }
+        return make_str(std::move(out));
+    }
+    if (kind == Tag::List || kind == Tag::Tuple) {
+        std::vector<Value> out;
+        for (const auto& p : parts) {
+            if (p.tag != kind) throw Error("Concat requires homogeneous types");
+            const auto& src = kind == Tag::List ? as_list(p).items : as_tuple(p).items;
+            out.insert(out.end(), src.begin(), src.end());
+        }
+        return kind == Tag::List ? make_list(std::move(out)) : make_tuple(std::move(out));
+    }
+    throw Error("Concat requires homogeneous types");
+}
+
+// ------------------------------------------------------------------ Binary & Unary Ops
+
+inline Value unary_invert(const Value& operand) {
+    if (operand.tag == Tag::Int) return Value::from_int(~operand.num.i);
+    if (operand.tag == Tag::Bool) return Value::from_int(~static_cast<std::int64_t>(operand.num.b ? 1 : 0));
+    throw Error("bad operand type for unary ~");
+}
+
+inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 = false) {
+    if (op == 6) return Value::from_bool(values_equal(left, right));
+    if (op == 9) return Value::from_bool(!values_equal(left, right));
+    if (op == 7) return Value::from_bool(compare_values(left, right) == PartialOrder::Less);
+    if (op == 8) return Value::from_bool(compare_values(left, right) == PartialOrder::Greater);
+    if (op == 10) {
+        const auto ord = compare_values(left, right);
+        return Value::from_bool(ord == PartialOrder::Less || ord == PartialOrder::Equal);
+    }
+    if (op == 11) {
+        const auto ord = compare_values(left, right);
+        return Value::from_bool(ord == PartialOrder::Greater || ord == PartialOrder::Equal);
+    }
+    if (op == 12 || op == 13) {
+        bool found = false;
+        switch (right.tag) {
+            case Tag::Str:
+                if (left.tag != Tag::Str) throw Error("'in <string>' requires string as left operand");
+                found = as_str(right).text.find(as_str(left).text) != std::string::npos;
+                break;
+            case Tag::List:
+                for (const auto& x : as_list(right).items) if (values_equal(x, left)) { found = true; break; }
+                break;
+            case Tag::Tuple:
+                for (const auto& x : as_tuple(right).items) if (values_equal(x, left)) { found = true; break; }
+                break;
+            case Tag::Dict:
+                found = dict_find(as_dict(right), left) != nullptr;
+                break;
+            case Tag::Set:
+                found = set_contains(as_set(right), left);
+                break;
+            case Tag::Range: {
+                if (left.tag == Tag::Int || left.tag == Tag::Bool
+                    || (left.tag == Tag::Float && std::isfinite(left.num.f) && std::trunc(left.num.f) == left.num.f
+                        && left.num.f >= -9223372036854775808.0 && left.num.f < 9223372036854775808.0)) {
+                    const std::int64_t needle =
+                        left.tag == Tag::Float ? double_to_i64_checked(left.num.f) : as_i64(left);
+                    const auto& r = as_range(right);
+                    if (r.step > 0) {
+                        if (needle >= r.start && needle < r.stop) {
+                            found = (static_cast<std::uint64_t>(needle) - static_cast<std::uint64_t>(r.start))
+                                % static_cast<std::uint64_t>(r.step) == 0;
+                        }
+                    } else {
+                        if (needle <= r.start && needle > r.stop) {
+                            found = (static_cast<std::uint64_t>(r.start) - static_cast<std::uint64_t>(needle))
+                                % (0ULL - static_cast<std::uint64_t>(r.step)) == 0;
+                        }
+                    }
+                }
+                break;
+            }
+            default: throw Error("'in' is not supported for this value");
+        }
+        return Value::from_bool(op == 12 ? found : !found);
+    }
+    if (op == 14 || op == 15) {
+        bool identical = (left.tag == right.tag);
+        if (identical) {
+            switch (left.tag) {
+                case Tag::Nil: break;
+                case Tag::Bool: identical = left.num.b == right.num.b; break;
+                case Tag::Int: identical = left.num.i == right.num.i; break;
+                case Tag::Float:
+                    identical = left.num.f == right.num.f && std::signbit(left.num.f) == std::signbit(right.num.f);
+                    break;
+                default: identical = left.obj.get() == right.obj.get(); break;
+            }
+        }
+        return Value::from_bool(op == 14 ? identical : !identical);
+    }
+    if (op >= 18 && op <= 22) {
+        if (left.tag == Tag::Set && right.tag == Tag::Set && (op == 20 || op == 21 || op == 22)) {
+            Value res = make_set();
+            auto& out = as_set(res);
+            const auto& lhs = as_set(left);
+            const auto& rhs = as_set(right);
+            if (op == 20) {
+                for (const auto& item : lhs.items) if (set_contains(rhs, item)) set_add(out, item);
+            } else if (op == 21) {
+                for (const auto& item : lhs.items) set_add(out, item);
+                for (const auto& item : rhs.items) set_add(out, item);
+            } else {
+                for (const auto& item : lhs.items) if (!set_contains(rhs, item)) set_add(out, item);
+                for (const auto& item : rhs.items) if (!set_contains(lhs, item)) set_add(out, item);
+            }
+            return res;
+        }
+        if ((left.tag != Tag::Int && left.tag != Tag::Bool) || (right.tag != Tag::Int && right.tag != Tag::Bool)) {
+            throw Error("unsupported operands for bitwise operation");
+        }
+        const std::int64_t a = as_i64(left);
+        const std::int64_t b = as_i64(right);
+        switch (op) {
+            case 18: return Value::from_int(lshift_checked(a, b));
+            case 19: return Value::from_int(rshift_i64(a, b));
+            case 20: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b && right.num.b) : Value::from_int(a & b);
+            case 21: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b || right.num.b) : Value::from_int(a | b);
+            case 22: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b != right.num.b) : Value::from_int(a ^ b);
+            default: break;
+        }
+    }
+    if (op == 1) {
+        if (left.tag == Tag::Str && right.tag == Tag::Str) {
+            return make_str(as_str(left).text + as_str(right).text);
+        }
+        if (left.tag == Tag::List && right.tag == Tag::List) {
+            auto out = as_list(left).items;
+            const auto& rhs = as_list(right).items;
+            out.insert(out.end(), rhs.begin(), rhs.end());
+            return make_list(std::move(out));
+        }
+        if (left.tag == Tag::Tuple && right.tag == Tag::Tuple) {
+            auto out = as_tuple(left).items;
+            const auto& rhs = as_tuple(right).items;
+            out.insert(out.end(), rhs.begin(), rhs.end());
+            return make_tuple(std::move(out));
+        }
+    }
+    if (op == 2 && left.tag == Tag::Set && right.tag == Tag::Set) {
+        Value res = make_set();
+        auto& out = as_set(res);
+        const auto& rhs = as_set(right);
+        for (const auto& item : as_set(left).items) {
+            if (!set_contains(rhs, item)) set_add(out, item);
+        }
+        return res;
+    }
+    if (op == 3) {
+        const auto repeat_seq = [](const Value& seq, std::int64_t count) -> Value {
+            if (seq.tag == Tag::Str) {
+                std::string out;
+                const auto& s = as_str(seq).text;
+                if (count > 0 && !s.empty()) {
+                    const auto ucount = static_cast<std::uint64_t>(count);
+                    if (ucount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / s.size())) {
+                        throw Error("OverflowError: repeated string is too long");
+                    }
+                    out.reserve(s.size() * static_cast<std::size_t>(ucount));
+                    for (std::int64_t i = 0; i < count; ++i) out += s;
+                }
+                return make_str(std::move(out));
+            }
+            if (seq.tag == Tag::List || seq.tag == Tag::Tuple) {
+                const auto& src = seq.tag == Tag::List ? as_list(seq).items : as_tuple(seq).items;
+                std::vector<Value> out;
+                if (count > 0 && !src.empty()) {
+                    const auto ucount = static_cast<std::uint64_t>(count);
+                    if (ucount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / src.size())) {
+                        throw Error("OverflowError: repeated sequence is too long");
+                    }
+                    out.reserve(src.size() * static_cast<std::size_t>(ucount));
+                    for (std::int64_t i = 0; i < count; ++i) out.insert(out.end(), src.begin(), src.end());
+                }
+                return seq.tag == Tag::List ? make_list(std::move(out)) : make_tuple(std::move(out));
+            }
+            throw Error("unsupported sequence repetition");
+        };
+        if ((left.tag == Tag::Str || left.tag == Tag::List || left.tag == Tag::Tuple)
+            && (right.tag == Tag::Int || right.tag == Tag::Bool)) {
+            return repeat_seq(left, as_i64(right));
+        }
+        if ((right.tag == Tag::Str || right.tag == Tag::List || right.tag == Tag::Tuple)
+            && (left.tag == Tag::Int || left.tag == Tag::Bool)) {
+            return repeat_seq(right, as_i64(left));
+        }
+    }
+    if (!is_number(left) || !is_number(right)) {
+        throw Error("unsupported operands for arithmetic");
+    }
+    if (left.tag != Tag::Float && right.tag != Tag::Float) {
+        const std::int64_t a = as_i64(left);
+        const std::int64_t b = as_i64(right);
+        switch (op) {
+            case 1: return Value::from_int(fast_i64 ? add_fast(a, b) : add_checked(a, b));
+            case 2: return Value::from_int(fast_i64 ? sub_fast(a, b) : sub_checked(a, b));
+            case 3: return Value::from_int(fast_i64 ? mul_fast(a, b) : mul_checked(a, b));
+            case 4: return Value::from_float(truediv_i64(a, b));
+            case 5: return Value::from_int(mod_i64(a, b));
+            case 16: return Value::from_int(floordiv_i64(a, b));
+            case 17: {
+                if (b < 0) {
+                    if (a == 0) throw Error("0.0 cannot be raised to a negative power");
+                    return Value::from_float(std::pow(static_cast<double>(a), static_cast<double>(b)));
+                }
+                std::int64_t result = 1;
+                std::int64_t base = a;
+                std::int64_t exp = b;
+                while (exp > 0) {
+                    if (exp & 1) result = fast_i64 ? mul_fast(result, base) : mul_checked(result, base);
+                    exp >>= 1;
+                    if (exp > 0) base = fast_i64 ? mul_fast(base, base) : mul_checked(base, base);
+                }
+                return Value::from_int(result);
+            }
+            default: break;
+        }
+    }
+    const double a = as_f64(left);
+    const double b = as_f64(right);
+    switch (op) {
+        case 1: return Value::from_float(a + b);
+        case 2: return Value::from_float(a - b);
+        case 3: return Value::from_float(a * b);
+        case 4: return Value::from_float(truediv_f64(a, b));
+        case 5: {
+            if (b == 0.0) throw Error("float modulo by zero");
+            double r = std::fmod(a, b);
+            if (r != 0.0 && ((r < 0.0) != (b < 0.0))) r += b;
+            return Value::from_float(r);
+        }
+        case 16: {
+            if (b == 0.0) throw Error("float floor division by zero");
+            return Value::from_float(std::floor(a / b));
+        }
+        case 17: {
+            if (a == 0.0 && b < 0.0) throw Error("0.0 cannot be raised to a negative power");
+            return Value::from_float(std::pow(a, b));
+        }
+        default: throw Error("unsupported operator");
+    }
+}
+
+// ------------------------------------------------------------------ Builtins
+
+inline Value builtin_print(
+    const std::vector<Value>& args,
+    const std::vector<std::pair<std::string, Value>>& kwargs = {}
+) {
+    std::string sep = " ";
+    std::string end = "\n";
+    for (const auto& kv : kwargs) {
+        if (kv.first == "sep") {
+            if (kv.second.tag != Tag::Nil) sep = format_value(kv.second);
+        } else if (kv.first == "end") {
+            if (kv.second.tag != Tag::Nil) end = format_value(kv.second);
+        } else {
+            throw Error("print() got an unexpected keyword argument '" + kv.first + "'");
+        }
+    }
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) std::cout << sep;
+        std::cout << format_value(args[i]);
+    }
+    std::cout << end;
+    return Value::nil();
+}
+
+inline Value builtin_int(const std::vector<Value>& args) {
+    if (args.empty()) return Value::from_int(0);
+    if (args.size() == 1) {
+        const auto& v = args[0];
+        if (v.tag == Tag::Int) return v;
+        if (v.tag == Tag::Bool) return Value::from_int(v.num.b ? 1 : 0);
+        if (v.tag == Tag::Float) return Value::from_int(double_to_i64_checked(v.num.f));
+        if (v.tag == Tag::Str) {
+            const std::string& s = as_str(v).text;
+            std::size_t pos = 0;
+            while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+            std::size_t end_ws = s.size();
+            while (end_ws > pos && std::isspace(static_cast<unsigned char>(s[end_ws - 1]))) --end_ws;
+            if (pos >= end_ws) throw Error("invalid literal for int()");
+            const std::string trimmed = s.substr(pos, end_ws - pos);
+            char* endptr = nullptr;
+            errno = 0;
+            const long long parsed = std::strtoll(trimmed.c_str(), &endptr, 10);
+            if (errno != 0 || endptr != trimmed.c_str() + trimmed.size()) {
+                throw Error("invalid literal for int() with base 10");
+            }
+            return Value::from_int(static_cast<std::int64_t>(parsed));
+        }
+        throw Error("int() argument must be a string or number");
+    }
+    if (args.size() == 2) {
+        if (args[0].tag != Tag::Str) throw Error("int() can't convert non-string with explicit base");
+        const int base = static_cast<int>(as_i64(args[1]));
+        if (base != 0 && (base < 2 || base > 36)) throw Error("int() base must be >= 2 and <= 36, or 0");
+        const std::string& s = as_str(args[0]).text;
+        char* endptr = nullptr;
+        errno = 0;
+        const long long parsed = std::strtoll(s.c_str(), &endptr, base);
+        if (endptr == nullptr || endptr == s.c_str()) throw Error("invalid literal for int()");
+        while (*endptr != '\0' && std::isspace(static_cast<unsigned char>(*endptr))) ++endptr;
+        if (errno != 0 || static_cast<std::size_t>(endptr - s.c_str()) != s.size()) {
+            throw Error("invalid literal for int()");
+        }
+        return Value::from_int(static_cast<std::int64_t>(parsed));
+    }
+    throw Error("int() takes at most 2 arguments");
+}
+
+inline Value builtin_float(const std::vector<Value>& args) {
+    if (args.empty()) return Value::from_float(0.0);
+    if (args.size() != 1) throw Error("float() takes at most 1 argument");
+    const auto& v = args[0];
+    if (is_number(v)) return Value::from_float(as_f64(v));
+    if (v.tag == Tag::Str) {
+        const std::string& s = as_str(v).text;
+        char* endptr = nullptr;
+        errno = 0;
+        const double parsed = std::strtod(s.c_str(), &endptr);
+        if (endptr == nullptr || endptr == s.c_str()) throw Error("could not convert string to float");
+        while (*endptr != '\0' && std::isspace(static_cast<unsigned char>(*endptr))) ++endptr;
+        if (errno != 0 || static_cast<std::size_t>(endptr - s.c_str()) != s.size()) {
+            throw Error("could not convert string to float");
+        }
+        return Value::from_float(parsed);
+    }
+    throw Error("float() argument must be a string or number");
+}
+
+inline Value call_builtin(
+    int id,
+    const std::vector<Value>& args,
+    const std::vector<std::pair<std::string, Value>>& kwargs = {}
+) {
+    switch (id) {
+        case 0: return builtin_print(args, kwargs);
+        case 1: {
+            if (!args.empty()) std::cout << format_value(args[0]) << std::flush;
+            std::string line;
+            if (!std::getline(std::cin, line)) return make_str("");
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            return make_str(std::move(line));
+        }
+        case 2: {
+            if (args.size() != 1) throw Error("len() takes exactly one argument");
+            return Value::from_int(static_cast<std::int64_t>(length_of(args[0])));
+        }
+        case 3: return builtin_int(args);
+        case 4: return builtin_float(args);
+        case 5: {
+            if (args.empty()) return make_str("");
+            return make_str(format_value(args[0], false));
+        }
+        case 6: {
+            if (args.empty()) return Value::from_bool(false);
+            return Value::from_bool(truthy(args[0]));
+        }
+        case 7: {
+            if (args.size() != 1) throw Error("abs() takes exactly one argument");
+            if (args[0].tag == Tag::Int) {
+                if (args[0].num.i == std::numeric_limits<std::int64_t>::min()) throw Error("integer overflow");
+                return Value::from_int(args[0].num.i < 0 ? -args[0].num.i : args[0].num.i);
+            }
+            if (args[0].tag == Tag::Bool) return Value::from_int(args[0].num.b ? 1 : 0);
+            if (args[0].tag == Tag::Float) return Value::from_float(std::fabs(args[0].num.f));
+            throw Error("bad operand type for abs()");
+        }
+        case 8: {
+            if (args.size() == 1) return make_range(0, as_i64(args[0]), 1);
+            if (args.size() == 2) return make_range(as_i64(args[0]), as_i64(args[1]), 1);
+            if (args.size() == 3) return make_range(as_i64(args[0]), as_i64(args[1]), as_i64(args[2]));
+            throw Error("range() expects 1 to 3 arguments");
+        }
+        case 9: {
+            if (args.size() != 1) throw Error("type() takes 1 argument in standalone AOT");
+            switch (args[0].tag) {
+                case Tag::Nil: return make_str("NoneType");
+                case Tag::Bool: return make_str("bool");
+                case Tag::Int: return make_str("int");
+                case Tag::Float: return make_str("float");
+                case Tag::Str: return make_str("str");
+                case Tag::List: return make_str("list");
+                case Tag::Tuple: return make_str("tuple");
+                case Tag::Dict: return make_str("dict");
+                case Tag::Set: return make_str("set");
+                case Tag::Func: return make_str("function");
+                case Tag::Range: return make_str("range");
+                default: return make_str("object");
+            }
+        }
+        case 10: {
+            if (args.empty() || args[0].tag != Tag::Str) throw Error("open() expects a path string");
+            std::string mode = "r";
+            if (args.size() >= 2 && args[1].tag == Tag::Str) mode = as_str(args[1]).text;
+            auto f = std::make_shared<FileObj>();
+            f->handle = std::fopen(as_str(args[0]).text.c_str(), mode.c_str());
+            if (f->handle == nullptr) throw Error("failed to open file: " + as_str(args[0]).text);
+            return Value::from_obj(Tag::File, std::move(f));
+        }
+        case 13: {
+            if (args.size() != 1) throw Error("callable() takes exactly one argument");
+            return Value::from_bool(args[0].tag == Tag::Func);
+        }
+        case 14: {
+            if (args.size() != 1) throw Error("repr() takes exactly one argument");
+            return make_str(format_value(args[0], true));
+        }
+        case 16: {
+            Value res = make_set();
+            if (!args.empty()) {
+                Value it = get_iter(args[0]);
+                Value item;
+                while (iter_next(it, item)) set_add(as_set(res), item);
+            }
+            return res;
+        }
+        case 17: return Value::from_float(sqrt_checked(as_f64(args.at(0))));
+        case 18: return Value::from_float(std::sin(as_f64(args.at(0))));
+        case 19: return Value::from_float(std::cos(as_f64(args.at(0))));
+        case 20: return Value::from_float(std::tan(as_f64(args.at(0))));
+        case 21: return Value::from_int(double_to_i64_checked(std::floor(as_f64(args.at(0)))));
+        case 22: return Value::from_int(double_to_i64_checked(std::ceil(as_f64(args.at(0)))));
+        case 23: return Value::from_float(std::fabs(as_f64(args.at(0))));
+        case 24: return Value::from_float(std::exp(as_f64(args.at(0))));
+        case 25: return Value::from_float(log_checked(as_f64(args.at(0))));
+        case 30: {
+            int code = 0;
+            if (!args.empty() && args[0].tag != Tag::Nil) code = static_cast<int>(as_i64(args[0]));
+            throw ExitSignal{code};
+        }
+        default:
+            throw Error("builtin id " + std::to_string(id) + " is not supported in standalone AOT; use --target=pyext");
+    }
+}
+
+// ------------------------------------------------------------------ Methods
+
+inline Value call_method(const Value& recv, const std::string& method, const std::vector<Value>& args) {
+    if (recv.tag == Tag::Module) {
+        const std::string& m = as_module(recv).name;
+        if (m == "math") {
+            if (method == "sqrt") return call_builtin(17, args);
+            if (method == "sin") return call_builtin(18, args);
+            if (method == "cos") return call_builtin(19, args);
+            if (method == "tan") return call_builtin(20, args);
+            if (method == "floor") return call_builtin(21, args);
+            if (method == "ceil") return call_builtin(22, args);
+            if (method == "fabs") return call_builtin(23, args);
+            if (method == "exp") return call_builtin(24, args);
+            if (method == "log") return call_builtin(25, args);
+        }
+        throw Error("unsupported module method '" + m + "." + method + "' in standalone AOT");
+    }
+    if (recv.tag == Tag::List) {
+        auto& items = as_list(recv).items;
+        if (method == "append") {
+            if (args.size() != 1) throw Error("list.append() takes exactly one argument");
+            items.push_back(args[0]);
+            return Value::nil();
+        }
+        if (method == "pop") {
+            if (items.empty()) throw Error("pop from empty list");
+            std::int64_t idx = args.empty() ? static_cast<std::int64_t>(items.size()) - 1 : as_i64(args[0]);
+            if (idx < 0) idx += static_cast<std::int64_t>(items.size());
+            if (idx < 0 || idx >= static_cast<std::int64_t>(items.size())) throw Error("pop index out of range");
+            Value out = std::move(items[static_cast<std::size_t>(idx)]);
+            items.erase(items.begin() + idx);
+            return out;
+        }
+        if (method == "extend") {
+            if (args.size() != 1) throw Error("list.extend() takes exactly one argument");
+            list_extend(recv, args[0]);
+            return Value::nil();
+        }
+        if (method == "insert") {
+            if (args.size() != 2) throw Error("list.insert() takes 2 arguments");
+            std::int64_t idx = as_i64(args[0]);
+            const auto len = static_cast<std::int64_t>(items.size());
+            if (idx < 0) idx += len;
+            if (idx < 0) idx = 0;
+            if (idx > len) idx = len;
+            items.insert(items.begin() + idx, args[1]);
+            return Value::nil();
+        }
+        if (method == "clear") { items.clear(); return Value::nil(); }
+        if (method == "copy") return make_list(items);
+        if (method == "reverse") { std::reverse(items.begin(), items.end()); return Value::nil(); }
+        if (method == "count") {
+            if (args.size() != 1) throw Error("list.count() takes 1 argument");
+            std::int64_t n = 0;
+            for (const auto& x : items) if (values_equal(x, args[0])) ++n;
+            return Value::from_int(n);
+        }
+        if (method == "index") {
+            if (args.empty()) throw Error("list.index() takes at least 1 argument");
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (values_equal(items[i], args[0])) return Value::from_int(static_cast<std::int64_t>(i));
+            }
+            throw Error("value is not in list");
+        }
+        if (method == "sort") {
+            // Stable bottom-up merge sort: safe even with partial-order values (e.g. NaN)
+            // without violating std::stable_sort's strict-weak-ordering precondition.
+            const std::size_t n = items.size();
+            if (n > 1) {
+                std::vector<Value> buf(n);
+                for (std::size_t width = 1; width < n; width *= 2) {
+                    for (std::size_t left = 0; left < n; left += 2 * width) {
+                        const std::size_t mid = std::min(left + width, n);
+                        const std::size_t right = std::min(left + 2 * width, n);
+                        std::size_t i = left, j = mid, k = left;
+                        while (i < mid && j < right) {
+                            if (compare_values(items[j], items[i]) == PartialOrder::Less) {
+                                buf[k++] = std::move(items[j++]);
+                            } else {
+                                buf[k++] = std::move(items[i++]);
+                            }
+                        }
+                        while (i < mid) buf[k++] = std::move(items[i++]);
+                        while (j < right) buf[k++] = std::move(items[j++]);
+                        for (std::size_t idx = left; idx < right; ++idx) {
+                            items[idx] = std::move(buf[idx]);
+                        }
+                    }
+                }
+            }
+            return Value::nil();
+        }
+        throw Error("unsupported list method '" + method + "'");
+    }
+    if (recv.tag == Tag::Str) {
+        const std::string& text = as_str(recv).text;
+        if (method == "find") {
+            if (args.empty() || args[0].tag != Tag::Str) throw Error("str.find() requires str");
+            const std::string& sub = as_str(args[0]).text;
+            const auto cp_len = static_cast<std::int64_t>(utf8_codepoint_len(text));
+            std::int64_t start_cp = args.size() >= 2 ? as_i64(args[1]) : 0;
+            std::int64_t end_cp = args.size() >= 3 ? as_i64(args[2]) : cp_len;
+            if (start_cp < 0) start_cp = std::max<std::int64_t>(0, start_cp + cp_len);
+            if (end_cp < 0) end_cp = std::max<std::int64_t>(0, end_cp + cp_len);
+            start_cp = std::min(start_cp, cp_len);
+            end_cp = std::min(end_cp, cp_len);
+            if (start_cp > end_cp) return Value::from_int(-1);
+            const std::size_t start_b = utf8_cp_to_byte(text, static_cast<std::size_t>(start_cp));
+            const std::size_t end_b = utf8_cp_to_byte(text, static_cast<std::size_t>(end_cp));
+            const std::size_t found = text.find(sub, start_b);
+            if (found == std::string::npos || found + sub.size() > end_b) return Value::from_int(-1);
+            return Value::from_int(static_cast<std::int64_t>(utf8_byte_to_cp(text, found)));
+        }
+        if (method == "startswith") {
+            if (args.size() != 1 || args[0].tag != Tag::Str) throw Error("startswith() requires str");
+            const std::string& p = as_str(args[0]).text;
+            return Value::from_bool(text.size() >= p.size() && text.compare(0, p.size(), p) == 0);
+        }
+        if (method == "endswith") {
+            if (args.size() != 1 || args[0].tag != Tag::Str) throw Error("endswith() requires str");
+            const std::string& p = as_str(args[0]).text;
+            return Value::from_bool(text.size() >= p.size() && text.compare(text.size() - p.size(), p.size(), p) == 0);
+        }
+        if (method == "upper" || method == "lower") {
+            std::string out = text;
+            for (char& ch : out) {
+                const auto uc = static_cast<unsigned char>(ch);
+                ch = static_cast<char>(method == "upper" ? std::toupper(uc) : std::tolower(uc));
+            }
+            return make_str(std::move(out));
+        }
+        if (method == "strip" || method == "lstrip" || method == "rstrip") {
+            if (!args.empty() && args[0].tag != Tag::Nil && args[0].tag != Tag::Str) {
+                throw Error("TypeError: strip arg must be None or str");
+            }
+            const bool has_chars = !args.empty() && args[0].tag != Tag::Nil;
+            const std::string chars_str = has_chars ? as_str(args[0]).text : " \t\r\n\v\f";
+            std::vector<std::string> char_cps;
+            for (std::size_t ci = 0; ci < chars_str.size();) {
+                const std::size_t cw = utf8_char_width(chars_str, ci);
+                char_cps.push_back(chars_str.substr(ci, cw));
+                ci += cw;
+            }
+            const auto in_chars = [&](const std::string& cp) -> bool {
+                for (const auto& c : char_cps) {
+                    if (c == cp) return true;
+                }
+                return false;
+            };
+            std::vector<std::string> cps;
+            for (std::size_t idx = 0; idx < text.size();) {
+                const std::size_t w = utf8_char_width(text, idx);
+                cps.push_back(text.substr(idx, w));
+                idx += w;
+            }
+            std::size_t lo = 0;
+            std::size_t hi = cps.size();
+            if (method != "rstrip") {
+                while (lo < hi && in_chars(cps[lo])) ++lo;
+            }
+            if (method != "lstrip") {
+                while (hi > lo && in_chars(cps[hi - 1])) --hi;
+            }
+            std::string out;
+            for (std::size_t idx = lo; idx < hi; ++idx) out += cps[idx];
+            return make_str(std::move(out));
+        }
+        if (method == "split") {
+            std::vector<Value> parts;
+            std::int64_t maxsplit = args.size() >= 2 ? as_i64(args[1]) : -1;
+            if (args.empty() || args[0].tag == Tag::Nil) {
+                std::size_t i = 0;
+                while (i < text.size()) {
+                    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+                    if (i >= text.size()) break;
+                    if (maxsplit == 0) {
+                        parts.push_back(make_str(text.substr(i)));
+                        break;
+                    }
+                    std::size_t j = i;
+                    while (j < text.size() && !std::isspace(static_cast<unsigned char>(text[j]))) ++j;
+                    parts.push_back(make_str(text.substr(i, j - i)));
+                    i = j;
+                    if (maxsplit > 0) --maxsplit;
+                }
+                return make_list(std::move(parts));
+            }
+            if (args[0].tag != Tag::Str) {
+                throw Error("TypeError: must be str or None");
+            }
+            const std::string& sep = as_str(args[0]).text;
+            if (sep.empty()) throw Error("empty separator");
+            std::size_t start = 0;
+            while (true) {
+                if (maxsplit == 0) break;
+                const std::size_t pos = text.find(sep, start);
+                if (pos == std::string::npos) break;
+                parts.push_back(make_str(text.substr(start, pos - start)));
+                start = pos + sep.size();
+                if (maxsplit > 0) --maxsplit;
+            }
+            parts.push_back(make_str(text.substr(start)));
+            return make_list(std::move(parts));
+        }
+        if (method == "join") {
+            if (args.size() != 1) throw Error("str.join() takes 1 argument");
+            Value it = get_iter(args[0]);
+            Value item;
+            std::string out;
+            bool first = true;
+            while (iter_next(it, item)) {
+                if (item.tag != Tag::Str) throw Error("str.join() expects str elements");
+                if (!first) out += text;
+                first = false;
+                out += as_str(item).text;
+            }
+            return make_str(std::move(out));
+        }
+        if (method == "replace") {
+            if (args.size() < 2 || args[0].tag != Tag::Str || args[1].tag != Tag::Str) {
+                throw Error("str.replace() requires old and new strings");
+            }
+            const std::string& old_s = as_str(args[0]).text;
+            const std::string& new_s = as_str(args[1]).text;
+            std::int64_t count = args.size() >= 3 ? as_i64(args[2]) : -1;
+            if (old_s.empty()) {
+                std::string out;
+                std::size_t idx = 0;
+                while (idx < text.size()) {
+                    if (count != 0) {
+                        out += new_s;
+                        if (count > 0) --count;
+                    }
+                    const std::size_t w = utf8_char_width(text, idx);
+                    out.append(text, idx, w);
+                    idx += w;
+                }
+                if (count != 0) out += new_s;
+                return make_str(std::move(out));
+            }
+            std::string out;
+            std::size_t pos = 0;
+            while (pos < text.size()) {
+                if (count == 0) {
+                    out.append(text, pos, text.size() - pos);
+                    break;
+                }
+                const std::size_t found = text.find(old_s, pos);
+                if (found == std::string::npos) {
+                    out.append(text, pos, text.size() - pos);
+                    break;
+                }
+                out.append(text, pos, found - pos);
+                out += new_s;
+                pos = found + old_s.size();
+                if (count > 0) --count;
+            }
+            return make_str(std::move(out));
+        }
+        if (method == "count") {
+            if (args.size() != 1 || args[0].tag != Tag::Str) throw Error("str.count() requires str");
+            const std::string& sub = as_str(args[0]).text;
+            if (sub.empty()) return Value::from_int(static_cast<std::int64_t>(utf8_codepoint_len(text)) + 1);
+            std::int64_t n = 0;
+            std::size_t pos = 0;
+            while ((pos = text.find(sub, pos)) != std::string::npos) {
+                ++n;
+                pos += sub.size();
+            }
+            return Value::from_int(n);
+        }
+        throw Error("unsupported str method '" + method + "'");
+    }
+    if (recv.tag == Tag::Dict) {
+        auto& d = as_dict(recv);
+        if (method == "get") {
+            if (args.empty()) throw Error("dict.get() takes at least 1 argument");
+            Value* found = dict_find(d, args[0]);
+            if (found != nullptr) return *found;
+            return args.size() >= 2 ? args[1] : Value::nil();
+        }
+        if (method == "keys") {
+            std::vector<Value> out;
+            for (const auto& kv : d.items) out.push_back(kv.first);
+            return make_list(std::move(out));
+        }
+        if (method == "values") {
+            std::vector<Value> out;
+            for (const auto& kv : d.items) out.push_back(kv.second);
+            return make_list(std::move(out));
+        }
+        if (method == "items") {
+            std::vector<Value> out;
+            for (const auto& kv : d.items) out.push_back(make_tuple({kv.first, kv.second}));
+            return make_list(std::move(out));
+        }
+        if (method == "pop") {
+            if (args.empty()) throw Error("dict.pop() takes at least 1 argument");
+            for (auto it = d.items.begin(); it != d.items.end(); ++it) {
+                if (values_equal(it->first, args[0])) {
+                    Value out = std::move(it->second);
+                    d.items.erase(it);
+                    return out;
+                }
+            }
+            if (args.size() >= 2) return args[1];
+            throw Error("KeyError");
+        }
+        if (method == "update") {
+            if (args.size() == 1) dict_update(recv, args[0], false);
+            return Value::nil();
+        }
+        if (method == "clear") { d.items.clear(); return Value::nil(); }
+        if (method == "copy") {
+            Value out = make_dict();
+            as_dict(out).items = d.items;
+            return out;
+        }
+        throw Error("unsupported dict method '" + method + "'");
+    }
+    if (recv.tag == Tag::Set) {
+        auto& s = as_set(recv);
+        if (method == "add") {
+            if (args.size() != 1) throw Error("set.add() takes 1 argument");
+            set_add(s, args[0]);
+            return Value::nil();
+        }
+        if (method == "discard" || method == "remove") {
+            if (args.size() != 1) throw Error("set method takes 1 argument");
+            for (auto it = s.items.begin(); it != s.items.end(); ++it) {
+                if (values_equal(*it, args[0])) {
+                    s.items.erase(it);
+                    return Value::nil();
+                }
+            }
+            if (method == "remove") throw Error("KeyError");
+            return Value::nil();
+        }
+        if (method == "clear") { s.items.clear(); return Value::nil(); }
+        if (method == "copy") {
+            Value out = make_set();
+            as_set(out).items = s.items;
+            return out;
+        }
+        throw Error("unsupported set method '" + method + "'");
+    }
+    if (recv.tag == Tag::File) {
+        auto& f = as_file(recv);
+        if (method == "close") {
+            if (f.handle != nullptr && !f.closed) {
+                std::fclose(f.handle);
+                f.closed = true;
+            }
+            return Value::nil();
+        }
+        if (f.handle == nullptr || f.closed) throw Error("I/O operation on closed file");
+        if (method == "write") {
+            if (args.size() != 1 || args[0].tag != Tag::Str) throw Error("file.write() requires str");
+            const std::string& text = as_str(args[0]).text;
+            std::fwrite(text.data(), 1, text.size(), f.handle);
+            return Value::from_int(static_cast<std::int64_t>(utf8_codepoint_len(text)));
+        }
+        if (method == "read") {
+            std::string out;
+            char buf[4096];
+            while (true) {
+                const std::size_t n = std::fread(buf, 1, sizeof(buf), f.handle);
+                if (n == 0) break;
+                out.append(buf, n);
+            }
+            return make_str(std::move(out));
+        }
+        if (method == "readline") {
+            std::string out;
+            int ch = 0;
+            while ((ch = std::fgetc(f.handle)) != EOF) {
+                out.push_back(static_cast<char>(ch));
+                if (ch == '\n') break;
+            }
+            return make_str(std::move(out));
+        }
+        throw Error("unsupported file method '" + method + "'");
+    }
+    throw Error("cannot call method '" + method + "' on this value");
+}
+
+inline Value get_attr(const Value& recv, const std::string& attr) {
+    if (recv.tag == Tag::Module && as_module(recv).name == "math") {
+        if (attr == "pi") return Value::from_float(3.14159265358979323846);
+        if (attr == "e") return Value::from_float(2.71828182845904523536);
+        if (attr == "inf") return Value::from_float(std::numeric_limits<double>::infinity());
+        if (attr == "nan") return Value::from_float(std::numeric_limits<double>::quiet_NaN());
+        if (attr == "tau") return Value::from_float(6.28318530717958647692);
+    }
+    throw Error("attribute '" + attr + "' is not supported in standalone AOT; use --target=pyext");
+}
+
+// ------------------------------------------------------------------ Closure Invocation
+
+inline Value call_obj(
+    const Value& callee,
+    const std::vector<Value>& positional,
+    const std::vector<std::pair<std::string, Value>>& keywords = {}
+) {
+    if (callee.tag != Tag::Func) {
+        throw Error("object is not callable");
+    }
+    const auto& fn = as_func(callee);
+    if (fn.legacy) {
+        if (!keywords.empty()) {
+            throw Error("keyword arguments are unavailable for this legacy closure");
+        }
+        if (positional.size() != fn.legacy_arity) {
+            throw Error("expected " + std::to_string(fn.legacy_arity) + " positional arguments");
+        }
+        return fn.fn(positional, fn.cells);
+    }
+    if (!fn.has_varargs && positional.size() > fn.positional_count) {
+        throw Error("expected at most " + std::to_string(fn.positional_count) + " positional arguments");
+    }
+    const std::size_t pcount = fn.parameter_names.size();
+    std::vector<Value> bound(pcount);
+    std::vector<bool> assigned(pcount, false);
+    const std::size_t npos = std::min(positional.size(), fn.positional_count);
+    for (std::size_t i = 0; i < npos; ++i) {
+        bound[i] = positional[i];
+        assigned[i] = true;
+    }
+    Value extra_kw = make_dict();
+    for (const auto& kv : keywords) {
+        std::size_t idx = pcount;
+        for (std::size_t i = 0; i < pcount; ++i) {
+            if (fn.parameter_names[i] == kv.first) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == pcount || idx < fn.positional_only_count) {
+            if (!fn.has_kwargs) {
+                throw Error("unexpected keyword argument '" + kv.first + "'");
+            }
+            dict_set(as_dict(extra_kw), make_str(kv.first), kv.second);
+            continue;
+        }
+        if (assigned[idx]) {
+            throw Error("multiple values for argument '" + kv.first + "'");
+        }
+        bound[idx] = kv.second;
+        assigned[idx] = true;
+    }
+    for (std::size_t i = 0; i < pcount; ++i) {
+        if (!assigned[i]) {
+            bool found_def = false;
+            for (const auto& def : fn.defaults) {
+                if (def.first == fn.parameter_names[i]) {
+                    bound[i] = def.second;
+                    found_def = true;
+                    break;
+                }
+            }
+            if (!found_def) {
+                throw Error("missing required argument '" + fn.parameter_names[i] + "'");
+            }
+        }
+    }
+    if (fn.has_varargs) {
+        std::vector<Value> varargs(positional.begin() + static_cast<std::ptrdiff_t>(npos), positional.end());
+        bound.push_back(sp::make_tuple(std::move(varargs)));
+    }
+    if (fn.has_kwargs) {
+        bound.push_back(std::move(extra_kw));
+    }
+    return fn.fn(bound, fn.cells);
+}
+
+inline Value call_obj_ex(const Value& callee, const Value& pos_list, const Value& kw_dict) {
+    if (pos_list.tag != Tag::List || kw_dict.tag != Tag::Dict) {
+        throw Error("invalid expanded call arguments");
+    }
+    std::vector<std::pair<std::string, Value>> kws;
+    for (const auto& kv : as_dict(kw_dict).items) {
+        if (kv.first.tag != Tag::Str) throw Error("keywords must be strings");
+        kws.emplace_back(as_str(kv.first).text, kv.second);
+    }
+    return call_obj(callee, as_list(pos_list).items, kws);
+}
+
+inline Value call_builtin_ex(int id, const Value& pos_list, const Value& kw_dict) {
+    if (pos_list.tag != Tag::List || kw_dict.tag != Tag::Dict) {
+        throw Error("invalid expanded call arguments");
+    }
+    std::vector<std::pair<std::string, Value>> kws;
+    for (const auto& kv : as_dict(kw_dict).items) {
+        if (kv.first.tag != Tag::Str) throw Error("keywords must be strings");
+        kws.emplace_back(as_str(kv.first).text, kv.second);
+    }
+    return call_builtin(id, as_list(pos_list).items, kws);
+}
+
+// ------------------------------------------------------------------ Cell Helpers
+
+inline Value cell_get(const Value& slot_val) {
+    if (slot_val.tag == Tag::Cell) {
+        const auto& c = as_cell(slot_val);
+        if (!c.initialized) throw Error("UnboundLocalError: local variable referenced before assignment");
+        return c.value;
+    }
+    return slot_val;
+}
+
+inline void cell_set(Value& slot_val, Value v) {
+    if (slot_val.tag == Tag::Cell) {
+        auto& c = as_cell(slot_val);
+        c.value = std::move(v);
+        c.initialized = true;
+    } else {
+        slot_val = std::move(v);
+    }
+}
+
+inline void cellify(Value& slot_val, bool& slot_init) {
+    if (!slot_init || slot_val.tag != Tag::Cell) {
+        Value cur = slot_init ? slot_val : Value::nil();
+        slot_val = make_cell(std::move(cur), slot_init);
+        slot_init = true;
+    }
+}
+
+}  // namespace sp

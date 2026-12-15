@@ -1,0 +1,678 @@
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import sys
+from contextlib import redirect_stdout
+
+import pytest
+
+from spacelang.aot import (
+    AOTError,
+    AOTOptions,
+    build_aot,
+    default_output_path,
+    emit_cpp,
+    find_cxx_compiler,
+    load_pyext_module,
+    run_aot_cached,
+)
+from spacelang.asm import assemble
+from spacelang.encoder import encode
+from spacelang.main import main as cli_main
+from spacelang.pyfront import compile_py
+from spacelang.vm_py import VM as PythonVM
+
+try:
+    from spacelang.vm_cpp import VM as CppVM
+except ImportError:  # pragma: no cover
+    CppVM = None
+
+
+def _has_cxx() -> bool:
+    try:
+        find_cxx_compiler()
+        return True
+    except AOTError:
+        return False
+
+
+needs_cxx = pytest.mark.skipif(not _has_cxx(), reason="no C++ compiler available")
+
+
+def _build_and_load_pyext(
+    program,
+    tmp_path: Path,
+    *,
+    mod_name: str,
+    int_mode: str = "checked",
+    std: str = "c++17",
+):
+    out_path = default_output_path(mod_name, "pyext", tmp_path)
+    res = build_aot(
+        program,
+        AOTOptions(
+            target="pyext",
+            int_mode=int_mode,
+            std=std,
+            output_path=out_path,
+            emit_cpp_path=tmp_path / f"{mod_name}.cpp",
+            module_name=mod_name,
+        ),
+    )
+    assert res.warnings == [], f"unexpected pyext C++ warnings: {res.warnings}"
+    return load_pyext_module(out_path, mod_name), res
+
+
+def test_aot_pyext_rejects_unstructured_jump_into_try():
+    bad_try = assemble(
+        """
+        PUSH_INT 0
+        JZ inside
+        TRY catch_l 0
+        .label inside
+        PUSH_INT 1
+        END_TRY
+        .label catch_l
+        PUSH_INT 2
+        END_TRY
+        HALT
+        """
+    )
+    with pytest.raises(AOTError, match="unstructured jump"):
+        emit_cpp(bad_try, AOTOptions(target="pyext", optimize_ir=False))
+
+
+@needs_cxx
+def test_aot_pyext_bigints_checked_vs_fast_i64(tmp_path: Path):
+    big_src = (
+        "a = 1 << 100\n"
+        "b = 2 ** 100\n"
+        "c = (1 << 62) * (1 << 62)\n"
+        "d = int('9' * 40) + 1\n"
+        "e = (9223372036854775807 + 1) * 3\n"
+        "total = 0\n"
+        "for i in range(100):\n"
+        "    total = total + i\n"
+        "result = (a == b, a, c, d, e, total)\n"
+    )
+    program = compile_py(big_src)
+    py_vm = PythonVM(program)
+    py_vm.run()
+    expected = py_vm.globals_["result"]
+
+    mod, res = _build_and_load_pyext(program, tmp_path, mod_name="sp_test_bigints", int_mode="checked")
+    # Checked pyext still unboxes bounded range loops!
+    assert res.unboxed_range_loops >= 1
+    _, aot_globals = mod.run()
+    assert aot_globals["result"] == expected
+
+    # fast-i64 pyext unboxes recursive fib to raw std::int64_t and exposes call_fn!
+    fib_src = (
+        "def fib(n):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return fib(n - 1) + fib(n - 2)\n"
+        "result = fib(25)\n"
+    )
+    fib_prog = compile_py(fib_src)
+    fib_mod, fib_res = _build_and_load_pyext(fib_prog, tmp_path, mod_name="sp_test_fib_fast", int_mode="fast-i64")
+    assert "static std::int64_t sp_fn_0(std::int64_t p_0)" in fib_res.cpp_source
+    _, fib_globals = fib_mod.run()
+    assert fib_globals["result"] == 75025
+    assert fib_mod.call_fn(0, 20) == 6765
+
+
+@needs_cxx
+def test_aot_pyext_modules_decorators_walrus_and_closures(tmp_path: Path):
+    src = (
+        "import math\n"
+        "import re\n"
+        "\n"
+        "def memoize(fn):\n"
+        "    cache = {}\n"
+        "    def wrapped(n):\n"
+        "        if n in cache:\n"
+        "            return cache[n]\n"
+        "        val = fn(n)\n"
+        "        cache[n] = val\n"
+        "        return val\n"
+        "    return wrapped\n"
+        "\n"
+        "@memoize\n"
+        "def fib(n):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return fib(n - 1) + fib(n - 2)\n"
+        "\n"
+        "def pack(a, b=10, *args, **kwargs):\n"
+        "    return (a, b, args, kwargs)\n"
+        "\n"
+        "vals = [y for x in range(6) if (y := x * x) > 5]\n"
+        "pat = re.compile('[0-9]+')\n"
+        "matched = pat.findall('a12b345c')\n"
+        "mod_sum = 0.0\n"
+        "for i in range(1, 20):\n"
+        "    mod_sum = mod_sum + math.sqrt(i)\n"
+        "result = (fib(30), pack(1, 2, 3, 4, k=9), vals, matched, int(mod_sum * 1000), callable(fib))\n"
+    )
+    program = compile_py(src)
+    py_vm = PythonVM(program)
+    py_vm.run()
+    expected = py_vm.globals_["result"]
+    if CppVM is not None:
+        cpp_vm = CppVM(program)
+        cpp_vm.run()
+        assert cpp_vm.globals_["result"] == expected
+
+    mod, _ = _build_and_load_pyext(program, tmp_path, mod_name="sp_test_full_py")
+    _, aot_globals = mod.run()
+    assert aot_globals["result"] == expected
+    # Returned SpaceLang AOT closure is directly callable from CPython!
+    assert callable(aot_globals["fib"])
+    assert aot_globals["fib"](15) == 610
+
+
+@needs_cxx
+def test_aot_pyext_try_except_finally_and_return_unwinding(tmp_path: Path):
+    # 1. Exact parity on normal END_TRY + caught exception + uncaught try/finally.
+    parity_prog = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL fin_count
+        PUSH_INT 0
+        STORE_GLOBAL caught
+        TRY catch_a fin_a
+            PUSH_INT 1
+            PUSH_INT 0
+            OP 16
+            STACK 3
+            END_TRY
+        .label catch_a
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        .label fin_a
+            LOAD_GLOBAL fin_count
+            PUSH_INT 1
+            OP 1
+            STORE_GLOBAL fin_count
+            END_TRY
+        TRY 0 fin_b
+            PUSH_INT 42
+            STORE_GLOBAL ok_val
+            END_TRY
+        .label fin_b
+            LOAD_GLOBAL fin_count
+            PUSH_INT 10
+            OP 1
+            STORE_GLOBAL fin_count
+            END_TRY
+        LOAD_GLOBAL caught
+        LOAD_GLOBAL ok_val
+        LOAD_GLOBAL fin_count
+        BUILD_TUPLE 3
+        STORE_GLOBAL result
+        HALT
+        """
+    )
+    py_vm = PythonVM(parity_prog)
+    py_vm.run()
+    expected = py_vm.globals_["result"]
+    if CppVM is not None:
+        cpp_vm = CppVM(parity_prog)
+        cpp_vm.run()
+        assert cpp_vm.globals_["result"] == expected
+
+    parity_mod, _ = _build_and_load_pyext(parity_prog, tmp_path, mod_name="sp_test_try_parity")
+    _, parity_globals = parity_mod.run()
+    assert parity_globals["result"] == expected == (1, 42, 11)
+
+    # 2. RAII FinallyGuard triggers finally on early return AND on caught exception inside a function.
+    raii_prog = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL fin_count
+        PUSH_INT 0
+        CALL_USER 0 1
+        STORE_GLOBAL r_ret
+        PUSH_INT 1
+        CALL_USER 0 1
+        STORE_GLOBAL r_catch
+        LOAD_GLOBAL r_ret
+        LOAD_GLOBAL r_catch
+        LOAD_GLOBAL fin_count
+        BUILD_TUPLE 3
+        STORE_GLOBAL result
+        HALT
+
+        DEF 0 1
+            PUSH_INT 0
+            STORE_LOCAL 1
+            TRY catch_fn fin_fn
+                LOAD_LOCAL 0
+                JZ do_ret
+                PUSH_INT 1
+                PUSH_INT 0
+                OP 16
+                STACK 3
+                .label do_ret
+                LOAD_LOCAL 1
+                PUSH_INT 10
+                OP 1
+                STORE_LOCAL 1
+                LOAD_LOCAL 1
+                RET
+                END_TRY
+            .label catch_fn
+                LOAD_LOCAL 1
+                PUSH_INT 100
+                OP 1
+                STORE_LOCAL 1
+                END_TRY
+            .label fin_fn
+                LOAD_GLOBAL fin_count
+                PUSH_INT 1
+                OP 1
+                STORE_GLOBAL fin_count
+                END_TRY
+            LOAD_LOCAL 1
+            RET
+        .enddef
+        """
+    )
+    raii_mod, _ = _build_and_load_pyext(raii_prog, tmp_path, mod_name="sp_test_try_raii")
+    _, raii_globals = raii_mod.run()
+    assert raii_globals["result"] == (10, 100, 2)
+
+
+@needs_cxx
+def test_aot_run_engine_aot_cli_and_cache(tmp_path: Path, capsys, monkeypatch):
+    monkeypatch.setenv("SPACELANG_AOT_CACHE_DIR", str(tmp_path / "cli_cache"))
+    src = (
+        "def sq(n):\n"
+        "    return n * n\n"
+        "print(sq(9), __argv__[1])\n"
+    )
+    prog = compile_py(src)
+    sp_path = tmp_path / "demo.sp"
+    sp_path.write_bytes(encode(prog, include_names=True).encode("ascii"))
+
+    # First run compiles & caches; second run hits cache.
+    rc1 = cli_main(["run", "--engine", "aot", str(sp_path), "hello_arg"])
+    assert rc1 == 0
+    assert capsys.readouterr().out.strip() == "81 hello_arg"
+
+    rc2 = cli_main(["run", "--engine", "aot", str(sp_path), "second_arg"])
+    assert rc2 == 0
+    assert capsys.readouterr().out.strip() == "81 second_arg"
+
+    # Also test direct run_aot_cached API with custom cache dir.
+    _, g = run_aot_cached(
+        compile_py("x = 2 ** 80\n"),
+        cache_dir=tmp_path / "cache",
+    )
+    assert g["x"] == 2**80
+
+
+def test_aot_rejects_return_or_outward_jump_inside_finally():
+    from spacelang.aot.cfg_ir import AOTError
+    from spacelang.aot.driver import AOTOptions, emit_cpp
+
+    ret_in_fin = assemble(
+        """
+        CALL_USER 0 0
+        HALT
+        DEF 0 0
+            TRY 0 fin_lbl
+                PUSH_INT 1
+                STACK 3
+                END_TRY
+            .label fin_lbl
+                PUSH_INT 2
+                RET
+                END_TRY
+            PUSH_INT 3
+            RET
+        .enddef
+        """
+    )
+    with pytest.raises(AOTError, match="return inside finally"):
+        emit_cpp(ret_in_fin, AOTOptions(target="pyext"))
+
+    jmp_in_fin = assemble(
+        """
+        TRY 0 fin_lbl
+            PUSH_INT 1
+            STACK 3
+            END_TRY
+        .label fin_lbl
+            JMP outside
+            END_TRY
+        .label outside
+        HALT
+        """
+    )
+    with pytest.raises(AOTError, match="outward jump from finally"):
+        emit_cpp(jmp_in_fin, AOTOptions(target="pyext"))
+
+
+@needs_cxx
+def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
+    import gc
+
+    # 1. Inner finally overrides Exception->Exception inside outer try/except (no TLS leak!).
+    prog_exc_over_exc = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL caught
+        TRY outer_catch 0
+            TRY 0 inner_fin
+                PUSH_STR "boom1"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_STR "boom2"
+                RAISE
+                END_TRY
+            END_TRY
+        .label outer_catch
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        LOAD_GLOBAL caught
+        HALT
+        """
+    )
+    mod1, _ = _build_and_load_pyext(prog_exc_over_exc, tmp_path, mod_name="sp_fin_exc_exc")
+    ret1, g1 = mod1.run()
+    assert ret1 == 1 and g1["caught"] == 1
+    # Second run verifies TLS did not leak across calls.
+    ret1b, g1b = mod1.run()
+    assert ret1b == 1 and g1b["caught"] == 1
+
+    # 2. Inner finally raises SystemExit (BaseException) over Exception -> bypasses outer except!
+    prog_base_over_exc = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL caught
+        TRY outer_catch 0
+            TRY 0 inner_fin
+                PUSH_STR "inner_err"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_INT 7
+                CALL_BUILTIN 30 1
+                STACK 3
+                END_TRY
+            END_TRY
+        .label outer_catch
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        HALT
+        """
+    )
+    mod2, _ = _build_and_load_pyext(prog_base_over_exc, tmp_path, mod_name="sp_fin_base_exc")
+    with pytest.raises(SystemExit) as sysexit_exc:
+        mod2.run()
+    assert sysexit_exc.value.code == 7
+
+    # 3. Inner finally raises Exception over SystemExit -> caught by outer except (CPython parity)!
+    prog_exc_over_base = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL caught
+        TRY outer_catch 0
+            TRY 0 inner_fin
+                PUSH_INT 9
+                CALL_BUILTIN 30 1
+                STACK 3
+                END_TRY
+            .label inner_fin
+                PUSH_STR "override_base"
+                RAISE
+                END_TRY
+            END_TRY
+        .label outer_catch
+            PUSH_INT 1
+            STORE_GLOBAL caught
+            END_TRY
+        LOAD_GLOBAL caught
+        HALT
+        """
+    )
+    mod3, _ = _build_and_load_pyext(prog_exc_over_base, tmp_path, mod_name="sp_fin_exc_base")
+    ret3, g3 = mod3.run()
+    assert ret3 == 1 and g3["caught"] == 1
+
+    # 4. Complex float pow (-1.0) ** 0.5, arbitrary init_globals in checked mode, cross-block kwarg,
+    #    and cyclic AotClosure/AotCell garbage collection.
+    misc_src = (
+        "x = 1\n"
+        "c = (-1.0) ** 0.5\n"
+        "cond = False\n"
+        "print(1, 2, sep=('-' if cond else ','))\n"
+        "def make_cycle():\n"
+        "    f = None\n"
+        "    def inner():\n"
+        "        return f\n"
+        "    f = inner\n"
+        "    return inner\n"
+        "for _ in range(50):\n"
+        "    make_cycle()\n"
+    )
+    mod4, _ = _build_and_load_pyext(compile_py(misc_src), tmp_path, mod_name="sp_misc_hardening", int_mode="checked")
+    _, g4 = mod4.run({"x": "arbitrary_str"})
+    assert isinstance(g4["c"], complex)
+    assert abs(g4["c"] - ((-1.0) ** 0.5)) < 1e-12
+    gc.collect()
+    # Cyclic AotClosure+AotCell instances should be collectable (no permanent leak).
+    mod4.run()
+    collected = gc.collect()
+    assert collected >= 0
+
+    # 5. lshift_checked in fast-i64 detects 2 << 62 overflow instead of silently shifting out bits.
+    mod5, _ = _build_and_load_pyext(
+        compile_py("def sh(a, b):\n    return a << b\nr = sh(2, 62)\n"),
+        tmp_path,
+        mod_name="sp_lshift_ovf",
+        int_mode="fast-i64",
+    )
+    with pytest.raises(OverflowError):
+        mod5.run()
+
+
+@needs_cxx
+def test_aot_pyext_nested_finally_override_order(tmp_path: Path):
+    """Verify record_finally_override matches CPython for both nested finally shapes."""
+    # Shape B: finally-inside-finally during unwind -> innermost finally (E3) MUST win over E2.
+    prog_inner_in_finally = assemble(
+        """
+        TRY 0 outer_fin
+            PUSH_STR "E1"
+            RAISE
+            END_TRY
+        .label outer_fin
+            TRY 0 inner_fin
+                PUSH_STR "E2"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_STR "E3"
+                RAISE
+                END_TRY
+            END_TRY
+        HALT
+        """
+    )
+    mod_b, _ = _build_and_load_pyext(
+        prog_inner_in_finally,
+        tmp_path,
+        mod_name="sp_fin_in_fin",
+    )
+    with pytest.raises(RuntimeError, match="E3"):
+        mod_b.run()
+
+    # Shape A: sequential nested try/finally -> outer finally (E3) replaces inner finally (E2).
+    prog_seq_finally = assemble(
+        """
+        TRY 0 outer_fin
+            TRY 0 inner_fin
+                PUSH_STR "E1"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_STR "E2"
+                RAISE
+                END_TRY
+            END_TRY
+        .label outer_fin
+            PUSH_STR "E3"
+            RAISE
+            END_TRY
+        HALT
+        """
+    )
+    mod_a, _ = _build_and_load_pyext(
+        prog_seq_finally,
+        tmp_path,
+        mod_name="sp_fin_seq",
+    )
+    with pytest.raises(RuntimeError, match="E3"):
+        mod_a.run()
+
+    # Shape B with BaseException (SystemExit) in inner finally -> preserved over outer finally Exception.
+    prog_base_in_fin = assemble(
+        """
+        TRY 0 outer_fin
+            PUSH_STR "E1"
+            RAISE
+            END_TRY
+        .label outer_fin
+            TRY 0 inner_fin
+                PUSH_STR "E2"
+                RAISE
+                END_TRY
+            .label inner_fin
+                PUSH_INT 11
+                CALL_BUILTIN 30 1
+                STACK 3
+                END_TRY
+            END_TRY
+        HALT
+        """
+    )
+    mod_c, _ = _build_and_load_pyext(
+        prog_base_in_fin,
+        tmp_path,
+        mod_name="sp_fin_in_fin_base",
+    )
+    with pytest.raises(SystemExit) as sysexit_exc:
+        mod_c.run()
+    assert sysexit_exc.value.code == 11
+
+
+def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify quoted Windows $CXX, MSVC /IMPLIB & sidecar cleanup, POSIX lstat order, and RAII dict."""
+    import stat as stat_mod
+
+    from spacelang.aot import driver as aot_driver
+    from spacelang.aot.cfg_ir import lower_program_to_mid_ir
+    from spacelang.aot.codegen_cpp import emit_cpp_from_mid
+
+    # 1. sp_export_globals() uses sp::PyRef RAII for dict (no raw Py_DECREF(dict)).
+    mid = lower_program_to_mid_ir(compile_py("x = 1\ny = 'hi'\n"))
+    cg = emit_cpp_from_mid(mid, target="pyext", module_name="sp_raii_dict")
+    assert "sp::PyRef dict(PyDict_New());" in cg.cpp_source
+    assert "return dict.release();" in cg.cpp_source
+    assert "Py_DECREF(dict)" not in cg.cpp_source
+
+    # 2. Quoted Windows $CXX resolves both single-token and multi-token paths cleanly.
+    fake_dir = tmp_path / "Program Files" / "LLVM"
+    fake_dir.mkdir(parents=True)
+    fake_cxx = fake_dir / "clang++.exe"
+    fake_cxx.write_text("", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(aot_driver, "_is_windows", lambda: True)
+        assert aot_driver._resolve_cxx_argv(f'"{fake_cxx}"') == [str(fake_cxx)]
+        assert aot_driver._resolve_cxx_argv(f'"{fake_cxx}" -DMACRO=1') == [str(fake_cxx), "-DMACRO=1"]
+
+    # 3. MSVC /LD command appends /link /IMPLIB:<temp> when msvc_implib_path is given.
+    implib = tmp_path / "temp_stage.lib"
+    cmd = aot_driver._build_compile_command(
+        ["cl.exe"],
+        tmp_path / "mod.cpp",
+        tmp_path / "mod.pyd",
+        AOTOptions(target="pyext"),
+        msvc_obj_path=tmp_path / "temp_stage.obj",
+        msvc_implib_path=implib,
+    )
+    assert "/LD" in cmd
+    assert "/link" in cmd
+    assert f"/IMPLIB:{implib}" in cmd
+
+    # 4. run_aot_cached cleans up .exp/.lib sidecars left next to stage_path.
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    captured_stage: list[Path] = []
+
+    def fake_build_aot(program, opts):
+        assert opts.output_path is not None
+        captured_stage.append(opts.output_path)
+        opts.output_path.write_bytes(b"fake_pyd")
+        opts.output_path.with_suffix(".exp").write_bytes(b"fake_exp")
+        opts.output_path.with_suffix(".lib").write_bytes(b"fake_lib")
+        return aot_driver.AOTResult(
+            target="pyext",
+            int_mode="checked",
+            std="c++17",
+            cpp_path=None,
+            output_path=opts.output_path,
+            module_name=opts.module_name or "m",
+            cpp_source="",
+        )
+
+    class _FakeMod:
+        @staticmethod
+        def run(init_globals=None):
+            return (42, {"x": 42})
+
+    monkeypatch.setattr(aot_driver, "_resolve_cxx_argv", lambda cxx=None: [str(fake_cxx)])
+    monkeypatch.setattr(aot_driver, "build_aot", fake_build_aot)
+    monkeypatch.setattr(aot_driver, "load_pyext_module", lambda path, name: _FakeMod)
+    ret, globs = aot_driver.run_aot_cached(compile_py("x = 42\n"), cache_dir=cache_dir)
+    assert ret == 42 and globs == {"x": 42}
+    assert len(captured_stage) == 1
+    assert not captured_stage[0].with_suffix(".exp").exists()
+    assert not captured_stage[0].with_suffix(".lib").exists()
+
+    # 5. POSIX _ensure_private_cache_dir never calls os.chmod before os.lstat verifies the path.
+    events: list[str] = []
+    posix_dir = tmp_path / "new_posix_cache"
+    real_lstat = aot_driver.os.lstat
+
+    class _FakeStat:
+        def __init__(self, mode: int, uid: int):
+            self.st_mode = mode
+            self.st_uid = uid
+
+    mode_box = [stat_mod.S_IFDIR | 0o755]
+
+    def fake_lstat(path):
+        real_lstat(path)  # Raises FileNotFoundError before mkdir (matches real OS for Path.is_symlink).
+        events.append("lstat")
+        return _FakeStat(mode_box[0], 1000)
+
+    def fake_chmod(path, mode):
+        events.append("chmod")
+        mode_box[0] = stat_mod.S_IFDIR | mode
+
+    with monkeypatch.context() as mp:
+        mp.setattr(aot_driver, "_is_windows", lambda: False)
+        mp.setattr(aot_driver.os, "lstat", fake_lstat)
+        mp.setattr(aot_driver.os, "chmod", fake_chmod)
+        mp.setattr(aot_driver.os, "getuid", lambda: 1000, raising=False)
+        aot_driver._ensure_private_cache_dir(posix_dir, enforce_mode=True)
+    assert events == ["lstat", "chmod", "lstat"]

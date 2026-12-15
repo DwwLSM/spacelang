@@ -607,6 +607,8 @@ class VM:
 
             if op == OP.UNARY_INVERT:
                 operand = self._pop("unary operand")
+                if isinstance(operand, bool):
+                    operand = int(operand)
                 self._push(operator.invert(operand))
                 self.ip += 1
                 continue

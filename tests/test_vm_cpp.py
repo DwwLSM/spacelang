@@ -840,3 +840,248 @@ def test_traced_vm_snapshots_slotted_cell_and_closure():
     assert "Closure" in heap_types
     assert "Cell" in heap_types
 
+
+def test_native_vm_for_range_break_return_exceptions_and_extreme_bounds():
+    sources = [
+        # Repeated break inside while True must not leak range_stack_ entries.
+        (
+            "total = 0\n"
+            "k = 0\n"
+            "while k < 2000:\n"
+            "    for i in range(100):\n"
+            "        if i == 3:\n"
+            "            total = total + i\n"
+            "            break\n"
+            "    k = k + 1\n"
+            "result = total\n"
+        ),
+        # Nested loops with break & early return.
+        (
+            "def search():\n"
+            "    acc = 0\n"
+            "    for i in range(10):\n"
+            "        for j in range(10):\n"
+            "            if j == 2:\n"
+            "                break\n"
+            "            acc = acc + i * 10 + j\n"
+            "            if i == 4 and j == 1:\n"
+            "                return acc\n"
+            "    return acc\n"
+            "result = search()\n"
+        ),
+        # Negative step, empty range, and extreme int64 step/bounds without UB.
+        (
+            "out = []\n"
+            "for i in range(5, -5, -3):\n"
+            "    out.append(i)\n"
+            "for i in range(5, 5, 1):\n"
+            "    out.append(i)\n"
+            "hi = 9223372036854775807\n"
+            "lo = -9223372036854775807 - 1\n"
+            "for i in range(lo, hi, hi):\n"
+            "    out.append(i)\n"
+            "for i in range(hi, lo, lo):\n"
+            "    out.append(i)\n"
+            "result = out\n"
+        ),
+        # Captured loop variable (closure cell) inside FOR_RANGE_NEXT_LOCAL.
+        (
+            "def make_funcs():\n"
+            "    fs = []\n"
+            "    for i in range(4):\n"
+            "        def f():\n"
+            "            return i\n"
+            "        fs.append(f)\n"
+            "    return [fn() for fn in fs]\n"
+            "result = make_funcs()\n"
+        ),
+    ]
+    for src in sources:
+        program = compile_py(src)
+        py_vm = PythonVM(program)
+        cpp_vm = VM(program)
+        py_vm.run()
+        cpp_vm.run()
+        assert cpp_vm.globals_["result"] == py_vm.globals_["result"]
+
+    # Exception raised inside FOR_RANGE and caught outside unwinds range_stack_ cleanly.
+    from spacelang.asm import assemble
+
+    try_range_prog = assemble(
+        """
+        PUSH_INT 0
+        STORE_GLOBAL acc
+        PUSH_INT 3
+        CALL_BUILTIN 8 1
+        GET_ITER
+        .label outer_loop
+        FOR_ITER outer_done
+        STORE_GLOBAL outer
+        TRY catch_blk 0
+            PUSH_INT 10
+            CALL_BUILTIN 8 1
+            GET_ITER
+            .label inner_loop
+            FOR_ITER inner_done
+            STORE_GLOBAL inner
+            LOAD_GLOBAL inner
+            PUSH_INT 2
+            OP 6
+            JZ cont_inner
+            PUSH_INT 1
+            PUSH_INT 0
+            OP 16
+            STACK 3
+            .label cont_inner
+            LOAD_GLOBAL acc
+            PUSH_INT 1
+            OP 1
+            STORE_GLOBAL acc
+            JMP inner_loop
+            .label inner_done
+        END_TRY
+        .label catch_blk
+        LOAD_GLOBAL acc
+        PUSH_INT 100
+        OP 1
+        STORE_GLOBAL acc
+        END_TRY
+        JMP outer_loop
+        .label outer_done
+        LOAD_GLOBAL acc
+        HALT
+        """
+    )
+    py_vm = PythonVM(try_range_prog)
+    cpp_vm = VM(try_range_prog)
+    assert cpp_vm.run() == py_vm.run() == 306
+
+    # step == 0 falls back to Python range() and raises identical ValueError.
+    zero_step = compile_py("for i in range(0, 10, 0):\n    pass\n")
+    for vm_type in (PythonVM, VM):
+        with pytest.raises(SpaceRuntimeError, match="arg 3 must not be zero"):
+            vm_type(zero_step).run()
+
+
+def test_native_vm_import_syncs_flat_global_slots():
+    # Hand-crafted bytecode relying on do_import's globals_.setdefault side effect
+    # without an explicit STORE_GLOBAL after IMPORT.
+    program = Program(
+        instrs=[
+            Instr(OP.PUSH_INT, [7]),
+            Instr(OP.STORE_GLOBAL, [1]),
+            Instr(OP.IMPORT, [0]),
+            Instr(OP.STACK, [3]),
+            Instr(OP.LOAD_GLOBAL, [0]),
+            Instr(OP.PUSH_INT, [9]),
+            Instr(OP.CALL_METHOD, [2, 1]),
+            Instr(OP.LOAD_GLOBAL, [1]),
+            Instr(OP.OP, [1]),
+            Instr(OP.HALT),
+        ],
+        names={"math": 0, "x": 1, "sqrt": 2},
+    )
+    py_vm = PythonVM(program)
+    cpp_vm = VM(program)
+    assert cpp_vm.run() == py_vm.run() == 10.0
+    assert "math" in cpp_vm.globals_
+
+
+def test_native_vm_phase2_security_and_crash_fixes():
+    from spacelang.errors import SandboxAbort, StackUnderflow
+
+    # 1. Embedded NUL in identifier names rejected at load time.
+    nul_prog = Program(
+        instrs=[Instr(OP.PUSH_INT, [1]), Instr(OP.STORE_GLOBAL, [0]), Instr(OP.HALT)],
+        names={"bad\x00name": 0},
+    )
+    with pytest.raises(ValueError, match="NUL"):
+        VM(nul_prog)
+
+    # 2. Unbounded type unwrap in check_sandbox_method_call does not stack overflow.
+    deep_type_args = compile_py("t = type(1)\nxs = [t] * 200\nt.to_bytes(*xs)\n")
+    with pytest.raises(SpaceRuntimeError):
+        VM(deep_type_args).run_sandboxed()
+
+    # 3. Keyword-argument sandbox method checks use safe PyDict_GetItemString.
+    for bomb_src in (
+        "res = (1).to_bytes(length=1000000, byteorder='big')\n",
+        "res = '\\t'.expandtabs(tabsize=1000000)\n",
+        "res = ('a' * 100).replace('a', 'b' * 200, count=1000000)\n",
+    ):
+        with pytest.raises(SandboxAbort) as exc:
+            VM(compile_py(bomb_src)).run_sandboxed(max_seq_len=500)
+        assert exc.value.code == "resource_limit"
+
+    # 4. Lying list subclass in str.join does not bypass max_seq_len or read OOB.
+    class LyingList(list):
+        def __len__(self):
+            return 0
+
+    join_prog = compile_py("res = ','.join(xs)\n")
+    vm = VM(join_prog)
+    vm.globals_["xs"] = LyingList(["aaaa"] * 200)
+    with pytest.raises(SandboxAbort) as exc:
+        vm.run_sandboxed(max_seq_len=100)
+    assert exc.value.code == "resource_limit"
+
+    # 5. Huge UNPACK_SEQUENCE / CALL_OBJ_KW counts do not OOM before stack/sandbox checks.
+    bad_unpack = Program(
+        instrs=[
+            Instr(OP.BUILD_LIST, [0]),
+            Instr(OP.UNPACK_SEQUENCE, [10**9]),
+            Instr(OP.HALT),
+        ]
+    )
+    with pytest.raises(SandboxAbort) as exc:
+        VM(bad_unpack).run_sandboxed(max_seq_len=100)
+    assert exc.value.code == "resource_limit"
+    with pytest.raises(SpaceRuntimeError, match="not enough values to unpack"):
+        VM(bad_unpack).run()
+
+    bad_kw_call = Program(
+        instrs=[
+            Instr(OP.PUSH_NONE),
+            Instr(OP.CALL_OBJ_KW, [0, 10**9]),
+            Instr(OP.HALT),
+        ]
+    )
+    with pytest.raises(StackUnderflow):
+        VM(bad_kw_call).run()
+
+    # 6. Standalone VM.run_sandboxed (no builtin_overrides) enforces type constructor limits on builtins.
+    for src in (
+        "x = int('1' * 100000, 2)\n",
+        "x = range(10 ** 9)\n",
+        "x = set(range(10 ** 9))\n",
+    ):
+        with pytest.raises(SandboxAbort) as exc:
+            VM(compile_py(src)).run_sandboxed(max_seq_len=500, max_int_bits=256)
+        assert exc.value.code == "resource_limit", (src, exc.value)
+    vm_gen = VM(compile_py("x = set(gen)\n"))
+    vm_gen.globals_["gen"] = (i for i in range(10**9))
+    with pytest.raises(SandboxAbort) as exc:
+        vm_gen.run_sandboxed(max_seq_len=500, max_int_bits=256)
+    assert exc.value.code == "resource_limit"
+
+    # 7. Negative CALL_OBJ arity does not overflow size_t or read stack OOB.
+    neg_call_obj = Program(
+        instrs=[Instr(OP.PUSH_INT, [1]), Instr(OP.CALL_OBJ, [-1]), Instr(OP.HALT)]
+    )
+    with pytest.raises(Exception):
+        VM(neg_call_obj).run()
+
+    # 6. apply_dict_mapping checks max_seq_len inside the loop.
+    dict_bomb = compile_py("d = {}\nfor i in range(150):\n    d[i] = i\ne = {**d}\n")
+    with pytest.raises(SandboxAbort) as exc:
+        VM(dict_bomb).run_sandboxed(max_seq_len=100)
+    assert exc.value.code == "resource_limit"
+
+    # 7. Unsandboxed SystemExit propagates identically on Python and C++ VMs.
+    exit_prog = compile_py("import sys\nsys.exit(3)\n")
+    for vm_type in (PythonVM, VM):
+        with pytest.raises(SystemExit) as exc:
+            vm_type(exit_prog).run()
+        assert exc.value.code == 3
+
+

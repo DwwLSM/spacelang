@@ -433,13 +433,53 @@ unsigned long long range_length_u64(const RangeObj& range) {
 }
 
 // ------------------------------------------------------------------ comparison
+enum class PartialOrder { Less, Equal, Greater, Unordered };
+
+PartialOrder compare_int_double(long long integer, double floating) {
+    if (std::isnan(floating)) {
+        return PartialOrder::Unordered;
+    }
+    constexpr double kMinDouble = -9223372036854775808.0;
+    constexpr double kMaxExclusive = 9223372036854775808.0;
+    if (floating <= kMinDouble) {
+        if (floating == kMinDouble && integer == std::numeric_limits<long long>::min()) {
+            return PartialOrder::Equal;
+        }
+        return PartialOrder::Greater;
+    }
+    if (floating >= kMaxExclusive) {
+        return PartialOrder::Less;
+    }
+    const double truncated = std::trunc(floating);
+    const auto trunc_int = static_cast<long long>(truncated);
+    if (integer < trunc_int) {
+        return PartialOrder::Less;
+    }
+    if (integer > trunc_int) {
+        return PartialOrder::Greater;
+    }
+    if (floating > truncated) {
+        return PartialOrder::Less;
+    }
+    if (floating < truncated) {
+        return PartialOrder::Greater;
+    }
+    return PartialOrder::Equal;
+}
+
 bool values_equal(const Value& left, const Value& right, int depth = 0) {
     if (depth > 64) {
         throw Error("maximum comparison recursion depth exceeded");
     }
     if (is_number(left) && is_number(right)) {
-        if (left.tag == Tag::Float || right.tag == Tag::Float) {
-            return as_double(left) == as_double(right);
+        if (left.tag == Tag::Float && right.tag == Tag::Float) {
+            return left.f == right.f;
+        }
+        if (left.tag == Tag::Float) {
+            return compare_int_double(as_int(right), left.f) == PartialOrder::Equal;
+        }
+        if (right.tag == Tag::Float) {
+            return compare_int_double(as_int(left), right.f) == PartialOrder::Equal;
         }
         return as_int(left) == as_int(right);
     }
@@ -514,15 +554,33 @@ bool values_equal(const Value& left, const Value& right, int depth = 0) {
     }
 }
 
-int compare_values(const Value& left, const Value& right) {
+PartialOrder compare_values(const Value& left, const Value& right) {
     if (is_number(left) && is_number(right)) {
-        const double first = as_double(left);
-        const double second = as_double(right);
-        return first < second ? -1 : (first > second ? 1 : 0);
+        if (left.tag == Tag::Float && right.tag == Tag::Float) {
+            if (std::isnan(left.f) || std::isnan(right.f)) {
+                return PartialOrder::Unordered;
+            }
+            return left.f < right.f ? PartialOrder::Less
+                : (left.f > right.f ? PartialOrder::Greater : PartialOrder::Equal);
+        }
+        if (left.tag == Tag::Float) {
+            const PartialOrder rev = compare_int_double(as_int(right), left.f);
+            if (rev == PartialOrder::Less) return PartialOrder::Greater;
+            if (rev == PartialOrder::Greater) return PartialOrder::Less;
+            return rev;
+        }
+        if (right.tag == Tag::Float) {
+            return compare_int_double(as_int(left), right.f);
+        }
+        const long long first = as_int(left);
+        const long long second = as_int(right);
+        return first < second ? PartialOrder::Less
+            : (first > second ? PartialOrder::Greater : PartialOrder::Equal);
     }
     if (left.tag == Tag::Str && right.tag == Tag::Str) {
         const int result = as_str(left).text.compare(as_str(right).text);
-        return result < 0 ? -1 : (result > 0 ? 1 : 0);
+        return result < 0 ? PartialOrder::Less
+            : (result > 0 ? PartialOrder::Greater : PartialOrder::Equal);
     }
     throw Error("values are not orderable");
 }
@@ -1664,10 +1722,16 @@ Value VM::call_method(const std::string& method, Value receiver, std::vector<Val
 Value VM::binary(int op, const Value& left, const Value& right) {
     if (op == 6) return make_bool(values_equal(left, right));
     if (op == 9) return make_bool(!values_equal(left, right));
-    if (op == 7) return make_bool(compare_values(left, right) < 0);
-    if (op == 8) return make_bool(compare_values(left, right) > 0);
-    if (op == 10) return make_bool(compare_values(left, right) <= 0);
-    if (op == 11) return make_bool(compare_values(left, right) >= 0);
+    if (op == 7) return make_bool(compare_values(left, right) == PartialOrder::Less);
+    if (op == 8) return make_bool(compare_values(left, right) == PartialOrder::Greater);
+    if (op == 10) {
+        const PartialOrder ord = compare_values(left, right);
+        return make_bool(ord == PartialOrder::Less || ord == PartialOrder::Equal);
+    }
+    if (op == 11) {
+        const PartialOrder ord = compare_values(left, right);
+        return make_bool(ord == PartialOrder::Greater || ord == PartialOrder::Equal);
+    }
     if (op == 12 || op == 13) {
         bool found = false;
         switch (right.tag) {

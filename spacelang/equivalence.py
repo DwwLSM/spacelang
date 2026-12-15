@@ -25,6 +25,7 @@ import time
 import types
 from typing import Any, Callable
 
+from .builtins_py import ALL_BUILTINS
 from .errors import SandboxAbort, SpaceError
 from .ir import BinOp, BuiltinID, Instr, ModuleID, OP, POST_CHECK_OPS, Program
 from .vm_py import Cell, Closure, VM as PythonVM
@@ -345,6 +346,89 @@ def _make_format_validator(max_seq_len: int = DEFAULT_MAX_SEQ_LEN) -> Callable[[
     return _validate
 
 
+def _try_sized_len(value: Any, what: str) -> int | None:
+    try:
+        return len(value)
+    except OverflowError as exc:
+        raise SandboxAbort("resource_limit", f"{what} exceeds sandbox limit") from exc
+    except TypeError:
+        return None
+
+
+def _check_and_materialize_iterable(
+    iterable: Any,
+    budget: int,
+    what: str,
+    *,
+    skip_mapping: bool = False,
+) -> Any:
+    sized = _try_sized_len(iterable, what)
+    if sized is not None:
+        if sized > budget:
+            raise SandboxAbort("resource_limit", f"{what} exceeds sandbox limit")
+        return iterable
+    if skip_mapping and hasattr(iterable, "keys"):
+        return iterable
+    try:
+        it = iter(iterable)
+    except TypeError:
+        return iterable
+    materialized: list[Any] = []
+    for item in it:
+        if len(materialized) >= budget:
+            raise SandboxAbort("resource_limit", f"{what} exceeds sandbox limit")
+        materialized.append(item)
+    return materialized
+
+
+def _check_and_materialize_join(
+    iterable: Any,
+    sep_len: int,
+    max_seq_len: int,
+) -> Any:
+    if isinstance(iterable, str):
+        count = len(iterable)
+        if count > 0 and count + (count - 1) * sep_len > max_seq_len:
+            raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
+        return iterable
+    if isinstance(iterable, (list, tuple, set, frozenset, dict)):
+        count = len(iterable)
+        if count > 0:
+            total = (count - 1) * sep_len
+            if total > max_seq_len:
+                raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
+            for item in iterable:
+                item_len = _try_sized_len(item, "join result")
+                if item_len is None:
+                    continue
+                total += item_len
+                if total > max_seq_len:
+                    raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
+        return iterable
+    try:
+        it = iter(iterable)
+    except TypeError:
+        return iterable
+    materialized: list[Any] = []
+    total = 0
+    seen = 0
+    for item in it:
+        if seen >= max_seq_len:
+            raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
+        if seen > 0:
+            if sep_len > max_seq_len or total > max_seq_len - sep_len:
+                raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
+            total += sep_len
+        seen += 1
+        item_len = _try_sized_len(item, "join result")
+        if item_len is not None:
+            if item_len > max_seq_len or total > max_seq_len - item_len:
+                raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
+            total += item_len
+        materialized.append(item)
+    return materialized
+
+
 def _check_value_size(
     value: Any,
     *,
@@ -355,8 +439,9 @@ def _check_value_size(
         if value.bit_length() > max_int_bits:
             raise SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit")
         return
-    if isinstance(value, (str, bytes, bytearray, list, tuple, dict, set, frozenset)):
-        if len(value) > max_seq_len:
+    if isinstance(value, (str, bytes, bytearray, list, tuple, dict, set, frozenset, range)):
+        length = _try_sized_len(value, "container length")
+        if length is not None and length > max_seq_len:
             raise SandboxAbort("resource_limit", "container length exceeds sandbox limit")
 
 
@@ -426,9 +511,9 @@ def _make_sandbox_builtins(
         return result
 
     def safe_set(*args: Any, **kwargs: Any) -> set[Any]:
-        if args and isinstance(args[0], (list, tuple, str, bytes, bytearray, dict, set, frozenset, range)):
-            if len(args[0]) > max_seq_len:
-                raise SandboxAbort("resource_limit", "set input length exceeds sandbox limit")
+        if args:
+            checked = _check_and_materialize_iterable(args[0], max_seq_len, "set input length")
+            args = (checked, *args[1:])
         result = set(*args, **kwargs)
         _check_value_size(result, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
         return result
@@ -502,21 +587,32 @@ def _check_percent_format(fmt: str | bytes, right: Any, max_seq_len: int) -> Non
     right_is_tuple = isinstance(right, tuple)
     tuple_len = len(right) if right_is_tuple else 1
 
-    def check_star_arg(idx: int, what: str) -> None:
+    def check_star_arg(idx: int, what: str) -> int:
         if idx >= tuple_len:
-            return
+            return 0
         item = right[idx] if right_is_tuple else right
-        if isinstance(item, int) and abs(int(item)) > max_seq_len:
-            raise SandboxAbort("resource_limit", f"printf {what} exceeds sandbox limit")
+        if isinstance(item, int):
+            mag = abs(int(item))
+            if mag > max_seq_len:
+                raise SandboxAbort("resource_limit", f"printf {what} exceeds sandbox limit")
+            return mag
+        return 0
 
     i = 0
     arg_idx = 0
     n = len(fmt_str)
+    estimated_len = 0
     while i < n:
         if fmt_str[i] != "%":
+            estimated_len += 1
+            if estimated_len > max_seq_len:
+                raise SandboxAbort("resource_limit", "printf formatted output exceeds sandbox limit")
             i += 1
             continue
         if i + 1 < n and fmt_str[i + 1] == "%":
+            estimated_len += 1
+            if estimated_len > max_seq_len:
+                raise SandboxAbort("resource_limit", "printf formatted output exceeds sandbox limit")
             i += 2
             continue
         i += 1
@@ -533,9 +629,10 @@ def _check_percent_format(fmt: str | bytes, right: Any, max_seq_len: int) -> Non
                 i += 1
         while i < n and fmt_str[i] in "#0- +":
             i += 1
+        spec_width = 0
         if i < n and fmt_str[i] == "*":
             i += 1
-            check_star_arg(arg_idx, "width")
+            spec_width = check_star_arg(arg_idx, "width")
             arg_idx += 1
         else:
             width = 0
@@ -544,11 +641,13 @@ def _check_percent_format(fmt: str | bytes, right: Any, max_seq_len: int) -> Non
                 if width > max_seq_len:
                     raise SandboxAbort("resource_limit", "printf width exceeds sandbox limit")
                 i += 1
+            spec_width = width
+        spec_prec = 0
         if i < n and fmt_str[i] == ".":
             i += 1
             if i < n and fmt_str[i] == "*":
                 i += 1
-                check_star_arg(arg_idx, "precision")
+                spec_prec = check_star_arg(arg_idx, "precision")
                 arg_idx += 1
             else:
                 prec = 0
@@ -557,12 +656,23 @@ def _check_percent_format(fmt: str | bytes, right: Any, max_seq_len: int) -> Non
                     if prec > max_seq_len:
                         raise SandboxAbort("resource_limit", "printf precision exceeds sandbox limit")
                     i += 1
+                spec_prec = prec
         while i < n and fmt_str[i] in "hlL":
             i += 1
+        conv = ""
         if i < n:
+            conv = fmt_str[i]
             i += 1
             if not has_mapping:
                 arg_idx += 1
+        contrib = spec_width
+        if conv in "diuoxXeEfFgG" and spec_prec > contrib:
+            contrib = spec_prec
+        if contrib < 1:
+            contrib = 1
+        estimated_len += contrib
+        if estimated_len > max_seq_len:
+            raise SandboxAbort("resource_limit", "printf formatted output exceeds sandbox limit")
 
 
 def _check_python_binary_op(
@@ -643,14 +753,16 @@ def _check_method_call(
         raise SandboxAbort("unsafe_operation", "format method requires validator in sandbox")
 
     if isinstance(receiver, type) and positional:
+        shifted = positional[1:]
         _check_method_call(
             method_name,
             positional[0],
-            positional[1:],
+            shifted,
             keywords,
             max_seq_len=max_seq_len,
             format_validator=format_validator,
         )
+        positional[1:] = shifted
         return
 
     def check_width(kw_name: str, what: str) -> None:
@@ -716,27 +828,7 @@ def _check_method_call(
             raise SandboxAbort("resource_limit", "replace result exceeds sandbox limit")
         return
     if method_name == "join" and isinstance(receiver, (str, bytes, bytearray)) and positional:
-        iterable = positional[0]
-        sep_len = len(receiver)
-        if isinstance(iterable, str):
-            count = len(iterable)
-            if count > 0 and count + (count - 1) * sep_len > max_seq_len:
-                raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
-            return
-        if isinstance(iterable, (list, tuple, set, frozenset, dict)):
-            count = len(iterable)
-            if count > 0:
-                total = (count - 1) * sep_len
-                if total > max_seq_len:
-                    raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
-                for item in iterable:
-                    try:
-                        item_len = len(item)
-                    except TypeError:
-                        continue
-                    total += item_len
-                    if total > max_seq_len:
-                        raise SandboxAbort("resource_limit", "join result exceeds sandbox limit")
+        positional[0] = _check_and_materialize_join(positional[0], len(receiver), max_seq_len)
         return
     if method_name == "translate" and isinstance(receiver, str) and positional:
         table = positional[0]
@@ -759,18 +851,26 @@ def _check_method_call(
             raise SandboxAbort("unsafe_operation", "custom translate mapping is disallowed in sandbox")
         return
     if (method_name == "extend" and isinstance(receiver, (list, bytearray))) or (
-        method_name in ("update", "union") and isinstance(receiver, (dict, set, frozenset))
+        method_name in ("update", "union", "symmetric_difference", "symmetric_difference_update")
+        and isinstance(receiver, (dict, set, frozenset))
     ):
         total = len(receiver)
-        for arg in positional:
-            try:
-                other_len = len(arg)
-            except TypeError:
-                continue
-            total += other_len
-            if total > max_seq_len:
-                raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
-        if keywords and isinstance(receiver, dict):
+        is_dict = isinstance(receiver, dict)
+        for idx, arg in enumerate(positional):
+            remaining = max(0, max_seq_len - total)
+            checked = _check_and_materialize_iterable(
+                arg,
+                remaining,
+                "container growth",
+                skip_mapping=is_dict,
+            )
+            positional[idx] = checked
+            other_len = _try_sized_len(checked, "container growth")
+            if other_len is not None:
+                total += other_len
+                if total > max_seq_len:
+                    raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
+        if keywords and is_dict:
             if total + len(keywords) > max_seq_len:
                 raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
         return
@@ -860,11 +960,11 @@ class SafeVM(PythonVM):
                     if first > self._max_seq_len:
                         raise SandboxAbort("resource_limit", "bytes allocation exceeds sandbox limit")
                 else:
-                    try:
-                        if len(first) > self._max_seq_len:
-                            raise SandboxAbort("resource_limit", "bytes allocation exceeds sandbox limit")
-                    except TypeError:
-                        pass
+                    positional[0] = _check_and_materialize_iterable(
+                        first,
+                        self._max_seq_len,
+                        "bytes allocation",
+                    )
             return
         if ctor is range:
             if positional and not keywords:
@@ -886,13 +986,20 @@ class SafeVM(PythonVM):
                     if len(positional[0]) > _max_int_str_digits(int(base), self._max_int_bits):
                         raise SandboxAbort("resource_limit", "integer literal exceeds sandbox limit")
             return
-        if ctor in (list, tuple, set, frozenset, dict, str):
+        if ctor in (list, tuple, set, frozenset, dict):
             if positional:
-                try:
-                    if len(positional[0]) > self._max_seq_len:
-                        raise SandboxAbort("resource_limit", "container construction exceeds sandbox limit")
-                except TypeError:
-                    pass
+                positional[0] = _check_and_materialize_iterable(
+                    positional[0],
+                    self._max_seq_len,
+                    "container construction",
+                    skip_mapping=(ctor is dict),
+                )
+            return
+        if ctor is str:
+            if positional:
+                slen = _try_sized_len(positional[0], "container construction")
+                if slen is not None and slen > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "container construction exceeds sandbox limit")
 
     def _check_callable_obj(
         self,
@@ -932,6 +1039,8 @@ class SafeVM(PythonVM):
                     max_seq_len=self._max_seq_len,
                     format_validator=self._format_validator,
                 )
+                if positional:
+                    self._pending_mutated_receiver = positional[0]
 
     def _guard_dunder(self, instr: Instr) -> str:
         attr_name = self.names.get(int(instr.args[0]), "")
@@ -1006,15 +1115,10 @@ class SafeVM(PythonVM):
             except ValueError:
                 return
             slice_len = len(range(start, stop, step))
-            try:
-                val_len = len(value)
-            except TypeError:
-                val_len = None
+            val_len = _try_sized_len(value, "slice assignment")
             if val_len is not None:
                 if step == 1 and (len(target) - slice_len) + val_len > self._max_seq_len:
                     raise SandboxAbort("resource_limit", "slice assignment exceeds sandbox limit")
-                return
-            if not isinstance(target, list):
                 return
             try:
                 it = iter(value)
@@ -1056,7 +1160,11 @@ class SafeVM(PythonVM):
                     max_seq_len=self._max_seq_len,
                     format_validator=self._format_validator,
                 )
-                self._pending_mutated_receiver = receiver
+                if nargs > 0:
+                    self.stack[-nargs:] = positional
+                self._pending_mutated_receiver = (
+                    positional[0] if (isinstance(receiver, type) and positional) else receiver
+                )
 
     def _guard_binary_op(self, instr: Instr) -> None:
         if instr.args and len(self.stack) >= 2:
@@ -1084,11 +1192,13 @@ class SafeVM(PythonVM):
     def _guard_list_extend(self, _instr: Instr) -> None:
         if len(self.stack) >= 2:
             target, iterable = self.stack[-2], self.stack[-1]
-            if isinstance(target, list) and isinstance(
-                iterable, (list, tuple, str, bytes, bytearray, dict, set, frozenset, range)
-            ):
-                if len(target) + len(iterable) > self._max_seq_len:
-                    raise SandboxAbort("resource_limit", "list extend exceeds sandbox limit")
+            if isinstance(target, list):
+                budget = max(0, self._max_seq_len - len(target))
+                self.stack[-1] = _check_and_materialize_iterable(
+                    iterable,
+                    budget,
+                    "list extend",
+                )
 
     def _guard_dict_extend(self, _instr: Instr) -> None:
         if len(self.stack) >= 2:
@@ -1125,6 +1235,8 @@ class SafeVM(PythonVM):
                     self._recorded_calls.append((target.func_id, tuple(positional)))
             else:
                 self._check_callable_obj(target, positional, {})
+                if nargs > 0:
+                    self.stack[-nargs:] = positional
 
     def _guard_call_obj_kw(self, instr: Instr) -> None:
         if len(instr.args) < 2:
@@ -1149,6 +1261,8 @@ class SafeVM(PythonVM):
                         if kname:
                             keywords[kname] = self.stack[idx + 1]
                 self._check_callable_obj(target, positional, keywords)
+                if nargs > 0:
+                    self.stack[pos_start:kw_start] = positional
 
     def _guard_call_obj_ex(self, _instr: Instr) -> None:
         if len(self.stack) >= 3:
@@ -1253,6 +1367,9 @@ class SafeVM(PythonVM):
                     "unsafe_operation",
                     "3-argument type() is disallowed in sandbox",
                 )
+        builtin_fn = ALL_BUILTINS.get(func_id)
+        if isinstance(builtin_fn, type):
+            self._check_type_constructor_call(builtin_fn, args, kwargs or {})
         return super()._call_builtin(func_id, args, kwargs)
 
 
