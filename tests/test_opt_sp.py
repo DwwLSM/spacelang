@@ -1063,4 +1063,112 @@ def test_pr1c_static_hardening_head_partials_csp_markdown_and_web_bridge(tmp_pat
             _management_file(12345)
 
 
+def test_pr1_review_remediation_server_framing_static_concurrency_and_markdown():
+    import http.client
+    import socket
+
+    # 1. markdown_doc rejects C0 control characters in link targets ([x](\x01//evil.com)).
+    body_ctrl, _ = markdown_doc.render_document("[x](\x01//evil.com) [y](\x7f//evil.com)")
+    assert "href=" not in body_ctrl
+
+    httpd, url = server(open_browser=False, blocking=False, port=0, allow_project_files=True)
+    port = httpd.server_address[1]
+    try:
+        def _send_raw(raw_req: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(raw_req)
+                chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                return b"".join(chunks)
+
+        # 2. Case-insensitive /Partials/* -> 404; NUL byte /%00 -> 400 (no 500 traceback).
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", "/Partials/app-header.html")
+            resp_p = conn.getresponse()
+            resp_p.read()
+            assert resp_p.status == 404
+        finally:
+            conn.close()
+
+        raw_nul = _send_raw(f"GET /%00 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        assert raw_nul.startswith(b"HTTP/1.0 400") or raw_nul.startswith(b"HTTP/1.1 400"), raw_nul[:80]
+
+        # 3. Duplicate Host, duplicate Content-Length, and Transfer-Encoding rejected with 400.
+        raw_dup_host = _send_raw(
+            f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_dup_host.splitlines()[0], raw_dup_host[:80]
+
+        raw_dup_cl = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii")
+        )
+        assert b" 400 " in raw_dup_cl.splitlines()[0], raw_dup_cl[:80]
+
+        raw_te = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_te.splitlines()[0], raw_te[:80]
+
+        # 4. /api/llm-test invalid non-integer Content-Length -> 400 bad_request_size.
+        raw_bad_cl = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_bad_cl.splitlines()[0] and b"bad_request_size" in raw_bad_cl
+
+        # 5. Huge Content-Length on /api/chat returns 413 immediately without draining > 64 KiB.
+        raw_huge = _send_raw(
+            f"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 500000\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 413 " in raw_huge.splitlines()[0] and b"input_too_large" in raw_huge
+
+        # 6. Windows drive-relative path ("C:foo.py") rejected cleanly with 400 on /api/file/new.
+        drive_body = json.dumps({"path": "C:foo.py", "code": "x = 1\n"}).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                "/api/file/new",
+                body=drive_body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(drive_body))},
+            )
+            resp_drv = conn.getresponse()
+            resp_drv.read()
+            if os.name == "nt":
+                assert resp_drv.status == 400
+            else:
+                assert resp_drv.status in (400, 404, 415)
+        finally:
+            conn.close()
+
+        # 7. _OPTSPHTTPServer returns 503 when concurrency semaphore is saturated.
+        import time as _time
+        from spacelang.opt_sp.server import _MAX_CONCURRENT_REQUESTS
+
+        deadline = _time.monotonic() + 2.0
+        acquired = 0
+        while acquired < _MAX_CONCURRENT_REQUESTS and _time.monotonic() < deadline:
+            if httpd._req_semaphore.acquire(blocking=False):
+                acquired += 1
+            else:
+                _time.sleep(0.01)
+        assert acquired == _MAX_CONCURRENT_REQUESTS
+        try:
+            raw_503 = _send_raw(
+                f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            assert b" 503 " in raw_503.splitlines()[0] and b"server_overloaded" in raw_503
+        finally:
+            for _ in range(acquired):
+                httpd._req_semaphore.release()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+
 

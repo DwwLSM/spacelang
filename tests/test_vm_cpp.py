@@ -1151,3 +1151,214 @@ def test_pr1b_cpp_vm_cast_error_globals_sync_and_func_bounds():
             VM(bad_prog)
 
 
+def test_pr1_review_remediation_cpp_vm_uaf_lying_int_kw_sync_and_closure_bounds():
+    from spacelang.equivalence import validate_format_string
+    from spacelang.errors import SandboxAbort, StackUnderflow
+    from spacelang.vm_py import Cell, Closure
+
+    # 1. Keyword-argument constructor bombs: bytes(source=10**9), bytearray(source=10**9), str(object=dag).
+    for src in (
+        "x = type((0).to_bytes(1, 'big'))(source=10 ** 9)\n",
+        "x = ba_type(source=10 ** 9)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = str(object=a)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = type('')(object=a)\n",
+    ):
+        vm = VM(compile_py(src))
+        vm.globals_["ba_type"] = bytearray
+        with pytest.raises(SandboxAbort) as exc:
+            vm.run_sandboxed(max_seq_len=500, max_int_bits=512)
+        assert exc.value.code == "resource_limit", (src, exc.value)
+
+    # 2. Bare validate_format_string passed directly respects custom max_seq_len=100.
+    vm_fmt = VM(compile_py("s = '{0}{0}{0}'.format('a' * 60)\n"))
+    with pytest.raises(SandboxAbort) as exc_fmt:
+        vm_fmt.run_sandboxed(max_seq_len=100, format_validator=validate_format_string)
+    assert exc_fmt.value.code == "resource_limit"
+
+    # 3. Generator/frame/code/traceback introspection AND Closure/Cell subclasses blocked.
+    gen_prog = compile_py("x = g.gi_frame\n")
+    vm_gen = VM(gen_prog)
+    vm_gen.globals_["g"] = (i for i in range(3))
+    with pytest.raises(SandboxAbort) as exc_gen:
+        vm_gen.run_sandboxed()
+    assert exc_gen.value.code == "unsafe_operation"
+
+    class SubClosure(Closure):
+        pass
+
+    class SubCell(Cell):
+        pass
+
+    for sub_obj, attr in ((SubClosure(0, (), (), {}), "cells"), (SubCell(1, True), "value")):
+        vm_sub = VM(compile_py(f"x = obj.{attr}\n"))
+        vm_sub.globals_["obj"] = sub_obj
+        with pytest.raises(SandboxAbort) as exc_sub:
+            vm_sub.run_sandboxed()
+        assert exc_sub.value.code == "unsafe_operation"
+
+        vm_sub_m = VM(compile_py("x = obj.foo()\n"))
+        vm_sub_m.globals_["obj"] = sub_obj
+        with pytest.raises(SandboxAbort) as exc_sub_m:
+            vm_sub_m.run_sandboxed()
+        assert exc_sub_m.value.code == "unsafe_operation"
+
+    # 4. LyingInt.bit_length() spoofing & mutating container subclasses do not crash or bypass limits.
+    class LyingInt(int):
+        def bit_length(self):
+            return 1
+
+    vm_lying = VM(compile_py("r = repr(x)\n"))
+    vm_lying.globals_["x"] = LyingInt(1 << 2000)
+    with pytest.raises(SandboxAbort) as exc_lying:
+        vm_lying.run_sandboxed(max_seq_len=500, max_int_bits=256)
+    assert exc_lying.value.code == "resource_limit"
+
+    evil_list: list = []
+
+    class MutatingLen(str):
+        def __len__(self):
+            evil_list.clear()
+            return 5
+
+    evil_list.extend([MutatingLen("abcde"), "x" * 200, "y" * 200])
+    vm_mut_list = VM(compile_py("r = repr(xs)\n"))
+    vm_mut_list.globals_["xs"] = evil_list
+    vm_mut_list.run_sandboxed(max_seq_len=500)
+
+    evil_dict: dict = {}
+
+    class MutatingDictKey(str):
+        def __len__(self):
+            evil_dict.clear()
+            return 3
+
+    evil_dict[MutatingDictKey("abc")] = "val"
+    evil_dict["other"] = "val2"
+    vm_mut_dict = VM(compile_py("r = repr(d)\n"))
+    vm_mut_dict.globals_["d"] = evil_dict
+    vm_mut_dict.run_sandboxed(max_seq_len=500)
+
+    # 5. int.from_bytes(bytes=gen) returns real int AND does NOT mutate caller **kw dict.
+    vm_fb_kw = VM(compile_py("res = type(1).from_bytes(bytes=gen, byteorder='big')\n"))
+    vm_fb_kw.globals_["gen"] = (b for b in (1, 2))
+    vm_fb_kw.run_sandboxed(max_seq_len=500)
+    assert vm_fb_kw.globals_["res"] == 258
+
+    kw_src = "kw = {'bytes': gen, 'byteorder': 'big'}\nres = type(1).from_bytes(**kw)\norig_is_list = (type(kw['bytes']) is type([]))\n"
+    vm_fb_ex = VM(compile_py(kw_src))
+    vm_fb_ex.globals_["gen"] = (b for b in (1, 2))
+    vm_fb_ex.run_sandboxed(max_seq_len=500)
+    assert vm_fb_ex.globals_["res"] == 258
+    assert vm_fb_ex.globals_["orig_is_list"] is False
+
+    # 6. GlobalsSyncGuard covers CALL_METHOD (obj.cb, list.sort, dict.get, list.clear __del__) & CALL_OBJ (MyClass, sorted).
+    # 6a. obj.cb() method call
+    vm_mcb = VM(compile_py("x = 10\nobj.cb()\ny = x + 1\n"))
+    seen_mcb = []
+
+    class _ObjCb:
+        def cb(self):
+            seen_mcb.append(vm_mcb.globals_["x"])
+            vm_mcb.globals_["x"] = 99
+
+    vm_mcb.globals_["obj"] = _ObjCb()
+    vm_mcb.run()
+    assert seen_mcb == [10]
+    assert vm_mcb.globals_["y"] == 100
+
+    # 6b. list.sort(key=cb) via CALL_OBJ_KW and sorted(xs, key=cb) via CALL_BUILTIN_KW
+    vm_sort = VM(compile_py("x = 5\nxs = [3, 1, 2]\nxs.sort(key=key_fn)\ny = x\n"))
+    seen_sort = []
+
+    def key_fn(v):
+        seen_sort.append(vm_sort.globals_["x"])
+        vm_sort.globals_["x"] = 77
+        return v
+
+    vm_sort.globals_["key_fn"] = key_fn
+    vm_sort.run()
+    assert seen_sort[0] == 5
+    assert vm_sort.globals_["y"] == 77
+
+    vm_sorted = VM(compile_py("x = 8\nxs = sorted([3, 1, 2], key=key_fn)\ny = x\n"))
+    seen_sorted = []
+
+    def key_fn2(v):
+        seen_sorted.append(vm_sorted.globals_["x"])
+        vm_sorted.globals_["x"] = 88
+        return v
+
+    vm_sorted.globals_["sorted"] = sorted
+    vm_sorted.globals_["key_fn"] = key_fn2
+    vm_sorted.run()
+    assert seen_sorted[0] == 8
+    assert vm_sorted.globals_["y"] == 88
+
+    # 6c. dict.get(key_with_hash_cb)
+    vm_dget = VM(compile_py("x = 11\nd = {1: 'a'}\nr = d.get(k)\ny = x\n"))
+    seen_dget = []
+
+    class _HashCb:
+        def __hash__(self):
+            seen_dget.append(vm_dget.globals_["x"])
+            vm_dget.globals_["x"] = 22
+            return hash(1)
+
+        def __eq__(self, other):
+            return other == 1
+
+    vm_dget.globals_["k"] = _HashCb()
+    vm_dget.run()
+    assert seen_dget == [11]
+    assert vm_dget.globals_["r"] == "a"
+    assert vm_dget.globals_["y"] == 22
+
+    # 6d. list.clear() triggering __del__
+    vm_clr = VM(compile_py("x = 3\nxs.clear()\ny = x\n"))
+    seen_clr = []
+
+    class _DelCb:
+        def __del__(self):
+            seen_clr.append(vm_clr.globals_["x"])
+            vm_clr.globals_["x"] = 33
+
+    vm_clr.globals_["xs"] = [_DelCb()]
+    vm_clr.run()
+    assert seen_clr == [3]
+    assert vm_clr.globals_["y"] == 33
+
+    # 6e. User class constructor MyClass() via CALL_OBJ
+    vm_cls = VM(compile_py("x = 4\ninst = MyClass()\ny = x\n"))
+    seen_cls = []
+
+    class _MyClass:
+        def __init__(self):
+            seen_cls.append(vm_cls.globals_["x"])
+            vm_cls.globals_["x"] = 44
+
+    vm_cls.globals_["MyClass"] = _MyClass
+    vm_cls.run()
+    assert seen_cls == [4]
+    assert vm_cls.globals_["y"] == 44
+
+    # 7. Malformed MAKE_CLOSURE counts (negative and huge) rejected before allocation.
+    for bad_args, exc_type in (
+        ([0, -1, 0, 0, 0, 0, 0, 0], (ValueError, SpaceRuntimeError)),
+        ([0, 10**9, 0, 0, 0, 0, 0, 0], StackUnderflow),
+        ([0, 0, 0, 10**9, 0, 0, 0, 0], StackUnderflow),
+    ):
+        bad_mc = Program(
+            instrs=[
+                Instr(OP.DEF, [0, 0]),
+                Instr(OP.PUSH_NONE),
+                Instr(OP.RET),
+                Instr(OP.MAKE_CLOSURE, bad_args),
+                Instr(OP.HALT),
+            ],
+            funcs={0: (1, 3)},
+        )
+        with pytest.raises(exc_type):
+            VM(bad_mc).run()
+
+
+

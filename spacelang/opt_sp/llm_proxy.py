@@ -276,6 +276,7 @@ def resolve_config(
     *,
     allow_host_key: bool = True,
     allow_private_custom_urls: bool = True,
+    redact_private_base_url: bool = False,
 ) -> LLMConfig:
     """defaults < environment/.env < CLI < per-request headers."""
     env_base = os.environ.get("LITELLM_BASE_URL")
@@ -309,11 +310,18 @@ def resolve_config(
     config = config.merged(cli).normalised()
     if not allow_host_key:
         config = replace(config, api_key=None)
+    server_endpoint = _canonical_endpoint(config.base_url)
+    header_base_url = headers.get(HEADER_BASE_URL) if headers else None
+    header_key = headers.get(HEADER_KEY) if headers else None
+    has_custom_base = bool(header_base_url and header_base_url.strip())
+    if not allow_private_custom_urls:
+        config = replace(config, allow_private_ips=False, custom_base_url=True)
+        if not has_custom_base and redact_private_base_url and config.base_url:
+            try:
+                _validate_base_url(config.base_url, allow_private=False)
+            except LLMError:
+                config = replace(config, base_url=DEFAULT_BASE_URL)
     if headers:
-        server_endpoint = _canonical_endpoint(config.base_url)
-        header_base_url = headers.get(HEADER_BASE_URL)
-        header_key = headers.get(HEADER_KEY)
-        has_custom_base = bool(header_base_url and header_base_url.strip())
         overrides: dict[str, Any] = {
             "base_url": header_base_url,
             "model": headers.get(HEADER_MODEL),
@@ -335,18 +343,27 @@ def resolve_config(
             )
         config = config.merged(overrides).normalised()
         is_off_origin = has_custom_base and _canonical_endpoint(config.base_url) != server_endpoint
-        if has_custom_base and not is_off_origin:
+        if has_custom_base and not is_off_origin and allow_private_custom_urls:
             config = replace(config, custom_base_url=False)
         # Never forward the server's configured API key unless the caller's
         # X-LLM-Base-URL matches the server's exact canonical endpoint
         # (scheme, host, port, normalized_path) or the caller supplies X-LLM-Key.
         if is_off_origin and not (header_key and header_key.strip()):
             config = replace(config, api_key=None)
+    elif not allow_private_custom_urls:
+        config = config.normalised()
     return config
 
 
-def key_source(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None) -> str:
+def key_source(
+    config: LLMConfig,
+    cli: "LLMConfig | Mapping[str, Any] | None" = None,
+    *,
+    key_source_override: str | None = None,
+) -> str:
     """Where the effective key came from; used by the status endpoint only."""
+    if key_source_override is not None:
+        return key_source_override
     if not config.api_key:
         return "none"
     cli_key = None
@@ -664,9 +681,13 @@ class Gate:
 
 def is_loopback(address: str) -> bool:
     try:
-        return ipaddress.ip_address(address).is_loopback
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        return mapped.is_loopback
+    return ip.is_loopback
 
 
 _REPAIRABLE_ERRORS = frozenset({"python_unparsable", "not_equivalent"})
@@ -1865,7 +1886,12 @@ def test_llm_connection(
         )
 
 
-def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None) -> dict[str, Any]:
+def status(
+    config: LLMConfig,
+    cli: "LLMConfig | Mapping[str, Any] | None" = None,
+    *,
+    key_source_override: str | None = None,
+) -> dict[str, Any]:
     return {
         "base_url": config.base_url,
         "model": config.model,
@@ -1874,7 +1900,7 @@ def status(config: LLMConfig, cli: "LLMConfig | Mapping[str, Any] | None" = None
         "max_repairs": config.max_repairs,
         "disable_thinking": config.disable_thinking,
         "key_present": bool(config.api_key),
-        "key_source": key_source(config, cli),
+        "key_source": key_source(config, cli, key_source_override=key_source_override),
         "limits": {
             "rpm": config.rate_limit_rpm,
             "burst": config.rate_limit_burst,

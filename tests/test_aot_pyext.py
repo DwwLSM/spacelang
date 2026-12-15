@@ -817,3 +817,233 @@ def test_pr1a_aot_type_inference_runtime_and_cfg_hardening(tmp_path: Path):
     assert "finally" in mid_fin.main_func.try_validation_error
     with pytest.raises(AOTError, match="finally"):
         emit_cpp_from_mid(mid_fin, target="pyext", module_name="sp_bad_fin")
+
+
+def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_path: Path):
+    import gc
+    from spacelang.aot.cfg_ir import lower_program_to_mid_ir
+    from spacelang.aot.codegen_cpp import emit_cpp_from_mid
+    from spacelang.aot.driver import AOTError
+    from spacelang.asm import assemble
+    from spacelang.ir import Instr, OP, Program
+
+    # 1. CFG hardening: catch->body, catch->finally, invalid target_fid, OP.STACK underflow, negative slots.
+    catch_to_body = assemble(
+        """
+        TRY catch_lbl 0
+        .label body_top
+            PUSH_INT 1
+            STACK 3
+            END_TRY
+        JMP done_lbl
+        .label catch_lbl
+            JMP body_top
+            END_TRY
+        .label done_lbl
+            HALT
+        """
+    )
+    mid_c2b = lower_program_to_mid_ir(catch_to_body)
+    assert mid_c2b.main_func.try_validation_error is not None
+    with pytest.raises(AOTError, match="catch"):
+        emit_cpp_from_mid(mid_c2b, target="pyext", module_name="sp_c2b")
+
+    catch_to_fin = assemble(
+        """
+        TRY catch_lbl fin_lbl
+            PUSH_INT 1
+            STACK 3
+            END_TRY
+        .label catch_lbl
+            JMP fin_lbl
+            END_TRY
+        .label fin_lbl
+            PUSH_INT 2
+            STACK 3
+            END_TRY
+        HALT
+        """
+    )
+    mid_c2f = lower_program_to_mid_ir(catch_to_fin)
+    assert mid_c2f.main_func.try_validation_error is not None
+    with pytest.raises(AOTError, match="catch"):
+        emit_cpp_from_mid(mid_c2f, target="pyext", module_name="sp_c2f")
+
+    for bad_prog, match in (
+        (
+            Program(instrs=[Instr(OP.CALL_USER, [99, 0]), Instr(OP.HALT)]),
+            "undefined user function",
+        ),
+        (
+            Program(instrs=[Instr(OP.MAKE_CLOSURE, [99, 0, 0, 0, 0, 0, 0, 0]), Instr(OP.HALT)]),
+            "undefined closure function",
+        ),
+        (
+            Program(instrs=[Instr(OP.PUSH_INT, [1]), Instr(OP.STACK, [2]), Instr(OP.HALT)]),
+            "stack underflow",
+        ),
+        (
+            Program(instrs=[Instr(OP.BUILD_LIST, [-1]), Instr(OP.HALT)]),
+            "negative count",
+        ),
+        (
+            Program(
+                instrs=[
+                    Instr(OP.DEF, [0, 0]),
+                    Instr(OP.LOAD_LOCAL, [-1]),
+                    Instr(OP.RET),
+                    Instr(OP.CALL_USER, [0, 0]),
+                    Instr(OP.HALT),
+                ],
+                funcs={0: (1, 3)},
+            ),
+            "negative local slot",
+        ),
+    ):
+        with pytest.raises(AOTError, match=match):
+            lower_program_to_mid_ir(bad_prog)
+
+    if not _has_cxx():
+        pytest.skip("C++17 compiler unavailable for live pyext remediation tests")
+
+    # 2. Live GC-cleared AotClosureObject: real gc.collect() breaks cycles cleanly AND
+    #    invoking tp_clear (aot_closure_clear) causes BOTH tp_call and sp::call_obj to raise
+    #    RuntimeError("cannot call cleared closure") without UB or double-free.
+    import importlib.util
+    import os
+    import subprocess
+    import sysconfig
+    import weakref
+    from spacelang.aot import driver as aot_driver
+
+    gc_src = (
+        "def make_cycle(box):\n"
+        "    def inner(x):\n"
+        "        return box\n"
+        "    return inner\n"
+        "def call_via_aot(fn):\n"
+        "    return fn(1)\n"
+        "f = make_cycle\n"
+        "caller = call_via_aot\n"
+    )
+    mod_gc, _ = _build_and_load_pyext(compile_py(gc_src), tmp_path, mod_name="sp_pr1r_gc_clear")
+    _, g_gc = mod_gc.run()
+    make_cycle = g_gc["f"]
+    call_via_aot = g_gc["caller"]
+
+    class _Box(list):
+        pass
+
+    # 2a. Real gc.collect() breaks cyclic closure -> cell -> box -> closure cleanly.
+    box = _Box()
+    cl_cyc = make_cycle(box)
+    box.append(cl_cyc)
+    wbox = weakref.ref(box)
+    del box, cl_cyc
+    gc.collect()
+    assert wbox() is None
+
+    # 2b. Invoke real Py_TYPE(cl)->tp_clear(cl) via portable <Python.h> probe extension.
+    probe_cpp = tmp_path / "sp_tp_clear_probe.cpp"
+    probe_cpp.write_text(
+        "#include <Python.h>\n"
+        "static PyObject* call_tp_clear(PyObject*, PyObject* arg) {\n"
+        "    inquiry clear = Py_TYPE(arg)->tp_clear;\n"
+        "    if (!clear) { PyErr_SetString(PyExc_TypeError, \"no tp_clear\"); return nullptr; }\n"
+        "    if (clear(arg) < 0) return nullptr;\n"
+        "    Py_RETURN_NONE;\n"
+        "}\n"
+        "static PyMethodDef methods[] = {\n"
+        "    {\"tp_clear\", call_tp_clear, METH_O, \"\"},\n"
+        "    {nullptr, nullptr, 0, nullptr},\n"
+        "};\n"
+        "static PyModuleDef mod = {PyModuleDef_HEAD_INIT, \"sp_tp_clear_probe\", \"\", -1, methods};\n"
+        "PyMODINIT_FUNC PyInit_sp_tp_clear_probe(void) { return PyModule_Create(&mod); }\n",
+        encoding="utf-8",
+    )
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if os.name == "nt" else ".so")
+    probe_out = tmp_path / f"sp_tp_clear_probe{ext_suffix}"
+    probe_opts = aot_driver.AOTOptions(target="pyext", module_name="sp_tp_clear_probe")
+    cmd = aot_driver._build_compile_command(
+        aot_driver._resolve_cxx_argv(),
+        probe_cpp,
+        probe_out,
+        probe_opts,
+        msvc_obj_path=tmp_path / "sp_tp_clear_probe.obj",
+        msvc_implib_path=tmp_path / "sp_tp_clear_probe.lib",
+    )
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    spec = importlib.util.spec_from_file_location("sp_tp_clear_probe", probe_out)
+    assert spec is not None and spec.loader is not None
+    probe_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe_mod)
+
+    live_cl = make_cycle([10, 20])
+    assert live_cl(1) == [10, 20]
+    assert call_via_aot(live_cl) == [10, 20]
+    probe_mod.tp_clear(live_cl)
+    with pytest.raises(RuntimeError, match="cannot call cleared closure"):
+        live_cl(1)
+    with pytest.raises(RuntimeError, match="cannot call cleared closure"):
+        call_via_aot(live_cl)
+    # Idempotent clear + safe dealloc (no double-free).
+    probe_mod.tp_clear(live_cl)
+    del live_cl
+    gc.collect()
+
+    # 3. Live CALL_OBJ_KW and CALL_BUILTIN_KW duplicate-kwarg checks (via assemble(), not DICT_MERGE).
+    dup_obj_kw = assemble(
+        """
+        LOAD_GLOBAL fn
+        PUSH_INT 1
+        PUSH_INT 10
+        PUSH_INT 1
+        PUSH_INT 20
+        CALL_OBJ_KW 0 2
+        STORE_GLOBAL res
+        HALT
+        """
+    )
+    dup_obj_kw.names = {"fn": 0, "a": 1, "res": 2}
+    mod_obj_kw, _ = _build_and_load_pyext(dup_obj_kw, tmp_path, mod_name="sp_pr1r_dup_obj_kw")
+    with pytest.raises(TypeError, match="multiple values"):
+        mod_obj_kw.run({"fn": lambda **kw: kw})
+
+    dup_bi_kw = assemble(
+        """
+        PUSH_INT 0
+        PUSH_STR ","
+        PUSH_INT 0
+        PUSH_STR ";"
+        PUSH_INT 1
+        CALL_BUILTIN_KW 0 1 2
+        STORE_GLOBAL res
+        HALT
+        """
+    )
+    dup_bi_kw.names = {"sep": 0, "res": 1}
+    mod_bi_kw, _ = _build_and_load_pyext(dup_bi_kw, tmp_path, mod_name="sp_pr1r_dup_bi_kw")
+    with pytest.raises(TypeError, match="multiple values"):
+        mod_bi_kw.run()
+
+    # 4. Live embedded NUL in attribute name works via PyUnicode_FromStringAndSize (no truncation).
+    nul_attr_prog = Program(
+        instrs=[
+            Instr(OP.LOAD_GLOBAL, [0]),
+            Instr(OP.GET_ATTR, [1]),
+            Instr(OP.STORE_GLOBAL, [2]),
+            Instr(OP.HALT),
+        ],
+        names={"obj": 0, "a\x00b": 1, "out": 2},
+    )
+    mod_nul, _ = _build_and_load_pyext(nul_attr_prog, tmp_path, mod_name="sp_pr1r_nul_attr")
+
+    class _NulAttrBox:
+        def __init__(self):
+            self.a = "WRONG_TRUNCATED"
+            setattr(self, "a\x00b", "EXACT_NUL_ATTR")
+
+    _, g_nul = mod_nul.run({"obj": _NulAttrBox()})
+    assert g_nul["out"] == "EXACT_NUL_ATTR"
+

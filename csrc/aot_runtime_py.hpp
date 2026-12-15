@@ -995,12 +995,9 @@ inline int aot_closure_traverse(PyObject* self, visitproc visit, void* arg) {
 
 inline int aot_closure_clear(PyObject* self) {
     auto* cl = reinterpret_cast<AotClosureObject*>(self);
-    if (cl->data != nullptr) {
-        std::vector<Value> old_cells;
-        old_cells.swap(cl->data->cells);
-        std::vector<std::pair<std::string, Value>> old_defaults;
-        old_defaults.swap(cl->data->defaults);
-    }
+    AotClosureData* old_data = cl->data;
+    cl->data = nullptr;
+    delete old_data;
     return 0;
 }
 

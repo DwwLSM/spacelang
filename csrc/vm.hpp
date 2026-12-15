@@ -157,7 +157,7 @@ private:
     std::vector<pybind11::object> builtins_;
     pybind11::object cell_value_name_;
     pybind11::object cell_initialized_name_;
-    pybind11::object bit_length_name_;
+    pybind11::object int_bit_length_fn_;
 
     enum class ClosureField {
         FuncId,
@@ -179,6 +179,7 @@ private:
     std::unordered_map<std::int64_t, std::uint16_t> global_slot_by_name_id_;
     std::vector<Value> global_slots_;
     std::vector<std::uint8_t> global_dirty_;
+    bool any_global_dirty_ = false;
 
     LoweredProgram sandbox_prog_;
     LoweredProgram fast_prog_;
@@ -204,7 +205,7 @@ private:
         VM& vm;
         bool active = false;
         GlobalsSyncGuard(VM& owner, bool enable) : vm(owner), active(enable) {
-            if (active) {
+            if (active && vm.any_global_dirty_) {
                 vm.flush_globals_to_dict(false);
             }
         }
@@ -268,6 +269,7 @@ private:
     );
     void cache_python_objects();
     bool is_cell(const Value& value) const;
+    bool is_restricted_introspection_obj(PyObject* obj) const;
     static const FuncBounds* find_func(const LoweredProgram& prog, std::int64_t func_id) noexcept;
     PyObject* name_object(std::int64_t name_id) const;
     pybind11::object closure_field(PyObject* closure, ClosureField field) const;

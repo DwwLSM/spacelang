@@ -14,13 +14,14 @@ from pathlib import Path
 import posixpath
 import re
 import secrets
+import socket
 from socketserver import TCPServer
 import stat
 import subprocess
 import sys
 import tempfile
 import time
-from threading import Thread, Timer
+from threading import BoundedSemaphore, Thread, Timer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
@@ -58,7 +59,9 @@ _IGNORED_DIRECTORIES = {
 _MAX_SOURCE_FILE_SIZE = 1024 * 1024
 _MAX_LLM_REQUEST = 64 * 1024
 _MAX_CHAT_REQUEST = 64 * 1024
-_MAX_DRAIN = 1024 * 1024
+_MAX_DRAIN = 64 * 1024
+_DRAIN_TIMEOUT_SECONDS = 1.0
+_MAX_CONCURRENT_REQUESTS = 64
 _LLM_STATUS = {
     "bad_config": 400,
     "bad_context": 400,
@@ -97,7 +100,16 @@ _INCLUDE_RE = re.compile(
 )
 _PARTIAL_RE = re.compile(r"partials/[A-Za-z0-9_\-/]+\.html")
 _DOC_PLACEHOLDER_RE = re.compile(r"\{\{doc_(?:body|toc)\}\}")
-_FORWARDED_HEADERS = ("X-Forwarded-For", "Forwarded", "X-Real-IP")
+_FORWARDED_HEADERS = (
+    "X-Forwarded-For",
+    "Forwarded",
+    "X-Real-IP",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "CF-Connecting-IP",
+    "True-Client-IP",
+    "Via",
+)
 _CONNECTION_TIMEOUT_SECONDS = 30.0
 _MAX_INCLUDE_PASSES = 2
 _BACK_LINK = '<a class="back-link" href="/editor">\u2190 Back to editor</a>'
@@ -262,14 +274,39 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         hostname, _port = host_info
         return (hostname == "localhost" or is_loopback(hostname)) and hostname not in self.proxy_hosts
 
-    def _resolve_request_llm_config(self) -> LLMConfig:
+    def _resolve_request_llm_config(self, *, redact_private_base_url: bool = False) -> LLMConfig:
         direct_local = self._is_direct_local_request()
         return resolve_config(
             self.llm_config,
             self.headers,
             allow_host_key=direct_local,
             allow_private_custom_urls=direct_local,
+            redact_private_base_url=redact_private_base_url and not direct_local,
         )
+
+    def _reject_too_large(self, length: int, payload: dict) -> None:
+        self.close_connection = True
+        if 0 < length <= _MAX_DRAIN:
+            sock = getattr(self, "connection", None)
+            prev_timeout = None
+            try:
+                if sock is not None:
+                    prev_timeout = sock.gettimeout()
+                    sock.settimeout(_DRAIN_TIMEOUT_SECONDS)
+                self.rfile.read(length)
+            except OSError:
+                pass
+            finally:
+                if sock is not None:
+                    try:
+                        sock.settimeout(prev_timeout)
+                    except OSError:
+                        pass
+        self._send_json(413, payload)
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
 
     def list_directory(self, path: str | os.PathLike[str]):
         del path
@@ -278,27 +315,30 @@ class _QuietHandler(SimpleHTTPRequestHandler):
 
     def _check_static_request(self, raw_path: str) -> bool:
         decoded = unquote(raw_path)
+        if "\0" in decoded:
+            self.send_error(400)
+            return False
         norm = posixpath.normpath(decoded.replace("\\", "/"))
         parts = [part for part in norm.split("/") if part and part != "."]
-        if any(part == "partials" for part in parts):
+        if any(part.casefold() == "partials" for part in parts):
             self.send_error(404)
             return False
-        static_root = Path(self.directory).resolve()
-        candidate = Path(self.translate_path(self.path))
         try:
+            static_root = Path(self.directory).resolve()
+            candidate = Path(self.translate_path(self.path))
             rel = candidate.relative_to(Path(self.directory))
-        except ValueError:
+        except (OSError, ValueError):
             self.send_error(403)
             return False
         walk = static_root
-        for part in rel.parts:
-            walk = walk / part
-            if walk.is_symlink():
-                self.send_error(403)
-                return False
         try:
+            for part in rel.parts:
+                walk = walk / part
+                if walk.is_symlink():
+                    self.send_error(403)
+                    return False
             resolved = candidate.resolve(strict=False)
-        except OSError:
+        except (OSError, ValueError):
             self.send_error(403)
             return False
         if not resolved.is_relative_to(static_root):
@@ -307,7 +347,21 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         return True
 
     def _check_host(self) -> bool:
-        raw_host = self.headers.get("Host", "")
+        if self.headers.get_all("Transfer-Encoding"):
+            self.close_connection = True
+            self._send_json(400, {"error": "Transfer-Encoding is not supported."})
+            return False
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if len(cl_headers) > 1:
+            self.close_connection = True
+            self._send_json(400, {"error": "Duplicate Content-Length header."})
+            return False
+        host_headers = self.headers.get_all("Host") or []
+        if len(host_headers) > 1:
+            self.close_connection = True
+            self._send_json(400, {"error": "Duplicate Host header."})
+            return False
+        raw_host = host_headers[0] if host_headers else ""
         parsed = _normalize_host_header(raw_host)
         if parsed is None:
             self._send_json(403, {"error": "Invalid or missing Host header."})
@@ -535,13 +589,17 @@ class _QuietHandler(SimpleHTTPRequestHandler):
     def _send_llm_status(self) -> None:
         if not self._local_only():
             return
+        direct_local = self._is_direct_local_request()
         try:
-            config = self._resolve_request_llm_config()
+            config = self._resolve_request_llm_config(redact_private_base_url=not direct_local)
         except LLMError as error:
             self._send_json(400, {"ok": False, "error": error.code, "message": error.message})
             return
-        cli_hint = self.llm_config if self._is_direct_local_request() else None
-        self._send_json(200, llm_status(config, cli_hint))
+        if direct_local:
+            self._send_json(200, llm_status(config, self.llm_config))
+        else:
+            ks = "header" if config.api_key else "none"
+            self._send_json(200, llm_status(config, None, key_source_override=ks))
 
     def _refine_py(self) -> None:
         """Ask the model for a new Python mirror, then verify it locally."""
@@ -553,11 +611,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "bad_request_size"})
             return
         if length < 0 or length > _MAX_LLM_REQUEST:
-            # Drain a modest overshoot so the client reads the 413 instead of a
-            # connection reset, then refuse.
-            if 0 < length <= _MAX_DRAIN:
-                self.rfile.read(length)
-            self._send_json(413, {"ok": False, "error": "input_too_large"})
+            self._reject_too_large(length, {"ok": False, "error": "input_too_large"})
             return
         try:
             body = self.rfile.read(length)
@@ -642,9 +696,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "bad_request_size"})
             return None
         if length < 0 or length > _MAX_CHAT_REQUEST:
-            if 0 < length <= _MAX_DRAIN:
-                self.rfile.read(length)
-            self._send_json(413, {"ok": False, "error": "input_too_large"})
+            self._reject_too_large(length, {"ok": False, "error": "input_too_large"})
             return None
         try:
             body = self.rfile.read(length)
@@ -761,14 +813,17 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json":
             self._send_json(415, {"ok": False, "error": "expected_json"})
             return
-        try:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-        except ValueError:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
             length = 0
+        else:
+            try:
+                length = int(raw_cl)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "bad_request_size"})
+                return
         if length < 0 or length > _MAX_LLM_REQUEST:
-            if 0 < length <= _MAX_DRAIN:
-                self.rfile.read(length)
-            self._send_json(413, {"ok": False, "error": "input_too_large"})
+            self._reject_too_large(length, {"ok": False, "error": "input_too_large"})
             return
         if length > 0:
             try:
@@ -892,7 +947,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"error": "Invalid request size."})
             return None
         if content_length < 0 or content_length > _MAX_SOURCE_FILE_SIZE + 8192:
-            self._send_json(413, {"error": "Request is too large."})
+            self._reject_too_large(content_length, {"error": "Request is too large."})
             return None
         try:
             raw = self.rfile.read(content_length)
@@ -924,6 +979,8 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         if (
             not relative_path
             or relative.is_absolute()
+            or bool(relative.drive)
+            or relative_path.startswith("/")
             or ".." in relative.parts
             or "\\" in relative_path
             or "\0" in relative_path
@@ -1047,10 +1104,52 @@ class _QuietHandler(SimpleHTTPRequestHandler):
 
 
 class _OPTSPHTTPServer(ThreadingHTTPServer):
+    def __init__(
+        self,
+        *args,
+        max_concurrent_requests: int = _MAX_CONCURRENT_REQUESTS,
+        **kwargs,
+    ) -> None:
+        self._req_semaphore = BoundedSemaphore(max_concurrent_requests)
+        super().__init__(*args, **kwargs)
+
     def server_bind(self) -> None:
         TCPServer.server_bind(self)
         self.server_name = self.server_address[0]
         self.server_port = self.server_address[1]
+
+    def process_request(self, request, client_address) -> None:
+        if not self._req_semaphore.acquire(blocking=False):
+            body = b'{"ok": false, "error": "server_overloaded"}'
+            header = (
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+            )
+            try:
+                request.settimeout(0.2)
+                try:
+                    request.recv(4096)
+                except OSError:
+                    pass
+                request.sendall(header + body)
+                request.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._req_semaphore.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._req_semaphore.release()
 
 
 def open_browser(port: int = 8000) -> None:
@@ -1084,7 +1183,8 @@ def server(
         normalized_allowed.add(host.strip().lower().strip("[]"))
     explicit_proxy_hosts: set[str] = set()
     for item in allowed_hosts or ():
-        cleaned = item.strip().lower().strip("[]")
+        parsed_allowed = _normalize_host_header(item)
+        cleaned = parsed_allowed[0] if parsed_allowed is not None else item.strip().lower().strip("[]")
         if cleaned:
             normalized_allowed.add(cleaned)
             if cleaned != "localhost" and not is_loopback(cleaned):
@@ -1113,7 +1213,12 @@ def server(
         except OSError:
             httpd.server_close()
             raise
-    url = f"http://{host}:{httpd.server_address[1]}"
+    try:
+        host_ip = ipaddress.ip_address(host.strip("[]"))
+        url_host = f"[{host_ip}]" if host_ip.version == 6 else str(host_ip)
+    except ValueError:
+        url_host = host
+    url = f"http://{url_host}:{httpd.server_address[1]}"
     if open_browser:
         Timer(0.8, webbrowser.open, args=(url + "/",)).start()
     if not blocking:
@@ -1293,7 +1398,9 @@ def _start_background(host: str, port: int, open_browser: bool, llm_flags: list[
             process_options = {"start_new_session": True}
         log_fd = os.open(
             log_file,
-            _open_nofollow_flags(os.O_CREAT | os.O_WRONLY | os.O_APPEND),
+            _open_nofollow_flags(
+                os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
+            ),
             0o600,
         )
         with os.fdopen(log_fd, "ab") as log:

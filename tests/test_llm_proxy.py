@@ -1888,18 +1888,34 @@ def test_pr1c_ssrf_imds_fail_closed_dns_pinning_secret_redaction_and_proxy_isola
             {"Host": f"127.0.0.1:{port}", "X-Forwarded-For": "203.0.113.5"},
         )[0] == 403
 
-        # Proxied /api/llm-status does NOT expose host API key; /api/chat without X-LLM-Key fails with no_key.
+        # Proxied /api/llm-status hides host private base_url and API key;
+        # proxied /api/chat cannot hit host's private stub even with X-LLM-Key,
+        # and omitting X-LLM-Key with a public base URL fails with no_key.
         st_status, body_status = _raw_req("GET", "/api/llm-status", proxy_hdrs)
         assert st_status == 200
         status_data = json.loads(body_status.decode("utf-8"))
         assert status_data["key_present"] is False
         assert status_data["key_source"] == "none"
+        assert "127.0.0.1" not in status_data["base_url"]
 
         chat_body = json.dumps({"page": "home", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+        st_priv, body_priv = _raw_req(
+            "POST",
+            "/api/chat",
+            {**proxy_hdrs, "Content-Type": "application/json", "X-LLM-Key": "client-key"},
+            chat_body,
+        )
+        assert st_priv == 400
+        assert json.loads(body_priv.decode("utf-8"))["error"] == "bad_config"
+
         st_chat, body_chat = _raw_req(
             "POST",
             "/api/chat",
-            {**proxy_hdrs, "Content-Type": "application/json"},
+            {
+                **proxy_hdrs,
+                "Content-Type": "application/json",
+                "X-LLM-Base-URL": "https://public.example/v1",
+            },
             chat_body,
         )
         assert st_chat == 400
@@ -1923,3 +1939,158 @@ def test_pr1c_ssrf_imds_fail_closed_dns_pinning_secret_redaction_and_proxy_isola
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_pr1_review_remediation_ssrf_nat64_no_proxy_https_pinning_stream_redact_and_proxy_status(
+    stub_llm, monkeypatch
+):
+    import http.client
+    import socket
+    import urllib.request
+    from spacelang import llm_client
+    from spacelang.opt_sp.llm_proxy import DEFAULT_BASE_URL, is_loopback
+
+    # 1. NAT64 64:ff9b::/96, 0.0.0.0/8, and unparseable resolved addresses blocked fail-closed.
+    for bad_addr in ("64:ff9b::169.254.169.254", "0.0.0.1", "0.255.255.255"):
+        assert llm_client._is_disallowed_ip(bad_addr, allow_private=True) is True
+    assert llm_client._is_disallowed_ip("not-an-ip", allow_private=True, fail_closed_on_invalid=True) is True
+    assert is_loopback("::ffff:127.0.0.1") is True
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("not-an-ip", 443))],
+        )
+        with pytest.raises(LLMError) as bad_gai:
+            llm_client._resolve_and_validate_url("https://weird.example/v1")
+        assert bad_gai.value.code == "bad_config"
+
+    # 2. HTTP_PROXY + NO_PROXY keeps DNS pinning active instead of bypassing to _OPENER.
+    _stub_reply(stub_llm, "no-proxy-pinned")
+    stub_port = stub_llm.server_address[1]
+    pinned_used = {"called": False}
+    orig_build_pinned = llm_client._build_pinned_opener
+
+    def spy_build_pinned(*args, **kwargs):
+        pinned_used["called"] = True
+        return orig_build_pinned(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(urllib.request, "getproxies", lambda: {"http": "http://127.0.0.1:9999"})
+        mp.setattr(urllib.request, "proxy_bypass", lambda host: host == "127.0.0.1")
+        mp.setattr(llm_client, "_build_pinned_opener", spy_build_pinned)
+        ans = llm_client.chat(
+            f"http://127.0.0.1:{stub_port}/v1",
+            "secret-key",
+            "m",
+            [{"role": "user", "content": "hi"}],
+        )
+        assert ans["content"] == "no-proxy-pinned"
+        assert pinned_used["called"] is True
+
+    # 3. _PinnedHTTPSConnection closes raw_sock if wrap_socket fails AND tries multi-IP fallback.
+    closed_socks: list[str] = []
+    attempted_ips: list[str] = []
+
+    class _FakeSock:
+        def __init__(self, ip: str):
+            self.ip = ip
+
+        def close(self):
+            closed_socks.append(self.ip)
+
+    def fake_create_connection(addr, timeout=None, source_address=None):
+        ip, _port = addr
+        attempted_ips.append(ip)
+        if ip == "203.0.113.1":
+            raise OSError("first IP unreachable")
+        return _FakeSock(ip)
+
+    class _FailContext:
+        def wrap_socket(self, sock, server_hostname=None):
+            assert server_hostname == "tls.example"
+            raise OSError("TLS handshake failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(socket, "create_connection", fake_create_connection)
+        mp.setattr(llm_client.ssl, "create_default_context", lambda: _FailContext())
+        opener = llm_client._build_pinned_opener(("203.0.113.1", "203.0.113.2"), "tls.example", 443)
+        with pytest.raises(OSError, match="TLS handshake failed"):
+            opener.open(urllib.request.Request("https://tls.example/v1/chat/completions", data=b"{}", method="POST"))
+    assert attempted_ips == ["203.0.113.1", "203.0.113.2"]
+    assert closed_socks == ["203.0.113.2"]
+
+    # 4. chat_stream redacts exact active api_key (even non-sk- prefixed) in mid-stream network error.
+    class _FailingStreamResp:
+        headers = {"Content-Type": "text/event-stream"}
+
+        def readline(self, _n=-1):
+            raise OSError("upstream failed with customtoken-99887766 and Bearer abcdefgh123456")
+
+        def close(self):
+            pass
+
+    with monkeypatch.context() as mp:
+        mp.setattr(llm_client, "_open_response_with_fallback", lambda *a, **kw: _FailingStreamResp())
+        stream = llm_client.chat_stream(
+            "https://public.example/v1",
+            "customtoken-99887766",
+            "m",
+            [{"role": "user", "content": "hi"}],
+        )
+        with pytest.raises(LLMError) as st_err:
+            list(stream)
+        assert "customtoken-99887766" not in st_err.value.message
+        assert "abcdefgh123456" not in st_err.value.message
+        assert "[REDACTED]" in st_err.value.message
+
+    # 5. Proxied /api/llm-status never probes host env for key_source and hides private base_url;
+    #    X-Forwarded-Host / Via / CF-Connecting-IP also revoke direct-local privileges.
+    with monkeypatch.context() as mp:
+        mp.setenv("LITELLM_API_KEY", "host-env-secret")
+        httpd, _url = server(
+            port=0,
+            host="127.0.0.1",
+            open_browser=False,
+            blocking=False,
+            allow_project_files=True,
+            llm=_llm(stub_llm, api_key="host-cli-secret", rate_limit_rpm=100, rate_limit_burst=20),
+            allowed_hosts=("proxy.app.github.dev:8443",),
+        )
+        port = httpd.server_address[1]
+        try:
+            def _req(method: str, path: str, headers: dict[str, str], body: bytes | None = None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    conn.putrequest(method, path, skip_host=True)
+                    for k, v in headers.items():
+                        conn.putheader(k, v)
+                    if body is not None:
+                        conn.putheader("Content-Length", str(len(body)))
+                    conn.endheaders(body)
+                    resp = conn.getresponse()
+                    return resp.status, resp.read()
+                finally:
+                    conn.close()
+
+            # --allowed-host stripped ":8443" cleanly so Host: proxy.app.github.dev works.
+            proxy_hdrs = {
+                "Host": "proxy.app.github.dev",
+                "Origin": "https://proxy.app.github.dev",
+                "Sec-Fetch-Site": "same-origin",
+            }
+            st_key, raw_key = _req("GET", "/api/llm-status", {**proxy_hdrs, "X-LLM-Key": "caller-key"})
+            assert st_key == 200
+            info_key = json.loads(raw_key.decode("utf-8"))
+            assert info_key["base_url"] == DEFAULT_BASE_URL
+            assert info_key["key_present"] is True
+            assert info_key["key_source"] == "header"
+
+            for fwd_hdr in ("X-Forwarded-Host", "Via", "CF-Connecting-IP", "True-Client-IP"):
+                st_f, _ = _req("GET", "/api/files", {"Host": f"127.0.0.1:{port}", fwd_hdr: "edge.proxy"})
+                assert st_f == 403, fwd_hdr
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+

@@ -1595,5 +1595,129 @@ def test_pr1b_superlinear_sandbox_and_closure_lockdown(engine: str) -> None:
     assert idx_obj.calls == 1
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_pr1_review_remediation_sandbox_parity_bypasses_and_regressions(engine: str) -> None:
+    from spacelang.equivalence import SafeVM, SandboxConfig, SandboxEnv, select_backend
+    from spacelang.errors import SandboxAbort
+
+    backend = select_backend(engine)
+    small_cfg = SandboxConfig(max_steps=10_000, max_seq_len=1000, max_int_bits=512, max_seconds=2.0)
+
+    # 1. Unicode isdigit() format bypass ("{²}{0}".format(dag, **{"²": ""})) blocked on both engines.
+    uni_fmt_src = (
+        "a = [0]\n"
+        "for _ in range(25):\n"
+        "    a = [a, a]\n"
+        "x = '{\\u00b2}{0}'.format(a, **{'\\u00b2': ''})\n"
+    )
+    out_uni = backend.run_toplevel(compile_py(uni_fmt_src), config=small_cfg)
+    assert out_uni.ok is False and out_uni.abort_code == "resource_limit", (engine, out_uni)
+
+    # 2. Multi-arg print(*xs) OOM bomb blocked before formatting; standalone print(1, file=...) blocked.
+    multi_print_src = "xs = ['a' * 100] * 50\nprint(*xs)\n"
+    out_mp = backend.run_toplevel(compile_py(multi_print_src), config=small_cfg)
+    assert out_mp.ok is False and out_mp.abort_code == "resource_limit", (engine, out_mp)
+
+    import io
+
+    file_print_prog = compile_py("print(1, file=buf)\n")
+    if engine == "py":
+        vm_fp = SafeVM(file_print_prog, config=small_cfg)
+        vm_fp.globals_["buf"] = io.StringIO()
+        with pytest.raises(SandboxAbort) as exc_fp:
+            vm_fp.run()
+        assert exc_fp.value.code == "unsafe_operation"
+    else:
+        from spacelang.vm_cpp import VM as CppVM
+
+        vm_fp = CppVM(file_print_prog)
+        vm_fp.globals_["buf"] = io.StringIO()
+        with pytest.raises(SandboxAbort) as exc_fp:
+            vm_fp.run_sandboxed(max_seq_len=small_cfg.max_seq_len)
+        assert exc_fp.value.code == "unsafe_operation"
+
+    # 3. k in dict / k in set does NOT false-reject large dicts/sets under max_seq_len=1000.
+    in_dict_src = "d = {i: i for i in range(600)}\nfound = (0 in d)\nmissing = (999 not in d)\n"
+    out_in = backend.run_toplevel(compile_py(in_dict_src), config=small_cfg)
+    assert out_in.ok is True and out_in.globals_["found"] is True and out_in.globals_["missing"] is True, (engine, out_in)
+
+    # 4. Keyword-arg constructors, DAG list/tuple methods, tuple_dag hashing, %.0r DAG bomb all abort.
+    dag_bombs = (
+        "x = type((0).to_bytes(1, 'big'))(source=10 ** 9)\n",
+        "a = [0]\nfor _ in range(25):\n    a = [a, a]\nx = str(object=a)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nx = [a].count(b)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nx = [a].index(b)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nxs = [a]\nxs.remove(b)\n",
+        "a = [0]\nb = [0]\nfor _ in range(25):\n    a = [a, a]\n    b = [b, b]\nxs = [a, b]\nxs.sort()\n",
+        "t = (0,)\nfor _ in range(25):\n    t = (t, t)\nd = {t: 1}\n",
+        "t = (0,)\nfor _ in range(25):\n    t = (t, t)\ns = {t}\n",
+        "t = (0,)\nfor _ in range(25):\n    t = (t, t)\nd = {}\nd[t] = 1\n",
+        "t = (0,)\nfor _ in range(25):\n    t = (t, t)\ns = set()\ns.add(t)\n",
+        "a = [0]\nfor _ in range(10):\n    a = [a, a]\nx = ('%.0r' * 20) % type(())([a] * 20)\n",
+    )
+    for src in dag_bombs:
+        t0 = time.monotonic()
+        out = backend.run_toplevel(compile_py(src), config=small_cfg)
+        assert time.monotonic() - t0 < 2.0, (engine, src)
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, src, out)
+
+    # 5. Non-underscore generator introspection blocked via attr and getattr on both engines.
+    for src in ("x = g.gi_frame\n", "x = getattr(g, 'gi_frame')\n"):
+        prog = compile_py(src)
+        env = SandboxEnv.create(config=small_cfg)
+        if engine == "py":
+            vm_g = SafeVM(prog, config=small_cfg, builtin_overrides=env.builtin_overrides, import_override=env.import_override, format_validator=env.format_validator)
+            vm_g.globals_["g"] = (i for i in range(3))
+            with pytest.raises(SandboxAbort) as exc_g:
+                vm_g.run()
+            assert exc_g.value.code == "unsafe_operation"
+        else:
+            from spacelang.vm_cpp import VM as CppVM
+
+            vm_g = CppVM(prog)
+            vm_g.globals_["g"] = (i for i in range(3))
+            with pytest.raises(SandboxAbort) as exc_g:
+                vm_g.run_sandboxed(builtin_overrides=env.builtin_overrides, import_override=env.import_override, format_validator=env.format_validator)
+            assert exc_g.value.code == "unsafe_operation"
+
+    # 6. comb/perm float precision threshold: comb((1<<60)-65, 1) succeeds while comb(1<<60, 64) aborts.
+    comb_ok = backend.run_toplevel(
+        compile_py("import math\na = math.comb((1 << 60) - 65, 1)\nb = math.perm((1 << 60) - 65, 1)\n"),
+        config=small_cfg,
+    )
+    assert comb_ok.ok is True and comb_ok.globals_["a"] == (1 << 60) - 65 and comb_ok.globals_["b"] == (1 << 60) - 65
+    for bomb_math in (
+        "import math\nx = math.comb(1 << 60, 64)\n",
+        "import math\nx = math.perm(1 << 60, 64)\n",
+    ):
+        out_m = backend.run_toplevel(compile_py(bomb_math), config=small_cfg)
+        assert out_m.ok is False and out_m.abort_code == "resource_limit", (engine, bomb_math, out_m)
+
+    # 7. int.from_bytes(bytes=gen) works identically on py & cpp (no silent 0 from exhausted generator)
+    #    and does NOT mutate caller **kw dict.
+    for src in (
+        "res = type(1).from_bytes(bytes=gen, byteorder='big')\n",
+        "kw = {'bytes': gen, 'byteorder': 'big'}\nres = type(1).from_bytes(**kw)\nmutated = (type(kw['bytes']) is type([]))\n",
+    ):
+        prog = compile_py(src)
+        env = SandboxEnv.create(config=small_cfg)
+        if engine == "py":
+            vm_fb = SafeVM(prog, config=small_cfg, builtin_overrides=env.builtin_overrides, import_override=env.import_override, format_validator=env.format_validator)
+            vm_fb.globals_["gen"] = (b for b in (1, 2))
+            vm_fb.run()
+            g_out = vm_fb.globals_
+        else:
+            from spacelang.vm_cpp import VM as CppVM
+
+            vm_fb = CppVM(prog)
+            vm_fb.globals_["gen"] = (b for b in (1, 2))
+            vm_fb.run_sandboxed(builtin_overrides=env.builtin_overrides, import_override=env.import_override, format_validator=env.format_validator)
+            g_out = vm_fb.globals_
+        assert g_out["res"] == 258, (engine, src, g_out)
+        if "mutated" in g_out:
+            assert g_out["mutated"] is False, (engine, src)
+
+
+
 
 

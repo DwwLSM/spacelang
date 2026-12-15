@@ -223,7 +223,14 @@ void VM::cache_python_objects() {
     }
     cell_value_name_ = intern_unicode("value");
     cell_initialized_name_ = intern_unicode("initialized");
-    bit_length_name_ = intern_unicode("bit_length");
+    PyObject* raw_bit_length = PyObject_GetAttrString(
+        reinterpret_cast<PyObject*>(&PyLong_Type),
+        "bit_length"
+    );
+    if (raw_bit_length == nullptr) {
+        throw pybind11::error_already_set();
+    }
+    int_bit_length_fn_ = pybind11::reinterpret_steal<pybind11::object>(raw_bit_length);
 
     static const char* const closure_field_names[] = {
         "func_id",

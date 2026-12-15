@@ -43,14 +43,18 @@ _BLOCKED_METADATA_IPS = frozenset({
     ipaddress.ip_address("fd00:ec2::254"),  # AWS IPv6 IMDS
 })
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_THIS_NET = ipaddress.ip_network("0.0.0.0/8")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}"), "Bearer [REDACTED]"),
     (re.compile(r"(?i)\b(?:sk|pk|rk|api|key)[-_][A-Za-z0-9_\-]{12,}\b"), "[REDACTED]"),
 )
 
 
-def _redact_secrets(text: str) -> str:
+def _redact_secrets(text: str, *, api_key: str | None = None) -> str:
     redacted = text
+    if api_key and len(api_key) >= 6:
+        redacted = redacted.replace(api_key, "[REDACTED]")
     for pattern, replacement in _SECRET_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
     return redacted
@@ -90,14 +94,19 @@ def _build_safe_opener() -> urllib.request.OpenerDirector:
 _OPENER = _build_safe_opener()
 
 
-def _is_disallowed_ip(raw_addr: str, *, allow_private: bool = True) -> bool:
+def _is_disallowed_ip(
+    raw_addr: str,
+    *,
+    allow_private: bool = True,
+    fail_closed_on_invalid: bool = False,
+) -> bool:
     try:
         ip = ipaddress.ip_address(raw_addr.split("%", 1)[0])
     except ValueError:
-        return False
+        return fail_closed_on_invalid
     if ip in _BLOCKED_METADATA_IPS:
         return True
-    candidates = [ip]
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip]
     for attr in ("ipv4_mapped", "sixtofour"):
         unwrapped = getattr(ip, attr, None)
         if unwrapped is not None:
@@ -105,8 +114,12 @@ def _is_disallowed_ip(raw_addr: str, *, allow_private: bool = True) -> bool:
     teredo = getattr(ip, "teredo", None)
     if teredo is not None:
         candidates.extend(teredo)
+    if ip.version == 6 and ip in _NAT64_NET:
+        candidates.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
     for effective in candidates:
         if effective in _BLOCKED_METADATA_IPS:
+            return True
+        if effective.version == 4 and effective in _THIS_NET:
             return True
         if effective.is_link_local or effective.is_unspecified or effective.is_multicast:
             return True
@@ -121,8 +134,12 @@ def _is_disallowed_ip(raw_addr: str, *, allow_private: bool = True) -> bool:
     return False
 
 
-def _resolve_and_validate_url(url: str, *, allow_private: bool = True) -> tuple[str, str, int]:
-    """Validate URL, resolve DNS fail-closed, and return ``(pinned_ip, orig_host, port)``."""
+def _resolve_and_validate_url(
+    url: str,
+    *,
+    allow_private: bool = True,
+) -> tuple[tuple[str, ...], str, int]:
+    """Validate URL, resolve DNS fail-closed, and return ``(pinned_ips, orig_host, port)``."""
     parsed = urlsplit(url.strip())
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
@@ -132,7 +149,7 @@ def _resolve_and_validate_url(url: str, *, allow_private: bool = True) -> tuple[
     host_lower = parsed.hostname.lower().rstrip(".")
     if host_lower in _BLOCKED_METADATA_HOSTS:
         raise LLMError("bad_config", "cloud metadata hostnames are disallowed for LLM base URLs")
-    if _is_disallowed_ip(parsed.hostname, allow_private=allow_private):
+    if _is_disallowed_ip(parsed.hostname, allow_private=allow_private, fail_closed_on_invalid=False):
         raise LLMError(
             "bad_config",
             "disallowed IP address for LLM base URL",
@@ -150,51 +167,58 @@ def _resolve_and_validate_url(url: str, *, allow_private: bool = True) -> tuple[
         ) from error
     if not infos:
         raise LLMError("upstream_error", f"no addresses resolved for host {parsed.hostname!r}")
-    pinned_ip: str | None = None
+    pinned_ips: list[str] = []
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
             continue
         addr = str(sockaddr[0])
-        if _is_disallowed_ip(addr, allow_private=allow_private):
+        if _is_disallowed_ip(addr, allow_private=allow_private, fail_closed_on_invalid=True):
             raise LLMError(
                 "bad_config",
                 "resolved IP address is disallowed for LLM base URL",
             )
-        if pinned_ip is None:
-            pinned_ip = addr
-    if pinned_ip is None:
+        if addr not in pinned_ips:
+            pinned_ips.append(addr)
+    if not pinned_ips:
         raise LLMError("upstream_error", f"no usable address resolved for host {parsed.hostname!r}")
-    return pinned_ip, parsed.hostname, port
+    return tuple(pinned_ips), parsed.hostname, port
 
 
-def _validate_connect_url(url: str, *, allow_private: bool = True) -> tuple[str, str, int]:
+def _validate_connect_url(url: str, *, allow_private: bool = True) -> tuple[tuple[str, ...], str, int]:
     return _resolve_and_validate_url(url, allow_private=allow_private)
 
 
 def _build_pinned_opener(
-    pinned_ip: str,
+    pinned_ips: str | tuple[str, ...],
     orig_host: str,
     port: int,
 ) -> urllib.request.OpenerDirector:
-    """Build a per-request OpenerDirector pinned to a validated IP address."""
+    """Build a per-request OpenerDirector pinned to validated IP address(es)."""
+    targets = (pinned_ips,) if isinstance(pinned_ips, str) else tuple(pinned_ips)
+
+    def _connect_any(timeout: Any, source_address: Any) -> socket.socket:
+        last_error: OSError | None = None
+        for ip in targets:
+            try:
+                return socket.create_connection((ip, port), timeout, source_address)
+            except OSError as err:
+                last_error = err
+        assert last_error is not None
+        raise last_error
 
     class _PinnedHTTPConnection(http.client.HTTPConnection):
         def connect(self) -> None:
-            self.sock = socket.create_connection(
-                (pinned_ip, port),
-                self.timeout,
-                self.source_address,
-            )
+            self.sock = _connect_any(self.timeout, self.source_address)
 
     class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         def connect(self) -> None:
-            raw_sock = socket.create_connection(
-                (pinned_ip, port),
-                self.timeout,
-                self.source_address,
-            )
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=orig_host)
+            raw_sock = _connect_any(self.timeout, self.source_address)
+            try:
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=orig_host)
+            except BaseException:
+                raw_sock.close()
+                raise
 
     class _PinnedHTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req: urllib.request.Request):
@@ -212,7 +236,7 @@ def _build_pinned_opener(
     for handler in (
         urllib.request.ProxyHandler({}),
         _PinnedHTTPHandler(),
-        _PinnedHTTPSHandler(),
+        _PinnedHTTPSHandler(context=ssl.create_default_context()),
         urllib.request.HTTPDefaultErrorHandler(),
         urllib.request.HTTPErrorProcessor(),
         _NoRedirectHandler(),
@@ -230,7 +254,7 @@ def _open_validated(
     allow_private_ips: bool = True,
     bypass_proxy: bool = False,
 ):
-    pinned_ip, orig_host, port = _validate_connect_url(url, allow_private=allow_private_ips)
+    pinned_ips, orig_host, port = _validate_connect_url(url, allow_private=allow_private_ips)
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -239,10 +263,14 @@ def _open_validated(
     request.add_header("Content-Type", "application/json")
     request.add_header("Authorization", f"Bearer {api_key}")
     scheme = urlsplit(url.strip()).scheme.lower()
-    use_ambient_proxy = (not bypass_proxy) and bool(urllib.request.getproxies().get(scheme))
+    use_ambient_proxy = (
+        (not bypass_proxy)
+        and bool(urllib.request.getproxies().get(scheme))
+        and not urllib.request.proxy_bypass(orig_host)
+    )
     if use_ambient_proxy:
         return _OPENER.open(request, timeout=timeout)
-    opener = _build_pinned_opener(pinned_ip, orig_host, port)
+    opener = _build_pinned_opener(pinned_ips, orig_host, port)
     return opener.open(request, timeout=timeout)
 
 
@@ -280,7 +308,11 @@ def _endpoint_key(base_url: str) -> str:
     return base_url.rstrip("/").lower()
 
 
-def _extract_error_detail(error: urllib.error.HTTPError) -> str:
+def _extract_error_detail(
+    error: urllib.error.HTTPError,
+    *,
+    api_key: str | None = None,
+) -> str:
     """Read a bounded slice of an upstream HTTP error body for diagnostics."""
     try:
         raw = error.read(_MAX_ERROR_BODY)
@@ -308,7 +340,7 @@ def _extract_error_detail(error: urllib.error.HTTPError) -> str:
             detail = parsed["detail"]
     if not detail:
         detail = text
-    detail = _redact_secrets(_WHITESPACE_RUN.sub(" ", detail).strip())
+    detail = _redact_secrets(_WHITESPACE_RUN.sub(" ", detail).strip(), api_key=api_key)
     if len(detail) > _MAX_ERROR_DETAIL:
         detail = detail[: _MAX_ERROR_DETAIL - 3] + "..."
     return detail
@@ -412,7 +444,7 @@ def chat(
     try:
         body = _send(payload)
     except urllib.error.HTTPError as error:
-        detail = _extract_error_detail(error)
+        detail = _extract_error_detail(error, api_key=api_key)
         if error.code == 400 and sent_template_kwargs:
             # Many OpenAI-compatible providers (OpenAI, Groq, DeepSeek, Gemini)
             # reject vendor-specific chat_template_kwargs with HTTP 400. Retry
@@ -421,15 +453,15 @@ def chat(
             try:
                 body = _send(retry_payload)
             except urllib.error.HTTPError as retry_error:
-                retry_detail = _extract_error_detail(retry_error)
+                retry_detail = _extract_error_detail(retry_error, api_key=api_key)
                 raise _http_error_to_llm_error(retry_error, retry_detail) from retry_error
             except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as retry_error:
-                raise LLMError("upstream_error", _redact_secrets(str(retry_error))) from retry_error
+                raise LLMError("upstream_error", _redact_secrets(str(retry_error), api_key=api_key)) from retry_error
             _remember_no_template_kwargs(base_url)
         else:
             raise _http_error_to_llm_error(error, detail) from error
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
-        raise LLMError("upstream_error", _redact_secrets(str(error))) from error
+        raise LLMError("upstream_error", _redact_secrets(str(error), api_key=api_key)) from error
 
     try:
         data = json.loads(body.decode("utf-8"))
@@ -494,21 +526,21 @@ def _open_response_with_fallback(
     try:
         return _open(req_payload)
     except urllib.error.HTTPError as error:
-        detail = _extract_error_detail(error)
+        detail = _extract_error_detail(error, api_key=api_key)
         if error.code == 400 and sent_template_kwargs:
             retry_payload = {k: v for k, v in req_payload.items() if k != "chat_template_kwargs"}
             try:
                 response = _open(retry_payload)
             except urllib.error.HTTPError as retry_error:
-                retry_detail = _extract_error_detail(retry_error)
+                retry_detail = _extract_error_detail(retry_error, api_key=api_key)
                 raise _http_error_to_llm_error(retry_error, retry_detail) from retry_error
             except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as retry_error:
-                raise LLMError("upstream_error", _redact_secrets(str(retry_error))) from retry_error
+                raise LLMError("upstream_error", _redact_secrets(str(retry_error), api_key=api_key)) from retry_error
             _remember_no_template_kwargs(base_url)
             return response
         raise _http_error_to_llm_error(error, detail) from error
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
-        raise LLMError("upstream_error", _redact_secrets(str(error))) from error
+        raise LLMError("upstream_error", _redact_secrets(str(error), api_key=api_key)) from error
 
 
 def chat_stream(
@@ -616,7 +648,7 @@ def chat_stream(
                         chunks.append(text)
                         yield ("delta", text)
         except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
-            raise LLMError("upstream_error", str(error)) from error
+            raise LLMError("upstream_error", _redact_secrets(str(error), api_key=api_key)) from error
         finally:
             try:
                 response.close()

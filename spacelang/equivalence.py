@@ -83,6 +83,17 @@ _BLOCKED_TYPE_CONSTRUCTORS = frozenset({
     memoryview,
 })
 
+_RESTRICTED_INTROSPECTION_TYPES: tuple[type, ...] = (
+    Closure,
+    Cell,
+    types.GeneratorType,
+    types.CoroutineType,
+    types.AsyncGeneratorType,
+    types.FrameType,
+    types.TracebackType,
+    types.CodeType,
+)
+
 _POST_CHECK_OPS = POST_CHECK_OPS
 
 
@@ -115,8 +126,17 @@ class SandboxEnv:
         config: SandboxConfig | None = None,
     ) -> SandboxEnv:
         cfg = config or SandboxConfig()
+        deadline = (
+            (time.monotonic() + cfg.max_seconds)
+            if (math.isfinite(cfg.max_seconds) and cfg.max_seconds > 0.0)
+            else None
+        )
         fmt_validator = _make_format_validator(cfg.max_seq_len, cfg.max_int_bits)
-        import_override = _make_sandbox_import(cfg.max_int_bits, cfg.max_seq_len)
+        import_override = _make_sandbox_import(
+            cfg.max_int_bits,
+            cfg.max_seq_len,
+            deadline=deadline,
+        )
         overrides, stdout_chunks = _make_sandbox_builtins(
             stdin_lines=stdin_lines,
             max_output_chars=cfg.max_output_chars,
@@ -289,6 +309,7 @@ def check_verifiable(program: Program) -> PurityReport:
 def _build_safe_math_module(
     max_int_bits: int = DEFAULT_MAX_INT_BITS,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    deadline: float | None = None,
 ) -> types.ModuleType:
     """Create an isolated per-run math module with bounded combinatorial helpers."""
     mod = types.ModuleType("math")
@@ -307,7 +328,7 @@ def _build_safe_math_module(
         if n >= 2 and math.lgamma(n + 1) / log2_e > max_int_bits + 64:
             raise SandboxAbort("resource_limit", "math.factorial result exceeds sandbox limit")
         res = math.factorial(n)
-        if res.bit_length() > max_int_bits:
+        if int.bit_length(res) > max_int_bits:
             raise SandboxAbort("resource_limit", "math.factorial result exceeds sandbox limit")
         return res
 
@@ -317,10 +338,14 @@ def _build_safe_math_module(
         if ni < 0 or ki < 0 or ki > ni or ki == 0 or ki == ni:
             return math.comb(ni, ki)
         m = min(ki, ni - ki)
-        if ni > (1 << 60):
-            if m > max_int_bits or ni.bit_length() > max_int_bits:
+        if m == 1:
+            if int.bit_length(ni) > max_int_bits:
                 raise SandboxAbort("resource_limit", "math.comb result exceeds sandbox limit")
-            est = m * max(1, (ni.bit_length() - 1) - m.bit_length())
+            return ni
+        if ni > (1 << 50):
+            if m > max_int_bits or int.bit_length(ni) > max_int_bits:
+                raise SandboxAbort("resource_limit", "math.comb result exceeds sandbox limit")
+            est = m * max(1, (int.bit_length(ni) - 1) - int.bit_length(m))
             if est > max_int_bits + 64:
                 raise SandboxAbort("resource_limit", "math.comb result exceeds sandbox limit")
         else:
@@ -328,7 +353,7 @@ def _build_safe_math_module(
             if est_bits > max_int_bits + 64:
                 raise SandboxAbort("resource_limit", "math.comb result exceeds sandbox limit")
         res = math.comb(ni, ki)
-        if res.bit_length() > max_int_bits:
+        if int.bit_length(res) > max_int_bits:
             raise SandboxAbort("resource_limit", "math.comb result exceeds sandbox limit")
         return res
 
@@ -337,10 +362,14 @@ def _build_safe_math_module(
         ki = ni if k is None else operator.index(k)
         if ni < 0 or ki < 0 or ki > ni or ki == 0:
             return math.perm(ni, k)
-        if ni > (1 << 60):
-            if ki > max_int_bits or ni.bit_length() > max_int_bits:
+        if ki == 1:
+            if int.bit_length(ni) > max_int_bits:
                 raise SandboxAbort("resource_limit", "math.perm result exceeds sandbox limit")
-            est = ki * max(1, (ni - ki + 1).bit_length() - 1)
+            return ni
+        if ni > (1 << 50):
+            if ki > max_int_bits or int.bit_length(ni) > max_int_bits:
+                raise SandboxAbort("resource_limit", "math.perm result exceeds sandbox limit")
+            est = ki * max(1, int.bit_length(ni - ki + 1) - 1)
             if est > max_int_bits + 64:
                 raise SandboxAbort("resource_limit", "math.perm result exceeds sandbox limit")
         else:
@@ -348,7 +377,7 @@ def _build_safe_math_module(
             if est_bits > max_int_bits + 64:
                 raise SandboxAbort("resource_limit", "math.perm result exceeds sandbox limit")
         res = math.perm(ni, ki)
-        if res.bit_length() > max_int_bits:
+        if int.bit_length(res) > max_int_bits:
             raise SandboxAbort("resource_limit", "math.perm result exceeds sandbox limit")
         return res
 
@@ -357,20 +386,22 @@ def _build_safe_math_module(
             raise SandboxAbort("resource_limit", "math.lcm argument count exceeds sandbox limit")
         ints = [operator.index(a) for a in args]
         for val in ints:
-            if val.bit_length() > max_int_bits:
+            if int.bit_length(val) > max_int_bits:
                 raise SandboxAbort("resource_limit", "math.lcm argument exceeds sandbox limit")
         if not ints:
             return 1
         if any(val == 0 for val in ints):
             return 0
         acc = abs(ints[0])
-        for val in ints[1:]:
+        for idx, val in enumerate(ints[1:], 1):
+            if deadline is not None and (idx & 255) == 0 and time.monotonic() > deadline:
+                raise SandboxAbort("time_limit", "math.lcm exceeded wall-clock limit")
             av = abs(val)
             q = av // math.gcd(acc, av)
-            if acc.bit_length() + q.bit_length() > max_int_bits + 1:
+            if int.bit_length(acc) + int.bit_length(q) > max_int_bits + 1:
                 raise SandboxAbort("resource_limit", "math.lcm result exceeds sandbox limit")
             acc *= q
-            if acc.bit_length() > max_int_bits:
+            if int.bit_length(acc) > max_int_bits:
                 raise SandboxAbort("resource_limit", "math.lcm result exceeds sandbox limit")
         return acc
 
@@ -378,7 +409,9 @@ def _build_safe_math_module(
         checked = _check_and_materialize_iterable(iterable, max_seq_len, "math.prod input")
         _check_value_size(start, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
         acc = start
-        for item in checked:
+        for idx, item in enumerate(checked, 1):
+            if deadline is not None and (idx & 255) == 0 and time.monotonic() > deadline:
+                raise SandboxAbort("time_limit", "math.prod exceeded wall-clock limit")
             _check_python_binary_op(
                 BinOp.MUL,
                 acc,
@@ -401,9 +434,14 @@ def _build_safe_math_module(
 def _make_sandbox_import(
     max_int_bits: int = DEFAULT_MAX_INT_BITS,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    deadline: float | None = None,
 ) -> Callable[[int, dict[str, Any]], Any]:
     """Return a per-run import hook backed by a fresh restricted math module."""
-    safe_math = _build_safe_math_module(max_int_bits=max_int_bits, max_seq_len=max_seq_len)
+    safe_math = _build_safe_math_module(
+        max_int_bits=max_int_bits,
+        max_seq_len=max_seq_len,
+        deadline=deadline,
+    )
 
     def sandbox_import(module_id: int, globals_: dict[str, Any]) -> Any:
         if module_id not in ALLOWED_MODULES:
@@ -427,11 +465,16 @@ def _check_container_graph(
     max_int_bits: int = DEFAULT_MAX_INT_BITS,
     what: str = "container traversal",
     for_repr: bool = True,
+    budget: list[int] | None = None,
 ) -> int:
     is_container = isinstance(obj, (list, tuple, dict, set, frozenset))
     if not for_repr and not is_container:
+        if budget is not None:
+            if budget[0] < 1:
+                raise SandboxAbort("resource_limit", f"{what} exceeds sandbox limit")
+            budget[0] -= 1
         return 1
-    initial_budget = max_seq_len if for_repr else (max_seq_len + 16)
+    initial_budget = budget[0] if budget is not None else (max_seq_len if for_repr else (max_seq_len + 16))
     remaining = initial_budget
     ancestors: set[int] = set()
     max_depth = 256
@@ -455,7 +498,7 @@ def _check_container_graph(
                 spend(1)
             return
         if isinstance(cur, int) and not isinstance(cur, bool):
-            bits = cur.bit_length()
+            bits = int.bit_length(cur)
             if bits > max_int_bits:
                 raise SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit")
             spend(max(1, bits // 3) if for_repr else 1)
@@ -474,17 +517,35 @@ def _check_container_graph(
         ancestors.add(obj_id)
         try:
             if isinstance(cur, dict):
-                for key, val in cur.items():
+                for key, val in list(cur.items()):
                     visit(key, depth + 1)
                     visit(val, depth + 1)
             else:
-                for item in cur:
+                for item in list(cur):
                     visit(item, depth + 1)
         finally:
             ancestors.discard(obj_id)
 
     visit(obj, 0)
+    if budget is not None:
+        budget[0] = remaining
     return initial_budget - remaining
+
+
+def _check_hashable_key(
+    key: Any,
+    *,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    max_int_bits: int = DEFAULT_MAX_INT_BITS,
+) -> None:
+    if isinstance(key, (tuple, frozenset, list, dict, set)):
+        _check_container_graph(
+            key,
+            max_seq_len=max_seq_len,
+            max_int_bits=max_int_bits,
+            what="hashable container key",
+            for_repr=False,
+        )
 
 
 def validate_format_string(
@@ -499,87 +560,87 @@ def validate_format_string(
     """Validate a runtime str.format / str.format_map template and bound output size."""
     if len(fmt) > max_seq_len:
         raise SandboxAbort("resource_limit", "format output exceeds sandbox limit")
-    has_call_args = args is not None or kwargs is not None
-    estimated_len = 0
-    auto_idx = 0
     try:
-        for literal_text, field_name, format_spec, _conversion in _FORMATTER.parse(fmt):
-            if literal_text:
-                estimated_len += len(literal_text)
-                if estimated_len > max_seq_len:
-                    raise SandboxAbort("resource_limit", "format output exceeds sandbox limit")
-            if field_name is not None:
-                if "." in field_name or "[" in field_name or "]" in field_name:
-                    raise SandboxAbort(
-                        "unsafe_operation",
-                        f"format field traversal {field_name!r} is disallowed in sandbox",
-                    )
-            max_spec_width = 0
-            if format_spec:
-                if "{" in format_spec or "}" in format_spec:
-                    raise SandboxAbort(
-                        "unsafe_operation",
-                        "nested format specifications are disallowed in sandbox",
-                    )
-                for match in _FORMAT_DIGITS_RE.finditer(format_spec):
-                    digits = match.group(0).lstrip("0")
-                    if len(digits) > 18 or (digits and int(digits) > max_seq_len):
-                        raise SandboxAbort(
-                            "resource_limit",
-                            "format width exceeds sandbox limit",
-                        )
-                    num = int(digits) if digits else 0
-                    if num > max_spec_width:
-                        max_spec_width = num
-            if field_name is None:
-                continue
-            val_cost = 1
-            if has_call_args:
-                val: Any = _MISSING_FMT_ARG
-                if is_map:
-                    if args and isinstance(args[0], (dict, types.MappingProxyType)):
-                        val = args[0].get(field_name, _MISSING_FMT_ARG)
-                else:
-                    if field_name == "":
-                        idx = auto_idx
-                        auto_idx += 1
-                        if args is not None and idx < len(args):
-                            val = args[idx]
-                    elif field_name.isdigit():
-                        idx = int(field_name)
-                        if args is not None and idx < len(args):
-                            val = args[idx]
-                    elif kwargs is not None and field_name in kwargs:
-                        val = kwargs[field_name]
-                if val is not _MISSING_FMT_ARG:
-                    if isinstance(val, (str, bytes, bytearray)):
-                        val_cost = max(1, len(val))
-                    elif isinstance(val, int) and not isinstance(val, bool):
-                        bits = val.bit_length()
-                        if bits > max_int_bits:
-                            raise SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit")
-                        val_cost = max(1, bits // 3)
-                    elif isinstance(val, (list, tuple, dict, set, frozenset)):
-                        val_cost = max(
-                            1,
-                            _check_container_graph(
-                                val,
-                                max_seq_len=max_seq_len,
-                                max_int_bits=max_int_bits,
-                                what="format output",
-                                for_repr=True,
-                            ),
-                        )
-            estimated_len += max(max_spec_width, val_cost)
-            if estimated_len > max_seq_len:
-                raise SandboxAbort("resource_limit", "format output exceeds sandbox limit")
+        parsed = list(_FORMATTER.parse(fmt))
     except ValueError:
         # Malformed format syntax — allow Python's str.format to raise ValueError
         # consistently on both target and candidate programs.
         return
-
-
-validate_format_string._accepts_call_args = True  # type: ignore[attr-defined]
+    has_call_args = args is not None or kwargs is not None
+    estimated_len = 0
+    traversal_budget = [max_seq_len]
+    auto_idx = 0
+    for literal_text, field_name, format_spec, _conversion in parsed:
+        if literal_text:
+            estimated_len += len(literal_text)
+            if estimated_len > max_seq_len:
+                raise SandboxAbort("resource_limit", "format output exceeds sandbox limit")
+        if field_name is not None:
+            if "." in field_name or "[" in field_name or "]" in field_name:
+                raise SandboxAbort(
+                    "unsafe_operation",
+                    f"format field traversal {field_name!r} is disallowed in sandbox",
+                )
+        max_spec_width = 0
+        if format_spec:
+            if "{" in format_spec or "}" in format_spec:
+                raise SandboxAbort(
+                    "unsafe_operation",
+                    "nested format specifications are disallowed in sandbox",
+                )
+            for match in _FORMAT_DIGITS_RE.finditer(format_spec):
+                digits = match.group(0).lstrip("0")
+                if len(digits) > 18 or (digits and int(digits) > max_seq_len):
+                    raise SandboxAbort(
+                        "resource_limit",
+                        "format width exceeds sandbox limit",
+                    )
+                num = int(digits) if digits else 0
+                if num > max_spec_width:
+                    max_spec_width = num
+        if field_name is None:
+            continue
+        val_cost = 1
+        if has_call_args:
+            val: Any = _MISSING_FMT_ARG
+            if is_map:
+                if args and isinstance(args[0], (dict, types.MappingProxyType)):
+                    val = args[0].get(field_name, _MISSING_FMT_ARG)
+            else:
+                if field_name == "":
+                    idx = auto_idx
+                    auto_idx += 1
+                    if args is not None and idx < len(args):
+                        val = args[idx]
+                elif field_name.isascii() and field_name.isdigit():
+                    idx = int(field_name)
+                    if args is not None and idx < len(args):
+                        val = args[idx]
+                elif kwargs is not None and field_name in kwargs:
+                    val = kwargs[field_name]
+            if val is not _MISSING_FMT_ARG:
+                if isinstance(val, (str, bytes, bytearray)):
+                    val_cost = max(1, len(val))
+                elif isinstance(val, int) and not isinstance(val, bool):
+                    bits = int.bit_length(val)
+                    if bits > max_int_bits:
+                        raise SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit")
+                    val_cost = max(1, bits // 3)
+                elif isinstance(val, (list, tuple, dict, set, frozenset)):
+                    val_cost = max(
+                        1,
+                        _check_container_graph(
+                            val,
+                            max_seq_len=max_seq_len,
+                            max_int_bits=max_int_bits,
+                            what="format output",
+                            for_repr=True,
+                            budget=traversal_budget,
+                        ),
+                    )
+        estimated_len += max(max_spec_width, val_cost)
+        if estimated_len > max_seq_len:
+            raise SandboxAbort("resource_limit", "format output exceeds sandbox limit")
 
 
 def _make_format_validator(
@@ -696,7 +757,7 @@ def _check_value_size(
     max_int_bits: int = DEFAULT_MAX_INT_BITS,
 ) -> None:
     if isinstance(value, int) and not isinstance(value, bool):
-        if value.bit_length() > max_int_bits:
+        if int.bit_length(value) > max_int_bits:
             raise SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit")
         return
     if isinstance(value, (str, bytes, bytearray, list, tuple, dict, set, frozenset, range)):
@@ -760,10 +821,11 @@ def _make_sandbox_builtins(
         del flush
         if file is not None:
             raise SandboxAbort("unsafe_operation", "print(file=...) is disallowed in sandbox")
-        _check_container_graph(sep, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True)
-        _check_container_graph(end, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True)
+        budget = [max_seq_len]
+        _check_container_graph(sep, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True, budget=budget)
+        _check_container_graph(end, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True, budget=budget)
         for item in args:
-            _check_container_graph(item, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True)
+            _check_container_graph(item, max_seq_len=max_seq_len, max_int_bits=max_int_bits, what="print output", for_repr=True, budget=budget)
         text = str(sep).join(str(item) for item in args) + str(end)
         if stdout_len + len(text) > max_output_chars:
             raise SandboxAbort("output_limit", "printed output exceeded sandbox limit")
@@ -790,9 +852,10 @@ def _make_sandbox_builtins(
         return result
 
     def safe_str(*args: Any, **kwargs: Any) -> str:
-        if args:
+        target_obj = args[0] if args else kwargs.get("object", _MISSING_FMT_ARG)
+        if target_obj is not _MISSING_FMT_ARG:
             _check_container_graph(
-                args[0],
+                target_obj,
                 max_seq_len=max_seq_len,
                 max_int_bits=max_int_bits,
                 what="str conversion",
@@ -818,6 +881,9 @@ def _make_sandbox_builtins(
     def safe_set(*args: Any, **kwargs: Any) -> set[Any]:
         if args:
             checked = _check_and_materialize_iterable(args[0], max_seq_len, "set input length")
+            if isinstance(checked, (list, tuple, set, frozenset, dict)):
+                for elem in list(checked):
+                    _check_hashable_key(elem, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
             args = (checked, *args[1:])
         result = set(*args, **kwargs)
         _check_value_size(result, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
@@ -843,8 +909,8 @@ def _make_sandbox_builtins(
             raise SandboxAbort("unsafe_operation", "getattr attribute name must be a plain str in sandbox")
         if str.startswith(attr, "_"):
             raise SandboxAbort("unsafe_operation", f"getattr on {attr!r} is disallowed in sandbox")
-        if isinstance(obj, (Closure, Cell)):
-            raise SandboxAbort("unsafe_operation", "closure/cell attribute access is disallowed in sandbox")
+        if isinstance(obj, _RESTRICTED_INTROSPECTION_TYPES):
+            raise SandboxAbort("unsafe_operation", "restricted introspection attribute access is disallowed in sandbox")
         if isinstance(obj, type) and attr == "mro":
             raise SandboxAbort("unsafe_operation", "type.mro access is disallowed in sandbox")
         if attr in ("format", "format_map"):
@@ -861,8 +927,8 @@ def _make_sandbox_builtins(
             raise SandboxAbort("unsafe_operation", "setattr attribute name must be a plain str in sandbox")
         if str.startswith(attr, "_"):
             raise SandboxAbort("unsafe_operation", f"setattr on {attr!r} is disallowed in sandbox")
-        if isinstance(obj, (types.ModuleType, type, Closure, Cell)):
-            raise SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox")
+        if isinstance(obj, (types.ModuleType, type) + _RESTRICTED_INTROSPECTION_TYPES):
+            raise SandboxAbort("unsafe_operation", "mutating module/type/introspection attributes is disallowed in sandbox")
         setattr(obj, attr, value)
 
     def _blocked(name: str) -> Callable[..., Any]:
@@ -896,6 +962,7 @@ def _estimate_percent_arg_cost(
     spec_prec: int,
     max_seq_len: int,
     max_int_bits: int,
+    traversal_budget: list[int],
 ) -> int:
     if isinstance(arg_obj, (str, bytes, bytearray)):
         cost = len(arg_obj)
@@ -905,7 +972,7 @@ def _estimate_percent_arg_cost(
             cost = spec_prec
         return max(1, cost)
     if isinstance(arg_obj, int) and not isinstance(arg_obj, bool):
-        bits = arg_obj.bit_length()
+        bits = int.bit_length(arg_obj)
         if bits > max_int_bits:
             raise SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit")
         return max(1, bits // 3)
@@ -916,6 +983,7 @@ def _estimate_percent_arg_cost(
             max_int_bits=max_int_bits,
             what="printf formatted output",
             for_repr=True,
+            budget=traversal_budget,
         )
         if has_prec and conv in ("s", "r", "a", "b") and spec_prec < cost:
             cost = spec_prec
@@ -952,6 +1020,7 @@ def _check_percent_format(
     arg_idx = 0
     n = len(fmt_str)
     estimated_len = 0
+    traversal_budget = [max_seq_len]
     while i < n:
         if fmt_str[i] != "%":
             estimated_len += 1
@@ -1043,6 +1112,7 @@ def _check_percent_format(
                 spec_prec,
                 max_seq_len,
                 max_int_bits,
+                traversal_budget,
             )
             if arg_cost > contrib:
                 contrib = arg_cost
@@ -1071,7 +1141,7 @@ def _check_python_binary_op(
             if abs(exp_val) > max_power_exp:
                 raise SandboxAbort("resource_limit", "exponent exceeds sandbox limit")
             if exp_val > 0 and isinstance(left, (int, bool)):
-                left_bits = abs(int(left)).bit_length()
+                left_bits = int.bit_length(abs(int(left)))
                 if left_bits > 0 and left_bits > max_int_bits // exp_val:
                     raise SandboxAbort("resource_limit", "integer power exceeds bit-length limit")
         elif isinstance(right, float):
@@ -1088,8 +1158,8 @@ def _check_python_binary_op(
                 raise SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit")
             return
         if isinstance(left, (int, bool)) and isinstance(right, (int, bool)):
-            left_bits = abs(int(left)).bit_length()
-            right_bits = abs(int(right)).bit_length()
+            left_bits = int.bit_length(abs(int(left)))
+            right_bits = int.bit_length(abs(int(right)))
             if left_bits > 0 and right_bits > 0 and left_bits + right_bits > max_int_bits:
                 raise SandboxAbort("resource_limit", "integer multiplication exceeds bit-length limit")
         return
@@ -1121,20 +1191,21 @@ def _check_python_binary_op(
             what="container comparison",
             for_repr=False,
         )
-        _check_container_graph(
-            right,
-            max_seq_len=max_seq_len,
-            max_int_bits=max_int_bits,
-            what="container comparison",
-            for_repr=False,
-        )
+        if not (op_id in (BinOp.IN, BinOp.NOT_IN) and isinstance(right, (dict, set, frozenset))):
+            _check_container_graph(
+                right,
+                max_seq_len=max_seq_len,
+                max_int_bits=max_int_bits,
+                what="container comparison",
+                for_repr=False,
+            )
         return
     if op_id == BinOp.LSHIFT:
         if isinstance(left, (int, bool)) and isinstance(right, (int, bool)):
             lval = int(left)
             rval = int(right)
             if lval != 0 and rval > 0:
-                if rval > max_int_bits or abs(lval).bit_length() > max_int_bits - rval:
+                if rval > max_int_bits or int.bit_length(abs(lval)) > max_int_bits - rval:
                     raise SandboxAbort("resource_limit", "integer left shift exceeds bit-length limit")
 
 
@@ -1174,11 +1245,15 @@ def _check_method_call(
         or (isinstance(receiver, type) and issubclass(receiver, dict))
     ):
         if positional:
-            positional[0] = _check_and_materialize_iterable(
+            checked = _check_and_materialize_iterable(
                 positional[0],
                 max_seq_len,
                 "dict.fromkeys input",
             )
+            positional[0] = checked
+            if isinstance(checked, (list, tuple, set, frozenset, dict)):
+                for elem in list(checked):
+                    _check_hashable_key(elem, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
         return
 
     if method_name == "from_bytes" and (
@@ -1338,6 +1413,18 @@ def _check_method_call(
                 skip_mapping=is_dict,
             )
             positional[idx] = checked
+            if isinstance(receiver, (set, frozenset)):
+                if isinstance(checked, (list, tuple, set, frozenset, dict)):
+                    for elem in list(checked):
+                        _check_hashable_key(elem, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
+            elif is_dict:
+                if isinstance(checked, dict):
+                    for key in list(checked.keys()):
+                        _check_hashable_key(key, max_seq_len=max_seq_len, max_int_bits=max_int_bits)
+                elif isinstance(checked, (list, tuple)):
+                    for entry in list(checked):
+                        if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                            _check_hashable_key(entry[0], max_seq_len=max_seq_len, max_int_bits=max_int_bits)
             other_len = _try_sized_len(checked, "container growth")
             if other_len is not None:
                 total += other_len
@@ -1347,12 +1434,35 @@ def _check_method_call(
             if total + len(keywords) > max_seq_len:
                 raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
         return
+    if method_name in ("count", "index", "remove", "sort") and isinstance(receiver, (list, tuple)):
+        _check_container_graph(
+            receiver,
+            max_seq_len=max_seq_len,
+            max_int_bits=max_int_bits,
+            what=f"sequence.{method_name}",
+            for_repr=False,
+        )
+        if positional:
+            _check_container_graph(
+                positional[0],
+                max_seq_len=max_seq_len,
+                max_int_bits=max_int_bits,
+                what=f"sequence.{method_name}",
+                for_repr=False,
+            )
+        return
+    if method_name in ("get", "pop", "setdefault") and isinstance(receiver, dict):
+        if positional:
+            _check_hashable_key(positional[0], max_seq_len=max_seq_len, max_int_bits=max_int_bits)
+        return
     if method_name in ("append", "insert") and isinstance(receiver, (list, bytearray)):
         if len(receiver) >= max_seq_len:
             raise SandboxAbort("resource_limit", "container length exceeds sandbox limit")
         return
-    if method_name == "add" and isinstance(receiver, set):
-        if len(receiver) >= max_seq_len:
+    if method_name in ("add", "discard", "remove") and isinstance(receiver, set):
+        if positional:
+            _check_hashable_key(positional[0], max_seq_len=max_seq_len, max_int_bits=max_int_bits)
+        if method_name == "add" and len(receiver) >= max_seq_len:
             raise SandboxAbort("resource_limit", "set length exceeds sandbox limit")
 
 
@@ -1417,6 +1527,7 @@ class SafeVM(PythonVM):
             self._safe_math_module = _build_safe_math_module(
                 max_int_bits=self._max_int_bits,
                 max_seq_len=self._max_seq_len,
+                deadline=self._deadline,
             )
         self.globals_.setdefault("math", self._safe_math_module)
         return self._safe_math_module
@@ -1442,6 +1553,17 @@ class SafeVM(PythonVM):
                 else:
                     positional[0] = _check_and_materialize_iterable(
                         first,
+                        self._max_seq_len,
+                        "bytes allocation",
+                    )
+            elif "source" in keywords:
+                src = keywords["source"]
+                if isinstance(src, int) and not isinstance(src, bool):
+                    if src > self._max_seq_len:
+                        raise SandboxAbort("resource_limit", "bytes allocation exceeds sandbox limit")
+                else:
+                    keywords["source"] = _check_and_materialize_iterable(
+                        src,
                         self._max_seq_len,
                         "bytes allocation",
                     )
@@ -1473,17 +1595,30 @@ class SafeVM(PythonVM):
             return
         if ctor in (list, tuple, set, frozenset, dict):
             if positional:
-                positional[0] = _check_and_materialize_iterable(
+                checked = _check_and_materialize_iterable(
                     positional[0],
                     self._max_seq_len,
                     "container construction",
                     skip_mapping=(ctor is dict),
                 )
+                positional[0] = checked
+                if ctor in (set, frozenset) and isinstance(checked, (list, tuple, set, frozenset, dict)):
+                    for elem in list(checked):
+                        _check_hashable_key(elem, max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
+                elif ctor is dict:
+                    if isinstance(checked, dict):
+                        for key in list(checked.keys()):
+                            _check_hashable_key(key, max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
+                    elif isinstance(checked, (list, tuple)):
+                        for entry in list(checked):
+                            if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                                _check_hashable_key(entry[0], max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
             return
         if ctor is str:
-            if positional:
+            target_obj = positional[0] if positional else keywords.get("object", _MISSING_FMT_ARG)
+            if target_obj is not _MISSING_FMT_ARG:
                 _check_container_graph(
-                    positional[0],
+                    target_obj,
                     max_seq_len=self._max_seq_len,
                     max_int_bits=self._max_int_bits,
                     what="str conversion",
@@ -1557,8 +1692,8 @@ class SafeVM(PythonVM):
         attr_name = self._guard_dunder(instr)
         if self.stack:
             obj = self.stack[-1]
-            if isinstance(obj, (Closure, Cell)):
-                raise SandboxAbort("unsafe_operation", "closure/cell attribute access is disallowed in sandbox")
+            if isinstance(obj, _RESTRICTED_INTROSPECTION_TYPES):
+                raise SandboxAbort("unsafe_operation", "restricted introspection attribute access is disallowed in sandbox")
             if isinstance(obj, type) and (attr_name == "mro" or attr_name.startswith("_")):
                 raise SandboxAbort("unsafe_operation", f"type attribute {attr_name!r} is disallowed in sandbox")
             if isinstance(obj, types.ModuleType) and attr_name.startswith("_"):
@@ -1575,8 +1710,8 @@ class SafeVM(PythonVM):
         if not instr.args:
             return
         self._guard_dunder(instr)
-        if self.stack and isinstance(self.stack[-1], (types.ModuleType, type, Closure, Cell)):
-            raise SandboxAbort("unsafe_operation", "mutating module/type/closure/cell attributes is disallowed in sandbox")
+        if self.stack and isinstance(self.stack[-1], (types.ModuleType, type) + _RESTRICTED_INTROSPECTION_TYPES):
+            raise SandboxAbort("unsafe_operation", "mutating module/type/introspection attributes is disallowed in sandbox")
 
     def _guard_store_local(self, instr: Instr) -> None:
         if instr.args:
@@ -1586,6 +1721,14 @@ class SafeVM(PythonVM):
             if slot > DEFAULT_MAX_LOCAL_SLOT:
                 raise SandboxAbort("resource_limit", "local slot index exceeds sandbox limit")
 
+    def _guard_index(self, _instr: Instr) -> None:
+        if len(self.stack) < 2:
+            return
+        key = self.stack[-1]
+        target = self.stack[-2]
+        if isinstance(target, dict):
+            _check_hashable_key(key, max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
+
     def _guard_store_index(self, _instr: Instr) -> None:
         if len(self.stack) < 3:
             return
@@ -1594,6 +1737,7 @@ class SafeVM(PythonVM):
         value = self.stack[-3]
         self._pending_mutated_receiver = target
         if isinstance(target, dict):
+            _check_hashable_key(key, max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
             if len(target) >= self._max_seq_len:
                 try:
                     present = key in target
@@ -1640,8 +1784,8 @@ class SafeVM(PythonVM):
             nargs = int(instr.args[1])
             if len(self.stack) >= nargs + 1:
                 receiver = self.stack[-(nargs + 1)]
-                if isinstance(receiver, (Closure, Cell)):
-                    raise SandboxAbort("unsafe_operation", "closure/cell method call is disallowed in sandbox")
+                if isinstance(receiver, _RESTRICTED_INTROSPECTION_TYPES):
+                    raise SandboxAbort("unsafe_operation", "restricted introspection method call is disallowed in sandbox")
                 if isinstance(receiver, type) and (attr_name == "mro" or attr_name.startswith("_")):
                     raise SandboxAbort("unsafe_operation", f"type method {attr_name!r} is disallowed in sandbox")
                 if isinstance(receiver, types.ModuleType) and attr_name.startswith("_"):
@@ -1696,16 +1840,39 @@ class SafeVM(PythonVM):
                     "list extend",
                 )
 
-    def _guard_dict_extend(self, _instr: Instr) -> None:
+    def _guard_dict_extend(self, instr: Instr) -> None:
         if len(self.stack) >= 2:
             target, mapping = self.stack[-2], self.stack[-1]
             if isinstance(target, dict) and isinstance(mapping, dict):
                 if len(target) + len(mapping) > self._max_seq_len:
                     raise SandboxAbort("resource_limit", "dict merge exceeds sandbox limit")
+                if OP(instr.op) == OP.DICT_UPDATE:
+                    for key in list(mapping.keys()):
+                        _check_hashable_key(key, max_seq_len=self._max_seq_len, max_int_bits=self._max_int_bits)
 
     def _guard_build_container(self, instr: Instr) -> None:
-        if instr.args and int(instr.args[0]) > self._max_seq_len:
+        if not instr.args:
+            return
+        count = int(instr.args[0])
+        if count > self._max_seq_len:
             raise SandboxAbort("resource_limit", "container literal exceeds sandbox limit")
+        op = OP(instr.op)
+        if op == OP.BUILD_DICT and count > 0 and len(self.stack) >= 2 * count:
+            start = len(self.stack) - 2 * count
+            for idx in range(start, len(self.stack), 2):
+                _check_hashable_key(
+                    self.stack[idx],
+                    max_seq_len=self._max_seq_len,
+                    max_int_bits=self._max_int_bits,
+                )
+        elif op == OP.BUILD_SET and count > 0 and len(self.stack) >= count:
+            start = len(self.stack) - count
+            for idx in range(start, len(self.stack)):
+                _check_hashable_key(
+                    self.stack[idx],
+                    max_seq_len=self._max_seq_len,
+                    max_int_bits=self._max_int_bits,
+                )
 
     def _guard_unpack_sequence(self, instr: Instr) -> None:
         if instr.args:
@@ -1760,15 +1927,21 @@ class SafeVM(PythonVM):
             else:
                 positional = self.stack[pos_start:kw_start]
                 keywords: dict[str, Any] = {}
+                kw_val_slots: dict[str, int] = {}
                 for idx in range(kw_start, len(self.stack), 2):
                     raw_name = self.stack[idx]
                     if isinstance(raw_name, int):
                         kname = self.names.get(raw_name, "")
                         if kname:
                             keywords[kname] = self.stack[idx + 1]
+                            kw_val_slots[kname] = idx + 1
+                orig_keywords = dict(keywords)
                 self._check_callable_obj(target, positional, keywords)
                 if nargs > 0:
                     self.stack[pos_start:kw_start] = positional
+                for kname, new_val in keywords.items():
+                    if kname in kw_val_slots and new_val is not orig_keywords.get(kname):
+                        self.stack[kw_val_slots[kname]] = new_val
 
     def _guard_call_obj_ex(self, _instr: Instr) -> None:
         if len(self.stack) >= 3:
@@ -1777,7 +1950,17 @@ class SafeVM(PythonVM):
                 if len(self.call_stack) >= DEFAULT_MAX_CALL_DEPTH:
                     raise SandboxAbort("resource_limit", "call stack depth exceeds sandbox limit")
             elif isinstance(positional_obj, list) and isinstance(keywords_obj, dict):
-                self._check_callable_obj(target, positional_obj, keywords_obj)
+                pos_copy = list(positional_obj)
+                kw_copy = dict(keywords_obj)
+                self._check_callable_obj(target, pos_copy, kw_copy)
+                if len(pos_copy) != len(positional_obj) or any(
+                    a is not b for a, b in zip(pos_copy, positional_obj)
+                ):
+                    self.stack[-2] = pos_copy
+                if len(kw_copy) != len(keywords_obj) or any(
+                    kw_copy[k] is not keywords_obj.get(k) for k in kw_copy
+                ):
+                    self.stack[-1] = kw_copy
 
     _PRE_STEP_HANDLERS: dict[OP, Callable[[SafeVM, Instr], None]] = {
         OP.IMPORT: _guard_import,
@@ -1785,6 +1968,7 @@ class SafeVM(PythonVM):
         OP.STORE_ATTR: _guard_store_attr,
         OP.STORE_LOCAL: _guard_store_local,
         OP.CELLIFY: _guard_store_local,
+        OP.INDEX: _guard_index,
         OP.STORE_INDEX: _guard_store_index,
         OP.CALL_METHOD: _guard_call_method,
         OP.OP: _guard_binary_op,
@@ -1876,8 +2060,11 @@ class SafeVM(PythonVM):
                     "unsafe_operation",
                     "3-argument type() is disallowed in sandbox",
                 )
+        if func_id == BuiltinID.PRINT and kwargs and kwargs.get("file") is not None:
+            raise SandboxAbort("unsafe_operation", "print(file=...) is disallowed in sandbox")
         if func_id in (BuiltinID.PRINT, BuiltinID.STR, BuiltinID.REPR):
             what = "repr output" if func_id == BuiltinID.REPR else "str conversion"
+            budget = [self._max_seq_len]
             for item in args:
                 _check_container_graph(
                     item,
@@ -1885,6 +2072,7 @@ class SafeVM(PythonVM):
                     max_int_bits=self._max_int_bits,
                     what=what,
                     for_repr=True,
+                    budget=budget,
                 )
             for item in (kwargs or {}).values():
                 _check_container_graph(
@@ -1893,10 +2081,13 @@ class SafeVM(PythonVM):
                     max_int_bits=self._max_int_bits,
                     what=what,
                     for_repr=True,
+                    budget=budget,
                 )
         builtin_fn = ALL_BUILTINS.get(func_id)
         if isinstance(builtin_fn, type):
-            self._check_type_constructor_call(builtin_fn, args, kwargs or {})
+            kw_copy = dict(kwargs) if kwargs is not None else None
+            self._check_type_constructor_call(builtin_fn, args, kw_copy if kw_copy is not None else {})
+            return super()._call_builtin(func_id, args, kw_copy)
         return super()._call_builtin(func_id, args, kwargs)
 
 
