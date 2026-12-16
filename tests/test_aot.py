@@ -58,7 +58,7 @@ def _build_and_run_standalone(
     *,
     name: str = "prog",
     int_mode: str = "checked",
-    std: str = "c++17",
+    std: str = "c++20",
     expect_zero_warnings: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], object]:
     program = compile_py(source)
@@ -342,3 +342,248 @@ def test_aot_standalone_hardening_edge_cases(tmp_path: Path):
     ):
         err_proc, _ = _build_and_run_standalone(bad_src, tmp_path, name=f"hardening_err_{idx}")
         assert err_proc.returncode != 0, (idx, bad_src, err_proc.stdout)
+
+
+@needs_cxx
+def test_aot_standalone_m1_intrusive_rc_and_cycles(tmp_path: Path):
+    src = (
+        "def make_fact():\n"
+        "    def f(n):\n"
+        "        if n <= 1:\n"
+        "            return 1\n"
+        "        return n * f(n - 1)\n"
+        "    return f\n"
+        "fact = make_fact()\n"
+        "a = []\n"
+        "t = (a,)\n"
+        "a.append(t)\n"
+        "d = {}\n"
+        "d['self'] = d\n"
+        "v = [[['ok']]]\n"
+        "v = v[0]\n"
+        "v = v[0]\n"
+        "v = v[0]\n"
+        "print(fact(6), v, a is t[0], d['self'] is d)\n"
+    )
+    expected = _run_py_and_vms(src)
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m1_rc_cycles")
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == expected
+    assert "sp::break_all_cycles();" in res.cpp_source
+    assert "sp_reset_globals();" in res.cpp_source
+
+
+@needs_cxx
+def test_aot_standalone_m2_owned_std_containers_and_views(tmp_path: Path):
+    src = (
+        "import spacelang.std as std\n"
+        "from spacelang.std import FloatArray, ByteBuffer\n"
+        "def make_squares(n):\n"
+        "    a = std.IntArray(n, 0)\n"
+        "    for i in range(n):\n"
+        "        a[i] = i * i\n"
+        "    return a\n"
+        "def sum_and_mutate(a):\n"
+        "    total = 0\n"
+        "    for x in a:\n"
+        "        total = total + x\n"
+        "    a.append(99)\n"
+        "    last = a.pop()\n"
+        "    return total + last + a[-1]\n"
+        "def work(n):\n"
+        "    ints = make_squares(n)\n"
+        "    s1 = sum_and_mutate(ints)\n"
+        "    s2 = std.sum(ints)\n"
+        "    floats = FloatArray(n, 1.5)\n"
+        "    for i in range(len(floats)):\n"
+        "        floats[i] = floats[i] + i\n"
+        "    fsum = std.sum(floats)\n"
+        "    buf = ByteBuffer(4, 65)\n"
+        "    buf[1] = 66\n"
+        "    buf.append(67)\n"
+        "    bpop = buf.pop()\n"
+        "    bsum = 0\n"
+        "    for b in buf:\n"
+        "        bsum = bsum + b\n"
+        "    buf.clear()\n"
+        "    return (s1, s2, fsum, bpop, bsum, len(buf))\n"
+        "print(work(6))\n"
+    )
+    expected = _run_py_and_vms(src)
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_std_containers")
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == expected
+    assert res.warnings == []
+    assert "sp::Rc<sp::IntArrayObj>" in res.cpp_source
+    assert "sp::Rc<sp::FloatArrayObj>" in res.cpp_source
+    assert "sp::Rc<sp::ByteBufferObj>" in res.cpp_source
+    assert "sp::buf_set_unchecked" in res.cpp_source
+    assert "sp::buf_append" in res.cpp_source
+    assert "sp::buf_pop" in res.cpp_source
+    assert "sp::buf_clear" in res.cpp_source
+    assert "sp::jit_sum_buf" in res.cpp_source
+    assert res.unboxed_buf_loops >= 2
+
+    # Standalone export_count safety: mutating an unboxed IntArray while a view is live MUST raise BufferError!
+    view_err_src = (
+        "import spacelang.std as std\n"
+        "def f():\n"
+        "    a = std.IntArray(4, 1)\n"
+        "    v = std.view(a, 0, 2)\n"
+        "    a.append(5)\n"
+        "    return len(v)\n"
+        "print(f())\n"
+    )
+    err_proc, err_res = _build_and_run_standalone(view_err_src, tmp_path, name="m2_view_export_guard")
+    assert err_proc.returncode != 0
+    assert "BufferError" in err_proc.stderr
+    assert "sp::buf_append" in err_res.cpp_source
+
+
+@needs_cxx
+def test_aot_standalone_m2_local_list_repeat_fast_path_and_demotions(tmp_path: Path):
+    src = (
+        "def sieve_count(n):\n"
+        "    is_prime = [1] * (n + 1)\n"
+        "    is_prime[0] = 0\n"
+        "    is_prime[1] = 0\n"
+        "    p = 2\n"
+        "    while p * p <= n:\n"
+        "        if is_prime[p]:\n"
+        "            m = p * p\n"
+        "            while m <= n:\n"
+        "                is_prime[m] = 0\n"
+        "                m = m + p\n"
+        "        p = p + 1\n"
+        "    cnt = 0\n"
+        "    for x in is_prime:\n"
+        "        cnt = cnt + x\n"
+        "    return cnt\n"
+        "def dp_and_float(n):\n"
+        "    dp = n * [0]\n"
+        "    dp[0] = 1\n"
+        "    for i in range(1, n):\n"
+        "        dp[i] = dp[i - 1] + i\n"
+        "    dp.append(100)\n"
+        "    popped = dp.pop()\n"
+        "    last = dp[-1]\n"
+        "    dp.clear()\n"
+        "    neg = [0] * -5\n"
+        "    zero = [0] * 0\n"
+        "    fl = [1.5] * n\n"
+        "    for i in range(n):\n"
+        "        fl[i] = fl[i] + i * 0.5\n"
+        "    ftot = 0.0\n"
+        "    for v in fl:\n"
+        "        ftot = ftot + v\n"
+        "    return (popped, last, len(dp), len(neg), len(zero), ftot)\n"
+        "def demotion_checks():\n"
+        "    b = [True] * 3\n"
+        "    a = [0] * 3\n"
+        "    alias = a\n"
+        "    alias[1] = 42\n"
+        "    p = [10] * 3\n"
+        "    p[1] = 20\n"
+        "    first = p.pop(0)\n"
+        "    mix = [0.0] * 2\n"
+        "    mix[0] = 7\n"
+        "    return (str(b[0]), a[1], first, len(p), str(mix[0]))\n"
+        "print(sieve_count(50), dp_and_float(8), demotion_checks())\n"
+    )
+    expected = _run_py_and_vms(src)
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_local_lists")
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == expected
+    assert res.warnings == []
+    assert res.unboxed_lists >= 4
+    assert res.to_dict()["unboxed_lists"] >= 4
+    assert "std::vector<std::int64_t>" in res.cpp_source
+    assert "std::vector<double>" in res.cpp_source
+    assert "sp::list_make_fill<std::int64_t>" in res.cpp_source
+    assert "sp::list_make_fill<double>" in res.cpp_source
+    assert "sp::buf_set_unchecked" in res.cpp_source
+
+
+@needs_cxx
+def test_aot_standalone_m5_argv_file_and_native_spc_selfhost(tmp_path: Path):
+    # 1. Standalone executables populate `__argv__` and `__file__` from `main(argc, argv)`.
+    argv_src = "print(len(__argv__), __argv__[1], __argv__[2], len(__file__) > 0)\n"
+    argv_exe = tmp_path / ("argv_check.exe" if sys.platform == "win32" else "argv_check")
+    argv_res = build_aot(
+        compile_py(argv_src),
+        AOTOptions(target="standalone", int_mode="checked", std="c++20", opt_level=2, output_path=argv_exe),
+    )
+    assert argv_res.warnings == []
+    argv_proc = subprocess.run(
+        [str(argv_exe), "alpha", "beta"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    assert argv_proc.returncode == 0, argv_proc.stderr
+    assert argv_proc.stdout.strip() == "3 alpha beta True"
+
+    # 2. Compile `native/spc.py` into a standalone native C++20 `spc_aot` binary and verify
+    #    byte-identical self-hosting output against SpaceLang's C++ VM!
+    spc_py = Path(__file__).resolve().parents[1] / "native" / "spc.py"
+    spc_prog = compile_py(spc_py.read_text(encoding="utf-8"))
+    spc_aot_exe = tmp_path / ("spc_aot.exe" if sys.platform == "win32" else "spc_aot")
+    spc_res = build_aot(
+        spc_prog,
+        AOTOptions(target="standalone", int_mode="checked", std="c++20", opt_level=2, output_path=spc_aot_exe),
+    )
+    assert spc_res.warnings == []
+
+    aot_out = tmp_path / "spc_aot.sp"
+    proc = subprocess.run(
+        [str(spc_aot_exe), str(spc_py), str(aot_out)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert aot_out.is_file()
+
+    vm_out = tmp_path / "spc_vm.sp"
+    vm_cls = CppVM if CppVM is not None else PythonVM
+    vm = vm_cls(spc_prog)
+    vm.globals_["__argv__"] = ["spc.py", str(spc_py), str(vm_out)]
+    vm.run()
+    aot_bytes = aot_out.read_bytes()
+    vm_bytes_lf = vm_out.read_bytes().replace(b"\r\n", b"\n")
+    assert b"\r" not in aot_bytes
+    assert aot_bytes == vm_bytes_lf
+
+    # 3. Verify `spc_aot` compiles a user Python script to runnable `.sp` matching CPython.
+    from spacelang.lexer import tokenize
+    from spacelang.parser import parse
+
+    sample_py = tmp_path / "sample.py"
+    sample_sp = tmp_path / "sample.sp"
+    sample_py.write_text(
+        "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\nprint(fib(10))\n",
+        encoding="utf-8",
+    )
+    p_comp = subprocess.run(
+        [str(spc_aot_exe), str(sample_py), str(sample_sp)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    assert p_comp.returncode == 0, p_comp.stderr
+    sample_prog = parse(tokenize(sample_sp.read_text(encoding="ascii")))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        vm_cls(sample_prog).run()
+    assert buf.getvalue().strip() == "55"
+
+

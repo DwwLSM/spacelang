@@ -2,7 +2,7 @@
 
 Compares two SpaceLang ``Program`` instances by executing them on top-level
 code, deterministic ``input()`` feeds, and generated function arguments.
-Uses the native C++17 sandboxed kernel (``spacelang.vm_cpp``) when available,
+Uses the native C++20 sandboxed kernel (``spacelang.vm_cpp``) when available,
 and falls back transparently to a pure-Python ``SafeVM`` subclass of
 ``spacelang.vm_py.VM`` (for Pyodide and unbuilt checkouts).
 
@@ -31,13 +31,14 @@ from .errors import SandboxAbort, SpaceError
 from .ir import BinOp, BuiltinID, Instr, ModuleID, OP, POST_CHECK_OPS, Program
 from .vm_py import Cell, Closure, VM as PythonVM
 
-ALLOWED_MODULES = frozenset({ModuleID.MATH})  # math only (re removed to prevent ReDoS)
+ALLOWED_MODULES = frozenset({ModuleID.MATH, ModuleID.STD})  # pure math + bounded spacelang.std
 MODULE_NAMES = {
     ModuleID.MATH: "math",
     ModuleID.RANDOM: "random",
     ModuleID.OS: "os",
     ModuleID.RE: "re",
     ModuleID.SYS: "sys",
+    ModuleID.STD: "spacelang.std",
 }
 FORBIDDEN_BUILTINS = {
     BuiltinID.OPEN: "open",
@@ -432,24 +433,127 @@ def _build_safe_math_module(
     return mod
 
 
+def _is_std_typed_container_type(tp: Any) -> bool:
+    return (
+        isinstance(tp, type)
+        and tp.__name__ in (
+            "IntArray",
+            "FloatArray",
+            "ByteBuffer",
+            "IntView",
+            "FloatView",
+            "ByteView",
+        )
+        and tp.__module__ in ("spacelang._spacelang_std", "spacelang.std._pyfallback")
+    )
+
+
+def _is_std_typed_container(obj: Any) -> bool:
+    return _is_std_typed_container_type(type(obj))
+
+
+def _build_safe_std_module(
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    max_int_bits: int = DEFAULT_MAX_INT_BITS,
+) -> types.ModuleType:
+    """Return a per-run resource-bounded `spacelang.std` proxy module for sandboxes."""
+    from . import std as real_std
+
+    mod = types.ModuleType("spacelang.std")
+
+    def _make_bounded_ctor(real_ctor: Any, label: str) -> Callable[..., Any]:
+        def _ctor(*args: Any) -> Any:
+            if args:
+                first = args[0]
+                if isinstance(first, int) and not isinstance(first, bool):
+                    if first > max_seq_len:
+                        raise SandboxAbort("resource_limit", f"{label} length exceeds sandbox limit")
+                else:
+                    checked = _check_and_materialize_iterable(first, max_seq_len, f"{label} input")
+                    args = (checked, *args[1:])
+            out = real_ctor(*args)
+            if len(out) > max_seq_len:
+                raise SandboxAbort("resource_limit", f"{label} length exceeds sandbox limit")
+            return out
+
+        return _ctor
+
+    def safe_popcount(x: Any) -> int:
+        if isinstance(x, int) and not isinstance(x, bool) and int.bit_length(x) > max_int_bits:
+            raise SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit")
+        return real_std.popcount(x)
+
+    safe_hints = types.ModuleType("spacelang.std.hints")
+
+    def safe_unroll(n: Any) -> range:
+        r = real_std.hints.unroll(n)
+        try:
+            rlen = len(r)
+        except OverflowError as exc:
+            raise SandboxAbort("resource_limit", "unroll range exceeds sandbox limit") from exc
+        if rlen > max_seq_len:
+            raise SandboxAbort("resource_limit", "unroll range exceeds sandbox limit")
+        return r
+
+    safe_hints.likely = real_std.hints.likely  # type: ignore[attr-defined]
+    safe_hints.unlikely = real_std.hints.unlikely  # type: ignore[attr-defined]
+    safe_hints.unroll = safe_unroll  # type: ignore[attr-defined]
+
+    mod.IntArray = _make_bounded_ctor(real_std.IntArray, "IntArray")  # type: ignore[attr-defined]
+    mod.FloatArray = _make_bounded_ctor(real_std.FloatArray, "FloatArray")  # type: ignore[attr-defined]
+    mod.ByteBuffer = _make_bounded_ctor(real_std.ByteBuffer, "ByteBuffer")  # type: ignore[attr-defined]
+    mod.FastRng = real_std.FastRng  # type: ignore[attr-defined]
+    mod.hints = safe_hints  # type: ignore[attr-defined]
+    mod.view = real_std.view  # type: ignore[attr-defined]
+    mod.sum = real_std.sum  # type: ignore[attr-defined]
+    mod.dot = real_std.dot  # type: ignore[attr-defined]
+    mod.min = real_std.min  # type: ignore[attr-defined]
+    mod.max = real_std.max  # type: ignore[attr-defined]
+    mod.argmin = real_std.argmin  # type: ignore[attr-defined]
+    mod.argmax = real_std.argmax  # type: ignore[attr-defined]
+    mod.sort = real_std.sort  # type: ignore[attr-defined]
+    mod.lower_bound = real_std.lower_bound  # type: ignore[attr-defined]
+    mod.prefix_sum = real_std.prefix_sum  # type: ignore[attr-defined]
+    mod.fill = real_std.fill  # type: ignore[attr-defined]
+    mod.popcount = safe_popcount  # type: ignore[attr-defined]
+    mod.clz = real_std.clz  # type: ignore[attr-defined]
+    mod.ctz = real_std.ctz  # type: ignore[attr-defined]
+    mod.rotl64 = real_std.rotl64  # type: ignore[attr-defined]
+    mod.rotr64 = real_std.rotr64  # type: ignore[attr-defined]
+    mod.gcd = real_std.gcd  # type: ignore[attr-defined]
+    mod.isqrt = real_std.isqrt  # type: ignore[attr-defined]
+    mod.powmod = real_std.powmod  # type: ignore[attr-defined]
+    mod.is_prime = real_std.is_prime  # type: ignore[attr-defined]
+    return mod
+
+
 def _make_sandbox_import(
     max_int_bits: int = DEFAULT_MAX_INT_BITS,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     deadline: float | None = None,
 ) -> Callable[[int, dict[str, Any]], Any]:
-    """Return a per-run import hook backed by a fresh restricted math module."""
+    """Return a per-run import hook backed by restricted math and spacelang.std modules."""
     safe_math = _build_safe_math_module(
         max_int_bits=max_int_bits,
         max_seq_len=max_seq_len,
         deadline=deadline,
     )
+    safe_std: types.ModuleType | None = None
 
     def sandbox_import(module_id: int, globals_: dict[str, Any]) -> Any:
+        nonlocal safe_std
         if module_id not in ALLOWED_MODULES:
             raise SandboxAbort(
                 "unsafe_operation",
                 f"module id {module_id} is disallowed in sandbox",
             )
+        if module_id == int(ModuleID.STD):
+            if safe_std is None:
+                safe_std = _build_safe_std_module(
+                    max_seq_len=max_seq_len,
+                    max_int_bits=max_int_bits,
+                )
+            return safe_std
         globals_.setdefault("math", safe_math)
         return safe_math
 
@@ -846,7 +950,7 @@ def _check_value_size(
         if int.bit_length(value) > max_int_bits:
             raise SandboxAbort("resource_limit", "integer bit length exceeds sandbox limit")
         return
-    if isinstance(value, (str, bytes, bytearray, list, tuple, dict, set, frozenset, range)):
+    if isinstance(value, (str, bytes, bytearray, list, tuple, dict, set, frozenset, range)) or _is_std_typed_container(value):
         length = _try_sized_len(value, "container length")
         if length is not None and length > max_seq_len:
             raise SandboxAbort("resource_limit", "container length exceeds sandbox limit")
@@ -1605,7 +1709,36 @@ def _check_method_call(
         if positional:
             _check_hashable_key(positional[0], max_seq_len=max_seq_len, max_int_bits=max_int_bits)
         return
-    if method_name in ("append", "insert") and isinstance(receiver, (list, bytearray)):
+    if method_name == "resize" and _is_std_typed_container(receiver):
+        len_arg = positional[0] if positional else keywords.get("new_len")
+        if len_arg is not None:
+            try:
+                ival = int(operator.index(len_arg))
+            except TypeError:
+                ival = None
+            if ival is not None and ival > max_seq_len:
+                raise SandboxAbort("resource_limit", "resize exceeds sandbox limit")
+        return
+    if method_name == "extend" and _is_std_typed_container(receiver):
+        total = len(receiver)
+        for idx, arg in enumerate(positional):
+            remaining = max(0, max_seq_len - total)
+            checked = _check_and_materialize_iterable(arg, remaining, "container growth")
+            positional[idx] = checked
+            other_len = _try_sized_len(checked, "container growth")
+            if other_len is not None:
+                total += other_len
+                if total > max_seq_len:
+                    raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
+        if not positional and "iterable" in keywords:
+            remaining = max(0, max_seq_len - total)
+            checked = _check_and_materialize_iterable(keywords["iterable"], remaining, "container growth")
+            keywords["iterable"] = checked
+            other_len = _try_sized_len(checked, "container growth")
+            if other_len is not None and total + other_len > max_seq_len:
+                raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
+        return
+    if method_name in ("append", "insert") and (isinstance(receiver, (list, bytearray)) or _is_std_typed_container(receiver)):
         if len(receiver) >= max_seq_len:
             raise SandboxAbort("resource_limit", "container length exceeds sandbox limit")
         return
@@ -1662,6 +1795,7 @@ class SafeVM(PythonVM):
         )
         self._import_override = import_override
         self._safe_math_module: types.ModuleType | None = None
+        self._safe_std_module: types.ModuleType | None = None
         self._format_validator = format_validator
         self._pending_mutated_receiver: Any = None
 
@@ -1673,6 +1807,13 @@ class SafeVM(PythonVM):
                 "unsafe_operation",
                 f"module id {module_id} is disallowed in sandbox",
             )
+        if module_id == int(ModuleID.STD):
+            if self._safe_std_module is None:
+                self._safe_std_module = _build_safe_std_module(
+                    max_seq_len=self._max_seq_len,
+                    max_int_bits=self._max_int_bits,
+                )
+            return self._safe_std_module
         if self._safe_math_module is None:
             self._safe_math_module = _build_safe_math_module(
                 max_int_bits=self._max_int_bits,
@@ -1776,6 +1917,30 @@ class SafeVM(PythonVM):
                             max_seq_len=self._max_seq_len,
                             max_int_bits=self._max_int_bits,
                         )
+            return
+        if _is_std_typed_container_type(ctor):
+            from_pos = bool(positional)
+            src_obj = positional[0] if from_pos else keywords.get("init")
+            if src_obj is not None:
+                idx_val: int | None = None
+                if not isinstance(src_obj, bool):
+                    try:
+                        idx_val = int(operator.index(src_obj))
+                    except TypeError:
+                        idx_val = None
+                if idx_val is not None:
+                    if idx_val > self._max_seq_len:
+                        raise SandboxAbort("resource_limit", "typed array allocation exceeds sandbox limit")
+                else:
+                    checked = _check_and_materialize_iterable(
+                        src_obj,
+                        self._max_seq_len,
+                        "typed array allocation",
+                    )
+                    if from_pos:
+                        positional[0] = checked
+                    else:
+                        keywords["init"] = checked
             return
         if ctor is str:
             target_obj = positional[0] if positional else keywords.get("object", _MISSING_FMT_ARG)

@@ -46,7 +46,7 @@ def _build_and_load_pyext(
     *,
     mod_name: str,
     int_mode: str = "checked",
-    std: str = "c++17",
+    std: str = "c++20",
 ):
     out_path = default_output_path(mod_name, "pyext", tmp_path)
     res = build_aot(
@@ -627,7 +627,7 @@ def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: p
         return aot_driver.AOTResult(
             target="pyext",
             int_mode="checked",
-            std="c++17",
+            std="c++20",
             cpp_path=None,
             output_path=opts.output_path,
             module_name=opts.module_name or "m",
@@ -904,7 +904,7 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
             lower_program_to_mid_ir(bad_prog)
 
     if not _has_cxx():
-        pytest.skip("C++17 compiler unavailable for live pyext remediation tests")
+        pytest.skip("C++20 compiler unavailable for live pyext remediation tests")
 
     # 2. Live GC-cleared AotClosureObject: real gc.collect() breaks cycles cleanly AND
     #    invoking tp_clear (aot_closure_clear) causes BOTH tp_call and sp::call_obj to raise
@@ -1046,4 +1046,73 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
 
     _, g_nul = mod_nul.run({"obj": _NulAttrBox()})
     assert g_nul["out"] == "EXACT_NUL_ATTR"
+
+
+@needs_cxx
+def test_aot_pyext_m2_owned_std_containers_helpers_and_list_repeat(tmp_path: Path):
+    from spacelang.std import ByteBuffer, FloatArray, IntArray
+
+    src = (
+        "import spacelang.std as std\n"
+        "from spacelang.std import IntArray, FloatArray, ByteBuffer\n"
+        "def grow_helper(a, extra):\n"
+        "    for i in range(extra):\n"
+        "        a.append(100 + i)\n"
+        "    return len(a)\n"
+        "def build_and_return(n):\n"
+        "    a = IntArray(n, 2)\n"
+        "    for i in range(n):\n"
+        "        a[i] = a[i] + i\n"
+        "    new_len = grow_helper(a, 16)\n"
+        "    s = 0\n"
+        "    for x in a:\n"
+        "        s = s + x\n"
+        "    return a\n"
+        "def build_float_and_bytes(n):\n"
+        "    fa = FloatArray(n, 0.5)\n"
+        "    for i in range(len(fa)):\n"
+        "        fa[i] = fa[i] + i\n"
+        "    bb = ByteBuffer(3, 10)\n"
+        "    bb[2] = 20\n"
+        "    return (fa, bb)\n"
+        "def dp_sieve(n):\n"
+        "    dp = [0] * n\n"
+        "    for i in range(n):\n"
+        "        dp[i] = i * 2\n"
+        "    dp.append(50)\n"
+        "    top = dp.pop()\n"
+        "    tot = 0\n"
+        "    for v in dp:\n"
+        "        tot = tot + v\n"
+        "    return tot + top\n"
+        "out_arr = build_and_return(4)\n"
+        "out_pair = build_float_and_bytes(4)\n"
+        "out_dp = dp_sieve(10)\n"
+    )
+    mod, res = _build_and_load_pyext(
+        compile_py(src),
+        tmp_path,
+        mod_name="sp_m2_owned_containers",
+        int_mode="fast-i64",
+    )
+    assert res.warnings == []
+    assert res.unboxed_lists >= 1
+    assert "sp::make_owned_buf_fill<std::int64_t>" in res.cpp_source
+    assert "sp::make_owned_buf_fill<double>" in res.cpp_source
+    assert "sp::make_owned_buf_fill<std::uint8_t>" in res.cpp_source
+    assert "sp::refresh_buf_span(g_std_capi," in res.cpp_source
+    assert "sp::list_make_fill<std::int64_t>" in res.cpp_source
+
+    # Repeat invocations to exercise Rule-of-Five BufSpan ownership (zero leaks / zero UAF).
+    for _ in range(20):
+        _, g = mod.run()
+    assert type(g["out_arr"]) is IntArray
+    assert list(g["out_arr"]) == [2, 3, 4, 5] + [100 + i for i in range(16)]
+    fa, bb = g["out_pair"]
+    assert type(fa) is FloatArray
+    assert list(fa) == pytest.approx([0.5, 1.5, 2.5, 3.5])
+    assert type(bb) is ByteBuffer
+    assert list(bb) == [10, 10, 20]
+    assert g["out_dp"] == sum(i * 2 for i in range(10)) + 50
+
 

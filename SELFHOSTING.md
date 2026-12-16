@@ -531,6 +531,34 @@ Caveats:
   source grow syntax the compiler does not accept?" — keep its missing table
   empty.
 
+### 8.6 Native C++20 AOT self-hosting (`spc_aot`)
+
+In addition to embedding `spc2.sp` inside the interpreted C++17 `native/spvm.cpp`
+runner (`compiler2.exe`), SpaceLang's C++20 standalone AOT compiler
+(`spacelang/aot/` + `native/aot_runtime_standalone.hpp`) can compile
+`native/spc.py` directly into a standalone native executable (`spc_aot` /
+`spc_aot.exe`) with zero Python at runtime:
+
+```powershell
+py -S tools/bootstrap_check.py --aot
+# or skip the 4-run stage-0 determinism sweep when iterating:
+py -S tools/bootstrap_check.py --skip-determinism --aot
+```
+
+With `--aot` enabled, `tools/bootstrap_check.py` compiles `spc2.sp` via
+`spacelang aot --target=standalone --std=c++20`, runs the resulting `spc_aot`
+binary on `native/spc.py`, and verifies the three-way byte-identical fixed point:
+
+```text
+bytes(spc2.sp) == bytes(spc3.sp) == bytes(spc_aot.sp)   (512,939 bytes)
+```
+
+Note that `native/spvm.cpp` and `native/compiler.cpp` remain on **C++17**, while
+the standalone AOT runtime (`native/aot_runtime_standalone.hpp`) requires
+**C++20** and delivers a **~2.04×** warm compile speedup over interpreted
+`compiler2.exe` (`170.1 ms` vs. `347.1 ms` warm median; see
+[docs/PERF.md](docs/PERF.md) and [docs/JIT_AND_STD.md](docs/JIT_AND_STD.md)).
+
 ---
 
 ## 9. How it works inside

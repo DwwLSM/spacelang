@@ -59,6 +59,7 @@ cmake.build-type = "Release"
 sdist.include = [
   "LICENSE",
   "csrc/**",
+  "native/aot_runtime_standalone.hpp",
   "CMakeLists.txt",
   "spacelang/opt_sp/static/**",
   "tools/build_static.py",
@@ -90,3 +91,6 @@ sdist.exclude = [
 
 [tool.cibuildwheel]
 build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
+
+[tool.ruff]
+target-version = "py310"

@@ -138,6 +138,7 @@ class ModuleID(IntEnum):
     OS = 2
     RE = 3
     SYS = 4
+    STD = 5
 
 
 class ArgKind(Enum):

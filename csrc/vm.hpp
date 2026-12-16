@@ -123,6 +123,7 @@ private:
         std::array<pybind11::object, kTotalBuiltinSlots> builtin_overrides;
         pybind11::object import_override;
         pybind11::object safe_math_module;
+        pybind11::object safe_std_module;
         pybind11::object format_validator;
         bool record_calls = false;
         std::size_t max_recorded_calls = 64;
