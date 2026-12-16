@@ -352,3 +352,53 @@ def test_std_disable_native_env_switch() -> None:
     assert proc.stdout.strip() == "3"
     if HAS_NATIVE_STD:
         assert sp_std.USING_NATIVE is True
+
+
+def test_m5_lexer_native_vs_stage0_parity_and_errors(monkeypatch) -> None:
+    from spacelang.encoder import encode
+    from spacelang.errors import LexError
+    from spacelang.lexer import tokenize
+    from spacelang.pyfront import compile_py
+
+    spc_path = Path(__file__).resolve().parents[1] / "native" / "spc.py"
+    spc_sp = encode(compile_py(spc_path.read_text(encoding="utf-8")))
+
+    valid_cases = [
+        "",
+        "\n",
+        "\r\n",
+        "   ",
+        "  \n   \n",
+        "  \n   ",
+        " \r\n\r\n   \r\n",
+        " \r\n  ",
+        spc_sp,
+    ]
+    for src in valid_cases:
+        monkeypatch.delenv("SPACELANG_DISABLE_NATIVE", raising=False)
+        nat = tokenize(src)
+        monkeypatch.setenv("SPACELANG_DISABLE_NATIVE", "1")
+        py = tokenize(src)
+        assert nat == py
+
+    bad_cases = [
+        "\r",
+        " \r ",
+        " \r\n\r",
+        " \t\n",
+        "  \na\n",
+        "x\r",
+        " \r\n 世\n",
+    ]
+    for bad in bad_cases:
+        monkeypatch.delenv("SPACELANG_DISABLE_NATIVE", raising=False)
+        with pytest.raises(LexError) as exc_nat:
+            tokenize(bad)
+        monkeypatch.setenv("SPACELANG_DISABLE_NATIVE", "1")
+        with pytest.raises(LexError) as exc_py:
+            tokenize(bad)
+        assert (exc_nat.value.line, exc_nat.value.ip, exc_nat.value.msg) == (
+            exc_py.value.line,
+            exc_py.value.ip,
+            exc_py.value.msg,
+        )

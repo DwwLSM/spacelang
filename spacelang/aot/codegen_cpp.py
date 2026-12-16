@@ -1884,7 +1884,14 @@ class _CppEmitter:
         self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
 
     def _emit_standalone_main(self) -> None:
-        self.emit("int main() {")
+        argv_gid = self.module.program.names.get("__argv__")
+        file_gid = self.module.program.names.get("__file__")
+        has_argv = argv_gid is not None and argv_gid in self.module.used_globals
+        has_file = file_gid is not None and file_gid in self.module.used_globals
+
+        self.emit("int main(int argc, char** argv) {")
+        self.emit("    (void)argc;")
+        self.emit("    (void)argv;")
         self.emit("    struct StandaloneGuard {")
         self.emit("        ~StandaloneGuard() noexcept {")
         self.emit("            sp_reset_globals();")
@@ -1892,6 +1899,21 @@ class _CppEmitter:
         self.emit("        }")
         self.emit("    } sp_runtime_guard;")
         self.emit("    try {")
+        if has_argv:
+            self.emit("        {")
+            self.emit("            std::vector<sp::Value> sp_argv_items;")
+            self.emit("            sp_argv_items.reserve(static_cast<std::size_t>(argc > 0 ? argc : 0));")
+            self.emit("            for (int sp_ai = 0; sp_ai < argc; ++sp_ai) {")
+            self.emit('                sp_argv_items.push_back(sp::make_str(argv[sp_ai] != nullptr ? argv[sp_ai] : ""));')
+            self.emit("            }")
+            self.emit(f"            g_{argv_gid} = sp::make_list(std::move(sp_argv_items));")
+            self.emit(f"            g_{argv_gid}_init = true;")
+            self.emit("        }")
+        if has_file:
+            self.emit(
+                f'        g_{file_gid} = sp::make_str((argc > 0 && argv[0] != nullptr) ? argv[0] : "");'
+            )
+            self.emit(f"        g_{file_gid}_init = true;")
         self.emit("        (void)sp_main_entry();")
         self.emit("        return 0;")
         self.emit("    } catch (const sp::ExitSignal& sig) {")

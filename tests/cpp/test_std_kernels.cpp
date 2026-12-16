@@ -122,4 +122,59 @@ TEST(StdKernelsSlices, NumericReductionsSortAndBounds) {
     EXPECT_THROW((void)sp::std_k::argmax_f64({}), std::invalid_argument);
 }
 
+TEST(StdKernelsLexer, LexSpAsciiValidCrlfAndErrorRejection) {
+    auto to_bytes = [](const std::string& s) {
+        return std::vector<std::uint8_t>(s.begin(), s.end());
+    };
+    std::vector<std::int64_t> out;
+
+    // Empty input -> empty vector.
+    EXPECT_TRUE(sp::std_k::lex_sp_ascii({}, out));
+    EXPECT_TRUE(out.empty());
+
+    // LF with and without trailing newline.
+    auto lf_end = to_bytes("  \n   \n");
+    EXPECT_TRUE(sp::std_k::lex_sp_ascii(lf_end, out));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0], 2);
+    EXPECT_EQ(out[1], 3);
+
+    auto lf_no_end = to_bytes("  \n   ");
+    EXPECT_TRUE(sp::std_k::lex_sp_ascii(lf_no_end, out));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0], 2);
+    EXPECT_EQ(out[1], 3);
+
+    auto single_nl = to_bytes("\n");
+    EXPECT_TRUE(sp::std_k::lex_sp_ascii(single_nl, out));
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0], 0);
+
+    auto spaces_only = to_bytes("    ");
+    EXPECT_TRUE(sp::std_k::lex_sp_ascii(spaces_only, out));
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0], 4);
+
+    // CRLF normalized identically to LF.
+    auto crlf = to_bytes(" \r\n\r\n   \r\n");
+    EXPECT_TRUE(sp::std_k::lex_sp_ascii(crlf, out));
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(out[1], 0);
+    EXPECT_EQ(out[2], 3);
+
+    auto crlf_no_end = to_bytes(" \r\n  ");
+    EXPECT_TRUE(sp::std_k::lex_sp_ascii(crlf_no_end, out));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(out[1], 2);
+
+    // Stray CR and invalid characters return false cleanly.
+    for (const char* bad : {"\r", " \r ", " \r\n\r", " \t\n", "a\n", "x\r"}) {
+        auto bytes = to_bytes(bad);
+        EXPECT_FALSE(sp::std_k::lex_sp_ascii(bytes, out));
+        EXPECT_TRUE(out.empty());
+    }
+}
+
 }  // namespace

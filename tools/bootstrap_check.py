@@ -40,6 +40,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "native"
@@ -64,10 +65,14 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _display_path(path: Path) -> str:
+    return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+
+
 def describe(path: Path) -> str:
     if not path.is_file():
-        return f"{path.relative_to(ROOT)}: MISSING"
-    return f"{path.relative_to(ROOT)}: {path.stat().st_size:,} bytes sha256 {sha256(path)}"
+        return f"{_display_path(path)}: MISSING"
+    return f"{_display_path(path)}: {path.stat().st_size:,} bytes sha256 {sha256(path)}"
 
 
 def python_env(extra: dict[str, str] | None = None, *, hashseed: str | None = None) -> dict[str, str]:
@@ -110,13 +115,38 @@ def build_compiler(spc_sp: Path, exe: Path) -> None:
             raise RuntimeError(f"C++ build failed\n{first.stderr}\n{second.stderr}")
 
 
-def compile_with_compiler(exe: Path, source: Path, output: Path) -> None:
+def compile_with_compiler(exe: Path, source: Path, output: Path) -> float:
+    t0 = time.perf_counter()
     result = run([str(exe), str(source), str(output)])
+    elapsed = time.perf_counter() - t0
     if result.returncode != 0 or not output.is_file():
         raise RuntimeError(
             f"{exe.name} could not compile {source.relative_to(ROOT)} (exit {result.returncode})\n"
             f"{result.stdout}\n{result.stderr}"
         )
+    return elapsed
+
+
+def build_spc_aot(exe: Path) -> float:
+    """Compile `native/spc.py` via SpaceLang's standalone C++20 AOT backend into `exe`."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from spacelang.aot.driver import AOTOptions, build_aot
+    from spacelang.pyfront import compile_py
+
+    prog = compile_py(SPC_PY.read_text(encoding="utf-8"))
+    res = build_aot(
+        prog,
+        AOTOptions(
+            target="standalone",
+            int_mode="checked",
+            std="c++20",
+            opt_level=2,
+            output_path=exe,
+            cxx=os.environ.get("CXX") or None,
+        ),
+    )
+    return res.compile_seconds
 
 
 def report_diff(left: Path, right: Path, limit: int = 20) -> str:
@@ -178,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-dir", type=Path, default=BUILD, help="where build artifacts go (default: build/)")
     parser.add_argument("--skip-determinism", action="store_true", help="do not run the four-stage-0 determinism check")
     parser.add_argument("--skip-examples", action="store_true", help="do not run the example programs through compiler2")
+    parser.add_argument("--aot", action="store_true", help="also build standalone AOT spc_aot and verify byte-identical self-hosting")
     parser.add_argument("--json", type=Path, help="also write a machine-readable report here")
     parser.add_argument("--keep", action="store_true", help="keep the auxiliary determinism artifacts")
     args = parser.parse_args(argv)
@@ -192,8 +223,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report: dict[str, object] = {"repo": str(ROOT), "build_dir": str(BUILD)}
-    print(f"[bootstrap] {SPC_PY.relative_to(ROOT)}")
-    print(f"[bootstrap] build dir: {BUILD.relative_to(ROOT)}")
+    print(f"[bootstrap] {_display_path(SPC_PY)}")
+    print(f"[bootstrap] build dir: {_display_path(BUILD)}")
 
     spc1 = BUILD / "spc1.sp"
     print("\n[stage0] python toolchain -> build/spc1.sp")
@@ -217,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
 
     spc3 = BUILD / "spc3.sp"
     print("\n[stage2] compiler2.exe native/spc.py -> build/spc3.sp")
-    compile_with_compiler(compiler2, SPC_PY, spc3)
+    stage2_sec = compile_with_compiler(compiler2, SPC_PY, spc3)
     print("  " + describe(spc3))
 
     first = sha256(spc2)
@@ -225,9 +256,9 @@ def main(argv: list[str] | None = None) -> int:
     fixed_point = first == second
     report.update(
         {
-            "stage0": {"path": str(spc1.relative_to(ROOT)), "sha256": sha256(spc1), "bytes": spc1.stat().st_size},
-            "stage1": {"path": str(spc2.relative_to(ROOT)), "sha256": first, "bytes": spc2.stat().st_size},
-            "stage2": {"path": str(spc3.relative_to(ROOT)), "sha256": second, "bytes": spc3.stat().st_size},
+            "stage0": {"path": _display_path(spc1), "sha256": sha256(spc1), "bytes": spc1.stat().st_size},
+            "stage1": {"path": _display_path(spc2), "sha256": first, "bytes": spc2.stat().st_size},
+            "stage2": {"path": _display_path(spc3), "sha256": second, "bytes": spc3.stat().st_size},
             "fixed_point": fixed_point,
         }
     )
@@ -288,9 +319,41 @@ def main(argv: list[str] | None = None) -> int:
             examples_ok = False
             print(f"  FAIL: {error}")
 
+    aot_ok = True
+    if args.aot:
+        spc_aot_exe = BUILD / ("spc_aot.exe" if os.name == "nt" else "spc_aot")
+        spc_aot_out = BUILD / "spc_aot.sp"
+        print("\n[aot] compile native/spc.py via standalone C++20 AOT -> build/spc_aot")
+        aot_build_sec = build_spc_aot(spc_aot_exe)
+        print(f"  built {spc_aot_exe.name} in {aot_build_sec:.2f}s")
+        aot_run_sec = compile_with_compiler(spc_aot_exe, SPC_PY, spc_aot_out)
+        aot_hash = sha256(spc_aot_out)
+        aot_ok = aot_hash == first
+        speedup = stage2_sec / aot_run_sec if aot_run_sec > 0 else 0.0
+        report["aot"] = {
+            "exe": _display_path(spc_aot_exe),
+            "output": _display_path(spc_aot_out),
+            "sha256": aot_hash,
+            "bytes": spc_aot_out.stat().st_size,
+            "build_seconds": round(aot_build_sec, 4),
+            "run_seconds": round(aot_run_sec, 4),
+            "stage2_seconds": round(stage2_sec, 4),
+            "speedup_vs_stage2": round(speedup, 2),
+            "matches_fixed_point": aot_ok,
+        }
+        if aot_ok:
+            print(
+                f"  OK: spc_aot.sp == spc2.sp ({spc_aot_out.stat().st_size:,} bytes, "
+                f"{aot_run_sec * 1000:.1f}ms vs compiler2 {stage2_sec * 1000:.1f}ms, {speedup:.2f}x)"
+            )
+        else:
+            print("  FAIL: spc_aot.sp != spc2.sp")
+            print(report_diff(spc2, spc_aot_out))
+
     report["determinism_ok"] = determinism_ok
     report["examples_ok"] = examples_ok
-    report["ok"] = bool(fixed_point and determinism_ok and examples_ok)
+    report["aot_ok"] = aot_ok
+    report["ok"] = bool(fixed_point and determinism_ok and examples_ok and aot_ok)
 
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)

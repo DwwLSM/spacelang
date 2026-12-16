@@ -504,3 +504,86 @@ def test_aot_standalone_m2_local_list_repeat_fast_path_and_demotions(tmp_path: P
     assert "sp::buf_set_unchecked" in res.cpp_source
 
 
+@needs_cxx
+def test_aot_standalone_m5_argv_file_and_native_spc_selfhost(tmp_path: Path):
+    # 1. Standalone executables populate `__argv__` and `__file__` from `main(argc, argv)`.
+    argv_src = "print(len(__argv__), __argv__[1], __argv__[2], len(__file__) > 0)\n"
+    argv_exe = tmp_path / ("argv_check.exe" if sys.platform == "win32" else "argv_check")
+    argv_res = build_aot(
+        compile_py(argv_src),
+        AOTOptions(target="standalone", int_mode="checked", std="c++20", opt_level=2, output_path=argv_exe),
+    )
+    assert argv_res.warnings == []
+    argv_proc = subprocess.run(
+        [str(argv_exe), "alpha", "beta"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    assert argv_proc.returncode == 0, argv_proc.stderr
+    assert argv_proc.stdout.strip() == "3 alpha beta True"
+
+    # 2. Compile `native/spc.py` into a standalone native C++20 `spc_aot` binary and verify
+    #    byte-identical self-hosting output against SpaceLang's C++ VM!
+    spc_py = Path(__file__).resolve().parents[1] / "native" / "spc.py"
+    spc_prog = compile_py(spc_py.read_text(encoding="utf-8"))
+    spc_aot_exe = tmp_path / ("spc_aot.exe" if sys.platform == "win32" else "spc_aot")
+    spc_res = build_aot(
+        spc_prog,
+        AOTOptions(target="standalone", int_mode="checked", std="c++20", opt_level=2, output_path=spc_aot_exe),
+    )
+    assert spc_res.warnings == []
+
+    aot_out = tmp_path / "spc_aot.sp"
+    proc = subprocess.run(
+        [str(spc_aot_exe), str(spc_py), str(aot_out)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert aot_out.is_file()
+
+    vm_out = tmp_path / "spc_vm.sp"
+    vm_cls = CppVM if CppVM is not None else PythonVM
+    vm = vm_cls(spc_prog)
+    vm.globals_["__argv__"] = ["spc.py", str(spc_py), str(vm_out)]
+    vm.run()
+    aot_bytes = aot_out.read_bytes()
+    vm_bytes_lf = vm_out.read_bytes().replace(b"\r\n", b"\n")
+    assert b"\r" not in aot_bytes
+    assert aot_bytes == vm_bytes_lf
+
+    # 3. Verify `spc_aot` compiles a user Python script to runnable `.sp` matching CPython.
+    from spacelang.lexer import tokenize
+    from spacelang.parser import parse
+
+    sample_py = tmp_path / "sample.py"
+    sample_sp = tmp_path / "sample.sp"
+    sample_py.write_text(
+        "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\nprint(fib(10))\n",
+        encoding="utf-8",
+    )
+    p_comp = subprocess.run(
+        [str(spc_aot_exe), str(sample_py), str(sample_sp)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    assert p_comp.returncode == 0, p_comp.stderr
+    sample_prog = parse(tokenize(sample_sp.read_text(encoding="ascii")))
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        vm_cls(sample_prog).run()
+    assert buf.getvalue().strip() == "55"
+
+

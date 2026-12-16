@@ -1825,6 +1825,58 @@ PyObject* fn_is_prime(PyObject*, PyObject* arg) {
     Py_RETURN_FALSE;
 }
 
+PyObject* fn_tokenize_sp(PyObject*, PyObject* arg) {
+    if (!PyUnicode_Check(arg)) {
+        PyErr_SetString(PyExc_TypeError, "tokenize_sp() expects a str");
+        return nullptr;
+    }
+    if (!PyUnicode_IS_COMPACT_ASCII(arg)) {
+        Py_RETURN_NONE;
+    }
+    const Py_ssize_t len = PyUnicode_GET_LENGTH(arg);
+    if (len == 0) {
+        return PyList_New(0);
+    }
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(PyUnicode_1BYTE_DATA(arg));
+    std::vector<std::int64_t> values;
+    try {
+        if (!sp::std_k::lex_sp_ascii(
+                std::span<const std::uint8_t>{raw, static_cast<std::size_t>(len)},
+                values
+            )) {
+            Py_RETURN_NONE;
+        }
+    } catch (const std::bad_alloc&) {
+        PyErr_NoMemory();
+        return nullptr;
+    }
+    const Py_ssize_t ntok = static_cast<Py_ssize_t>(values.size());
+    PyObject* out = PyList_New(ntok);
+    if (out == nullptr) {
+        return nullptr;
+    }
+    for (Py_ssize_t i = 0; i < ntok; ++i) {
+        PyObject* tup = PyTuple_New(2);
+        if (tup == nullptr) {
+            Py_DECREF(out);
+            return nullptr;
+        }
+        PyObject* v_obj = PyLong_FromLongLong(values[static_cast<std::size_t>(i)]);
+        PyObject* l_obj = PyLong_FromSsize_t(i + 1);
+        if (v_obj == nullptr || l_obj == nullptr) {
+            Py_XDECREF(v_obj);
+            Py_XDECREF(l_obj);
+            Py_DECREF(tup);
+            Py_DECREF(out);
+            return nullptr;
+        }
+        PyTuple_SET_ITEM(tup, 0, v_obj);
+        PyTuple_SET_ITEM(tup, 1, l_obj);
+        PyList_SET_ITEM(out, i, tup);
+    }
+    return out;
+}
+
 PyMethodDef std_module_methods[] = {
     {"view", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(fn_view)), METH_FASTCALL, "Create zero-copy slice view."},
     {"sum", fn_sum, METH_O, "Sum contiguous typed array or view."},
@@ -1846,6 +1898,7 @@ PyMethodDef std_module_methods[] = {
     {"isqrt", fn_isqrt, METH_O, "Integer square root of non-negative 64-bit integer."},
     {"powmod", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(fn_powmod)), METH_FASTCALL, "Modular exponentiation (base**exp % mod)."},
     {"is_prime", fn_is_prime, METH_O, "Deterministic 64-bit Miller-Rabin primality test."},
+    {"tokenize_sp", fn_tokenize_sp, METH_O, "Fast C++20 ASCII whitespace lexer for SpaceLang .sp sources."},
     {nullptr, nullptr, 0, nullptr},
 };
 

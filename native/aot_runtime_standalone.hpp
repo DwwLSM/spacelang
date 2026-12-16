@@ -2214,8 +2214,14 @@ inline Value call_builtin(
             if (args.empty() || args[0].tag != Tag::Str) throw Error("open() expects a path string");
             std::string mode = "r";
             if (args.size() >= 2 && args[1].tag == Tag::Str) mode = as_str(args[1]).text;
+            std::string c_mode = "rb";
+            if (mode.find('a') != std::string::npos) {
+                c_mode = "ab";
+            } else if (mode.find('w') != std::string::npos) {
+                c_mode = "wb";
+            }
             auto f = make_rc<FileObj>();
-            f->handle = std::fopen(as_str(args[0]).text.c_str(), mode.c_str());
+            f->handle = std::fopen(as_str(args[0]).text.c_str(), c_mode.c_str());
             if (f->handle == nullptr) throw Error("failed to open file: " + as_str(args[0]).text);
             return Value::from_obj(Tag::File, std::move(f));
         }

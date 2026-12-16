@@ -43,6 +43,7 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -504,6 +505,49 @@ inline void fill_u8(std::span<std::uint8_t> data, std::uint8_t val) noexcept {
     if (!data.empty()) {
         std::memset(data.data(), static_cast<int>(val), data.size());
     }
+}
+
+// ------------------------------------------------------------------ SpaceLang .sp Whitespace Lexer Kernel
+
+// Scan a valid ASCII `.sp` byte stream into token values (one per LF/CRLF-terminated line,
+// plus a final token when non-empty input does not end with `\n`). Returns `false` on any
+// stray `\r` or non-whitespace byte so callers can emit exact line/offset LexError diagnostics.
+[[nodiscard]] inline bool lex_sp_ascii(
+    std::span<const std::uint8_t> data,
+    std::vector<std::int64_t>& out_values
+) {
+    out_values.clear();
+    const std::size_t n = data.size();
+    if (n == 0) {
+        return true;
+    }
+    out_values.reserve(std::max<std::size_t>(16u, n / 24u));
+    std::int64_t current = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint8_t c = data[i];
+        if (c == static_cast<std::uint8_t>(' ')) [[likely]] {
+            ++current;
+        } else if (c == static_cast<std::uint8_t>('\n')) {
+            out_values.push_back(current);
+            current = 0;
+        } else if (c == static_cast<std::uint8_t>('\r')) {
+            if (i + 1 < n && data[i + 1] == static_cast<std::uint8_t>('\n')) {
+                ++i;
+                out_values.push_back(current);
+                current = 0;
+            } else {
+                out_values.clear();
+                return false;
+            }
+        } else {
+            out_values.clear();
+            return false;
+        }
+    }
+    if (data.back() != static_cast<std::uint8_t>('\n')) {
+        out_values.push_back(current);
+    }
+    return true;
 }
 
 }  // namespace sp::std_k
