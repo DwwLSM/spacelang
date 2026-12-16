@@ -15,6 +15,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -30,6 +31,17 @@ _VALID_STDS = ("c++20", "c++23")
 
 _COMPILER_VERSION_CACHE: dict[tuple[str, ...], str] = {}
 _LOADED_JIT_MODULES: dict[str, Any] = {}
+_JIT_CACHE_LOCK = threading.RLock()
+_JIT_KEY_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _key_lock(key: str) -> threading.RLock:
+    with _JIT_CACHE_LOCK:
+        lk = _JIT_KEY_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _JIT_KEY_LOCKS[key] = lk
+        return lk
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +203,8 @@ def _build_compile_command(
     native_dir = root / "native"
     csrc_dir = root / "csrc"
     compiler = compiler_argv[0]
+    cpp_path = cpp_path.resolve()
+    out_path = out_path.resolve()
 
     if _is_msvc(compiler):
         std_flag = {
@@ -435,11 +449,22 @@ def _compiler_version_string(compiler_argv: list[str]) -> str:
 
 
 def _aot_toolchain_fingerprint(compiler_argv: list[str]) -> bytes:
-    """Hash AOT compiler Python sources, pyext C++ runtime headers, compiler version, and Python ABI."""
+    """Hash SpaceLang frontend/optimizer/AOT Python sources, pyext C++ headers, compiler version, and ABI."""
     h = hashlib.sha256()
     aot_dir = Path(__file__).resolve().parent
-    for fname in ("cfg_ir.py", "types.py", "codegen_cpp.py", "driver.py"):
-        fpath = aot_dir / fname
+    pkg_dir = aot_dir.parent
+    for base_dir, fname in (
+        (pkg_dir, "ir.py"),
+        (pkg_dir, "pyfront.py"),
+        (pkg_dir, "pyfront_desugar.py"),
+        (pkg_dir, "peephole.py"),
+        (pkg_dir, "jit.py"),
+        (aot_dir, "cfg_ir.py"),
+        (aot_dir, "types.py"),
+        (aot_dir, "codegen_cpp.py"),
+        (aot_dir, "driver.py"),
+    ):
+        fpath = base_dir / fname
         if fpath.is_file():
             h.update(fname.encode("utf-8"))
             h.update(b"\x00")
@@ -542,6 +567,20 @@ def aot_cache_key(program_bytes: bytes, *, target: str, int_mode: str, std: str,
     return h.hexdigest()[:16]
 
 
+def _verify_cached_extension_file(ext_path: Path) -> None:
+    """Verify `ext_path` is a real regular file (never a symlink) owned by current user on POSIX."""
+    try:
+        st = os.lstat(ext_path)
+    except OSError as exc:
+        raise AOTError(f"cached AOT extension is unreadable: {ext_path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise AOTError(f"cached AOT extension is not a regular file: {ext_path}")
+    if not _is_windows():
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None and st.st_uid != getuid():
+            raise AOTError(f"cached AOT extension is not owned by current user: {ext_path}")
+
+
 def load_pyext_module(ext_path: Path, module_name: str):
     """Dynamically load a compiled SpaceLang CPython extension module."""
     spec = importlib.util.spec_from_file_location(module_name, str(ext_path))
@@ -580,48 +619,55 @@ def run_aot_cached(
     mod_name = f"spacelang_aot_{key}"
     cdir = _resolve_cache_dir(cache_dir)
     ext_path = default_output_path(mod_name, "pyext", cdir)
+    ext_key = str(ext_path)
 
-    if not ext_path.is_file():
-        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if _is_windows() else ".so")
-        stage_path = cdir / f".tmp_{mod_name}_{os.getpid()}_{secrets.token_hex(6)}{ext_suffix}"
-        try:
-            build_aot(
-                ir_prog,
-                AOTOptions(
-                    target="pyext",
-                    int_mode=int_mode,
-                    std=std,
-                    opt_level=opt_level,
-                    optimize_ir=False,
-                    output_path=stage_path,
-                    module_name=mod_name,
-                    cxx=cxx,
-                ),
-            )
+    with _key_lock(ext_key):
+        if not ext_path.exists() and not ext_path.is_symlink():
+            ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if _is_windows() else ".so")
+            stage_path = cdir / f".tmp_{mod_name}_{os.getpid()}_{secrets.token_hex(6)}{ext_suffix}"
             try:
-                os.replace(stage_path, ext_path)
-            except PermissionError:
-                # On Windows, a concurrent process may have loaded ext_path already.
-                if not ext_path.is_file():
-                    raise
+                build_aot(
+                    ir_prog,
+                    AOTOptions(
+                        target="pyext",
+                        int_mode=int_mode,
+                        std=std,
+                        opt_level=opt_level,
+                        optimize_ir=False,
+                        output_path=stage_path,
+                        module_name=mod_name,
+                        cxx=cxx,
+                    ),
+                )
+                try:
+                    os.replace(stage_path, ext_path)
+                except PermissionError:
+                    # On Windows, a concurrent process may have loaded ext_path already.
+                    if not ext_path.is_file():
+                        raise
+                    try:
+                        stage_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            except BaseException:
                 try:
                     stage_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-        except BaseException:
-            try:
-                stage_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        finally:
-            for sidecar_suffix in (".exp", ".lib"):
-                try:
-                    stage_path.with_suffix(sidecar_suffix).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                raise
+            finally:
+                for sidecar_suffix in (".exp", ".lib"):
+                    try:
+                        stage_path.with_suffix(sidecar_suffix).unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
-    mod = load_pyext_module(ext_path, mod_name)
+        _verify_cached_extension_file(ext_path)
+        with _JIT_CACHE_LOCK:
+            mod = _LOADED_JIT_MODULES.get(ext_key)
+            if mod is None:
+                mod = load_pyext_module(ext_path, mod_name)
+                _LOADED_JIT_MODULES[ext_key] = mod
     return mod.run(init_globals)
 
 
@@ -674,7 +720,7 @@ def build_jit_pyext(
     compiler = compiler_argv[0]
     toolchain_fp = _aot_toolchain_fingerprint(compiler_argv)
     key = aot_cache_key(
-        cache_payload + b"|" + toolchain_fp,
+        cache_payload + f"|opt_ir={int(optimize_ir)}|".encode("utf-8") + toolchain_fp,
         target="pyext",
         int_mode=int_mode,
         std=std,
@@ -700,82 +746,85 @@ def build_jit_pyext(
 
     warnings_out: list[str] = []
     compile_seconds = 0.0
-    cache_hit = ext_path.is_file()
 
-    if not cache_hit:
-        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if _is_windows() else ".so")
-        stage_path = cdir / f".tmp_{mod_name}_{os.getpid()}_{secrets.token_hex(6)}{ext_suffix}"
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix="spacelang_jit_", suffix=".cpp")
-        os.close(tmp_fd)
-        temp_cpp = Path(tmp_name)
-        msvc_obj: Path | None = None
-        msvc_implib: Path | None = None
-        if _is_msvc(compiler):
-            obj_fd, obj_name = tempfile.mkstemp(prefix="spacelang_jit_", suffix=".obj")
-            os.close(obj_fd)
-            msvc_obj = Path(obj_name)
-            msvc_implib = msvc_obj.with_suffix(".lib")
-        try:
-            temp_cpp.write_text(cg.cpp_source, encoding="utf-8")
-            cmd = _build_compile_command(
-                compiler_argv,
-                temp_cpp,
-                stage_path,
-                options,
-                msvc_obj_path=msvc_obj,
-                msvc_implib_path=msvc_implib,
-            )
-            t0 = time.perf_counter()
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            compile_seconds = time.perf_counter() - t0
-            if proc.returncode != 0:
-                stderr = (proc.stderr or proc.stdout or "").strip()
-                raise AOTError(f"@jit C++ compilation failed (exit {proc.returncode}):\n{stderr}")
-            warnings_out = [line for line in (proc.stderr or "").splitlines() if line.strip()]
+    with _key_lock(ext_key):
+        cache_hit = ext_path.exists() or ext_path.is_symlink()
+        if not cache_hit:
+            ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if _is_windows() else ".so")
+            stage_path = cdir / f".tmp_{mod_name}_{os.getpid()}_{secrets.token_hex(6)}{ext_suffix}"
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix="spacelang_jit_", suffix=".cpp")
+            os.close(tmp_fd)
+            temp_cpp = Path(tmp_name)
+            msvc_obj: Path | None = None
+            msvc_implib: Path | None = None
+            if _is_msvc(compiler):
+                obj_fd, obj_name = tempfile.mkstemp(prefix="spacelang_jit_", suffix=".obj")
+                os.close(obj_fd)
+                msvc_obj = Path(obj_name)
+                msvc_implib = msvc_obj.with_suffix(".lib")
             try:
-                os.replace(stage_path, ext_path)
-            except PermissionError:
-                if not ext_path.is_file():
-                    raise
+                temp_cpp.write_text(cg.cpp_source, encoding="utf-8")
+                cmd = _build_compile_command(
+                    compiler_argv,
+                    temp_cpp,
+                    stage_path,
+                    options,
+                    msvc_obj_path=msvc_obj,
+                    msvc_implib_path=msvc_implib,
+                )
+                t0 = time.perf_counter()
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                compile_seconds = time.perf_counter() - t0
+                if proc.returncode != 0:
+                    stderr = (proc.stderr or proc.stdout or "").strip()
+                    raise AOTError(f"@jit C++ compilation failed (exit {proc.returncode}):\n{stderr}")
+                warnings_out = [line for line in (proc.stderr or "").splitlines() if line.strip()]
+                try:
+                    os.replace(stage_path, ext_path)
+                except PermissionError:
+                    if not ext_path.is_file():
+                        raise
+                    try:
+                        stage_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            except BaseException:
                 try:
                     stage_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-        except BaseException:
-            try:
-                stage_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        finally:
-            for tmp_path in (
-                temp_cpp,
-                msvc_obj,
-                msvc_implib,
-                msvc_implib.with_suffix(".exp") if msvc_implib is not None else None,
-            ):
-                if tmp_path is not None:
+                raise
+            finally:
+                for tmp_path in (
+                    temp_cpp,
+                    msvc_obj,
+                    msvc_implib,
+                    msvc_implib.with_suffix(".exp") if msvc_implib is not None else None,
+                ):
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                for sidecar_suffix in (".exp", ".lib"):
                     try:
-                        tmp_path.unlink(missing_ok=True)
+                        stage_path.with_suffix(sidecar_suffix).unlink(missing_ok=True)
                     except OSError:
                         pass
-            for sidecar_suffix in (".exp", ".lib"):
-                try:
-                    stage_path.with_suffix(sidecar_suffix).unlink(missing_ok=True)
-                except OSError:
-                    pass
 
-    mod = _LOADED_JIT_MODULES.get(ext_key)
-    if mod is None:
-        mod = load_pyext_module(ext_path, mod_name)
-        _LOADED_JIT_MODULES[ext_key] = mod
+        _verify_cached_extension_file(ext_path)
+        with _JIT_CACHE_LOCK:
+            mod = _LOADED_JIT_MODULES.get(ext_key)
+            if mod is None:
+                mod = load_pyext_module(ext_path, mod_name)
+                _LOADED_JIT_MODULES[ext_key] = mod
 
     return JITBuildResult(
         module=mod,

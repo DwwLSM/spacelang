@@ -729,30 +729,34 @@ pybind11::object check_and_materialize_iterable(
     return materialized;
 }
 
-inline bool is_std_typed_container_pyobj(PyObject* obj) noexcept {
-    if (obj == nullptr) {
+inline bool is_std_typed_container_type(PyTypeObject* tp, bool include_views = true) noexcept {
+    if (tp == nullptr || tp->tp_name == nullptr) {
         return false;
     }
-    const char* tp_name = Py_TYPE(obj)->tp_name;
-    if (tp_name == nullptr) {
-        return false;
-    }
+    const char* tp_name = tp->tp_name;
     if (std::strncmp(tp_name, "spacelang._spacelang_std.", 25) == 0) {
         const char* tail = tp_name + 25;
-        return std::strcmp(tail, "IntArray") == 0
+        if (std::strcmp(tail, "IntArray") == 0
             || std::strcmp(tail, "FloatArray") == 0
-            || std::strcmp(tail, "ByteBuffer") == 0
-            || std::strcmp(tail, "IntView") == 0
+            || std::strcmp(tail, "ByteBuffer") == 0) {
+            return true;
+        }
+        return include_views && (
+            std::strcmp(tail, "IntView") == 0
             || std::strcmp(tail, "FloatView") == 0
-            || std::strcmp(tail, "ByteView") == 0;
+            || std::strcmp(tail, "ByteView") == 0
+        );
     }
-    if (std::strcmp(tp_name, "IntArray") == 0
+    const bool is_arr_name = std::strcmp(tp_name, "IntArray") == 0
         || std::strcmp(tp_name, "FloatArray") == 0
-        || std::strcmp(tp_name, "ByteBuffer") == 0
-        || std::strcmp(tp_name, "IntView") == 0
+        || std::strcmp(tp_name, "ByteBuffer") == 0;
+    const bool is_view_name = include_views && (
+        std::strcmp(tp_name, "IntView") == 0
         || std::strcmp(tp_name, "FloatView") == 0
-        || std::strcmp(tp_name, "ByteView") == 0) {
-        PyObject* mod = PyObject_GetAttrString(reinterpret_cast<PyObject*>(Py_TYPE(obj)), "__module__");
+        || std::strcmp(tp_name, "ByteView") == 0
+    );
+    if (is_arr_name || is_view_name) {
+        PyObject* mod = PyObject_GetAttrString(reinterpret_cast<PyObject*>(tp), "__module__");
         if (mod == nullptr) {
             PyErr_Clear();
             return false;
@@ -763,6 +767,13 @@ inline bool is_std_typed_container_pyobj(PyObject* obj) noexcept {
         return ok;
     }
     return false;
+}
+
+inline bool is_std_typed_container_pyobj(PyObject* obj) noexcept {
+    if (obj == nullptr) {
+        return false;
+    }
+    return is_std_typed_container_type(Py_TYPE(obj), true);
 }
 
 void check_sandbox_pyobj_size(
@@ -1825,10 +1836,27 @@ pybind11::object check_sandbox_method_call(
         return pybind11::object();
     }
     if (method_name == "resize" && is_std_typed_container_pyobj(recv)) {
+        PyObject* len_obj = nullptr;
         if (!positional.empty()) {
+            len_obj = positional[0].ptr();
+        } else if (keywords != nullptr) {
+            len_obj = PyDict_GetItemString(keywords->ptr(), "new_len");
+        }
+        if (len_obj != nullptr) {
+            pybind11::object indexed_hold;
+            PyObject* check_obj = len_obj;
+            if (!PyLong_Check(check_obj) && PyIndex_Check(check_obj)) {
+                PyObject* idx = PyNumber_Index(check_obj);
+                if (idx != nullptr) {
+                    indexed_hold = pybind11::reinterpret_steal<pybind11::object>(idx);
+                    check_obj = indexed_hold.ptr();
+                } else {
+                    PyErr_Clear();
+                }
+            }
             std::uint64_t new_len = 0;
             bool overflowed = false;
-            if (extract_pyobj_positive_int(positional[0].ptr(), new_len, overflowed)
+            if (extract_pyobj_positive_int(check_obj, new_len, overflowed)
                 && (overflowed || new_len > max_seq_len)) {
                 throw SandboxAbort("resource_limit", "resize exceeds sandbox limit");
             }
@@ -1853,6 +1881,36 @@ pybind11::object check_sandbox_method_call(
                     throw SandboxAbort("resource_limit", "container growth exceeds sandbox limit");
                 }
                 total += uother;
+            }
+            if (positional.empty() && keywords != nullptr) {
+                PyObject* kw_it = PyDict_GetItemString(keywords->ptr(), "iterable");
+                if (kw_it != nullptr) {
+                    const std::size_t remaining = total >= max_seq_len ? 0 : (max_seq_len - total);
+                    auto checked = check_and_materialize_iterable(
+                        pybind11::reinterpret_borrow<pybind11::object>(kw_it),
+                        remaining,
+                        "container growth",
+                        false
+                    );
+                    Py_ssize_t other_len = 0;
+                    if (try_sized_len(checked.ptr(), other_len, "container growth")) {
+                        const std::size_t uother = static_cast<std::size_t>(other_len);
+                        if (uother > max_seq_len || total > max_seq_len - uother) {
+                            throw SandboxAbort("resource_limit", "container growth exceeds sandbox limit");
+                        }
+                    }
+                    if (checked.ptr() != kw_it) {
+                        PyObject* copy_raw = PyDict_Copy(keywords->ptr());
+                        if (copy_raw == nullptr) {
+                            throw pybind11::error_already_set();
+                        }
+                        auto kw_copy = pybind11::reinterpret_steal<pybind11::object>(copy_raw);
+                        if (PyDict_SetItemString(kw_copy.ptr(), "iterable", checked.ptr()) < 0) {
+                            throw pybind11::error_already_set();
+                        }
+                        return kw_copy;
+                    }
+                }
             }
         }
         return pybind11::object();
@@ -1917,6 +1975,58 @@ pybind11::object check_sandbox_type_constructor_call(
         || ctor_ptr == reinterpret_cast<PyObject*>(&PyProperty_Type)
         || ctor_ptr == reinterpret_cast<PyObject*>(&PyMemoryView_Type)) {
         throw SandboxAbort("unsafe_operation", "constructor is disallowed in sandbox");
+    }
+    if (PyType_Check(ctor_ptr)
+        && is_std_typed_container_type(reinterpret_cast<PyTypeObject*>(ctor_ptr), true)) {
+        PyObject* src_obj = nullptr;
+        bool from_pos = false;
+        if (!positional.empty()) {
+            src_obj = positional[0].ptr();
+            from_pos = true;
+        } else if (keywords != nullptr) {
+            src_obj = PyDict_GetItemString(keywords->ptr(), "init");
+        }
+        if (src_obj != nullptr && src_obj != Py_None) {
+            if (PyIndex_Check(src_obj) && !PyBool_Check(src_obj)) {
+                pybind11::object indexed_hold;
+                PyObject* check_obj = src_obj;
+                if (!PyLong_Check(check_obj)) {
+                    PyObject* idx = PyNumber_Index(check_obj);
+                    if (idx != nullptr) {
+                        indexed_hold = pybind11::reinterpret_steal<pybind11::object>(idx);
+                        check_obj = indexed_hold.ptr();
+                    } else {
+                        PyErr_Clear();
+                    }
+                }
+                std::uint64_t pos_val = 0;
+                bool overflowed = false;
+                if (extract_pyobj_positive_int(check_obj, pos_val, overflowed)
+                    && (overflowed || pos_val > max_seq_len)) {
+                    throw SandboxAbort("resource_limit", "typed array allocation exceeds sandbox limit");
+                }
+            } else if (from_pos) {
+                positional[0] = check_and_materialize_iterable(positional[0], max_seq_len, "typed array allocation");
+            } else {
+                auto checked = check_and_materialize_iterable(
+                    pybind11::reinterpret_borrow<pybind11::object>(src_obj),
+                    max_seq_len,
+                    "typed array allocation"
+                );
+                if (checked.ptr() != src_obj) {
+                    PyObject* copy_raw = PyDict_Copy(keywords->ptr());
+                    if (copy_raw == nullptr) {
+                        throw pybind11::error_already_set();
+                    }
+                    auto kw_copy = pybind11::reinterpret_steal<pybind11::object>(copy_raw);
+                    if (PyDict_SetItemString(kw_copy.ptr(), "init", checked.ptr()) < 0) {
+                        throw pybind11::error_already_set();
+                    }
+                    return kw_copy;
+                }
+            }
+        }
+        return pybind11::object();
     }
     if (ctor_ptr == reinterpret_cast<PyObject*>(&PyBytes_Type)
         || ctor_ptr == reinterpret_cast<PyObject*>(&PyByteArray_Type)) {

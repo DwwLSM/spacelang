@@ -277,6 +277,97 @@ struct TlsOverrideSaveRestore {
     throw_current_py_error();
 }
 
+// ------------------------------------------------------------------ @jit Overflow, Mutation, Recursion & Signal Guards
+
+struct Int64OverflowFallback {};
+
+inline bool& tls_jit_caller_mutated() noexcept {
+    static thread_local bool flag = false;
+    return flag;
+}
+
+inline bool& tls_jit_overflow_unwinding() noexcept {
+    static thread_local bool flag = false;
+    return flag;
+}
+
+inline void note_buf_mutation(bool caller_owned) noexcept {
+    if (caller_owned) {
+        tls_jit_caller_mutated() = true;
+    }
+}
+
+inline bool jit_caller_mutated() noexcept {
+    return tls_jit_caller_mutated();
+}
+
+struct JitMutationGuard {
+    bool saved_mutated = false;
+    bool saved_unwinding = false;
+    JitMutationGuard() noexcept
+        : saved_mutated(tls_jit_caller_mutated()),
+          saved_unwinding(tls_jit_overflow_unwinding()) {
+        tls_jit_caller_mutated() = false;
+        tls_jit_overflow_unwinding() = false;
+    }
+    ~JitMutationGuard() noexcept {
+        tls_jit_caller_mutated() = saved_mutated;
+        tls_jit_overflow_unwinding() = saved_unwinding;
+    }
+    JitMutationGuard(const JitMutationGuard&) = delete;
+    JitMutationGuard& operator=(const JitMutationGuard&) = delete;
+};
+
+[[noreturn]] inline void throw_jit_overflow_fallback() {
+    if (tls_jit_caller_mutated()) [[unlikely]] {
+        PyErr_SetString(
+            PyExc_OverflowError,
+            "int64 overflow after side effect or in-place buffer mutation in @spacelang.jit "
+            "(use int_mode='checked' or 'fast-i64')"
+        );
+        throw_current_py_error();
+    }
+    tls_jit_overflow_unwinding() = true;
+    throw Int64OverflowFallback{};
+}
+
+inline int& tls_jit_recursion_depth() noexcept {
+    static thread_local int depth = 0;
+    return depth;
+}
+
+struct JitRecursionGuard {
+    static constexpr int kMaxDepth = 1000;
+    bool entered = false;
+    JitRecursionGuard() {
+        int& d = tls_jit_recursion_depth();
+        if (d >= kMaxDepth) [[unlikely]] {
+            PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded in @spacelang.jit");
+            throw_current_py_error();
+        }
+        ++d;
+        entered = true;
+    }
+    ~JitRecursionGuard() noexcept {
+        if (entered) {
+            --tls_jit_recursion_depth();
+        }
+    }
+    JitRecursionGuard(const JitRecursionGuard&) = delete;
+    JitRecursionGuard& operator=(const JitRecursionGuard&) = delete;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+inline void check_signals_cold() {
+    if (PyErr_CheckSignals() != 0) [[unlikely]] {
+        throw_current_py_error();
+    }
+}
+
 template <typename Fn>
 struct FinallyGuard {
     Fn& fn;
@@ -293,6 +384,11 @@ struct FinallyGuard {
         if (!unwinding) {
             fn();
         } else {
+            // Do NOT run `finally` during a clean checked-i64 overflow fallback unwind:
+            // @jit will re-execute the Python function from scratch, running `finally` once.
+            if (tls_jit_overflow_unwinding()) {
+                return;
+            }
             PyException prev_exc;
             bool prev_base = false;
             const bool had_prev = consume_finally_override(prev_exc, prev_base);
@@ -301,6 +397,10 @@ struct FinallyGuard {
                 if (had_prev && !has_finally_override_flag()) {
                     restore_finally_override_state(true, prev_base, std::move(prev_exc));
                 }
+            } catch (const Int64OverflowFallback&) {
+                tls_jit_overflow_unwinding() = false;
+                PyErr_SetString(PyExc_OverflowError, "int64 overflow in finally block");
+                record_finally_override(PyException::fetch_current(), false);
             } catch (const PyException& replacement) {
                 record_finally_override(replacement, false);
             } catch (const PyBaseException& replacement) {
@@ -489,28 +589,26 @@ constexpr std::int64_t invert_i64(std::int64_t a) noexcept { return ~a; }
 
 // ------------------------------------------------------------------ @jit checked-i64 overflow fallback
 
-struct Int64OverflowFallback {};
-
 inline std::int64_t add_jit_checked(std::int64_t a, std::int64_t b) {
     std::int64_t r = 0;
-    if (!try_add_i64(a, b, r)) [[unlikely]] throw Int64OverflowFallback{};
+    if (!try_add_i64(a, b, r)) [[unlikely]] throw_jit_overflow_fallback();
     return r;
 }
 
 inline std::int64_t sub_jit_checked(std::int64_t a, std::int64_t b) {
     std::int64_t r = 0;
-    if (!try_sub_i64(a, b, r)) [[unlikely]] throw Int64OverflowFallback{};
+    if (!try_sub_i64(a, b, r)) [[unlikely]] throw_jit_overflow_fallback();
     return r;
 }
 
 inline std::int64_t mul_jit_checked(std::int64_t a, std::int64_t b) {
     std::int64_t r = 0;
-    if (!try_mul_i64(a, b, r)) [[unlikely]] throw Int64OverflowFallback{};
+    if (!try_mul_i64(a, b, r)) [[unlikely]] throw_jit_overflow_fallback();
     return r;
 }
 
 inline std::int64_t abs_jit_checked(std::int64_t a) {
-    if (a == std::numeric_limits<std::int64_t>::min()) [[unlikely]] throw Int64OverflowFallback{};
+    if (a == std::numeric_limits<std::int64_t>::min()) [[unlikely]] throw_jit_overflow_fallback();
     return a < 0 ? -a : a;
 }
 
@@ -520,7 +618,7 @@ inline std::int64_t floordiv_jit_checked(std::int64_t a, std::int64_t b) {
         throw_current_py_error();
     }
     if (a == std::numeric_limits<std::int64_t>::min() && b == -1) [[unlikely]] {
-        throw Int64OverflowFallback{};
+        throw_jit_overflow_fallback();
     }
     std::int64_t q = a / b;
     const std::int64_t r = a % b;
@@ -534,15 +632,15 @@ inline std::int64_t lshift_jit_checked(std::int64_t a, std::int64_t b) {
         throw_current_py_error();
     }
     if (a == 0 || b == 0) return a;
-    if (b >= 64) [[unlikely]] throw Int64OverflowFallback{};
+    if (b >= 64) [[unlikely]] throw_jit_overflow_fallback();
     constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
     constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
     if (b == 63) {
         if (a == -1) return kMin;
-        throw Int64OverflowFallback{};
+        throw_jit_overflow_fallback();
     }
     if ((a > 0 && a > (kMax >> b)) || (a < 0 && a < (kMin / (1LL << b)))) [[unlikely]] {
-        throw Int64OverflowFallback{};
+        throw_jit_overflow_fallback();
     }
     return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) << b);
 }
@@ -553,11 +651,11 @@ inline std::int64_t pow_i64_jit_checked(std::int64_t base, std::int64_t exp) {
     std::int64_t e = exp;
     while (e > 0) {
         if (e & 1) {
-            if (!try_mul_i64(res, b, res)) [[unlikely]] throw Int64OverflowFallback{};
+            if (!try_mul_i64(res, b, res)) [[unlikely]] throw_jit_overflow_fallback();
         }
         e >>= 1;
         if (e > 0) {
-            if (!try_mul_i64(b, b, b)) [[unlikely]] throw Int64OverflowFallback{};
+            if (!try_mul_i64(b, b, b)) [[unlikely]] throw_jit_overflow_fallback();
         }
     }
     return res;
@@ -1246,6 +1344,10 @@ inline PyObject* aot_closure_tp_call(PyObject* self, PyObject* args, PyObject* k
             return nullptr;
         }
         return res.to_python_new_ref();
+    } catch (const Int64OverflowFallback&) {
+        tls_jit_overflow_unwinding() = false;
+        PyErr_SetString(PyExc_OverflowError, "int64 overflow in AOT closure call");
+        return nullptr;
     } catch (const PyBaseException& exc) {
         PyException ov_exc;
         bool ov_base = false;
@@ -1260,6 +1362,10 @@ inline PyObject* aot_closure_tp_call(PyObject* self, PyObject* args, PyObject* k
         return nullptr;
     } catch (const std::exception& exc) {
         PyErr_SetString(PyExc_RuntimeError, exc.what());
+        return nullptr;
+    } catch (...) {
+        tls_jit_overflow_unwinding() = false;
+        PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in AOT closure call");
         return nullptr;
     }
 }
@@ -1914,40 +2020,13 @@ inline std::int64_t as_i64_jit_checked(const Value& v) {
     int overflow = 0;
     const long long out = PyLong_AsLongLongAndOverflow(obj.ptr, &overflow);
     if (overflow != 0) [[unlikely]] {
-        throw Int64OverflowFallback{};
+        throw_jit_overflow_fallback();
     }
     if (out == -1 && PyErr_Occurred()) [[unlikely]] {
         throw_current_py_error();
     }
     return static_cast<std::int64_t>(out);
 }
-
-inline bool& tls_jit_caller_mutated() noexcept {
-    static thread_local bool flag = false;
-    return flag;
-}
-
-inline void note_buf_mutation(bool caller_owned) noexcept {
-    if (caller_owned) {
-        tls_jit_caller_mutated() = true;
-    }
-}
-
-inline bool jit_caller_mutated() noexcept {
-    return tls_jit_caller_mutated();
-}
-
-struct JitMutationGuard {
-    bool saved = false;
-    JitMutationGuard() noexcept : saved(tls_jit_caller_mutated()) {
-        tls_jit_caller_mutated() = false;
-    }
-    ~JitMutationGuard() noexcept {
-        tls_jit_caller_mutated() = saved;
-    }
-    JitMutationGuard(const JitMutationGuard&) = delete;
-    JitMutationGuard& operator=(const JitMutationGuard&) = delete;
-};
 
 template <typename T>
 struct BufSpan {
@@ -2132,7 +2211,11 @@ inline bool buf_truthy(const std::vector<T>& v) noexcept {
 }
 
 template <typename T>
-inline BufSpan<T> unbox_buf_owned_from_pyref(const SpStdCAPI* capi, PyObject* owned_obj) {
+inline BufSpan<T> unbox_buf_owned_from_pyref(
+    const SpStdCAPI* capi,
+    PyObject* owned_obj,
+    bool is_caller_owned = true
+) {
     if (owned_obj == nullptr) [[unlikely]] throw_current_py_error();
     if (capi == nullptr) [[unlikely]] {
         Py_DECREF(owned_obj);
@@ -2154,12 +2237,12 @@ inline BufSpan<T> unbox_buf_owned_from_pyref(const SpStdCAPI* capi, PyObject* ow
         PyErr_SetString(PyExc_TypeError, "expected spacelang.std typed buffer");
         throw_current_py_error();
     }
-    return BufSpan<T>{p, static_cast<std::size_t>(n), owned_obj, true, /*take_ownership=*/true, /*is_caller_owned=*/false};
+    return BufSpan<T>{p, static_cast<std::size_t>(n), owned_obj, true, /*take_ownership=*/true, is_caller_owned};
 }
 
 template <typename T>
 inline BufSpan<T> unbox_buf_owned(const SpStdCAPI* capi, const Value& v) {
-    return unbox_buf_owned_from_pyref<T>(capi, v.to_python_new_ref());
+    return unbox_buf_owned_from_pyref<T>(capi, v.to_python_new_ref(), /*is_caller_owned=*/true);
 }
 
 template <typename T>
@@ -2181,7 +2264,7 @@ template <typename T>
 inline BufSpan<T> make_owned_buf_empty(const SpStdCAPI* capi) {
     PyObject* tp = std_type_object<T>(capi);
     PyObject* raw = PyObject_Vectorcall(tp, nullptr, 0, nullptr);
-    return unbox_buf_owned_from_pyref<T>(capi, raw);
+    return unbox_buf_owned_from_pyref<T>(capi, raw, /*is_caller_owned=*/false);
 }
 
 template <typename T>
@@ -2191,7 +2274,7 @@ inline BufSpan<T> make_owned_buf_n(const SpStdCAPI* capi, std::int64_t n) {
     if (!n_obj.ptr) [[unlikely]] throw_current_py_error();
     PyObject* vargs[1] = {n_obj.ptr};
     PyObject* raw = PyObject_Vectorcall(tp, vargs, 1, nullptr);
-    return unbox_buf_owned_from_pyref<T>(capi, raw);
+    return unbox_buf_owned_from_pyref<T>(capi, raw, /*is_caller_owned=*/false);
 }
 
 template <typename T, typename FillT>
@@ -2209,7 +2292,7 @@ inline BufSpan<T> make_owned_buf_fill(const SpStdCAPI* capi, std::int64_t n, Fil
     if (!f_obj.ptr) [[unlikely]] throw_current_py_error();
     PyObject* vargs[2] = {n_obj.ptr, f_obj.ptr};
     PyObject* raw = PyObject_Vectorcall(tp, vargs, 2, nullptr);
-    return unbox_buf_owned_from_pyref<T>(capi, raw);
+    return unbox_buf_owned_from_pyref<T>(capi, raw, /*is_caller_owned=*/false);
 }
 
 template <typename T>
@@ -2229,7 +2312,7 @@ inline BufSpan<T> make_owned_buf_any(const SpStdCAPI* capi, const std::vector<Va
         static_cast<Py_ssize_t>(vargs.size()),
         nullptr
     );
-    return unbox_buf_owned_from_pyref<T>(capi, raw);
+    return unbox_buf_owned_from_pyref<T>(capi, raw, /*is_caller_owned=*/false);
 }
 
 template <typename T>
@@ -2637,7 +2720,7 @@ inline Value jit_rotr64(std::int64_t x, std::int64_t s) {
 inline std::int64_t jit_gcd_i64(std::int64_t a, std::int64_t b, bool jit_checked) {
     const std::uint64_t g = std_k::gcd_u64(std_k::abs_to_u64(a), std_k::abs_to_u64(b));
     if (g > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) [[unlikely]] {
-        if (jit_checked) throw Int64OverflowFallback{};
+        if (jit_checked) throw_jit_overflow_fallback();
         PyErr_SetString(PyExc_OverflowError, "gcd result exceeds int64");
         throw_current_py_error();
     }
@@ -2682,7 +2765,7 @@ inline std::int64_t jit_sum_buf(const BufSpan<std::int64_t>& s, bool fast_i64, b
     }
     std::int64_t out = 0;
     if (!std_k::sum_i64_checked(s.as_cspan(), out)) [[unlikely]] {
-        if (jit_checked) throw Int64OverflowFallback{};
+        if (jit_checked) throw_jit_overflow_fallback();
         PyErr_SetString(PyExc_OverflowError, "sum() integer overflow");
         throw_current_py_error();
     }
@@ -2718,7 +2801,7 @@ inline std::int64_t jit_dot_buf(
     }
     std::int64_t out = 0;
     if (!std_k::dot_i64_checked(a.as_cspan(), b.as_cspan(), out)) [[unlikely]] {
-        if (jit_checked) throw Int64OverflowFallback{};
+        if (jit_checked) throw_jit_overflow_fallback();
         PyErr_SetString(PyExc_OverflowError, "dot() integer overflow");
         throw_current_py_error();
     }
@@ -2877,7 +2960,7 @@ inline std::int64_t jit_math_floor_i64(double x, bool jit_checked) {
     if (std::isinf(x)) [[unlikely]] { PyErr_SetString(PyExc_OverflowError, "cannot convert float infinity to integer"); throw_current_py_error(); }
     const double f = std::floor(x);
     if (f < -9223372036854775808.0 || f >= 9223372036854775808.0) [[unlikely]] {
-        if (jit_checked) throw Int64OverflowFallback{};
+        if (jit_checked) throw_jit_overflow_fallback();
         PyErr_SetString(PyExc_OverflowError, "floor result exceeds int64");
         throw_current_py_error();
     }
@@ -2889,7 +2972,7 @@ inline std::int64_t jit_math_ceil_i64(double x, bool jit_checked) {
     if (std::isinf(x)) [[unlikely]] { PyErr_SetString(PyExc_OverflowError, "cannot convert float infinity to integer"); throw_current_py_error(); }
     const double c = std::ceil(x);
     if (c < -9223372036854775808.0 || c >= 9223372036854775808.0) [[unlikely]] {
-        if (jit_checked) throw Int64OverflowFallback{};
+        if (jit_checked) throw_jit_overflow_fallback();
         PyErr_SetString(PyExc_OverflowError, "ceil result exceeds int64");
         throw_current_py_error();
     }

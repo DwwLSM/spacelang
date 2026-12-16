@@ -118,6 +118,18 @@ def _cpp_i64(val: int) -> str:
     return f"static_cast<std::int64_t>({val}LL)"
 
 
+def _cpp_float_literal(val: float) -> str:
+    if math.isnan(val):
+        return "std::numeric_limits<double>::quiet_NaN()"
+    if math.isinf(val):
+        return (
+            "std::numeric_limits<double>::infinity()"
+            if val > 0
+            else "(-std::numeric_limits<double>::infinity())"
+        )
+    return repr(val)
+
+
 def _escape_c_bytes(raw: bytes) -> str:
     parts: list[str] = ['"']
     prev_hex = False
@@ -286,6 +298,41 @@ class _CppEmitter:
         self._fn_block_defined_buf_regs: set[int] = set()
         self._fn_unlock_guards_at_block: dict[int, list[str]] = {}
         self._fn_rl_lock_guards: dict[int, list[tuple[str, int]]] = {}
+        self._fn_sig_poll_blocks: set[int] = set()
+        self._recursive_fids: set[int] = self._compute_recursive_fids() if target == "pyext" else set()
+
+    def _compute_recursive_fids(self) -> set[int]:
+        """Return func_ids in any static call-graph cycle OR containing dynamic `call_obj*` calls."""
+        adj: dict[int, set[int]] = {}
+        dynamic_callers: set[int] = set()
+        for fid, fn in self.module.functions.items():
+            callees: set[int] = set()
+            ft = self.mtypes.func_types[fid]
+            for blk in fn.blocks:
+                for op_idx, mop in enumerate(blk.ops):
+                    if mop.kind == "call_user":
+                        callees.add(int(mop.args[0]))
+                    elif mop.kind in ("call_obj", "call_obj_kw", "call_obj_ex"):
+                        if (blk.block_id, op_idx) not in ft.intrinsic_calls:
+                            dynamic_callers.add(fid)
+            adj[fid] = callees
+
+        cyclic: set[int] = set(dynamic_callers)
+        for start in adj:
+            if start in cyclic:
+                continue
+            visited: set[int] = set()
+            stack = list(adj[start])
+            while stack:
+                cur = stack.pop()
+                if cur == start:
+                    cyclic.add(start)
+                    break
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                stack.extend(adj.get(cur, ()))
+        return cyclic
 
     def _ty(self, ty: ValType, *, list_as_ptr: bool = False) -> str:
         return _cpp_type(ty, target=self.target, list_as_ptr=list_as_ptr)
@@ -489,6 +536,8 @@ class _CppEmitter:
             f"static sp::Value sp_tramp_{fid}(const std::vector<sp::Value>& args, "
             f"const std::vector<sp::Value>& cells) {{"
         )
+        if self.target == "pyext":
+            self.emit("    sp::JitRecursionGuard sp_tramp_rec_guard;")
         self.emit("    (void)args;")
         self.emit("    (void)cells;")
         self.emit(f"    if (args.size() != {fn.param_count}u) {{")
@@ -599,6 +648,8 @@ class _CppEmitter:
                     owned_list_regs.add(mop.dst.index)
         self._fn_list_owned_regs = owned_list_regs
         self.emit(self._fn_signature(fn, ft) + " {")
+        if self.target == "pyext" and fn.func_id is not None and fn.func_id in self._recursive_fids:
+            self.emit("    sp::JitRecursionGuard sp_rec_guard;")
 
         # Collect reachable blocks in emission order and compute only non-fallthrough jump targets
         # (so every emitted `L_bb*:` label has at least one real `goto` -> zero -Wunused-label).
@@ -683,6 +734,23 @@ class _CppEmitter:
         for idx in range(fn.num_slots):
             sty = ft.slot_types[idx]
             self.emit(f"    {self._ty(sty)} s{idx} = {_cpp_default(sty)}; (void)s{idx};")
+
+        # Detect loop header blocks for SIGINT polling in pyext mode.
+        self._fn_sig_poll_blocks = set()
+        if self.target == "pyext":
+            for blk in reachable_blocks:
+                t = blk.terminator
+                if t.kind == "for_iter":
+                    self._fn_sig_poll_blocks.add(blk.block_id)
+                elif t.kind == "jump" and t.args[0] <= blk.block_id:
+                    self._fn_sig_poll_blocks.add(t.args[0])
+                elif t.kind == "branch":
+                    if t.args[1] <= blk.block_id:
+                        self._fn_sig_poll_blocks.add(t.args[1])
+                    if t.args[2] <= blk.block_id:
+                        self._fn_sig_poll_blocks.add(t.args[2])
+            if self._fn_sig_poll_blocks:
+                self.emit("    std::uint64_t sp_sig_ctr = 0; (void)sp_sig_ctr;")
 
         # Declare native RangeState, BufIterState, and scoped SpExportGuard variables.
         for rslot in sorted(range_slots_used):
@@ -987,6 +1055,8 @@ class _CppEmitter:
         # Release any loop-scoped SpExportGuards whose loop exits at this block (covers normal exit & break).
         for gname in self._fn_unlock_guards_at_block.get(blk.block_id, ()):
             self.emit(f"{indent}{gname}.unlock();")
+        if self.target == "pyext" and blk.block_id in self._fn_sig_poll_blocks:
+            self.emit(f"{indent}if ((++sp_sig_ctr & 0xFFFFFu) == 0ULL) [[unlikely]] sp::check_signals_cold();")
 
         self._fn_block_defined_buf_regs = set()
         for op_idx, mop in enumerate(ops):
@@ -1219,7 +1289,9 @@ class _CppEmitter:
                         bigint_expr = f'sp::make_bigint_from_str("{cval}")'
                         self.emit(f"{indent}{dst_name} = {self._coerce(bigint_expr, ValType.ANY, dst_ty)};")
                 elif isinstance(cval, float):
-                    self.emit(f"{indent}{dst_name} = {self._coerce(repr(cval), ValType.DOUBLE, dst_ty)};")
+                    self.emit(
+                        f"{indent}{dst_name} = {self._coerce(_cpp_float_literal(cval), ValType.DOUBLE, dst_ty)};"
+                    )
                 return
             if (
                 self.jit_entry_fid is not None
@@ -1237,6 +1309,11 @@ class _CppEmitter:
 
         if kind == "store_global":
             gid, val_op = mop.args
+            if self.jit_entry_fid is not None and fn.func_id is not None:
+                gname = self.module.id_to_name.get(gid, str(gid))
+                raise AOTError(
+                    f"unsupported global assignment '{gname}' inside @jit function '{fn.name}'"
+                )
             gty = self.mtypes.global_types.get(gid, ValType.ANY)
             self.emit(f"{indent}g_{gid} = {self._coerce(_op_name(val_op), _op_type(ft, val_op), gty)};")
             self.emit(f"{indent}g_{gid}_init = true;")
@@ -1293,6 +1370,8 @@ class _CppEmitter:
                 seq_ref = self._seq_ref(obj, oty)
                 self.emit(f"{indent}{fn_nm}({seq_ref}, {_op_name(key)}, {vexpr});")
                 return
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             self.emit(
                 f"{indent}sp::index_set({_box_expr(_op_name(obj), oty)}, "
                 f"{_box_expr(_op_name(key), kty)}, "
@@ -1311,6 +1390,8 @@ class _CppEmitter:
         if kind == "store_attr":
             obj, nid, val = mop.args
             aname = self.module.id_to_name.get(nid, str(nid))
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             self.emit(
                 f"{indent}sp::store_attr({_box_expr(_op_name(obj), _op_type(ft, obj))}, "
                 f"{_cpp_str_literal(aname)}, {_box_expr(_op_name(val), _op_type(ft, val))});"
@@ -1370,6 +1451,8 @@ class _CppEmitter:
 
         if kind == "list_extend":
             target_op, iter_op = mop.args
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             self.emit(
                 f"{indent}{dst_name} = sp::list_extend("
                 f"{_box_expr(_op_name(target_op), _op_type(ft, target_op))}, "
@@ -1380,6 +1463,8 @@ class _CppEmitter:
         if kind in ("dict_merge", "dict_update"):
             target_op, map_op = mop.args
             strict = "true" if kind == "dict_merge" else "false"
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             self.emit(
                 f"{indent}{dst_name} = sp::dict_update("
                 f"{_box_expr(_op_name(target_op), _op_type(ft, target_op))}, "
@@ -1439,6 +1524,14 @@ class _CppEmitter:
                 if aty in (ValType.INT64, ValType.DOUBLE):
                     self.emit(f"{indent}{dst_name} = {self._coerce(f'sp::sqrt_checked(static_cast<double>({aname}))', ValType.DOUBLE, dst_ty)};")
                     return
+            if self.jit_checked and bid_val in (
+                int(BuiltinID.PRINT),
+                int(BuiltinID.INPUT),
+                int(BuiltinID.OPEN),
+                int(BuiltinID.SETATTR),
+                int(BuiltinID.SYS_EXIT),
+            ):
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
             expr = f"sp::call_builtin({bid_val}, std::vector<sp::Value>{{{', '.join(boxed)}}})"
             self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
@@ -1448,6 +1541,8 @@ class _CppEmitter:
 
         if kind == "call_builtin_kw":
             bid_val, cargs, kw_pairs = mop.args
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
             kws = [
                 f"{{{_cpp_str_literal(k)}, {_box_expr(_op_name(v), _op_type(ft, v))}}}"
@@ -1463,6 +1558,8 @@ class _CppEmitter:
 
         if kind == "call_builtin_ex":
             bid_val, pos_op, kw_op = mop.args
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             expr = (
                 f"sp::call_builtin_ex({bid_val}, "
                 f"{_box_expr(_op_name(pos_op), _op_type(ft, pos_op))}, "
@@ -1508,6 +1605,13 @@ class _CppEmitter:
                     return
             recv_expr = _box_expr(_op_name(recv_op), recv_ty)
             if self.target == "pyext":
+                if self.jit_checked and recv_ty == ValType.ANY:
+                    self.emit(f"{indent}sp::note_buf_mutation(true);")
+                elif recv_ty in BUF_VAL_TYPES and mname in (_RESIZING_BUF_METHODS | {"sort", "fill"}):
+                    self.emit(f"{indent}sp::note_buf_mutation({_op_name(recv_op)}.caller_owned);")
+                for a in cargs:
+                    if _op_type(ft, a) in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::note_buf_mutation({_op_name(a)}.caller_owned);")
                 m_lit = _cpp_str_literal(mname)
                 m_idx = self._method_name_ids[mname]
                 if len(cargs) == 1:
@@ -1522,11 +1626,6 @@ class _CppEmitter:
                     expr = f"sp::call_method_interned({recv_expr}, sp_mn, std::vector<sp::Value>{{{', '.join(boxed)}}})"
                     self.emit(f"{indent}  {dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
                     self.emit(f"{indent}}}")
-                if recv_ty in BUF_VAL_TYPES and mname in (_RESIZING_BUF_METHODS | {"sort", "fill"}):
-                    self.emit(f"{indent}sp::note_buf_mutation({_op_name(recv_op)}.caller_owned);")
-                for a in cargs:
-                    if _op_type(ft, a) in BUF_VAL_TYPES:
-                        self.emit(f"{indent}sp::note_buf_mutation({_op_name(a)}.caller_owned);")
                 # Refresh all live typed-buffer locals/slots/regs after any resizing or dynamic method call.
                 if mname in _RESIZING_BUF_METHODS or recv_ty == ValType.ANY:
                     self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
@@ -1546,6 +1645,8 @@ class _CppEmitter:
                     ft, ft.intrinsic_calls[(block_id, op_idx)], cargs, dst_name, dst_ty, indent
                 )
                 return
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
             expr = (
                 f"sp::call_obj({_box_expr(_op_name(callee_op), _op_type(ft, callee_op))}, "
@@ -1561,6 +1662,8 @@ class _CppEmitter:
 
         if kind == "call_obj_kw":
             callee_op, cargs, kw_pairs = mop.args
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
             kws = [
                 f"{{{_cpp_str_literal(k)}, {_box_expr(_op_name(v), _op_type(ft, v))}}}"
@@ -1584,6 +1687,8 @@ class _CppEmitter:
 
         if kind == "call_obj_ex":
             callee_op, pos_op, kw_op = mop.args
+            if self.jit_checked:
+                self.emit(f"{indent}sp::note_buf_mutation(true);")
             expr = (
                 f"sp::call_obj_ex({_box_expr(_op_name(callee_op), _op_type(ft, callee_op))}, "
                 f"{_box_expr(_op_name(pos_op), _op_type(ft, pos_op))}, "
@@ -1832,6 +1937,8 @@ class _CppEmitter:
                 return
 
         # Dynamic fallback to `spacelang.std.<short>(...)` for ANY-typed operands.
+        if self.jit_checked and short in ("sort", "fill"):
+            self.emit(f"{indent}sp::note_buf_mutation(true);")
         boxed = [_box_expr(n, t) for n, t in zip(arg_names, arg_tys)]
         expr = f'sp::call_std_py("{short}", std::vector<sp::Value>{{{", ".join(boxed)}}})'
         self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
@@ -2057,6 +2164,10 @@ class _CppEmitter:
         self.emit("        PyTuple_SET_ITEM(out.ptr, 0, rval.release());")
         self.emit("        PyTuple_SET_ITEM(out.ptr, 1, gdict.release());")
         self.emit("        return out.release();")
+        self.emit("    } catch (const sp::Int64OverflowFallback&) {")
+        self.emit("        sp::tls_jit_overflow_unwinding() = false;")
+        self.emit('        PyErr_SetString(PyExc_OverflowError, "int64 overflow in AOT run()");')
+        self.emit("        return nullptr;")
         self.emit("    } catch (const sp::PyBaseException& exc) {")
         self.emit("        sp::PyException ov_exc; bool ov_base = false;")
         self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) ov_exc.restore();")
@@ -2069,6 +2180,10 @@ class _CppEmitter:
         self.emit("        return nullptr;")
         self.emit("    } catch (const std::exception& exc) {")
         self.emit("        PyErr_SetString(PyExc_RuntimeError, exc.what());")
+        self.emit("        return nullptr;")
+        self.emit("    } catch (...) {")
+        self.emit("        sp::tls_jit_overflow_unwinding() = false;")
+        self.emit('        PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in AOT run()");')
         self.emit("        return nullptr;")
         self.emit("    }")
         self.emit("}")
@@ -2101,6 +2216,10 @@ class _CppEmitter:
         self.emit("            return nullptr;")
         self.emit("        }")
         self.emit("        return res.to_python_new_ref();")
+        self.emit("    } catch (const sp::Int64OverflowFallback&) {")
+        self.emit("        sp::tls_jit_overflow_unwinding() = false;")
+        self.emit('        PyErr_SetString(PyExc_OverflowError, "int64 overflow in AOT call_fn()");')
+        self.emit("        return nullptr;")
         self.emit("    } catch (const sp::PyBaseException& exc) {")
         self.emit("        sp::PyException ov_exc; bool ov_base = false;")
         self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) ov_exc.restore();")
@@ -2113,6 +2232,10 @@ class _CppEmitter:
         self.emit("        return nullptr;")
         self.emit("    } catch (const std::exception& exc) {")
         self.emit("        PyErr_SetString(PyExc_RuntimeError, exc.what());")
+        self.emit("        return nullptr;")
+        self.emit("    } catch (...) {")
+        self.emit("        sp::tls_jit_overflow_unwinding() = false;")
+        self.emit('        PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in AOT call_fn()");')
         self.emit("        return nullptr;")
         self.emit("    }")
         self.emit("}")
@@ -2191,10 +2314,11 @@ class _CppEmitter:
             else:
                 self.emit("        return jres.to_python_new_ref();")
             self.emit("    } catch (const sp::Int64OverflowFallback&) {")
+            self.emit("        sp::tls_jit_overflow_unwinding() = false;")
             self.emit("        if (sp::jit_caller_mutated()) [[unlikely]] {")
             self.emit(
                 '            PyErr_SetString(PyExc_OverflowError, '
-                '"int64 overflow after in-place buffer mutation in @spacelang.jit '
+                '"int64 overflow after side effect or in-place mutation in @spacelang.jit '
                 '(use int_mode=\'checked\' or \'fast-i64\')");'
             )
             self.emit("            return nullptr;")
@@ -2213,6 +2337,10 @@ class _CppEmitter:
             self.emit("        return nullptr;")
             self.emit("    } catch (const std::exception& exc) {")
             self.emit("        PyErr_SetString(PyExc_RuntimeError, exc.what());")
+            self.emit("        return nullptr;")
+            self.emit("    } catch (...) {")
+            self.emit("        sp::tls_jit_overflow_unwinding() = false;")
+            self.emit('        PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in @spacelang.jit");')
             self.emit("        return nullptr;")
             self.emit("    }")
             self.emit("}")

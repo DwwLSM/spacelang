@@ -433,17 +433,23 @@ def _build_safe_math_module(
     return mod
 
 
+def _is_std_typed_container_type(tp: Any) -> bool:
+    return (
+        isinstance(tp, type)
+        and tp.__name__ in (
+            "IntArray",
+            "FloatArray",
+            "ByteBuffer",
+            "IntView",
+            "FloatView",
+            "ByteView",
+        )
+        and tp.__module__ in ("spacelang._spacelang_std", "spacelang.std._pyfallback")
+    )
+
+
 def _is_std_typed_container(obj: Any) -> bool:
-    tname = type(obj).__name__
-    mod_name = type(obj).__module__
-    return tname in (
-        "IntArray",
-        "FloatArray",
-        "ByteBuffer",
-        "IntView",
-        "FloatView",
-        "ByteView",
-    ) and mod_name in ("spacelang._spacelang_std", "spacelang.std._pyfallback")
+    return _is_std_typed_container_type(type(obj))
 
 
 def _build_safe_std_module(
@@ -1704,8 +1710,14 @@ def _check_method_call(
             _check_hashable_key(positional[0], max_seq_len=max_seq_len, max_int_bits=max_int_bits)
         return
     if method_name == "resize" and _is_std_typed_container(receiver):
-        if positional and isinstance(positional[0], (int, bool)) and int(positional[0]) > max_seq_len:
-            raise SandboxAbort("resource_limit", "resize exceeds sandbox limit")
+        len_arg = positional[0] if positional else keywords.get("new_len")
+        if len_arg is not None:
+            try:
+                ival = int(operator.index(len_arg))
+            except TypeError:
+                ival = None
+            if ival is not None and ival > max_seq_len:
+                raise SandboxAbort("resource_limit", "resize exceeds sandbox limit")
         return
     if method_name == "extend" and _is_std_typed_container(receiver):
         total = len(receiver)
@@ -1718,6 +1730,13 @@ def _check_method_call(
                 total += other_len
                 if total > max_seq_len:
                     raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
+        if not positional and "iterable" in keywords:
+            remaining = max(0, max_seq_len - total)
+            checked = _check_and_materialize_iterable(keywords["iterable"], remaining, "container growth")
+            keywords["iterable"] = checked
+            other_len = _try_sized_len(checked, "container growth")
+            if other_len is not None and total + other_len > max_seq_len:
+                raise SandboxAbort("resource_limit", "container growth exceeds sandbox limit")
         return
     if method_name in ("append", "insert") and (isinstance(receiver, (list, bytearray)) or _is_std_typed_container(receiver)):
         if len(receiver) >= max_seq_len:
@@ -1898,6 +1917,30 @@ class SafeVM(PythonVM):
                             max_seq_len=self._max_seq_len,
                             max_int_bits=self._max_int_bits,
                         )
+            return
+        if _is_std_typed_container_type(ctor):
+            from_pos = bool(positional)
+            src_obj = positional[0] if from_pos else keywords.get("init")
+            if src_obj is not None:
+                idx_val: int | None = None
+                if not isinstance(src_obj, bool):
+                    try:
+                        idx_val = int(operator.index(src_obj))
+                    except TypeError:
+                        idx_val = None
+                if idx_val is not None:
+                    if idx_val > self._max_seq_len:
+                        raise SandboxAbort("resource_limit", "typed array allocation exceeds sandbox limit")
+                else:
+                    checked = _check_and_materialize_iterable(
+                        src_obj,
+                        self._max_seq_len,
+                        "typed array allocation",
+                    )
+                    if from_pos:
+                        positional[0] = checked
+                    else:
+                        keywords["init"] = checked
             return
         if ctor is str:
             target_obj = positional[0] if positional else keywords.get("object", _MISSING_FMT_ARG)

@@ -29,6 +29,7 @@ import struct
 import sys
 import textwrap
 import threading
+import types
 from typing import Any, Callable
 import warnings
 
@@ -159,42 +160,101 @@ def _intrinsic_identity_pairs() -> list[tuple[Any, str]]:
 
 
 def _collect_readonly_global_names(func_node: ast.FunctionDef) -> set[str]:
-    """Collect names loaded inside `func_node.body` that are not locally bound or mutated."""
-    bound_locals: set[str] = set()
-    global_decls: set[str] = set()
-    for arg in (
-        *func_node.args.posonlyargs,
-        *func_node.args.args,
-        *func_node.args.kwonlyargs,
-    ):
-        bound_locals.add(arg.arg)
-    if func_node.args.vararg is not None:
-        bound_locals.add(func_node.args.vararg.arg)
-    if func_node.args.kwarg is not None:
-        bound_locals.add(func_node.args.kwarg.arg)
+    """Collect module-global names referenced inside `func_node` (respecting nested scopes)."""
+    result: set[str] = set()
 
-    loaded: set[str] = set()
-    stored: set[str] = set()
+    def _arg_names(args_node: ast.arguments) -> set[str]:
+        names: set[str] = set()
+        for arg in (*args_node.posonlyargs, *args_node.args, *args_node.kwonlyargs):
+            names.add(arg.arg)
+        if args_node.vararg is not None:
+            names.add(args_node.vararg.arg)
+        if args_node.kwarg is not None:
+            names.add(args_node.kwarg.arg)
+        return names
 
-    def walk_stmts(stmts: list[ast.stmt]) -> None:
-        for st in stmts:
-            for node in ast.walk(st):
-                if isinstance(node, ast.Global):
-                    global_decls.update(node.names)
-                elif isinstance(node, ast.FunctionDef):
-                    bound_locals.add(node.name)
-                elif isinstance(node, ast.Name):
-                    if isinstance(node.ctx, (ast.Store, ast.Del)):
-                        stored.add(node.id)
-                    elif isinstance(node.ctx, ast.Load):
-                        loaded.add(node.id)
+    def _walk_scope(
+        body_nodes: list[ast.AST],
+        params: set[str],
+        enclosing_locals: set[str],
+    ) -> None:
+        loaded: set[str] = set()
+        stored: set[str] = set()
+        global_decls: set[str] = set()
+        nested_scopes: list[ast.FunctionDef | ast.Lambda] = []
 
-    walk_stmts(func_node.body)
-    # Local assignments (not declared `global`) shadow module globals.
-    local_vars = bound_locals | (stored - global_decls)
-    # Globals mutated via `global x; x = ...` are NOT read-only constants.
-    mutated_globals = stored & global_decls
-    return (loaded - local_vars - mutated_globals)
+        def visit_expr_or_stmt(node: ast.AST) -> None:
+            if isinstance(node, ast.FunctionDef):
+                stored.add(node.name)
+                # Default expressions and decorators evaluate in the ENCLOSING scope.
+                for d in node.decorator_list:
+                    visit_expr_or_stmt(d)
+                for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None)):
+                    visit_expr_or_stmt(d)
+                nested_scopes.append(node)
+                return
+            if isinstance(node, ast.Lambda):
+                for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None)):
+                    visit_expr_or_stmt(d)
+                nested_scopes.append(node)
+                return
+            if isinstance(node, ast.Global):
+                global_decls.update(node.names)
+                return
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, (ast.Store, ast.Del)):
+                    stored.add(node.id)
+                elif isinstance(node.ctx, ast.Load):
+                    loaded.add(node.id)
+                return
+            for child in ast.iter_child_nodes(node):
+                visit_expr_or_stmt(child)
+
+        for n in body_nodes:
+            visit_expr_or_stmt(n)
+
+        local_vars = params | (stored - global_decls)
+        mutated_globals = stored & global_decls
+        free_refs = loaded - local_vars - enclosing_locals - mutated_globals
+        result.update(free_refs)
+
+        child_enclosing = enclosing_locals | local_vars
+        for sub in nested_scopes:
+            if isinstance(sub, ast.FunctionDef):
+                _walk_scope(list(sub.body), _arg_names(sub.args), child_enclosing)
+            else:
+                _walk_scope([sub.body], _arg_names(sub.args), child_enclosing)
+
+    _walk_scope(list(func_node.body), _arg_names(func_node.args), set())
+    return result
+
+
+def _resolve_string_annotation(ann: str, closure_env: dict[str, Any], fn_globals: dict[str, Any]) -> Any:
+    """Resolve simple or dotted stringified annotations (`IntArray`, `sp_std.IntArray`)."""
+    name = ann.strip()
+    if not name:
+        return ann
+    if "." not in name:
+        if name in closure_env:
+            return closure_env[name]
+        if name in fn_globals:
+            return fn_globals[name]
+        return name
+    parts = [p.strip() for p in name.split(".")]
+    if not all(p.isidentifier() for p in parts):
+        return name
+    root = parts[0]
+    if root in closure_env:
+        cur = closure_env[root]
+    elif root in fn_globals:
+        cur = fn_globals[root]
+    else:
+        return name
+    for attr in parts[1:]:
+        cur = getattr(cur, attr, _MISSING)
+        if cur is _MISSING:
+            return name
+    return cur
 
 
 def _annotation_to_val_type(ann: Any, *, int_mode: str) -> Any:
@@ -336,6 +396,7 @@ class JITFunction:
 
         self._specs: dict[tuple[Any, ...], _CompiledSpec] = {}
         self._fixed_spec: _CompiledSpec | None = None
+        self._lock = threading.RLock()
         self._fallback_active = False
         self._fallback_reason: str | None = None
         self._warned_fallback = False
@@ -379,11 +440,15 @@ class JITFunction:
 
         func_node = mod_ast.body[0]
         func_node.decorator_list = []
-        # Reject `nonlocal` mutations (true mutable closures unsupported in M3A).
+        # Reject `nonlocal` and `global` mutations (isolated C++ sp_globals cannot sync Python globals).
         for sub in ast.walk(func_node):
             if isinstance(sub, ast.Nonlocal):
                 raise AOTError(
                     f"@jit does not support nonlocal closure mutations in {fn.__name__!r}"
+                )
+            if isinstance(sub, ast.Global):
+                raise AOTError(
+                    f"@jit does not support `global` statements in {fn.__name__!r}"
                 )
 
         # Strip parameter/return annotations from the cleaned AST before compiling IR.
@@ -443,7 +508,7 @@ class JITFunction:
                     break
             if matched_intr is not None:
                 self._intrinsic_globals[fv_name] = matched_intr
-            elif type(fv_val) in (int, float, bool) and (not isinstance(fv_val, float) or math.isfinite(fv_val)):
+            elif type(fv_val) in (int, float, bool):
                 self._const_globals[fv_name] = fv_val
             else:
                 raise AOTError(
@@ -466,21 +531,16 @@ class JITFunction:
             if matched_intr is not None:
                 self._intrinsic_globals[gname] = matched_intr
             elif type(val) in (int, float, bool):
-                if isinstance(val, float) and not math.isfinite(val):
-                    continue
                 self._const_globals[gname] = val
 
-        # Resolve parameter type annotations (checking closure_env too for locally imported types).
+        # Resolve parameter type annotations (checking closure_env too for locally imported/qualified types).
         self._int_bufs, self._float_bufs, self._byte_bufs = _std_buffer_type_sets()
         raw_anns = getattr(fn, "__annotations__", {}) or {}
         resolved_anns: dict[str, Any] = {}
         for pname, param in self._py_sig.parameters.items():
             ann = raw_anns.get(pname, param.annotation)
             if isinstance(ann, str):
-                if ann in closure_env:
-                    ann = closure_env[ann]
-                elif ann in fn_globals:
-                    ann = fn_globals[ann]
+                ann = _resolve_string_annotation(ann, closure_env, fn_globals)
             resolved_anns[pname] = _annotation_to_val_type(ann, int_mode=int_mode)
 
         self._annotated_types: list[Any] = [
@@ -559,56 +619,62 @@ class JITFunction:
         )
 
     def _ensure_compiled(self, sig: tuple[Any, ...]) -> _CompiledSpec | None:
-        existing = self._specs.get(sig)
-        if existing is not None:
-            return existing
-        if self._fallback_active:
-            return None
+        with self._lock:
+            existing = self._specs.get(sig)
+            if existing is not None:
+                return existing
+            if self._fallback_active:
+                return None
 
-        env_err = self._check_native_env()
-        if env_err is not None:
-            # Validate user code first so invalid @jit code ALWAYS raises AOTError (D2)!
-            self._validate_codegen_only(sig)
-            self._handle_env_unavailable(env_err)
-            return None
+            env_err = self._check_native_env()
+            if env_err is not None:
+                # Validate user code first so invalid @jit code ALWAYS raises AOTError (D2)!
+                self._validate_codegen_only(sig)
+                self._handle_env_unavailable(env_err)
+                return None
 
-        from .aot.driver import build_jit_pyext
+            from .aot.driver import build_jit_pyext
 
-        prev = getattr(_JIT_TLS, "compiling", False)
-        _JIT_TLS.compiling = True
-        try:
-            res = build_jit_pyext(
-                self._program,
-                entry_func_id=self._entry_func_id,
-                param_types=list(sig),
-                cache_payload=self._build_cache_payload(sig),
-                intrinsic_globals=self._intrinsic_globals,
-                const_globals=self._const_globals,
-                int_mode=self._int_mode,
-                bounds_check=self._bounds_check,
-                std=self._std,
-                opt_level=self._opt_level,
-                cache_dir=self._cache_dir,
-                cxx=self._cxx,
+            prev = getattr(_JIT_TLS, "compiling", False)
+            _JIT_TLS.compiling = True
+            try:
+                res = build_jit_pyext(
+                    self._program,
+                    entry_func_id=self._entry_func_id,
+                    param_types=list(sig),
+                    cache_payload=self._build_cache_payload(sig),
+                    intrinsic_globals=self._intrinsic_globals,
+                    const_globals=self._const_globals,
+                    int_mode=self._int_mode,
+                    bounds_check=self._bounds_check,
+                    std=self._std,
+                    opt_level=self._opt_level,
+                    cache_dir=self._cache_dir,
+                    cxx=self._cxx,
+                )
+            finally:
+                _JIT_TLS.compiling = prev
+
+            spec = _CompiledSpec(
+                param_types=sig,
+                jit_call=res.module.jit_call,
+                overflow_sentinel=res.module._OVERFLOW_FALLBACK,
+                cpp_source=res.cpp_source,
+                module_types=res.module_types,
+                cache_hit=res.cache_hit,
+                compile_seconds=res.compile_seconds,
+                compiler=res.compiler,
+                warnings=res.warnings,
             )
-        finally:
-            _JIT_TLS.compiling = prev
+            self._specs[sig] = spec
+            if self._fully_annotated:
+                self._fixed_spec = spec
+            return spec
 
-        spec = _CompiledSpec(
-            param_types=sig,
-            jit_call=res.module.jit_call,
-            overflow_sentinel=res.module._OVERFLOW_FALLBACK,
-            cpp_source=res.cpp_source,
-            module_types=res.module_types,
-            cache_hit=res.cache_hit,
-            compile_seconds=res.compile_seconds,
-            compiler=res.compiler,
-            warnings=res.warnings,
-        )
-        self._specs[sig] = spec
-        if self._fully_annotated:
-            self._fixed_spec = spec
-        return spec
+    def __get__(self, instance: Any, owner: type | None = None) -> Any:
+        if instance is None:
+            return self
+        return types.MethodType(self, instance)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if self._fallback_active or _is_compiling():
@@ -660,13 +726,16 @@ class JITFunction:
         sig = tuple(sig_list)
         spec = self._specs.get(sig)
         if spec is None:
-            if len(self._specs) >= _MAX_SPECIALIZATIONS:
-                sig = tuple(ValType.ANY for _ in range(self._param_count))
+            with self._lock:
                 spec = self._specs.get(sig)
-            if spec is None:
-                spec = self._ensure_compiled(sig)
                 if spec is None:
-                    return self._orig_fn(*pos_args)
+                    if len(self._specs) >= _MAX_SPECIALIZATIONS:
+                        sig = tuple(ValType.ANY for _ in range(self._param_count))
+                        spec = self._specs.get(sig)
+                    if spec is None:
+                        spec = self._ensure_compiled(sig)
+                        if spec is None:
+                            return self._orig_fn(*pos_args)
 
         res = spec.jit_call(*pos_args)
         if res is spec.overflow_sentinel:
