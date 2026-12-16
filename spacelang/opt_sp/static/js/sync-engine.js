@@ -13,7 +13,7 @@ const DEBOUNCE_MS = 250;
 const DERIVATIONS = { py: ["spasm", "sp"], spasm: ["sp"], sp: ["spasm"] };
 const NAMES = ["py", "spasm", "sp"];
 // disassemble() ends every instruction with "; line=4 spaces=17,10".
-const ANNOTATION = /\s*; line=\d+ spaces=[0-9,]*$/;
+const ANNOTATION = /[ \t]*; line=\d+ spaces=[0-9,]*(?=\r?$)/;
 
 /** Drop the encoder debug comments from an assembly listing. */
 export function stripAnnotations(text) {
@@ -24,7 +24,7 @@ export function stripAnnotations(text) {
 }
 
 export class SyncEngine {
-  constructor({ panes, onStateChange, onWrite, onDerived, annotations = true }) {
+  constructor({ panes, onStateChange, onWrite, onDerived, annotations = false }) {
     this.panes = panes;
     this.onStateChange = onStateChange ?? (() => {});
     this.onWrite = onWrite ?? (() => {});
@@ -82,7 +82,10 @@ export class SyncEngine {
       if (this.revision[target] !== stamps[target]) continue;
       let text = result.texts?.[target];
       if (typeof text !== "string") continue;
-      if (target === "spasm" && !this.annotations) text = stripAnnotations(text);
+      if (target === "spasm") {
+        this.annotated = text;
+        if (!this.annotations) text = stripAnnotations(text);
+      }
       this.write(target, text);
       this.setState(target, "synced");
     }

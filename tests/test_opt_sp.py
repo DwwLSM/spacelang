@@ -1316,6 +1316,7 @@ def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
         assert 'id="py-trace-button"' in studio_html
         assert 'id="run-stop-button"' in studio_html
         assert 'id="execution-collapse-toggle"' in studio_html
+        assert 'id="spasm-annotations-toggle" type="button" aria-pressed="false"' in studio_html
 
         # 5b. Proportional flex layout, streaming trace limits, prefetch LRU, speed fix, & live timer
         opt_css = (STATIC_ROOT / "css" / "opt-sp.css").read_text(encoding="utf-8")
@@ -1331,9 +1332,13 @@ def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
         step_controls_html = (STATIC_ROOT / "partials" / "step-controls.html").read_text(encoding="utf-8")
         assert 'min="10" max="1500" step="10" value="1000"' in step_controls_html
         assert "1.00 s / step" in step_controls_html
+        sync_engine_js = (STATIC_ROOT / "js" / "sync-engine.js").read_text(encoding="utf-8")
+        assert "annotations = false" in sync_engine_js
+        assert "this.annotated = text;" in sync_engine_js
         app_js = (STATIC_ROOT / "js" / "app.js").read_text(encoding="utf-8")
         assert "startElapsedTimer(" in app_js
         assert "maxStepsCap" in app_js
+        assert 'name === "spasm" ? stripAnnotations(source) : source' in app_js
         kernel_js = (STATIC_ROOT / "js" / "spacelang-kernel.js").read_text(encoding="utf-8")
         assert "DEFAULT_RUN_MAX_STEPS = 1_618_033_988" in kernel_js
         assert "DEFAULT_TRACE_MAX_STEPS = 3_141_592" in kernel_js

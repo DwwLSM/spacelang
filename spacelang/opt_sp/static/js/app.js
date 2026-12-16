@@ -490,7 +490,8 @@ if (page === "editor") {
     try {
       const { kernel } = await import("./spacelang-kernel.js");
       const mode = sourceModeSelect.value;
-      const result = await kernel.trace(editor.value, mode);
+      const traceSource = mode === "asm" ? stripAnnotations(editor.value) : editor.value;
+      const result = await kernel.trace(traceSource, mode);
       sessionStorage.setItem("opt-sp-trace", JSON.stringify({
         trace: result.trace,
         error: result.ok ? null : result.error,
@@ -973,8 +974,10 @@ if (page === "editor") {
     preview.textContent = panes.sp.value.replace(/ /g, "\u00b7");
   };
 
+  const annotationsToggle = document.querySelector("#spasm-annotations-toggle");
   const engine = new SyncEngine({
     panes,
+    annotations: annotationsToggle?.getAttribute("aria-pressed") === "true",
     onStateChange: (name, state) => {
       const badge = badges[name];
       if (badge) {
@@ -1002,7 +1005,6 @@ if (page === "editor") {
     renderPreview();
   });
 
-  const annotationsToggle = document.querySelector("#spasm-annotations-toggle");
   annotationsToggle?.addEventListener("click", () => {
     const next = annotationsToggle.getAttribute("aria-pressed") !== "true";
     annotationsToggle.setAttribute("aria-pressed", String(next));
@@ -1408,10 +1410,13 @@ if (page === "editor") {
     void closeActiveSession();
     setRunning(true);
     startElapsedTimer("Tracing", traceCode);
+    // Strip trailing `; line=N spaces=...` annotations before assembling `.spasm`
+    // so `source_line` maps 1:1 to `.spasm` line numbers instead of Python lines.
+    const traceSource = name === "spasm" ? stripAnnotations(source) : source;
     let session;
     try {
       const { kernel } = await import("./spacelang-kernel.js");
-      session = await kernel.openTraceSession(source, MODES[name]);
+      session = await kernel.openTraceSession(traceSource, MODES[name]);
     } catch (error) {
       session = { ok: false, totalSteps: 0, error: error?.message || String(error) };
     }
@@ -1456,11 +1461,12 @@ if (page === "editor") {
     visualizeLink.addEventListener("click", async (event) => {
       event.preventDefault();
       const source = panes[tracedPane].value;
+      const traceSource = tracedPane === "spasm" ? stripAnnotations(source) : source;
       const mode = MODES[tracedPane];
       let result;
       try {
         const { kernel } = await import("./spacelang-kernel.js");
-        result = await kernel.trace(source, mode);
+        result = await kernel.trace(traceSource, mode);
       } catch (error) {
         result = { ok: false, trace: [], error: error?.message || String(error) };
       }
