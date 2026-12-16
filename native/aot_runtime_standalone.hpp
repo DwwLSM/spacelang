@@ -1,5 +1,38 @@
 #pragma once
 
+// =============================================================================
+// Core Module: native/aot_runtime_standalone.hpp  (Standalone C++20 AOT Runtime)
+//
+// Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+//   State Invariants:
+//     - `sizeof(sp::Value) == 16` (enforced via `static_assert`); scalar tags
+//       (`Nil`, `Bool`, `Int`, `Float`) never touch heap refcounts.
+//     - Every heap object inherits `Obj` (`std::uint32_t rc = 1`). Cycle-capable
+//       containers (`ListObj`, `TupleObj`, `DictObj`, `SetObj`, `CellObj`,
+//       `FuncObj`, `IterObj`) inherit `CycleObj` and stay linked on the global
+//       intrusive doubly-linked cycle list for their entire lifetime.
+//     - `Value::operator=(const Value& other)` ALWAYS increments `other`'s rc
+//       BEFORE decrementing `this`'s rc (preventing UAF on `v = v[0]` / parent
+//       replacement).
+//   Ownership & Boundaries:
+//     - Typed views (`IntViewObj`, `FloatViewObj`, `ByteViewObj`) hold an
+//       `sp::Rc` strong ref to their owner array and increment/decrement
+//       `owner->export_count`; resizing while `export_count > 0` throws
+//       `BufferError`.
+//     - Generated standalone `main()` MUST install `StandaloneGuard` to call
+//       `sp_reset_globals()` and `sp::break_all_cycles()` on exit/unwind.
+//   Concurrency & Complexity:
+//     - Strictly single-threaded; non-atomic `++rc`/`--rc` avoids atomic bus
+//       locks. Cycle list link/unlink is `O(1)`; `sp::break_all_cycles()` is
+//       re-entrancy-safe (`unlink` + temp `+1 rc` before `clear_refs()`).
+//   Why Not:
+//     - Why not `std::shared_ptr<Obj>`? `shared_ptr` doubles `sizeof(Value)`
+//       to 32B, allocates separate control blocks, pays atomic refcount locks,
+//       and leaks cycles permanently without an explicit cycle breaker.
+//     - Why put `TupleObj` on `CycleObj`? Python tuples can close reference
+//       cycles via mutable elements (`a = []; t = (a,); a.append(t)`).
+// =============================================================================
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -10,6 +43,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -2350,10 +2384,10 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
         if (std_slice<std::int64_t>(args[0], pi, n)) {
             std::int64_t out = 0;
-            if (!std_k::sum_i64_checked(pi, n, out)) throw Error("integer overflow");
+            if (!std_k::sum_i64_checked(std::span<const std::int64_t>{pi, n}, out)) throw Error("integer overflow");
             return Value::from_int(out);
         }
-        if (std_slice<double>(args[0], pf, n)) return Value::from_float(std_k::sum_f64(pf, n));
+        if (std_slice<double>(args[0], pf, n)) return Value::from_float(std_k::sum_f64(std::span<const double>{pf, n}));
         if (std_slice<std::uint8_t>(args[0], pb, n)) {
             std::int64_t out = 0;
             for (std::size_t i = 0; i < n; ++i) out += pb[i];
@@ -2369,12 +2403,12 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         if (std_slice<std::int64_t>(args[0], ai, na) && std_slice<std::int64_t>(args[1], bi, nb)) {
             if (na != nb) throw Error("ValueError: dot() arguments must have equal length");
             std::int64_t out = 0;
-            if (!std_k::dot_i64_checked(ai, bi, na, out)) throw Error("integer overflow");
+            if (!std_k::dot_i64_checked(std::span<const std::int64_t>{ai, na}, std::span<const std::int64_t>{bi, na}, out)) throw Error("integer overflow");
             return Value::from_int(out);
         }
         if (std_slice<double>(args[0], af, na) && std_slice<double>(args[1], bf, nb)) {
             if (na != nb) throw Error("ValueError: dot() arguments must have equal length");
-            return Value::from_float(std_k::dot_f64(af, bf, na));
+            return Value::from_float(std_k::dot_f64(std::span<const double>{af, na}, std::span<const double>{bf, na}));
         }
         throw Error("dot() expects two IntArray/IntView or two FloatArray/FloatView arguments");
     }
@@ -2383,16 +2417,18 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
         try {
             if (std_slice<std::int64_t>(args[0], pi, n)) {
-                if (method == "min") return Value::from_int(std_k::min_i64(pi, n));
-                if (method == "max") return Value::from_int(std_k::max_i64(pi, n));
-                if (method == "argmin") return Value::from_int(std_k::argmin_i64(pi, n));
-                return Value::from_int(std_k::argmax_i64(pi, n));
+                const std::span<const std::int64_t> sp_i{pi, n};
+                if (method == "min") return Value::from_int(std_k::min_i64(sp_i));
+                if (method == "max") return Value::from_int(std_k::max_i64(sp_i));
+                if (method == "argmin") return Value::from_int(std_k::argmin_i64(sp_i));
+                return Value::from_int(std_k::argmax_i64(sp_i));
             }
             if (std_slice<double>(args[0], pf, n)) {
-                if (method == "min") return Value::from_float(std_k::min_f64(pf, n));
-                if (method == "max") return Value::from_float(std_k::max_f64(pf, n));
-                if (method == "argmin") return Value::from_int(std_k::argmin_f64(pf, n));
-                return Value::from_int(std_k::argmax_f64(pf, n));
+                const std::span<const double> sp_f{pf, n};
+                if (method == "min") return Value::from_float(std_k::min_f64(sp_f));
+                if (method == "max") return Value::from_float(std_k::max_f64(sp_f));
+                if (method == "argmin") return Value::from_int(std_k::argmin_f64(sp_f));
+                return Value::from_int(std_k::argmax_f64(sp_f));
             }
             if (std_slice<std::uint8_t>(args[0], pb, n)) {
                 if (n == 0) throw Error("ValueError: empty sequence");
@@ -2416,16 +2452,16 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
     if (method == "sort") {
         if (args.size() != 1) throw Error("sort() takes 1 argument");
         std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
-        if (std_slice<std::int64_t>(args[0], pi, n)) { std_k::sort_i64(pi, n); return Value::nil(); }
-        if (std_slice<double>(args[0], pf, n)) { std_k::sort_f64(pf, n); return Value::nil(); }
+        if (std_slice<std::int64_t>(args[0], pi, n)) { std_k::sort_i64(std::span{pi, n}); return Value::nil(); }
+        if (std_slice<double>(args[0], pf, n)) { std_k::sort_f64(std::span{pf, n}); return Value::nil(); }
         if (std_slice<std::uint8_t>(args[0], pb, n)) { std::sort(pb, pb + n); return Value::nil(); }
         throw Error("sort() expects typed array or view");
     }
     if (method == "lower_bound") {
         if (args.size() != 2) throw Error("lower_bound() takes 2 arguments");
         std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
-        if (std_slice<std::int64_t>(args[0], pi, n)) return Value::from_int(std_k::lower_bound_i64(pi, n, as_i64(args[1])));
-        if (std_slice<double>(args[0], pf, n)) return Value::from_int(std_k::lower_bound_f64(pf, n, as_f64(args[1])));
+        if (std_slice<std::int64_t>(args[0], pi, n)) return Value::from_int(std_k::lower_bound_i64(std::span<const std::int64_t>{pi, n}, as_i64(args[1])));
+        if (std_slice<double>(args[0], pf, n)) return Value::from_int(std_k::lower_bound_f64(std::span<const double>{pf, n}, as_f64(args[1])));
         if (std_slice<std::uint8_t>(args[0], pb, n)) {
             const auto target = as_u8(args[1]);
             return Value::from_int(static_cast<std::int64_t>(std::lower_bound(pb, pb + n, target) - pb));
@@ -2437,12 +2473,12 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         std::int64_t* pi = nullptr; double* pf = nullptr; std::size_t n = 0;
         if (std_slice<std::int64_t>(args[0], pi, n)) {
             std::vector<std::int64_t> out(n);
-            if (!std_k::prefix_sum_i64_checked(pi, out.data(), n)) throw Error("integer overflow");
+            if (!std_k::prefix_sum_i64_checked(std::span<const std::int64_t>{pi, n}, out)) throw Error("integer overflow");
             return make_int_array(std::move(out));
         }
         if (std_slice<double>(args[0], pf, n)) {
             std::vector<double> out(n);
-            std_k::prefix_sum_f64(pf, out.data(), n);
+            std_k::prefix_sum_f64(std::span<const double>{pf, n}, out);
             return make_float_array(std::move(out));
         }
         throw Error("prefix_sum() expects IntArray, FloatArray, or view");
@@ -2450,9 +2486,9 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
     if (method == "fill") {
         if (args.size() != 2) throw Error("fill() takes 2 arguments");
         std::int64_t* pi = nullptr; double* pf = nullptr; std::uint8_t* pb = nullptr; std::size_t n = 0;
-        if (std_slice<std::int64_t>(args[0], pi, n)) { std_k::fill_i64(pi, n, as_i64(args[1])); return Value::nil(); }
-        if (std_slice<double>(args[0], pf, n)) { std_k::fill_f64(pf, n, as_f64(args[1])); return Value::nil(); }
-        if (std_slice<std::uint8_t>(args[0], pb, n)) { std_k::fill_u8(pb, n, as_u8(args[1])); return Value::nil(); }
+        if (std_slice<std::int64_t>(args[0], pi, n)) { std_k::fill_i64(std::span{pi, n}, as_i64(args[1])); return Value::nil(); }
+        if (std_slice<double>(args[0], pf, n)) { std_k::fill_f64(std::span{pf, n}, as_f64(args[1])); return Value::nil(); }
+        if (std_slice<std::uint8_t>(args[0], pb, n)) { std_k::fill_u8(std::span{pb, n}, as_u8(args[1])); return Value::nil(); }
         throw Error("fill() expects typed array or view");
     }
     if (method == "popcount") {
@@ -2645,7 +2681,7 @@ inline Value call_method(const Value& recv, const std::string& method, const std
                 [](const Value& v) { return as_i64(v); },
                 [](std::int64_t x) { return Value::from_int(x); },
                 [](const std::vector<std::int64_t>& d) { return make_int_array(d); },
-                [](std::int64_t* p, std::size_t n) { std_k::sort_i64(p, n); },
+                [](std::int64_t* p, std::size_t n) { std_k::sort_i64(std::span{p, n}); },
                 std::int64_t{0}
             );
         }
@@ -2655,7 +2691,7 @@ inline Value call_method(const Value& recv, const std::string& method, const std
                 [](const Value& v) { return as_f64(v); },
                 [](double x) { return Value::from_float(x); },
                 [](const std::vector<double>& d) { return make_float_array(d); },
-                [](double* p, std::size_t n) { std_k::sort_f64(p, n); },
+                [](double* p, std::size_t n) { std_k::sort_f64(std::span{p, n}); },
                 0.0
             );
         }
@@ -2778,13 +2814,11 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         }
         if (method == "startswith") {
             if (args.size() != 1 || args[0].tag != Tag::Str) throw Error("startswith() requires str");
-            const std::string& p = as_str(args[0]).text;
-            return Value::from_bool(text.size() >= p.size() && text.compare(0, p.size(), p) == 0);
+            return Value::from_bool(text.starts_with(as_str(args[0]).text));
         }
         if (method == "endswith") {
             if (args.size() != 1 || args[0].tag != Tag::Str) throw Error("endswith() requires str");
-            const std::string& p = as_str(args[0]).text;
-            return Value::from_bool(text.size() >= p.size() && text.compare(text.size() - p.size(), p.size(), p) == 0);
+            return Value::from_bool(text.ends_with(as_str(args[0]).text));
         }
         if (method == "upper" || method == "lower") {
             std::string out = text;

@@ -24,7 +24,7 @@ jobs:
       - run: python -m pytest -q
 
   cpp-tests:
-    name: C++17 GoogleTest / ${{ matrix.os }}
+    name: C++20 GoogleTest / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      - name: Configure C++17 tests
+      - name: Configure C++20 tests
         shell: bash
         run: |
           EXTRA_ARGS=""
@@ -45,7 +45,7 @@ jobs:
             -DSPACELANG_BUILD_PYTHON_EXT=OFF \
             -DSPACELANG_BUILD_CPP_TESTS=ON \
             $EXTRA_ARGS
-      - name: Build C++17 tests
+      - name: Build C++20 tests
         run: cmake --build build-cpp-tests --config Release --parallel
-      - name: Run C++17 tests
+      - name: Run C++20 tests
         run: ctest --test-dir build-cpp-tests -C Release --output-on-failure

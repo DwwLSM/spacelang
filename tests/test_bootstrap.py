@@ -217,7 +217,7 @@ def test_native_spvm_bitwise_and_runtime_fixes(tmp_path: Path) -> None:
     from spacelang.pyfront import compile_py
 
     spvm_exe = tmp_path / ("spvm_test.exe" if os.name == "nt" else "spvm_test")
-    build = _run([CXX, "-O2", "-std=c++17", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
+    build = _run([CXX, "-O2", "-std=c++20", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
     assert build.returncode == 0, build.stdout + build.stderr
 
     src = (
@@ -313,7 +313,7 @@ def test_compiler_propagates_stage1_failure_with_stale_output(tmp_path: Path) ->
 
     compiler_exe = tmp_path / ("compiler_test.exe" if os.name == "nt" else "compiler_test")
     build = _run(
-        [CXX, "-O2", "-std=c++17", "-Wall", "-Wextra", str(src_dir / "compiler_main.cpp"), "-o", str(compiler_exe)]
+        [CXX, "-O2", "-std=c++20", "-Wall", "-Wextra", str(src_dir / "compiler_main.cpp"), "-o", str(compiler_exe)]
     )
     assert build.returncode == 0, build.stdout + build.stderr
     assert build.stderr.strip() == "", f"unexpected compiler warnings:\n{build.stderr}"
@@ -346,7 +346,7 @@ def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
     from spacelang.pyfront import compile_py
 
     spvm_exe = tmp_path / ("spvm_c4.exe" if os.name == "nt" else "spvm_c4")
-    build = _run([CXX, "-O2", "-std=c++17", "-Wall", "-Wextra", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
+    build = _run([CXX, "-O2", "-std=c++20", "-Wall", "-Wextra", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
     assert build.returncode == 0, build.stdout + build.stderr
     assert build.stderr.strip() == "", f"unexpected spvm warnings:\n{build.stderr}"
 

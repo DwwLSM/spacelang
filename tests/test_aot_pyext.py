@@ -46,7 +46,7 @@ def _build_and_load_pyext(
     *,
     mod_name: str,
     int_mode: str = "checked",
-    std: str = "c++17",
+    std: str = "c++20",
 ):
     out_path = default_output_path(mod_name, "pyext", tmp_path)
     res = build_aot(
@@ -627,7 +627,7 @@ def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: p
         return aot_driver.AOTResult(
             target="pyext",
             int_mode="checked",
-            std="c++17",
+            std="c++20",
             cpp_path=None,
             output_path=opts.output_path,
             module_name=opts.module_name or "m",
@@ -904,7 +904,7 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
             lower_program_to_mid_ir(bad_prog)
 
     if not _has_cxx():
-        pytest.skip("C++17 compiler unavailable for live pyext remediation tests")
+        pytest.skip("C++20 compiler unavailable for live pyext remediation tests")
 
     # 2. Live GC-cleared AotClosureObject: real gc.collect() breaks cycles cleanly AND
     #    invoking tp_clear (aot_closure_clear) causes BOTH tp_call and sp::call_obj to raise

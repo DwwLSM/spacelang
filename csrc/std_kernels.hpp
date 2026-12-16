@@ -1,19 +1,47 @@
 #pragma once
 
-// Single-source header-only C++17 kernels shared across:
-//   1. spacelang._spacelang_std (CPython extension)
-//   2. @spacelang.jit / pyext AOT extensions
-//   3. standalone AOT executables
-//   4. tests/cpp/ GoogleTest suite
+// =============================================================================
+// Core Module: csrc/std_kernels.hpp  (SpaceLang Standard Acceleration Kernels)
 //
-// Zero Python.h dependency. Portable across GCC, Clang, and MSVC (x64/ARM64/x86).
+// Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+//   State Invariants:
+//     - Zero Python.h / CPython C-API dependency; every kernel is pure C++20
+//       and shared identically by `_spacelang_std`, `@jit`/`pyext`, `standalone`
+//       AOT executables, and `tests/cpp/test_std_kernels.cpp`.
+//     - Bit-scan boundary values are exact: `clz_u64(0) == 64`, `ctz_u64(0) == 64`,
+//       and `rotl64`/`rotr64` mask shift counts via `& 63` (zero shift UB).
+//     - `sort_f64` partitions NaNs to the tail before `std::sort` so comparisons
+//       satisfy strict weak ordering (zero UB on NaN inputs).
+//     - Overflow-checked integer kernels (`sum_i64_checked`, `dot_i64_checked`,
+//       `prefix_sum_i64_checked`) return `false` without signed overflow UB.
+//   Ownership & Boundaries:
+//     - Contiguous slice kernels borrow `std::span<const T>` / `std::span<T>`
+//       non-owningly; callers must ensure backing storage outlives the call and
+//       for binary kernels (`dot_*`, `prefix_sum_*`) pass equal-sized spans.
+//     - `min_*`/`max_*`/`argmin_*`/`argmax_*` throw `std::invalid_argument` on
+//       empty spans; callers translate this to Python `ValueError`.
+//   Concurrency & Complexity:
+//     - All free functions are stateless and re-entrant (`O(n)` reductions,
+//       `O(n log n)` sort, `O(log n)` lower_bound, `O(1)` bit intrinsics).
+//     - `FastRng` (`xoshiro256**` + SplitMix64 seeding) is deterministic across
+//       all platforms/compilers and single-threaded per instance.
+//   Why Not:
+//     - Why not pass `std::span` across `csrc/std_capi.hpp`? `PyCapsule` spans
+//       DLL/.so boundaries across compilers/ABIs, so the capsule stays pure C
+//       (`T**`, `Py_ssize_t*`) while internal C++20 callers construct `std::span`.
+//     - Why not `<ranges>`? Sticking to `<bit>`, `<span>`, and `<algorithm>`
+//       protects `manylinux` GCC 10+ and macOS deployment targets and preserves
+//       clean compiler diagnostics.
+// =============================================================================
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 
 #if defined(_MSC_VER)
@@ -22,72 +50,26 @@
 
 namespace sp::std_k {
 
-// ------------------------------------------------------------------ Portable Bit Intrinsics
+// ------------------------------------------------------------------ Portable Bit Intrinsics (C++20 <bit>)
 
-inline std::int64_t popcount_u64(std::uint64_t x) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-    return static_cast<std::int64_t>(__builtin_popcountll(x));
-#else
-    // Portable SWAR popcount (no CPUID / POPCNT ISA flag required on MSVC).
-    x = x - ((x >> 1) & 0x5555555555555555ULL);
-    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
-    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
-    return static_cast<std::int64_t>((x * 0x0101010101010101ULL) >> 56);
-#endif
+[[nodiscard]] constexpr std::int64_t popcount_u64(std::uint64_t x) noexcept {
+    return static_cast<std::int64_t>(std::popcount(x));
 }
 
-inline std::int64_t clz_u64(std::uint64_t x) noexcept {
-    if (x == 0) {
-        return 64;
-    }
-#if defined(__GNUC__) || defined(__clang__)
-    return static_cast<std::int64_t>(__builtin_clzll(x));
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
-    unsigned long idx = 0;
-    _BitScanReverse64(&idx, x);
-    return 63 - static_cast<std::int64_t>(idx);
-#else
-    std::int64_t n = 0;
-    if ((x & 0xFFFFFFFF00000000ULL) == 0) { n += 32; x <<= 32; }
-    if ((x & 0xFFFF000000000000ULL) == 0) { n += 16; x <<= 16; }
-    if ((x & 0xFF00000000000000ULL) == 0) { n += 8;  x <<= 8;  }
-    if ((x & 0xF000000000000000ULL) == 0) { n += 4;  x <<= 4;  }
-    if ((x & 0xC000000000000000ULL) == 0) { n += 2;  x <<= 2;  }
-    if ((x & 0x8000000000000000ULL) == 0) { n += 1; }
-    return n;
-#endif
+[[nodiscard]] constexpr std::int64_t clz_u64(std::uint64_t x) noexcept {
+    return static_cast<std::int64_t>(std::countl_zero(x));
 }
 
-inline std::int64_t ctz_u64(std::uint64_t x) noexcept {
-    if (x == 0) {
-        return 64;
-    }
-#if defined(__GNUC__) || defined(__clang__)
-    return static_cast<std::int64_t>(__builtin_ctzll(x));
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
-    unsigned long idx = 0;
-    _BitScanForward64(&idx, x);
-    return static_cast<std::int64_t>(idx);
-#else
-    std::int64_t n = 0;
-    if ((x & 0x00000000FFFFFFFFULL) == 0) { n += 32; x >>= 32; }
-    if ((x & 0x000000000000FFFFULL) == 0) { n += 16; x >>= 16; }
-    if ((x & 0x00000000000000FFULL) == 0) { n += 8;  x >>= 8;  }
-    if ((x & 0x000000000000000FULL) == 0) { n += 4;  x >>= 4;  }
-    if ((x & 0x0000000000000003ULL) == 0) { n += 2;  x >>= 2;  }
-    if ((x & 0x0000000000000001ULL) == 0) { n += 1; }
-    return n;
-#endif
+[[nodiscard]] constexpr std::int64_t ctz_u64(std::uint64_t x) noexcept {
+    return static_cast<std::int64_t>(std::countr_zero(x));
 }
 
-inline std::uint64_t rotl64(std::uint64_t x, std::int64_t shift) noexcept {
-    const unsigned s = static_cast<unsigned>(shift) & 63U;
-    return s == 0U ? x : ((x << s) | (x >> (64U - s)));
+[[nodiscard]] constexpr std::uint64_t rotl64(std::uint64_t x, std::int64_t shift) noexcept {
+    return std::rotl(x, static_cast<int>(static_cast<unsigned>(shift) & 63U));
 }
 
-inline std::uint64_t rotr64(std::uint64_t x, std::int64_t shift) noexcept {
-    const unsigned s = static_cast<unsigned>(shift) & 63U;
-    return s == 0U ? x : ((x >> s) | (x << (64U - s)));
+[[nodiscard]] constexpr std::uint64_t rotr64(std::uint64_t x, std::int64_t shift) noexcept {
+    return std::rotr(x, static_cast<int>(static_cast<unsigned>(shift) & 63U));
 }
 
 // ------------------------------------------------------------------ 64-Bit Number Theory
@@ -268,32 +250,32 @@ struct FastRng {
 
 // ------------------------------------------------------------------ Overflow-Checked Scalar Helpers
 
-inline bool add_i64_ok(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
+[[nodiscard]] constexpr bool add_i64_ok(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
     constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
     constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
-    if ((b > 0 && a > kMax - b) || (b < 0 && a < kMin - b)) {
+    if ((b > 0 && a > kMax - b) || (b < 0 && a < kMin - b)) [[unlikely]] {
         return false;
     }
     out = a + b;
     return true;
 }
 
-inline bool mul_i64_ok(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
+[[nodiscard]] constexpr bool mul_i64_ok(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
     constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
     constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
     if (a == 0 || b == 0) {
         out = 0;
         return true;
     }
-    if ((a == -1 && b == kMin) || (b == -1 && a == kMin)) {
+    if ((a == -1 && b == kMin) || (b == -1 && a == kMin)) [[unlikely]] {
         return false;
     }
     if (a > 0) {
-        if ((b > 0 && a > kMax / b) || (b < 0 && b < kMin / a)) {
+        if ((b > 0 && a > kMax / b) || (b < 0 && b < kMin / a)) [[unlikely]] {
             return false;
         }
     } else {
-        if ((b > 0 && a < kMin / b) || (b < 0 && a < kMax / b)) {
+        if ((b > 0 && a < kMin / b) || (b < 0 && a < kMax / b)) [[unlikely]] {
             return false;
         }
     }
@@ -301,12 +283,12 @@ inline bool mul_i64_ok(std::int64_t a, std::int64_t b, std::int64_t& out) noexce
     return true;
 }
 
-// ------------------------------------------------------------------ Contiguous Numeric Slice Kernels
+// ------------------------------------------------------------------ Contiguous Numeric Slice Kernels (C++20 std::span)
 
-inline bool sum_i64_checked(const std::int64_t* data, std::size_t n, std::int64_t& out) noexcept {
+[[nodiscard]] inline bool sum_i64_checked(std::span<const std::int64_t> data, std::int64_t& out) noexcept {
     std::int64_t acc = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        if (!add_i64_ok(acc, data[i], acc)) {
+    for (const std::int64_t x : data) {
+        if (!add_i64_ok(acc, x, acc)) [[unlikely]] {
             return false;
         }
     }
@@ -314,24 +296,24 @@ inline bool sum_i64_checked(const std::int64_t* data, std::size_t n, std::int64_
     return true;
 }
 
-inline double sum_f64(const double* data, std::size_t n) noexcept {
+[[nodiscard]] inline double sum_f64(std::span<const double> data) noexcept {
     double acc = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        acc += data[i];
+    for (const double x : data) {
+        acc += x;
     }
     return acc;
 }
 
-inline bool dot_i64_checked(
-    const std::int64_t* a,
-    const std::int64_t* b,
-    std::size_t n,
+[[nodiscard]] inline bool dot_i64_checked(
+    std::span<const std::int64_t> a,
+    std::span<const std::int64_t> b,
     std::int64_t& out
 ) noexcept {
+    const std::size_t n = std::min(a.size(), b.size());
     std::int64_t acc = 0;
     for (std::size_t i = 0; i < n; ++i) {
         std::int64_t prod = 0;
-        if (!mul_i64_ok(a[i], b[i], prod) || !add_i64_ok(acc, prod, acc)) {
+        if (!mul_i64_ok(a[i], b[i], prod) || !add_i64_ok(acc, prod, acc)) [[unlikely]] {
             return false;
         }
     }
@@ -339,7 +321,11 @@ inline bool dot_i64_checked(
     return true;
 }
 
-inline double dot_f64(const double* a, const double* b, std::size_t n) noexcept {
+[[nodiscard]] inline double dot_f64(
+    std::span<const double> a,
+    std::span<const double> b
+) noexcept {
+    const std::size_t n = std::min(a.size(), b.size());
     double acc = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         acc += a[i] * b[i];
@@ -347,13 +333,13 @@ inline double dot_f64(const double* a, const double* b, std::size_t n) noexcept 
     return acc;
 }
 
-inline std::int64_t argmin_i64(const std::int64_t* data, std::size_t n) {
-    if (n == 0) {
+[[nodiscard]] inline std::int64_t argmin_i64(std::span<const std::int64_t> data) {
+    if (data.empty()) [[unlikely]] {
         throw std::invalid_argument("argmin() arg is an empty sequence");
     }
     std::size_t best_idx = 0;
     std::int64_t best_val = data[0];
-    for (std::size_t i = 1; i < n; ++i) {
+    for (std::size_t i = 1; i < data.size(); ++i) {
         if (data[i] < best_val) {
             best_val = data[i];
             best_idx = i;
@@ -362,13 +348,13 @@ inline std::int64_t argmin_i64(const std::int64_t* data, std::size_t n) {
     return static_cast<std::int64_t>(best_idx);
 }
 
-inline std::int64_t argmax_i64(const std::int64_t* data, std::size_t n) {
-    if (n == 0) {
+[[nodiscard]] inline std::int64_t argmax_i64(std::span<const std::int64_t> data) {
+    if (data.empty()) [[unlikely]] {
         throw std::invalid_argument("argmax() arg is an empty sequence");
     }
     std::size_t best_idx = 0;
     std::int64_t best_val = data[0];
-    for (std::size_t i = 1; i < n; ++i) {
+    for (std::size_t i = 1; i < data.size(); ++i) {
         if (data[i] > best_val) {
             best_val = data[i];
             best_idx = i;
@@ -377,27 +363,27 @@ inline std::int64_t argmax_i64(const std::int64_t* data, std::size_t n) {
     return static_cast<std::int64_t>(best_idx);
 }
 
-inline std::int64_t min_i64(const std::int64_t* data, std::size_t n) {
-    if (n == 0) {
+[[nodiscard]] inline std::int64_t min_i64(std::span<const std::int64_t> data) {
+    if (data.empty()) [[unlikely]] {
         throw std::invalid_argument("min() arg is an empty sequence");
     }
-    return data[static_cast<std::size_t>(argmin_i64(data, n))];
+    return data[static_cast<std::size_t>(argmin_i64(data))];
 }
 
-inline std::int64_t max_i64(const std::int64_t* data, std::size_t n) {
-    if (n == 0) {
+[[nodiscard]] inline std::int64_t max_i64(std::span<const std::int64_t> data) {
+    if (data.empty()) [[unlikely]] {
         throw std::invalid_argument("max() arg is an empty sequence");
     }
-    return data[static_cast<std::size_t>(argmax_i64(data, n))];
+    return data[static_cast<std::size_t>(argmax_i64(data))];
 }
 
-inline std::int64_t argmin_f64(const double* data, std::size_t n) {
-    if (n == 0) {
+[[nodiscard]] inline std::int64_t argmin_f64(std::span<const double> data) {
+    if (data.empty()) [[unlikely]] {
         throw std::invalid_argument("argmin() arg is an empty sequence");
     }
     std::size_t best_idx = 0;
     double best_val = data[0];
-    for (std::size_t i = 1; i < n; ++i) {
+    for (std::size_t i = 1; i < data.size(); ++i) {
         if (data[i] < best_val) {
             best_val = data[i];
             best_idx = i;
@@ -406,13 +392,13 @@ inline std::int64_t argmin_f64(const double* data, std::size_t n) {
     return static_cast<std::int64_t>(best_idx);
 }
 
-inline std::int64_t argmax_f64(const double* data, std::size_t n) {
-    if (n == 0) {
+[[nodiscard]] inline std::int64_t argmax_f64(std::span<const double> data) {
+    if (data.empty()) [[unlikely]] {
         throw std::invalid_argument("argmax() arg is an empty sequence");
     }
     std::size_t best_idx = 0;
     double best_val = data[0];
-    for (std::size_t i = 1; i < n; ++i) {
+    for (std::size_t i = 1; i < data.size(); ++i) {
         if (data[i] > best_val) {
             best_val = data[i];
             best_idx = i;
@@ -421,55 +407,53 @@ inline std::int64_t argmax_f64(const double* data, std::size_t n) {
     return static_cast<std::int64_t>(best_idx);
 }
 
-inline double min_f64(const double* data, std::size_t n) {
-    if (n == 0) {
+[[nodiscard]] inline double min_f64(std::span<const double> data) {
+    if (data.empty()) [[unlikely]] {
         throw std::invalid_argument("min() arg is an empty sequence");
     }
-    return data[static_cast<std::size_t>(argmin_f64(data, n))];
+    return data[static_cast<std::size_t>(argmin_f64(data))];
 }
 
-inline double max_f64(const double* data, std::size_t n) {
-    if (n == 0) {
+[[nodiscard]] inline double max_f64(std::span<const double> data) {
+    if (data.empty()) [[unlikely]] {
         throw std::invalid_argument("max() arg is an empty sequence");
     }
-    return data[static_cast<std::size_t>(argmax_f64(data, n))];
+    return data[static_cast<std::size_t>(argmax_f64(data))];
 }
 
-inline void sort_i64(std::int64_t* data, std::size_t n) noexcept {
-    if (n > 1) {
-        std::sort(data, data + n);
+inline void sort_i64(std::span<std::int64_t> data) noexcept {
+    if (data.size() > 1) {
+        std::sort(data.begin(), data.end());
     }
 }
 
-inline void sort_f64(double* data, std::size_t n) noexcept {
-    if (n <= 1) {
+inline void sort_f64(std::span<double> data) noexcept {
+    if (data.size() <= 1) {
         return;
     }
     // Partition NaNs to the tail first so std::sort receives a strict weak ordering (zero UB).
-    double* non_nan_end = std::stable_partition(
-        data,
-        data + n,
+    auto non_nan_end = std::stable_partition(
+        data.begin(),
+        data.end(),
         [](double x) noexcept { return !std::isnan(x); }
     );
-    std::sort(data, non_nan_end);
+    std::sort(data.begin(), non_nan_end);
 }
 
-inline std::int64_t lower_bound_i64(
-    const std::int64_t* data,
-    std::size_t n,
+[[nodiscard]] inline std::int64_t lower_bound_i64(
+    std::span<const std::int64_t> data,
     std::int64_t target
 ) noexcept {
-    const std::int64_t* it = std::lower_bound(data, data + n, target);
-    return static_cast<std::int64_t>(it - data);
+    const auto it = std::lower_bound(data.begin(), data.end(), target);
+    return static_cast<std::int64_t>(it - data.begin());
 }
 
-inline std::int64_t lower_bound_f64(
-    const double* data,
-    std::size_t n,
+[[nodiscard]] inline std::int64_t lower_bound_f64(
+    std::span<const double> data,
     double target
 ) noexcept {
     std::size_t lo = 0;
-    std::size_t hi = n;
+    std::size_t hi = data.size();
     while (lo < hi) {
         const std::size_t mid = lo + ((hi - lo) >> 1);
         if (data[mid] < target) {
@@ -481,14 +465,14 @@ inline std::int64_t lower_bound_f64(
     return static_cast<std::int64_t>(lo);
 }
 
-inline bool prefix_sum_i64_checked(
-    const std::int64_t* in,
-    std::int64_t* out,
-    std::size_t n
+[[nodiscard]] inline bool prefix_sum_i64_checked(
+    std::span<const std::int64_t> in,
+    std::span<std::int64_t> out
 ) noexcept {
+    const std::size_t n = std::min(in.size(), out.size());
     std::int64_t acc = 0;
     for (std::size_t i = 0; i < n; ++i) {
-        if (!add_i64_ok(acc, in[i], acc)) {
+        if (!add_i64_ok(acc, in[i], acc)) [[unlikely]] {
             return false;
         }
         out[i] = acc;
@@ -496,7 +480,11 @@ inline bool prefix_sum_i64_checked(
     return true;
 }
 
-inline void prefix_sum_f64(const double* in, double* out, std::size_t n) noexcept {
+inline void prefix_sum_f64(
+    std::span<const double> in,
+    std::span<double> out
+) noexcept {
+    const std::size_t n = std::min(in.size(), out.size());
     double acc = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         acc += in[i];
@@ -504,17 +492,17 @@ inline void prefix_sum_f64(const double* in, double* out, std::size_t n) noexcep
     }
 }
 
-inline void fill_i64(std::int64_t* data, std::size_t n, std::int64_t val) noexcept {
-    std::fill_n(data, n, val);
+inline void fill_i64(std::span<std::int64_t> data, std::int64_t val) noexcept {
+    std::fill(data.begin(), data.end(), val);
 }
 
-inline void fill_f64(double* data, std::size_t n, double val) noexcept {
-    std::fill_n(data, n, val);
+inline void fill_f64(std::span<double> data, double val) noexcept {
+    std::fill(data.begin(), data.end(), val);
 }
 
-inline void fill_u8(std::uint8_t* data, std::size_t n, std::uint8_t val) noexcept {
-    if (n > 0) {
-        std::memset(data, static_cast<int>(val), n);
+inline void fill_u8(std::span<std::uint8_t> data, std::uint8_t val) noexcept {
+    if (!data.empty()) {
+        std::memset(data.data(), static_cast<int>(val), data.size());
     }
 }
 

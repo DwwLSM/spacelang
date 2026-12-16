@@ -58,7 +58,7 @@ def _build_and_run_standalone(
     *,
     name: str = "prog",
     int_mode: str = "checked",
-    std: str = "c++17",
+    std: str = "c++20",
     expect_zero_warnings: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], object]:
     program = compile_py(source)

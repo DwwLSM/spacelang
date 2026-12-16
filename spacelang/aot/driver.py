@@ -26,7 +26,7 @@ from .types import ModuleTypes, ValType
 
 _VALID_TARGETS = ("standalone", "pyext")
 _VALID_INT_MODES = ("checked", "checked-i64", "fast-i64")
-_VALID_STDS = ("c++17", "c++20", "c++23")
+_VALID_STDS = ("c++20", "c++23")
 
 _COMPILER_VERSION_CACHE: dict[tuple[str, ...], str] = {}
 _LOADED_JIT_MODULES: dict[str, Any] = {}
@@ -36,7 +36,7 @@ _LOADED_JIT_MODULES: dict[str, Any] = {}
 class AOTOptions:
     target: str = "standalone"
     int_mode: str = "checked"
-    std: str = "c++17"
+    std: str = "c++20"
     opt_level: int = 2
     optimize_ir: bool = True
     emit_cpp_path: Path | None = None
@@ -190,7 +190,6 @@ def _build_compile_command(
 
     if _is_msvc(compiler):
         std_flag = {
-            "c++17": "/std:c++17",
             "c++20": "/std:c++20",
             "c++23": "/std:c++latest",
         }[options.std]
@@ -544,7 +543,7 @@ def run_aot_cached(
     *,
     init_globals: dict[str, Any] | None = None,
     int_mode: str = "checked",
-    std: str = "c++17",
+    std: str = "c++20",
     opt_level: int = 2,
     optimize_ir: bool = True,
     cache_dir: Path | None = None,
@@ -635,7 +634,7 @@ def build_jit_pyext(
     const_globals: dict[str, int | float | bool] | None = None,
     int_mode: str = "checked-i64",
     bounds_check: bool = True,
-    std: str = "c++17",
+    std: str = "c++20",
     opt_level: int = 2,
     optimize_ir: bool = True,
     cache_dir: Path | None = None,

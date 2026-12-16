@@ -50,7 +50,7 @@ to explore programming-language construction. It provides:
 - A compact instruction model and stack-based instruction set.
 - A `.sp` source representation with whitespace-token serialization; `.spz` is a gzip container.
 - A Python reference VM used to execute `.sp` artifacts.
-- An experimental native C++17 virtual machine exposed through pybind11.
+- An experimental native C++20 virtual machine exposed through pybind11.
 - A peephole optimizer and tooling to inspect, encode, compress, run, and
   self-copy programs.
 - An optional browser visualizer, benchmark, and introduction animation.
@@ -60,11 +60,15 @@ The package metadata names the distribution `spacelanguage` (version defined in
 3.10 or later. PyPI provides prebuilt wheels for CPython 3.10–3.14 on x64
 Windows, x86-64 and ARM64 Linux, and universal2 macOS (Intel and Apple Silicon).
 Installing one of these wheels does not require a local compiler. Building the
-native extension from source requires CMake 3.18 or later, a C++17-capable
+native extension from source requires CMake 3.18 or later, a C++20-capable
 compiler, and pybind11 (provided by the package build configuration).
 
 For the legacy `.sp` v0 format (`0.1.0`–`0.2.5`) and its automatic lifting rules
 into canonical v1 Core IR, see [LEGACY_V0.md](LEGACY_V0.md).
+
+For SpaceLang's standing Core architecture standards (complexity sinking,
+Core vs. Shell boundaries, portable C++20 subset, and Invariant Contracts),
+see [docs/ENGINEERING_PRINCIPLES.md](docs/ENGINEERING_PRINCIPLES.md).
 
 The implementation is experimental. The compiler does not accept arbitrary
 Python programs, and the native VM is not a drop-in replacement for the

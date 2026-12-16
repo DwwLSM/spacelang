@@ -52,6 +52,10 @@ For legacy `.sp` v0 format compatibility and the v0 → v1 lifting rules, see
 For self-hosting, the Python-free runner, and the SpaceLang compiler, see the
 complete guide: [SELFHOSTING.md](SELFHOSTING.md).
 
+For Core runtime, compiler, and C++20 design standards (complexity sinking,
+Core vs. Shell boundaries, and 3-tier Invariant Contracts), see
+[docs/ENGINEERING_PRINCIPLES.md](docs/ENGINEERING_PRINCIPLES.md).
+
 ## Try it
 
 Python 3.10 or later is required. PyPI provides prebuilt wheels for CPython
@@ -63,7 +67,7 @@ python -m pip install spacelanguage
 ```
 
 For other Python implementations or platforms, pip builds from the source
-distribution; a C++17 compiler and CMake 3.18+ are then required.
+distribution; a C++20 compiler and CMake 3.18+ are then required.
 
 ```bash
 git clone https://github.com/DwwLSM/spacelang.git

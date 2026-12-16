@@ -1,7 +1,7 @@
-"""@spacelang.jit — Drop-in C++17 AOT function accelerator for Python.
+"""@spacelang.jit — Drop-in C++20 AOT function accelerator for Python.
 
 Compiles annotated or dynamically specialized Python functions through SpaceLang's
-Core IR -> CFG Mid-IR -> C++17 `METH_FASTCALL` CPython extension pipeline with:
+Core IR -> CFG Mid-IR -> C++20 `METH_FASTCALL` CPython extension pipeline with:
 
 - Default `int_mode="checked-i64"`: full unboxed `int64_t` math with transparent
   overflow fallback to the original pure-Python function (exact Python bigint parity).
@@ -47,7 +47,7 @@ _JIT_TLS = threading.local()
 _MAX_SPECIALIZATIONS = 8
 _VALID_INT_MODES = ("checked", "checked-i64", "fast-i64")
 _VALID_FALLBACKS = ("warn", "silent")
-_VALID_STDS = ("c++17", "c++20", "c++23")
+_VALID_STDS = ("c++20", "c++23")
 
 _PY_BUILTINS_IN_SPACELANG: frozenset[str] = frozenset(
     {
@@ -733,7 +733,7 @@ class JITFunction:
         }
 
     def inspect_cpp(self, signature: tuple[Any, ...] | None = None) -> str:
-        """Return the generated C++17 source code for the compiled specialization."""
+        """Return the generated C++20 source code for the compiled specialization."""
         spec = self._resolve_spec_for_inspection(signature)
         if spec is None:
             if self._fallback_active:
@@ -753,14 +753,14 @@ def jit(
     bounds_check: bool = True,
     lazy: bool = True,
     opt_level: int = 2,
-    std: str = "c++17",
+    std: str = "c++20",
     strict: bool = False,
     fallback: str = "warn",
     source: str | None = None,
     cache_dir: str | Path | None = None,
     cxx: str | None = None,
 ) -> Any:
-    """Compile a Python function via SpaceLang's C++17 AOT backend."""
+    """Compile a Python function via SpaceLang's C++20 AOT backend."""
     def decorator(target_fn: Callable[..., Any]) -> JITFunction:
         return JITFunction(
             target_fn,

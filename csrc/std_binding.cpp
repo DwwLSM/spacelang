@@ -1,7 +1,32 @@
-// CPython C-API extension module `spacelang._spacelang_std`.
-// Provides contiguous typed buffers (IntArray, FloatArray, ByteBuffer), zero-copy views
-// with PEP 3118 buffer protocol and export_count resize guards, polymorphic numeric kernels,
-// portable bit/number-theory/RNG primitives, and a versioned PyCapsule C-API for @spacelang.jit.
+// =============================================================================
+// Core Module: csrc/std_binding.cpp  (CPython Extension `spacelang._spacelang_std`)
+//
+// Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+//   State Invariants:
+//     - Every `TypedArrayObj<T>` maintains `export_count >= 0`, counting all live
+//       PEP 3118 `Py_buffer` exports AND live `TypedViewObj<T>` slice views.
+//     - Any capacity-mutating operation (`append`, `extend`, `pop`, `clear`,
+//       `resize`) MUST check `export_count == 0` first and raise `BufferError`
+//       otherwise, preventing reallocation UAF across active views/memoryviews.
+//     - `popcount`, `clz`, `ctz`, and `isqrt` reject negative integers with
+//       `ValueError` (matching `int.bit_count()` / `math.isqrt()`).
+//   Ownership & Boundaries:
+//     - Every `TypedViewObj<T>` holds a strong reference to its `owner`
+//       `TypedArrayObj<T>` and decrements `owner->export_count` in `tp_dealloc`.
+//     - Exports versioned `SpStdCAPI` (`SPACELANG_STD_CAPI_VERSION == 1`) via
+//       `PyCapsule` `_C_API` for ~2 ns `@spacelang.jit` unboxing across DLL/.so
+//       boundaries without cross-linking extension binaries.
+//   Concurrency & Complexity:
+//     - All CPython object operations execute under the GIL (`O(1)` view/buffer
+//       export, `O(n)` slice reductions via `sp::std_k` C++20 `std::span` kernels).
+//   Why Not:
+//     - Why keep `SpStdCAPI` on raw C pointers (`T**`, `Py_ssize_t*`) instead of
+//       `std::span`? ABI stability across independently compiled `@jit` modules
+//       and C++ compilers; `std::span` is constructed immediately inside each TU.
+//     - Why raw CPython `PyTypeObject` + `METH_FASTCALL` instead of pybind11?
+//       Zero-overhead ~2 ns `Py_TYPE(obj) == capi->*_type` checks and exact
+//       CPython `bf_getbuffer`/`bf_releasebuffer` `export_count` control.
+// =============================================================================
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -11,6 +36,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -868,9 +894,9 @@ template <typename T>
 PyObject* array_sort(PyObject* obj, PyObject*) {
     auto* self = reinterpret_cast<TypedArrayObj<T>*>(obj);
     if constexpr (std::is_same_v<T, std::int64_t>) {
-        sp::std_k::sort_i64(self->data.data(), self->data.size());
+        sp::std_k::sort_i64(self->data);
     } else if constexpr (std::is_same_v<T, double>) {
-        sp::std_k::sort_f64(self->data.data(), self->data.size());
+        sp::std_k::sort_f64(self->data);
     } else {
         std::sort(self->data.begin(), self->data.end());
     }
@@ -1073,9 +1099,9 @@ PyObject* view_sort(PyObject* obj, PyObject*) {
     T* ptr = v->owner->data.data() + v->offset;
     const auto n = static_cast<std::size_t>(v->length);
     if constexpr (std::is_same_v<T, std::int64_t>) {
-        sp::std_k::sort_i64(ptr, n);
+        sp::std_k::sort_i64(std::span{ptr, n});
     } else if constexpr (std::is_same_v<T, double>) {
-        sp::std_k::sort_f64(ptr, n);
+        sp::std_k::sort_f64(std::span{ptr, n});
     } else {
         std::sort(ptr, ptr + n);
     }
@@ -1443,7 +1469,7 @@ PyObject* fn_sum(PyObject*, PyObject* arg) {
     Py_ssize_t n = 0;
     if (extract_slice<std::int64_t>(arg, pi, n)) {
         std::int64_t total = 0;
-        if (sp::std_k::sum_i64_checked(pi, static_cast<std::size_t>(n), total)) {
+        if (sp::std_k::sum_i64_checked(std::span<const std::int64_t>{pi, static_cast<std::size_t>(n)}, total)) {
             return PyLong_FromLongLong(total);
         }
         // Promote cleanly to arbitrary-precision Python int on int64 overflow.
@@ -1460,7 +1486,7 @@ PyObject* fn_sum(PyObject*, PyObject* arg) {
         return acc;
     }
     if (extract_slice<double>(arg, pf, n)) {
-        return PyFloat_FromDouble(sp::std_k::sum_f64(pf, static_cast<std::size_t>(n)));
+        return PyFloat_FromDouble(sp::std_k::sum_f64(std::span<const double>{pf, static_cast<std::size_t>(n)}));
     }
     if (extract_slice<std::uint8_t>(arg, pb, n)) {
         std::uint64_t total = 0;
@@ -1485,7 +1511,8 @@ PyObject* fn_dot(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
             return nullptr;
         }
         std::int64_t total = 0;
-        if (sp::std_k::dot_i64_checked(ai, bi, static_cast<std::size_t>(na), total)) {
+        const auto un = static_cast<std::size_t>(na);
+        if (sp::std_k::dot_i64_checked(std::span<const std::int64_t>{ai, un}, std::span<const std::int64_t>{bi, un}, total)) {
             return PyLong_FromLongLong(total);
         }
         PyObject* acc = PyLong_FromLong(0);
@@ -1509,7 +1536,8 @@ PyObject* fn_dot(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
             PyErr_SetString(PyExc_ValueError, "dot() arguments must have equal length");
             return nullptr;
         }
-        return PyFloat_FromDouble(sp::std_k::dot_f64(af, bf, static_cast<std::size_t>(na)));
+        const auto un = static_cast<std::size_t>(na);
+        return PyFloat_FromDouble(sp::std_k::dot_f64(std::span<const double>{af, un}, std::span<const double>{bf, un}));
     }
     PyErr_SetString(PyExc_TypeError, "dot() expects two IntArray/IntView or two FloatArray/FloatView arguments");
     return nullptr;
@@ -1524,18 +1552,18 @@ PyObject* fn_extremum(PyObject*, PyObject* arg) {
     Py_ssize_t n = 0;
     try {
         if (extract_slice<std::int64_t>(arg, pi, n)) {
-            const auto un = static_cast<std::size_t>(n);
-            if constexpr (Mode == 0) return PyLong_FromLongLong(sp::std_k::min_i64(pi, un));
-            if constexpr (Mode == 1) return PyLong_FromLongLong(sp::std_k::max_i64(pi, un));
-            if constexpr (Mode == 2) return PyLong_FromLongLong(sp::std_k::argmin_i64(pi, un));
-            return PyLong_FromLongLong(sp::std_k::argmax_i64(pi, un));
+            const std::span<const std::int64_t> sp_i{pi, static_cast<std::size_t>(n)};
+            if constexpr (Mode == 0) return PyLong_FromLongLong(sp::std_k::min_i64(sp_i));
+            if constexpr (Mode == 1) return PyLong_FromLongLong(sp::std_k::max_i64(sp_i));
+            if constexpr (Mode == 2) return PyLong_FromLongLong(sp::std_k::argmin_i64(sp_i));
+            return PyLong_FromLongLong(sp::std_k::argmax_i64(sp_i));
         }
         if (extract_slice<double>(arg, pf, n)) {
-            const auto un = static_cast<std::size_t>(n);
-            if constexpr (Mode == 0) return PyFloat_FromDouble(sp::std_k::min_f64(pf, un));
-            if constexpr (Mode == 1) return PyFloat_FromDouble(sp::std_k::max_f64(pf, un));
-            if constexpr (Mode == 2) return PyLong_FromLongLong(sp::std_k::argmin_f64(pf, un));
-            return PyLong_FromLongLong(sp::std_k::argmax_f64(pf, un));
+            const std::span<const double> sp_f{pf, static_cast<std::size_t>(n)};
+            if constexpr (Mode == 0) return PyFloat_FromDouble(sp::std_k::min_f64(sp_f));
+            if constexpr (Mode == 1) return PyFloat_FromDouble(sp::std_k::max_f64(sp_f));
+            if constexpr (Mode == 2) return PyLong_FromLongLong(sp::std_k::argmin_f64(sp_f));
+            return PyLong_FromLongLong(sp::std_k::argmax_f64(sp_f));
         }
         if (extract_slice<std::uint8_t>(arg, pb, n)) {
             if (n == 0) {
@@ -1567,11 +1595,11 @@ PyObject* fn_sort(PyObject*, PyObject* arg) {
     std::uint8_t* pb = nullptr;
     Py_ssize_t n = 0;
     if (extract_slice<std::int64_t>(arg, pi, n)) {
-        sp::std_k::sort_i64(pi, static_cast<std::size_t>(n));
+        sp::std_k::sort_i64(std::span{pi, static_cast<std::size_t>(n)});
         Py_RETURN_NONE;
     }
     if (extract_slice<double>(arg, pf, n)) {
-        sp::std_k::sort_f64(pf, static_cast<std::size_t>(n));
+        sp::std_k::sort_f64(std::span{pf, static_cast<std::size_t>(n)});
         Py_RETURN_NONE;
     }
     if (extract_slice<std::uint8_t>(arg, pb, n)) {
@@ -1594,12 +1622,12 @@ PyObject* fn_lower_bound(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     if (extract_slice<std::int64_t>(args[0], pi, n)) {
         std::int64_t target = 0;
         if (!py_to_i64(args[1], target)) return nullptr;
-        return PyLong_FromLongLong(sp::std_k::lower_bound_i64(pi, static_cast<std::size_t>(n), target));
+        return PyLong_FromLongLong(sp::std_k::lower_bound_i64(std::span<const std::int64_t>{pi, static_cast<std::size_t>(n)}, target));
     }
     if (extract_slice<double>(args[0], pf, n)) {
         double target = 0.0;
         if (!py_to_f64(args[1], target)) return nullptr;
-        return PyLong_FromLongLong(sp::std_k::lower_bound_f64(pf, static_cast<std::size_t>(n), target));
+        return PyLong_FromLongLong(sp::std_k::lower_bound_f64(std::span<const double>{pf, static_cast<std::size_t>(n)}, target));
     }
     if (extract_slice<std::uint8_t>(args[0], pb, n)) {
         std::uint8_t target = 0;
@@ -1618,7 +1646,7 @@ PyObject* fn_prefix_sum(PyObject*, PyObject* arg) {
     if (extract_slice<std::int64_t>(arg, pi, n)) {
         auto* out = alloc_array<std::int64_t>(static_cast<std::size_t>(n));
         if (out == nullptr) return nullptr;
-        if (!sp::std_k::prefix_sum_i64_checked(pi, out->data.data(), static_cast<std::size_t>(n))) {
+        if (!sp::std_k::prefix_sum_i64_checked(std::span<const std::int64_t>{pi, static_cast<std::size_t>(n)}, out->data)) {
             Py_DECREF(out);
             PyErr_SetString(PyExc_OverflowError, "prefix_sum() exceeded 64-bit signed integer range");
             return nullptr;
@@ -1628,7 +1656,7 @@ PyObject* fn_prefix_sum(PyObject*, PyObject* arg) {
     if (extract_slice<double>(arg, pf, n)) {
         auto* out = alloc_array<double>(static_cast<std::size_t>(n));
         if (out == nullptr) return nullptr;
-        sp::std_k::prefix_sum_f64(pf, out->data.data(), static_cast<std::size_t>(n));
+        sp::std_k::prefix_sum_f64(std::span<const double>{pf, static_cast<std::size_t>(n)}, out->data);
         return reinterpret_cast<PyObject*>(out);
     }
     PyErr_SetString(PyExc_TypeError, "prefix_sum() expects IntArray, FloatArray, or view");
@@ -1647,19 +1675,19 @@ PyObject* fn_fill(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     if (extract_slice<std::int64_t>(args[0], pi, n)) {
         std::int64_t val = 0;
         if (!py_to_i64(args[1], val)) return nullptr;
-        sp::std_k::fill_i64(pi, static_cast<std::size_t>(n), val);
+        sp::std_k::fill_i64(std::span{pi, static_cast<std::size_t>(n)}, val);
         Py_RETURN_NONE;
     }
     if (extract_slice<double>(args[0], pf, n)) {
         double val = 0.0;
         if (!py_to_f64(args[1], val)) return nullptr;
-        sp::std_k::fill_f64(pf, static_cast<std::size_t>(n), val);
+        sp::std_k::fill_f64(std::span{pf, static_cast<std::size_t>(n)}, val);
         Py_RETURN_NONE;
     }
     if (extract_slice<std::uint8_t>(args[0], pb, n)) {
         std::uint8_t val = 0;
         if (!py_to_u8(args[1], val)) return nullptr;
-        sp::std_k::fill_u8(pb, static_cast<std::size_t>(n), val);
+        sp::std_k::fill_u8(std::span{pb, static_cast<std::size_t>(n)}, val);
         Py_RETURN_NONE;
     }
     PyErr_SetString(PyExc_TypeError, "fill() expects IntArray, FloatArray, ByteBuffer, or view");

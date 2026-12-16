@@ -826,7 +826,7 @@ def register_subcommands(commands: argparse._SubParsersAction) -> None:
     aot_cmd.add_argument("--format", choices=("auto", "py", "asm", "sp", "spz"), default="auto")
     aot_cmd.add_argument("--target", choices=("standalone", "pyext"), default="standalone")
     aot_cmd.add_argument("--int-mode", choices=("checked", "fast-i64"), default="checked")
-    aot_cmd.add_argument("--std", choices=("c++17", "c++20", "c++23"), default="c++17")
+    aot_cmd.add_argument("--std", choices=("c++20", "c++23"), default="c++20")
     aot_cmd.add_argument("--O", dest="opt_level", type=int, choices=(0, 1, 2, 3), default=2)
     aot_cmd.add_argument("--emit-cpp", type=Path, default=None, help="write generated C++ source to PATH")
     aot_cmd.add_argument("--no-optimize", action="store_true", help="skip Core IR peephole optimization")

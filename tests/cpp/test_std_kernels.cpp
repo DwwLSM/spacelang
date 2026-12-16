@@ -86,40 +86,40 @@ TEST(StdKernelsRng, DeterministicXoshiro256StarStar) {
 TEST(StdKernelsSlices, NumericReductionsSortAndBounds) {
     std::vector<std::int64_t> iv = {5, -2, 10, -2, 7};
     std::int64_t sum_i = 0;
-    EXPECT_TRUE(sp::std_k::sum_i64_checked(iv.data(), iv.size(), sum_i));
+    EXPECT_TRUE(sp::std_k::sum_i64_checked(iv, sum_i));
     EXPECT_EQ(sum_i, 18);
-    EXPECT_EQ(sp::std_k::min_i64(iv.data(), iv.size()), -2);
-    EXPECT_EQ(sp::std_k::max_i64(iv.data(), iv.size()), 10);
-    EXPECT_EQ(sp::std_k::argmin_i64(iv.data(), iv.size()), 1);
-    EXPECT_EQ(sp::std_k::argmax_i64(iv.data(), iv.size()), 2);
+    EXPECT_EQ(sp::std_k::min_i64(iv), -2);
+    EXPECT_EQ(sp::std_k::max_i64(iv), 10);
+    EXPECT_EQ(sp::std_k::argmin_i64(iv), 1);
+    EXPECT_EQ(sp::std_k::argmax_i64(iv), 2);
 
     std::vector<std::int64_t> iv2 = {1, 2, 3, 4, 5};
     std::int64_t dot_i = 0;
-    EXPECT_TRUE(sp::std_k::dot_i64_checked(iv.data(), iv2.data(), iv.size(), dot_i));
+    EXPECT_TRUE(sp::std_k::dot_i64_checked(iv, iv2, dot_i));
     EXPECT_EQ(dot_i, 5 - 4 + 30 - 8 + 35);
 
     std::vector<std::int64_t> psum(iv.size());
-    EXPECT_TRUE(sp::std_k::prefix_sum_i64_checked(iv.data(), psum.data(), iv.size()));
+    EXPECT_TRUE(sp::std_k::prefix_sum_i64_checked(iv, psum));
     EXPECT_EQ(psum[4], 18);
 
-    sp::std_k::sort_i64(iv.data(), iv.size());
-    EXPECT_EQ(sp::std_k::lower_bound_i64(iv.data(), iv.size(), 5), 2);
-    EXPECT_EQ(sp::std_k::lower_bound_i64(iv.data(), iv.size(), 6), 3);
+    sp::std_k::sort_i64(iv);
+    EXPECT_EQ(sp::std_k::lower_bound_i64(iv, 5), 2);
+    EXPECT_EQ(sp::std_k::lower_bound_i64(iv, 6), 3);
 
     // Overflow detection on sum_i64_checked.
     const std::int64_t ovf_arr[2] = {std::numeric_limits<std::int64_t>::max(), 1};
-    EXPECT_FALSE(sp::std_k::sum_i64_checked(ovf_arr, 2, sum_i));
+    EXPECT_FALSE(sp::std_k::sum_i64_checked(ovf_arr, sum_i));
 
     // NaN-safe float sort & empty-slice error checks.
     std::vector<double> fv = {3.0, std::numeric_limits<double>::quiet_NaN(), 1.0, 2.0};
-    sp::std_k::sort_f64(fv.data(), fv.size());
+    sp::std_k::sort_f64(fv);
     EXPECT_DOUBLE_EQ(fv[0], 1.0);
     EXPECT_DOUBLE_EQ(fv[1], 2.0);
     EXPECT_DOUBLE_EQ(fv[2], 3.0);
     EXPECT_TRUE(std::isnan(fv[3]));
 
-    EXPECT_THROW(sp::std_k::min_i64(nullptr, 0), std::invalid_argument);
-    EXPECT_THROW(sp::std_k::argmax_f64(nullptr, 0), std::invalid_argument);
+    EXPECT_THROW((void)sp::std_k::min_i64({}), std::invalid_argument);
+    EXPECT_THROW((void)sp::std_k::argmax_f64({}), std::invalid_argument);
 }
 
 }  // namespace

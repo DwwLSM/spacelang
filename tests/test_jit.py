@@ -31,7 +31,7 @@ def _has_cxx() -> bool:
         return False
 
 
-_NEED_CXX = pytest.mark.skipif(not _has_cxx(), reason="C++17 compiler not available")
+_NEED_CXX = pytest.mark.skipif(not _has_cxx(), reason="C++20 compiler not available")
 
 _MOD_SCALE = 2.5
 _MOD_OFFSET = 7
@@ -190,7 +190,7 @@ def test_jit_checked_i64_overflow_fallback_entry_and_mid_loop(tmp_path):
     def mul_boxed(a: int, b: int) -> int:
         return a * b
 
-    # Normal 64-bit path runs compiled C++17.
+    # Normal 64-bit path runs compiled C++20.
     assert mul(6, 7) == 42
     assert mul.report()["int_mode"] == "checked-i64"
     assert mul.report()["unboxed"] is True

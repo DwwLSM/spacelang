@@ -1,4 +1,4 @@
-"""C++17/20/23 AOT code generator for SpaceLang Mid-IR (standalone & pyext)."""
+"""C++20/23 AOT code generator for SpaceLang Mid-IR (standalone & pyext)."""
 
 from __future__ import annotations
 
@@ -1050,7 +1050,8 @@ class _CppEmitter:
                     if -(1 << 63) <= cval <= (1 << 63) - 1:
                         self.emit(f"{indent}{dst_name} = {self._coerce(_cpp_i64(cval), ValType.INT64, dst_ty)};")
                     else:
-                        self.emit(f'{indent}{dst_name} = {self._coerce(f"sp::make_bigint_from_str(\"{cval}\")", ValType.ANY, dst_ty)};')
+                        bigint_expr = f'sp::make_bigint_from_str("{cval}")'
+                        self.emit(f"{indent}{dst_name} = {self._coerce(bigint_expr, ValType.ANY, dst_ty)};")
                 elif isinstance(cval, float):
                     self.emit(f"{indent}{dst_name} = {self._coerce(repr(cval), ValType.DOUBLE, dst_ty)};")
                 return
@@ -1818,7 +1819,7 @@ class _CppEmitter:
             self.emit("    (void)self;")
             if entry_fn.param_count == 0:
                 self.emit("    (void)args;")
-            self.emit(f"    if (SP_UNLIKELY(nargs != {entry_fn.param_count})) {{")
+            self.emit(f"    if (nargs != {entry_fn.param_count}) [[unlikely]] {{")
             self.emit(
                 f'        PyErr_Format(PyExc_TypeError, "{entry_fn.name}() takes exactly {entry_fn.param_count} arguments (%zd given)", nargs);'
             )
@@ -1830,7 +1831,7 @@ class _CppEmitter:
                 if pty == ValType.INT64:
                     self.emit(f"    int sp_ov_{p_idx} = 0;")
                     self.emit(f"    const long long sp_raw_{p_idx} = PyLong_AsLongLongAndOverflow(args[{p_idx}], &sp_ov_{p_idx});")
-                    self.emit(f"    if (SP_UNLIKELY(sp_ov_{p_idx} != 0)) {{")
+                    self.emit(f"    if (sp_ov_{p_idx} != 0) [[unlikely]] {{")
                     if self.jit_checked:
                         self.emit("        Py_INCREF(g_overflow_sentinel);")
                         self.emit("        return g_overflow_sentinel;")
@@ -1838,22 +1839,22 @@ class _CppEmitter:
                         self.emit('        PyErr_SetString(PyExc_OverflowError, "Python int too large to convert to C int64");')
                         self.emit("        return nullptr;")
                     self.emit("    }")
-                    self.emit(f"    if (SP_UNLIKELY(sp_raw_{p_idx} == -1 && PyErr_Occurred())) return nullptr;")
+                    self.emit(f"    if (sp_raw_{p_idx} == -1 && PyErr_Occurred()) [[unlikely]] return nullptr;")
                     self.emit(f"    const std::int64_t jp_{p_idx} = static_cast<std::int64_t>(sp_raw_{p_idx});")
                     jit_call_args.append(f"jp_{p_idx}")
                 elif pty == ValType.DOUBLE:
                     self.emit(f"    const double jp_{p_idx} = PyFloat_AsDouble(args[{p_idx}]);")
-                    self.emit(f"    if (SP_UNLIKELY(jp_{p_idx} == -1.0 && PyErr_Occurred())) return nullptr;")
+                    self.emit(f"    if (jp_{p_idx} == -1.0 && PyErr_Occurred()) [[unlikely]] return nullptr;")
                     jit_call_args.append(f"jp_{p_idx}")
                 elif pty == ValType.BOOL:
                     self.emit(f"    const int sp_b_{p_idx} = PyObject_IsTrue(args[{p_idx}]);")
-                    self.emit(f"    if (SP_UNLIKELY(sp_b_{p_idx} < 0)) return nullptr;")
+                    self.emit(f"    if (sp_b_{p_idx} < 0) [[unlikely]] return nullptr;")
                     self.emit(f"    const bool jp_{p_idx} = (sp_b_{p_idx} != 0);")
                     jit_call_args.append(f"jp_{p_idx}")
                 elif pty in BUF_VAL_TYPES:
                     elem_c = _buf_cpp_elem_type(pty)
                     self.emit(f"    sp::PyBufGuard<{elem_c}> jg_{p_idx};")
-                    self.emit(f"    if (SP_UNLIKELY(!jg_{p_idx}.acquire(g_std_capi, args[{p_idx}]))) return nullptr;")
+                    self.emit(f"    if (!jg_{p_idx}.acquire(g_std_capi, args[{p_idx}])) [[unlikely]] return nullptr;")
                     jit_call_args.append(f"jg_{p_idx}.span")
                 else:
                     self.emit(f"    sp::Value jp_{p_idx} = sp::Value::from_borrowed(args[{p_idx}]);")
@@ -1866,7 +1867,7 @@ class _CppEmitter:
             ret_t = entry_ft.return_type
             self.emit(f"        const {_cpp_type(ret_t)} jres = sp_fn_{self.jit_entry_fid}({', '.join(jit_call_args)});")
             self.emit("        sp::PyException ov_exc; bool ov_base = false;")
-            self.emit("        if (SP_UNLIKELY(sp::consume_finally_override(ov_exc, ov_base))) {")
+            self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) [[unlikely]] {")
             self.emit("            ov_exc.restore();")
             self.emit("            return nullptr;")
             self.emit("        }")

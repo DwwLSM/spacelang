@@ -1,8 +1,12 @@
 cmake_minimum_required(VERSION 3.18)
 project(spacelang_cpp LANGUAGES CXX)
 
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 option(SPACELANG_BUILD_PYTHON_EXT "Build the _spacelang_cpp Python extension module" ON)
-option(SPACELANG_BUILD_CPP_TESTS "Build standalone GoogleTest C++17 unit tests" OFF)
+option(SPACELANG_BUILD_CPP_TESTS "Build standalone GoogleTest C++20 unit tests" OFF)
 option(SPACELANG_CPP_TESTS_SANITIZERS "Enable ASan/UBSan on spacelang_cpp_tests (GCC/Clang)" OFF)
 
 if(SPACELANG_BUILD_PYTHON_EXT)
@@ -15,14 +19,14 @@ if(SPACELANG_BUILD_PYTHON_EXT)
         csrc/sandbox.cpp
         csrc/vm.cpp
     )
-    target_compile_features(_spacelang_cpp PRIVATE cxx_std_17)
+    target_compile_features(_spacelang_cpp PRIVATE cxx_std_20)
     target_include_directories(_spacelang_cpp PRIVATE csrc)
     install(TARGETS _spacelang_cpp LIBRARY DESTINATION spacelang)
 
     pybind11_add_module(_spacelang_std MODULE
         csrc/std_binding.cpp
     )
-    target_compile_features(_spacelang_std PRIVATE cxx_std_17)
+    target_compile_features(_spacelang_std PRIVATE cxx_std_20)
     target_include_directories(_spacelang_std PRIVATE csrc)
     install(TARGETS _spacelang_std LIBRARY DESTINATION spacelang)
 endif()
@@ -48,7 +52,7 @@ if(SPACELANG_BUILD_CPP_TESTS)
         tests/cpp/test_sandbox_helpers.cpp
         tests/cpp/test_std_kernels.cpp
     )
-    target_compile_features(spacelang_cpp_tests PRIVATE cxx_std_17)
+    target_compile_features(spacelang_cpp_tests PRIVATE cxx_std_20)
     target_include_directories(spacelang_cpp_tests PRIVATE csrc native)
     if(MSVC)
         target_compile_options(spacelang_cpp_tests PRIVATE /W3 /utf-8)

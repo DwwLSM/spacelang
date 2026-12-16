@@ -26,7 +26,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "compile-py failed" }
     & $python -S "$here/make_blob.py" "$here/spc.sp" "$here/spc_blob.h"
     if ($LASTEXITCODE -ne 0) { throw "make_blob failed" }
-    & $compiler -O2 -std=c++17 -static -o "$here/compiler.exe" "$here/compiler.cpp"
+    & $compiler -O2 -std=c++20 -static -o "$here/compiler.exe" "$here/compiler.cpp"
     if ($LASTEXITCODE -ne 0) { throw "g++ failed" }
 } finally {
     Pop-Location

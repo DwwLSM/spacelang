@@ -1,7 +1,7 @@
 """SpaceLang standard acceleration library (`spacelang.std`).
 
 Backends:
-- Native C++17 extension (`spacelang._spacelang_std`, backed by `csrc/std_kernels.hpp`)
+- Native C++20 extension (`spacelang._spacelang_std`, backed by `csrc/std_kernels.hpp`)
   used automatically when installed and `SPACELANG_DISABLE_NATIVE` is not set.
 - Pure-Python 1:1 semantic fallback (`spacelang.std._pyfallback`) for Pyodide
   `/studio` and Stage 0 (`SPACELANG_DISABLE_NATIVE=1`) verification.

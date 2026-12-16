@@ -1,4 +1,37 @@
-"""Forward dataflow type inference and unboxing policy for SpaceLang AOT."""
+"""Forward dataflow type inference, unboxing policy, and sound BCE for SpaceLang AOT.
+
+Core Module Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+  State Invariants:
+    - Lattice order: `UNINIT < {INT64, DOUBLE, BOOL, INT_BUF, FLOAT_BUF, BYTE_BUF} < ANY`.
+      Every update in `infer_module_types()` goes through `join_type()`, which is
+      strictly monotone; fixed-point iteration terminates in finite height (bounded
+      at 64 iterations with conservative `ANY` fallback if ever exceeded).
+    - `BOOL` is kept strictly distinct from `INT64` (`join_type(BOOL, INT64) == ANY`)
+      so Python `bool` identity (`type(True) is bool`) is never silently erased.
+    - Every cellified local (`fn.cellified_locals`) is pinned to `ANY` across all
+      iterations so closure cell mutation can never corrupt unboxed locals.
+  Ownership & Boundaries:
+    - `bce_elided_ops` and `unboxed_buf_loops` ONLY record accesses/loops proven
+      free of buffer reassignment, resizing methods (`.append`/`.extend`/`.pop`/
+      `.clear`/`.resize` on ANY receiver inside the loop to stay alias-safe against
+      `f(a, a)`), and unknown external calls; otherwise bounds checks are retained
+      and the reason is recorded in `FunctionTypes.bce_notes`.
+    - `intrinsic_globals` MUST be populated by callers via Python object identity
+      (`is`), never by bare symbol name, so user-defined helpers are never hijacked.
+  Concurrency & Complexity:
+    - Pure stateless analysis over an immutable `MidModule` (except appending
+      proven `hints.unroll(N)` range loops before fixed-point start). Runs in
+      `O(I * B)` where `I <= 64` and `B` is basic-block count.
+  Why Not:
+    - Why pre-detect candidate `for x in buf:` headers before fixed-point iteration?
+      Wait-until-settled typing inside `for_iter` lets `yield_reg` infer `DOUBLE` /
+      `INT64` during the main fixed point instead of widening loop accumulators to
+      `ANY` on iteration 0.
+    - Why per-block `slot_entry_intr` instead of a function-wide `Slot` map?
+      Stack-boundary `Slot(k)` indices are reused across independent branches in
+      one function; per-block propagation avoids cross-branch poisoning while
+      resolving ternaries inside intrinsic arguments (`math.sqrt(d if d > 0 else 0)`).
+"""
 
 from __future__ import annotations
 

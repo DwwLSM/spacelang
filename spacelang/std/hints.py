@@ -4,7 +4,7 @@ Usage rules:
 1. Pure-Python transparency: every hint has zero side effects and matches normal
    Python semantics (`bool(cond)` / `range(n)`) when executed without AOT/JIT.
 2. Rely on automatic compiler optimization by default: SpaceLang's AOT lowering
-   and downstream C++17 `-O3` compilers already own BCE, inlining, and SIMD.
+   and downstream C++20 `-O2`/`-O3` compilers already own BCE, inlining, and SIMD.
 3. Opt-in only on proven hotspots: apply `likely`, `unlikely`, or `unroll` only
    after `fn.report()` or benchmarks confirm a real branch/loop bottleneck.
 """
