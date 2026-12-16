@@ -76,6 +76,9 @@ namespace sp::std_k {
 // ------------------------------------------------------------------ 64-Bit Number Theory
 
 inline std::uint64_t mulmod_u64(std::uint64_t a, std::uint64_t b, std::uint64_t mod) noexcept {
+    if (mod == 0ULL) {
+        return 0ULL;
+    }
     a %= mod;
     b %= mod;
 #if defined(__SIZEOF_INT128__)
@@ -100,7 +103,7 @@ inline std::uint64_t mulmod_u64(std::uint64_t a, std::uint64_t b, std::uint64_t 
 }
 
 inline std::uint64_t powmod_u64(std::uint64_t base, std::uint64_t exp, std::uint64_t mod) noexcept {
-    if (mod == 1ULL) {
+    if (mod == 0ULL || mod == 1ULL) {
         return 0ULL;
     }
     std::uint64_t result = 1ULL;
@@ -449,15 +452,20 @@ inline void sort_f64(std::span<double> data) noexcept {
     return static_cast<std::int64_t>(it - data.begin());
 }
 
+// Binary search consistent with `sort_f64` total order: all non-NaN floats ordered normally,
+// followed by NaN values at the tail (`!isnan(a) && isnan(b)` implies `a < b`).
 [[nodiscard]] inline std::int64_t lower_bound_f64(
     std::span<const double> data,
     double target
 ) noexcept {
+    const bool target_nan = std::isnan(target);
     std::size_t lo = 0;
     std::size_t hi = data.size();
     while (lo < hi) {
         const std::size_t mid = lo + ((hi - lo) >> 1);
-        if (data[mid] < target) {
+        const double v = data[mid];
+        const bool less = target_nan ? !std::isnan(v) : (!std::isnan(v) && v < target);
+        if (less) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -466,6 +474,8 @@ inline void sort_f64(std::span<double> data) noexcept {
     return static_cast<std::int64_t>(lo);
 }
 
+// Precondition: `out` must either equal `in` (in-place) or be non-overlapping with `in`
+// (partial forward overlap `in.data() < out.data() < in.data() + n` is disallowed).
 [[nodiscard]] inline bool prefix_sum_i64_checked(
     std::span<const std::int64_t> in,
     std::span<std::int64_t> out

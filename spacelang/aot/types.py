@@ -119,6 +119,7 @@ class FunctionTypes:
     unboxed_range_loops: set[int] = field(default_factory=set)  # loop_block_id set
     unboxed_buf_loops: dict[int, BufLoopInfo] = field(default_factory=dict)  # loop_block_id -> BufLoopInfo
     bce_elided_ops: set[tuple[int, int]] = field(default_factory=set)  # (block_id, op_index)
+    bce_loop_guards: dict[int, tuple[int, int, list[int]]] = field(default_factory=dict)  # loop_bid -> (init_bid, exit_bid, [buf_slots])
     bce_notes: list[str] = field(default_factory=list)
     intrinsic_calls: dict[tuple[int, int], str] = field(default_factory=dict)  # (block_id, op_index) -> canonical name
     elided_ops: set[tuple[int, int]] = field(default_factory=set)  # dead setup ops feeding direct intrinsics / [val]*n
@@ -312,19 +313,51 @@ def _buf_loop_safety_reason(
     *,
     reg_from_local: dict[int, int] | None = None,
     ignore_store: bool = False,
+    check_types: bool = False,
 ) -> str | None:
     """Return None if buffer cannot be resized or reassigned inside `loop_blocks`, else reason."""
+    def op_type(opnd: Operand) -> ValType:
+        return ft.reg_types[opnd.index] if isinstance(opnd, Reg) else ft.slot_types[opnd.index]
+
     is_non_aliased_list = (
         buf_slot is not None
         and 0 <= buf_slot < len(ft.local_types)
         and ft.local_types[buf_slot] in LIST_VAL_TYPES
     )
+    # Identify Regs defined by `build_slice` (catches `a[:] = ...` pre-inference) and `const_str`
+    # (SpaceLang encodes float literals as `const_str -> call_builtin(FLOAT)`, which cannot re-enter Python).
+    slice_regs: set[int] = set()
+    const_str_regs: set[int] = set()
+    for blk in fn.blocks:
+        for mop in blk.ops:
+            if mop.kind == "build_slice" and isinstance(mop.dst, Reg):
+                slice_regs.add(mop.dst.index)
+            elif mop.kind == "const_str" and isinstance(mop.dst, Reg):
+                const_str_regs.add(mop.dst.index)
+
     for bid in loop_blocks:
         blk = fn.blocks[bid]
         for op_idx, mop in enumerate(blk.ops):
             if not ignore_store and mop.kind == "store_local" and buf_slot is not None and int(mop.args[0]) == buf_slot:
                 return "buffer variable is reassigned inside loop"
-            if mop.kind == "call_method":
+            if mop.kind == "index_set":
+                target_op, key_op, _val_op = mop.args
+                is_slice_key = isinstance(key_op, Reg) and key_op.index in slice_regs
+                if is_slice_key or (check_types and (op_type(key_op) != ValType.INT64 or op_type(target_op) == ValType.ANY)):
+                    if (
+                        is_non_aliased_list
+                        and reg_from_local is not None
+                        and isinstance(target_op, Reg)
+                        and reg_from_local.get(target_op.index) not in (None, buf_slot)
+                    ):
+                        continue
+                    return "buffer may be resized via slice/dynamic index assignment inside loop"
+            elif mop.kind == "index_get":
+                if check_types and not is_non_aliased_list:
+                    target_op, key_op = mop.args
+                    if op_type(target_op) == ValType.ANY or op_type(key_op) == ValType.ANY:
+                        return "dynamic subscript inside loop may resize buffer"
+            elif mop.kind == "call_method":
                 if (bid, op_idx) in ft.intrinsic_calls:
                     continue
                 recv_op, nid, _cargs = mop.args
@@ -342,6 +375,8 @@ def _buf_loop_safety_reason(
                     # Conservative against aliasing (`f(a, a)` where `b.append(...)` resizes `a`):
                     # any resizing method call inside the loop keeps bounds checks active.
                     return f"buffer may be resized via .{mname}() inside loop"
+                if check_types and not is_non_aliased_list and op_type(recv_op) == ValType.ANY:
+                    return f"dynamic method call .{mname}() inside loop may resize buffer"
             elif mop.kind in ("call_obj", "call_obj_kw", "call_obj_ex", "call_user"):
                 if (bid, op_idx) in ft.intrinsic_calls or is_non_aliased_list:
                     continue
@@ -350,6 +385,21 @@ def _buf_loop_safety_reason(
                 if is_non_aliased_list:
                     continue
                 return "dynamic builtin call inside loop may resize buffer"
+            elif mop.kind == "call_builtin":
+                if check_types and not is_non_aliased_list:
+                    bid_val, cargs = mop.args
+                    is_const_float_lit = (
+                        bid_val == int(BuiltinID.FLOAT)
+                        and len(cargs) == 1
+                        and isinstance(cargs[0], Reg)
+                        and cargs[0].index in const_str_regs
+                    )
+                    if (
+                        not is_const_float_lit
+                        and bid_val != int(BuiltinID.LEN)
+                        and any(op_type(a) == ValType.ANY for a in cargs)
+                    ):
+                        return "dynamic builtin call inside loop may resize buffer"
     return None
 
 
@@ -726,11 +776,18 @@ def _analyze_buf_loops_and_bce(
             return reg_from_local.get(opnd.index)
         return None
 
-    # 1. Finalize proven `for x in typed_buf / unboxed_list:` loops.
+    # 1. Finalize proven `for x in typed_buf / unboxed_list:` loops (re-checked with finalized types).
     for loop_bid, (init_bid, gi_idx, buf_op, buf_slot, unsafe_reason, iter_slot, exit_bid, yield_reg) in cand_buf_loops.items():
         bty = op_type(buf_op)
         if bty not in SEQ_VAL_TYPES:
             continue
+        if unsafe_reason is None:
+            loop_blk = fn.blocks[loop_bid]
+            body_bid = loop_blk.terminator.args[3]
+            loop_blocks = _collect_loop_blocks(fn, loop_bid, body_bid, exit_bid)
+            unsafe_reason = _buf_loop_safety_reason(
+                module, fn, ft, buf_slot, loop_blocks, reg_from_local=reg_from_local, check_types=True
+            )
         if unsafe_reason is not None:
             ft.bce_notes.append(f"loop bb{loop_bid}: buffer iteration kept checked ({unsafe_reason})")
             continue
@@ -837,18 +894,50 @@ def _analyze_buf_loops_and_bce(
 
     all_block_ids = {b.block_id for b in fn.blocks}
 
+    const_str_regs_all: set[int] = {
+        mop.dst.index
+        for blk in fn.blocks
+        for mop in blk.ops
+        if mop.kind == "const_str" and isinstance(mop.dst, Reg)
+    }
+
     def _no_mutation_between(buf_slot: int, init_bid: int, start_idx: int, end_idx: int) -> bool:
         blk = fn.blocks[init_bid]
         for idx in range(start_idx + 1, end_idx):
             mop = blk.ops[idx]
             if mop.kind == "store_local" and int(mop.args[0]) == buf_slot:
                 return False
-            if mop.kind == "call_method" and (init_bid, idx) not in ft.intrinsic_calls:
-                mname = module.id_to_name.get(int(mop.args[1]), "")
-                if mname in _RESIZING_BUF_METHODS:
+            if mop.kind == "index_set":
+                target_op, key_op, _val_op = mop.args
+                if op_type(key_op) != ValType.INT64 or op_type(target_op) == ValType.ANY:
+                    return False
+            elif mop.kind == "index_get":
+                target_op, key_op = mop.args
+                if op_type(target_op) == ValType.ANY or op_type(key_op) == ValType.ANY:
+                    return False
+            elif mop.kind == "call_method" and (init_bid, idx) not in ft.intrinsic_calls:
+                recv_op, nid, _cargs = mop.args
+                mname = module.id_to_name.get(int(nid), "")
+                if mname in _RESIZING_BUF_METHODS or op_type(recv_op) == ValType.ANY:
                     return False
             elif mop.kind in ("call_obj", "call_obj_kw", "call_obj_ex", "call_user"):
                 if (init_bid, idx) not in ft.intrinsic_calls:
+                    return False
+            elif mop.kind in ("call_builtin_kw", "call_builtin_ex"):
+                return False
+            elif mop.kind == "call_builtin":
+                bid_val, cargs = mop.args
+                is_const_float_lit = (
+                    bid_val == int(BuiltinID.FLOAT)
+                    and len(cargs) == 1
+                    and isinstance(cargs[0], Reg)
+                    and cargs[0].index in const_str_regs_all
+                )
+                if (
+                    not is_const_float_lit
+                    and bid_val != int(BuiltinID.LEN)
+                    and any(op_type(a) == ValType.ANY for a in cargs)
+                ):
                     return False
         return True
 
@@ -876,7 +965,7 @@ def _analyze_buf_loops_and_bce(
         safe_buf_slots: set[int] = set()
         for bounded_buf_slot, def_bid, def_idx, via_local in len_entries:
             unsafe_reason = _buf_loop_safety_reason(
-                module, fn, ft, bounded_buf_slot, loop_blocks, reg_from_local=reg_from_local
+                module, fn, ft, bounded_buf_slot, loop_blocks, reg_from_local=reg_from_local, check_types=True
             )
             if unsafe_reason is not None:
                 ft.bce_notes.append(f"loop bb{rl.loop_block_id}: BCE skipped ({unsafe_reason})")
@@ -911,6 +1000,7 @@ def _analyze_buf_loops_and_bce(
                     all_block_ids,
                     reg_from_local=reg_from_local,
                     ignore_store=(bounded_buf_slot >= fn.param_count),
+                    check_types=True,
                 )
                 if fn_unsafe is not None:
                     ft.bce_notes.append(
@@ -953,17 +1043,27 @@ def _analyze_buf_loops_and_bce(
             ft.bce_notes.append(f"loop bb{rl.loop_block_id}: BCE skipped (loop index reassigned in body)")
             continue
         elided_count = 0
+        guarded_buf_slots: set[int] = set()
         for bid in loop_blocks:
             for op_idx, mop in enumerate(fn.blocks[bid].ops):
                 if mop.kind in ("index_get", "index_set"):
                     target_op, key_op = mop.args[0], mop.args[1]
+                    target_slot = resolve_local_slot(target_op)
                     if (
-                        resolve_local_slot(target_op) in safe_buf_slots
+                        target_slot in safe_buf_slots
                         and resolve_local_slot(key_op) == idx_local_slot
                     ):
                         ft.bce_elided_ops.add((bid, op_idx))
                         elided_count += 1
+                        if target_slot is not None and ft.local_types[target_slot] in BUF_VAL_TYPES:
+                            guarded_buf_slots.add(target_slot)
         if elided_count > 0:
+            if guarded_buf_slots:
+                ft.bce_loop_guards[rl.loop_block_id] = (
+                    rl.init_block_id,
+                    exit_bid,
+                    sorted(guarded_buf_slots),
+                )
             ft.bce_notes.append(
                 f"loop bb{rl.loop_block_id}: BCE active ({elided_count} checked accesses eliminated)"
             )

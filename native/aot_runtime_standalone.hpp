@@ -41,8 +41,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -417,9 +419,38 @@ inline void add_ref(Obj* p) noexcept {
 }
 
 inline void release_obj(Obj* p) noexcept {
-    if (p != nullptr && --p->rc == 0) {
-        delete p;
+    if (p == nullptr || --p->rc != 0) {
+        return;
     }
+    // Iterative deferred-destruction worklist prevents C-stack overflow on deep acyclic chains.
+    struct DeferredQueue {
+        std::vector<Obj*> pending;
+        bool draining = false;
+        bool alive = true;
+        ~DeferredQueue() { alive = false; }
+    };
+    static thread_local DeferredQueue dq;
+    if (!dq.alive) {
+        delete p;
+        return;
+    }
+    if (dq.draining) {
+        try {
+            dq.pending.push_back(p);
+            return;
+        } catch (...) {
+            delete p;
+            return;
+        }
+    }
+    dq.draining = true;
+    delete p;
+    while (!dq.pending.empty()) {
+        Obj* next = dq.pending.back();
+        dq.pending.pop_back();
+        delete next;
+    }
+    dq.draining = false;
 }
 
 template <typename T>
@@ -1270,16 +1301,69 @@ inline std::string format_value(const Value& v, bool repr_mode = false, int dept
 
 // ------------------------------------------------------------------ Container helpers
 
+inline bool is_hashable(const Value& v, int depth = 0) {
+    if (depth > 64) {
+        throw Error("maximum hashability recursion depth exceeded");
+    }
+    switch (v.tag) {
+        case Tag::Nil:
+        case Tag::Bool:
+        case Tag::Int:
+        case Tag::Float:
+        case Tag::Str:
+        case Tag::Func:
+        case Tag::Range:
+        case Tag::File:
+        case Tag::Module:
+        case Tag::FastRng:
+            return true;
+        case Tag::Tuple:
+            for (const auto& el : as_tuple(v).items) {
+                if (!is_hashable(el, depth + 1)) return false;
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline void ensure_hashable(const Value& v) {
+    if (!is_hashable(v)) {
+        throw Error("unhashable type");
+    }
+}
+
+inline bool dict_key_equal(const Value& a, const Value& b, int depth = 0) {
+    if (depth > 64) {
+        throw Error("maximum comparison recursion depth exceeded");
+    }
+    if (a.tag == Tag::Float && b.tag == Tag::Float && std::isnan(a.num.f) && std::isnan(b.num.f)) {
+        return true;
+    }
+    if (a.tag == Tag::Tuple && b.tag == Tag::Tuple) {
+        const auto& ta = as_tuple(a).items;
+        const auto& tb = as_tuple(b).items;
+        if (ta.size() != tb.size()) return false;
+        for (std::size_t i = 0; i < ta.size(); ++i) {
+            if (!dict_key_equal(ta[i], tb[i], depth + 1)) return false;
+        }
+        return true;
+    }
+    return values_equal(a, b, depth);
+}
+
 inline Value* dict_find(DictObj& d, const Value& key) {
+    ensure_hashable(key);
     for (auto& kv : d.items) {
-        if (values_equal(kv.first, key)) return &kv.second;
+        if (dict_key_equal(kv.first, key)) return &kv.second;
     }
     return nullptr;
 }
 
 inline void dict_set(DictObj& d, const Value& key, Value val) {
+    ensure_hashable(key);
     for (auto& kv : d.items) {
-        if (values_equal(kv.first, key)) {
+        if (dict_key_equal(kv.first, key)) {
             kv.second = std::move(val);
             return;
         }
@@ -1288,15 +1372,17 @@ inline void dict_set(DictObj& d, const Value& key, Value val) {
 }
 
 inline void set_add(SetObj& s, const Value& item) {
+    ensure_hashable(item);
     for (const auto& existing : s.items) {
-        if (values_equal(existing, item)) return;
+        if (dict_key_equal(existing, item)) return;
     }
     s.items.push_back(item);
 }
 
 inline bool set_contains(const SetObj& s, const Value& item) {
+    ensure_hashable(item);
     for (const auto& existing : s.items) {
-        if (values_equal(existing, item)) return true;
+        if (dict_key_equal(existing, item)) return true;
     }
     return false;
 }
@@ -1902,7 +1988,8 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
                 case Tag::Bool: identical = left.num.b == right.num.b; break;
                 case Tag::Int: identical = left.num.i == right.num.i; break;
                 case Tag::Float:
-                    identical = left.num.f == right.num.f && std::signbit(left.num.f) == std::signbit(right.num.f);
+                    identical = (std::isnan(left.num.f) && std::isnan(right.num.f))
+                        || (left.num.f == right.num.f && std::signbit(left.num.f) == std::signbit(right.num.f));
                     break;
                 default: identical = left.num.obj == right.num.obj; break;
             }
@@ -2113,8 +2200,9 @@ inline Value builtin_int(const std::vector<Value>& args) {
     }
     if (args.size() == 2) {
         if (args[0].tag != Tag::Str) throw Error("int() can't convert non-string with explicit base");
-        const int base = static_cast<int>(as_i64(args[1]));
-        if (base != 0 && (base < 2 || base > 36)) throw Error("int() base must be >= 2 and <= 36, or 0");
+        const std::int64_t base64 = as_i64(args[1]);
+        if (base64 != 0 && (base64 < 2 || base64 > 36)) throw Error("int() base must be >= 2 and <= 36, or 0");
+        const int base = static_cast<int>(base64);
         const std::string& s = as_str(args[0]).text;
         char* endptr = nullptr;
         errno = 0;
@@ -2242,15 +2330,15 @@ inline Value call_builtin(
             }
             return res;
         }
-        case 17: return Value::from_float(sqrt_checked(as_f64(args.at(0))));
-        case 18: return Value::from_float(std::sin(as_f64(args.at(0))));
-        case 19: return Value::from_float(std::cos(as_f64(args.at(0))));
-        case 20: return Value::from_float(std::tan(as_f64(args.at(0))));
-        case 21: return Value::from_int(double_to_i64_checked(std::floor(as_f64(args.at(0)))));
-        case 22: return Value::from_int(double_to_i64_checked(std::ceil(as_f64(args.at(0)))));
-        case 23: return Value::from_float(std::fabs(as_f64(args.at(0))));
-        case 24: return Value::from_float(std::exp(as_f64(args.at(0))));
-        case 25: return Value::from_float(log_checked(as_f64(args.at(0))));
+        case 17: if (args.size() != 1) throw Error("math.sqrt() takes exactly 1 argument"); return Value::from_float(sqrt_checked(as_f64(args[0])));
+        case 18: if (args.size() != 1) throw Error("math.sin() takes exactly 1 argument"); return Value::from_float(std::sin(as_f64(args[0])));
+        case 19: if (args.size() != 1) throw Error("math.cos() takes exactly 1 argument"); return Value::from_float(std::cos(as_f64(args[0])));
+        case 20: if (args.size() != 1) throw Error("math.tan() takes exactly 1 argument"); return Value::from_float(std::tan(as_f64(args[0])));
+        case 21: if (args.size() != 1) throw Error("math.floor() takes exactly 1 argument"); return Value::from_int(double_to_i64_checked(std::floor(as_f64(args[0]))));
+        case 22: if (args.size() != 1) throw Error("math.ceil() takes exactly 1 argument"); return Value::from_int(double_to_i64_checked(std::ceil(as_f64(args[0]))));
+        case 23: if (args.size() != 1) throw Error("math.fabs() takes exactly 1 argument"); return Value::from_float(std::fabs(as_f64(args[0])));
+        case 24: if (args.size() != 1) throw Error("math.exp() takes exactly 1 argument"); return Value::from_float(std::exp(as_f64(args[0])));
+        case 25: if (args.size() != 1) throw Error("math.log() takes exactly 1 argument"); return Value::from_float(log_checked(as_f64(args[0])));
         case 30: {
             int code = 0;
             if (!args.empty() && args[0].tag != Tag::Nil) code = static_cast<int>(as_i64(args[0]));
@@ -2269,7 +2357,11 @@ inline void std_append_iterable(std::vector<T>& dst, const Value& iterable, Coer
     std::size_t src_len = 0;
     if (std_slice<T>(iterable, src_ptr, src_len)) {
         if (src_len > 0) {
-            if (src_ptr >= dst.data() && src_ptr < dst.data() + dst.size()) {
+            const T* dst_begin = dst.data();
+            const T* dst_end = dst_begin + dst.size();
+            if (!dst.empty()
+                && std::greater_equal<const T*>{}(src_ptr, dst_begin)
+                && std::less<const T*>{}(src_ptr, dst_end)) {
                 std::vector<T> copy(src_ptr, src_ptr + src_len);
                 dst.insert(dst.end(), copy.begin(), copy.end());
             } else {
@@ -2719,7 +2811,10 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         );
     }
     if (recv.tag == Tag::IntView || recv.tag == Tag::FloatView || recv.tag == Tag::ByteView) {
-        if (method == "fill") return std_module_call("fill", {recv, args.at(0)});
+        if (method == "fill") {
+            if (args.size() != 1) throw Error("view.fill() takes exactly 1 argument");
+            return std_module_call("fill", {recv, args[0]});
+        }
         if (method == "sort") return std_module_call("sort", {recv});
         if (method == "to_list") {
             std::vector<Value> out;
@@ -2778,30 +2873,38 @@ inline Value call_method(const Value& recv, const std::string& method, const std
             throw Error("value is not in list");
         }
         if (method == "sort") {
-            // Stable bottom-up merge sort: safe even with partial-order values (e.g. NaN)
-            // without violating std::stable_sort's strict-weak-ordering precondition.
+            // Exception-safe stable bottom-up merge sort over an index permutation:
+            // safe with partial-order values (e.g. NaN) and leaves `items` untouched if compare_values throws.
             const std::size_t n = items.size();
             if (n > 1) {
-                std::vector<Value> buf(n);
+                std::vector<std::size_t> order(n);
+                std::iota(order.begin(), order.end(), 0);
+                std::vector<std::size_t> tmp(n);
                 for (std::size_t width = 1; width < n; width *= 2) {
                     for (std::size_t left = 0; left < n; left += 2 * width) {
                         const std::size_t mid = std::min(left + width, n);
                         const std::size_t right = std::min(left + 2 * width, n);
                         std::size_t i = left, j = mid, k = left;
                         while (i < mid && j < right) {
-                            if (compare_values(items[j], items[i]) == PartialOrder::Less) {
-                                buf[k++] = std::move(items[j++]);
+                            if (compare_values(items[order[j]], items[order[i]]) == PartialOrder::Less) {
+                                tmp[k++] = order[j++];
                             } else {
-                                buf[k++] = std::move(items[i++]);
+                                tmp[k++] = order[i++];
                             }
                         }
-                        while (i < mid) buf[k++] = std::move(items[i++]);
-                        while (j < right) buf[k++] = std::move(items[j++]);
+                        while (i < mid) tmp[k++] = order[i++];
+                        while (j < right) tmp[k++] = order[j++];
                         for (std::size_t idx = left; idx < right; ++idx) {
-                            items[idx] = std::move(buf[idx]);
+                            order[idx] = tmp[idx];
                         }
                     }
                 }
+                std::vector<Value> sorted;
+                sorted.reserve(n);
+                for (std::size_t idx : order) {
+                    sorted.push_back(std::move(items[idx]));
+                }
+                items.swap(sorted);
             }
             return Value::nil();
         }
@@ -3009,8 +3112,9 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         }
         if (method == "pop") {
             if (args.empty()) throw Error("dict.pop() takes at least 1 argument");
+            ensure_hashable(args[0]);
             for (auto it = d.items.begin(); it != d.items.end(); ++it) {
-                if (values_equal(it->first, args[0])) {
+                if (dict_key_equal(it->first, args[0])) {
                     Value out = std::move(it->second);
                     d.items.erase(it);
                     return out;
@@ -3040,8 +3144,9 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         }
         if (method == "discard" || method == "remove") {
             if (args.size() != 1) throw Error("set method takes 1 argument");
+            ensure_hashable(args[0]);
             for (auto it = s.items.begin(); it != s.items.end(); ++it) {
-                if (values_equal(*it, args[0])) {
+                if (dict_key_equal(*it, args[0])) {
                     s.items.erase(it);
                     return Value::nil();
                 }
@@ -3129,7 +3234,10 @@ inline Value call_obj(
     if (callee.tag != Tag::Func) {
         throw Error("object is not callable");
     }
-    const auto& fn = as_func(callee);
+    // Pin a strong reference to FuncObj for the entire call so dropping the last external
+    // reference to the closure mid-call cannot free `fn.cells` / `fn.defaults`.
+    Rc<FuncObj> keep = Rc<FuncObj>::retain(&as_func(callee));
+    const auto& fn = *keep;
     if (fn.variadic_builtin) {
         if (!keywords.empty()) {
             throw Error("keyword arguments are unsupported for this standalone std callable");

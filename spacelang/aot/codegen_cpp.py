@@ -282,6 +282,10 @@ class _CppEmitter:
         self._fn_reg_uses: dict[int, int] = {}
         self._fn_stored_globals: set[int] = set()
         self._fn_list_owned_regs: set[int] = set()
+        self._fn_cross_block_buf_regs: set[int] = set()
+        self._fn_block_defined_buf_regs: set[int] = set()
+        self._fn_unlock_guards_at_block: dict[int, list[str]] = {}
+        self._fn_rl_lock_guards: dict[int, list[tuple[str, int]]] = {}
 
     def _ty(self, ty: ValType, *, list_as_ptr: bool = False) -> str:
         return _cpp_type(ty, target=self.target, list_as_ptr=list_as_ptr)
@@ -508,10 +512,71 @@ class _CppEmitter:
         self.emit("}")
         self.emit("")
 
+    def _collect_operands_regs(self, obj: object, out: set[int]) -> None:
+        if isinstance(obj, Reg):
+            out.add(obj.index)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                self._collect_operands_regs(item, out)
+
+    def _emit_refresh_live_buf_spans(
+        self,
+        ft: FunctionTypes,
+        blk: BasicBlock,
+        op_idx: int,
+        indent: str,
+        *,
+        exclude_reg: int | None = None,
+    ) -> None:
+        """Refresh all live pyext `BufSpan<T>` locals, stack slots, and live virtual registers."""
+        if self.target != "pyext":
+            return
+        for slot_idx, lty in enumerate(ft.local_types):
+            if lty in BUF_VAL_TYPES:
+                self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
+        for s_idx, sty in enumerate(ft.slot_types):
+            if sty in BUF_VAL_TYPES:
+                self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, s{s_idx});")
+        future_regs: set[int] = set()
+        for next_op in blk.ops[op_idx + 1 :]:
+            self._collect_operands_regs(next_op.args, future_regs)
+        self._collect_operands_regs(blk.terminator.args, future_regs)
+        live_buf_regs = (
+            (future_regs & self._fn_block_defined_buf_regs) | self._fn_cross_block_buf_regs
+        )
+        for r_idx in sorted(live_buf_regs):
+            if r_idx == exclude_reg:
+                continue
+            if 0 <= r_idx < len(ft.reg_types) and ft.reg_types[r_idx] in BUF_VAL_TYPES:
+                self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, v{r_idx});")
+
     def _emit_function(self, fn: MidFunction, ft: FunctionTypes) -> None:
         start_line_idx = len(self.lines)
         self._used_labels = set()
         self._fn_reg_uses = _count_reg_uses(fn)
+        # Identify any BUF_VAL_TYPES Reg used outside its defining block so refresh is 100% sound.
+        reg_def_block: dict[int, int] = {}
+        for blk in fn.blocks:
+            for mop in blk.ops:
+                if isinstance(mop.dst, Reg) and ft.reg_types[mop.dst.index] in BUF_VAL_TYPES:
+                    reg_def_block[mop.dst.index] = blk.block_id
+            if blk.terminator.kind == "for_iter" and isinstance(blk.terminator.args[1], Reg):
+                yreg = blk.terminator.args[1]
+                if ft.reg_types[yreg.index] in BUF_VAL_TYPES:
+                    reg_def_block[yreg.index] = blk.block_id
+        cross_buf_regs: set[int] = set()
+        for blk in fn.blocks:
+            used_here: set[int] = set()
+            for mop in blk.ops:
+                self._collect_operands_regs(mop.args, used_here)
+            self._collect_operands_regs(blk.terminator.args, used_here)
+            for r_idx in used_here:
+                if r_idx in reg_def_block and reg_def_block[r_idx] != blk.block_id:
+                    cross_buf_regs.add(r_idx)
+        self._fn_cross_block_buf_regs = cross_buf_regs
+        self._fn_block_defined_buf_regs = set()
+        self._fn_unlock_guards_at_block = {}
+        self._fn_rl_lock_guards = {}
         self._fn_stored_globals = {
             int(mop.args[0])
             for blk in fn.blocks
@@ -619,11 +684,29 @@ class _CppEmitter:
             sty = ft.slot_types[idx]
             self.emit(f"    {self._ty(sty)} s{idx} = {_cpp_default(sty)}; (void)s{idx};")
 
-        # Declare native RangeState & BufIterState variables.
+        # Declare native RangeState, BufIterState, and scoped SpExportGuard variables.
         for rslot in sorted(range_slots_used):
             self.emit(f"    sp::RangeState r_{rslot}{{}}; (void)r_{rslot};")
         for bslot in sorted(buf_slots_used):
             self.emit(f"    sp::BufIterState b_{bslot}{{}}; (void)b_{bslot};")
+        if self.target == "pyext":
+            declared_guards: list[str] = []
+            for loop_bid, bl in sorted(ft.unboxed_buf_loops.items()):
+                if bl.buf_type in BUF_VAL_TYPES:
+                    gname = f"sp_exp_bl_{loop_bid}"
+                    declared_guards.append(gname)
+                    self._fn_unlock_guards_at_block.setdefault(bl.exit_block_id, []).append(gname)
+            for loop_bid, (_init_bid, exit_bid, buf_slots) in sorted(ft.bce_loop_guards.items()):
+                pairs: list[tuple[str, int]] = []
+                for bslot_idx in buf_slots:
+                    gname = f"sp_exp_rl_{loop_bid}_{bslot_idx}"
+                    declared_guards.append(gname)
+                    pairs.append((gname, bslot_idx))
+                    self._fn_unlock_guards_at_block.setdefault(exit_bid, []).append(gname)
+                if pairs:
+                    self._fn_rl_lock_guards[loop_bid] = pairs
+            for gname in declared_guards:
+                self.emit(f"    sp::SpExportGuard {gname};")
 
         if fn.try_regions:
             self._emit_structured_try_function_body(
@@ -901,17 +984,29 @@ class _CppEmitter:
                 skip_indices.add(idx)
                 folded_literals[idx + 1] = ("true" if m0.args[0] != 0 else "false", ValType.BOOL)
 
+        # Release any loop-scoped SpExportGuards whose loop exits at this block (covers normal exit & break).
+        for gname in self._fn_unlock_guards_at_block.get(blk.block_id, ()):
+            self.emit(f"{indent}{gname}.unlock();")
+
+        self._fn_block_defined_buf_regs = set()
         for op_idx, mop in enumerate(ops):
             if (blk.block_id, op_idx) in ft.elided_ops:
                 continue
             if op_idx in skip_indices:
                 if rl_init is not None and op_idx == rl_init.init_op_index:
+                    for gname, bslot_idx in self._fn_rl_lock_guards.get(rl_init.loop_block_id, ()):
+                        self.emit(f"{indent}{gname}.lock(g_std_capi, l_{bslot_idx}.py_obj);")
+                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{bslot_idx});")
                     arg_exprs = [_op_name(a) for a in rl_init.arg_operands]
                     self.emit(
                         f"{indent}r_{rl_init.iter_slot} = sp::make_range_state({', '.join(arg_exprs)});"
                     )
                 elif bl_init is not None and op_idx == bl_init.get_iter_op_index:
                     seq_ref = self._seq_ref(bl_init.buf_operand, bl_init.buf_type)
+                    if self.target == "pyext" and bl_init.buf_type in BUF_VAL_TYPES:
+                        gname = f"sp_exp_bl_{bl_init.loop_block_id}"
+                        self.emit(f"{indent}{gname}.lock(g_std_capi, {seq_ref}.py_obj);")
+                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, {seq_ref});")
                     self.emit(
                         f"{indent}b_{bl_init.iter_slot}.idx = 0; "
                         f"b_{bl_init.iter_slot}.len = static_cast<std::size_t>(sp::buf_len({seq_ref}));"
@@ -922,8 +1017,12 @@ class _CppEmitter:
                 dst_name = _op_name(mop.dst) if mop.dst is not None else ""
                 dst_ty = _op_type(ft, mop.dst) if mop.dst is not None else ValType.ANY
                 self.emit(f"{indent}{dst_name} = {self._coerce(lit_expr, lit_ty, dst_ty)};")
+                if isinstance(mop.dst, Reg) and dst_ty in BUF_VAL_TYPES:
+                    self._fn_block_defined_buf_regs.add(mop.dst.index)
                 continue
-            self._emit_mid_op(fn, ft, blk.block_id, op_idx, mop, indent)
+            self._emit_mid_op(fn, ft, blk, op_idx, mop, indent)
+            if isinstance(mop.dst, Reg) and _op_type(ft, mop.dst) in BUF_VAL_TYPES:
+                self._fn_block_defined_buf_regs.add(mop.dst.index)
 
     def _emit_block_body(
         self,
@@ -1024,14 +1123,16 @@ class _CppEmitter:
         self,
         fn: MidFunction,
         ft: FunctionTypes,
-        block_id: int,
+        blk: BasicBlock,
         op_idx: int,
         mop: MidOp,
         indent: str,
     ) -> None:
+        block_id = blk.block_id
         kind = mop.kind
         dst_name = _op_name(mop.dst) if mop.dst is not None else ""
         dst_ty = _op_type(ft, mop.dst) if mop.dst is not None else ValType.ANY
+        dst_reg_idx = mop.dst.index if isinstance(mop.dst, Reg) else None
 
         if kind == "const_int":
             val = mop.args[0]
@@ -1175,6 +1276,8 @@ class _CppEmitter:
                 return
             expr = f"sp::index_get({_box_expr(_op_name(obj), oty)}, {_box_expr(_op_name(key), kty)})"
             self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
+            if self.target == "pyext" and (oty == ValType.ANY or kty == ValType.ANY):
+                self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
             return
 
         if kind == "index_set":
@@ -1195,6 +1298,7 @@ class _CppEmitter:
                 f"{_box_expr(_op_name(key), kty)}, "
                 f"{_box_expr(_op_name(val), vty)});"
             )
+            self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent)
             return
 
         if kind == "get_attr":
@@ -1300,11 +1404,8 @@ class _CppEmitter:
                 args_cpp.append("std::vector<sp::Value>{}")
             call_expr = f"sp_fn_{callee_fid}({', '.join(args_cpp)})"
             self.emit(f"{indent}{dst_name} = {self._coerce(call_expr, callee_ft.return_type, dst_ty)};")
-            # Refresh live pyext BufSpan locals in case the helper resized an aliased typed container.
-            if self.target == "pyext":
-                for slot_idx, lty in enumerate(ft.local_types):
-                    if lty in BUF_VAL_TYPES:
-                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
+            # Refresh live pyext BufSpan locals/slots/regs in case the helper resized an aliased typed container.
+            self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
             return
 
         if kind == "call_builtin":
@@ -1341,6 +1442,8 @@ class _CppEmitter:
             boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
             expr = f"sp::call_builtin({bid_val}, std::vector<sp::Value>{{{', '.join(boxed)}}})"
             self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
+            if self.target == "pyext" and any(_op_type(ft, a) == ValType.ANY for a in cargs):
+                self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
             return
 
         if kind == "call_builtin_kw":
@@ -1355,6 +1458,7 @@ class _CppEmitter:
                 f"std::vector<std::pair<std::string, sp::Value>>{{{', '.join(kws)}}})"
             )
             self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
+            self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
             return
 
         if kind == "call_builtin_ex":
@@ -1365,6 +1469,7 @@ class _CppEmitter:
                 f"{_box_expr(_op_name(kw_op), _op_type(ft, kw_op))})"
             )
             self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
+            self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
             return
 
         if kind == "call_method":
@@ -1422,11 +1527,9 @@ class _CppEmitter:
                 for a in cargs:
                     if _op_type(ft, a) in BUF_VAL_TYPES:
                         self.emit(f"{indent}sp::note_buf_mutation({_op_name(a)}.caller_owned);")
-                # Refresh all live typed-buffer locals after any resizing method call (alias-safe!).
-                if mname in _RESIZING_BUF_METHODS:
-                    for slot_idx, lty in enumerate(ft.local_types):
-                        if lty in BUF_VAL_TYPES:
-                            self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
+                # Refresh all live typed-buffer locals/slots/regs after any resizing or dynamic method call.
+                if mname in _RESIZING_BUF_METHODS or recv_ty == ValType.ANY:
+                    self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
                 return
             boxed = [_box_expr(_op_name(a), _op_type(ft, a)) for a in cargs]
             expr = (
@@ -1453,9 +1556,7 @@ class _CppEmitter:
                 for a in cargs:
                     if _op_type(ft, a) in BUF_VAL_TYPES:
                         self.emit(f"{indent}sp::note_buf_mutation({_op_name(a)}.caller_owned);")
-                for slot_idx, lty in enumerate(ft.local_types):
-                    if lty in BUF_VAL_TYPES:
-                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
+                self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
             return
 
         if kind == "call_obj_kw":
@@ -1478,9 +1579,7 @@ class _CppEmitter:
                 for _k, v in kw_pairs:
                     if _op_type(ft, v) in BUF_VAL_TYPES:
                         self.emit(f"{indent}sp::note_buf_mutation({_op_name(v)}.caller_owned);")
-                for slot_idx, lty in enumerate(ft.local_types):
-                    if lty in BUF_VAL_TYPES:
-                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
+                self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
             return
 
         if kind == "call_obj_ex":
@@ -1491,10 +1590,7 @@ class _CppEmitter:
                 f"{_box_expr(_op_name(kw_op), _op_type(ft, kw_op))})"
             )
             self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
-            if self.target == "pyext":
-                for slot_idx, lty in enumerate(ft.local_types):
-                    if lty in BUF_VAL_TYPES:
-                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
+            self._emit_refresh_live_buf_spans(ft, blk, op_idx, indent, exclude_reg=dst_reg_idx)
             return
 
         if kind == "make_closure_legacy":
@@ -2154,6 +2250,7 @@ class _CppEmitter:
         self.emit("")
         self.emit(f"PyMODINIT_FUNC PyInit_{mod}(void) {{")
         self.emit("    g_std_capi = sp_import_std_capi();")
+        self.emit("    if (g_std_capi == nullptr && PyErr_Occurred()) return nullptr;")
         self.emit(f"    PyObject* m = PyModule_Create(&sp_module_{mod});")
         self.emit("    if (!m) return nullptr;")
         if self.jit_entry_fid is not None:

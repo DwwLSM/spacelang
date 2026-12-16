@@ -1044,6 +1044,22 @@ struct AotClosureData {
     std::string vararg_name;
     bool has_kwargs = false;
     std::string kwarg_name;
+    std::size_t active_calls = 0;
+    bool pending_delete = false;
+};
+
+struct AotClosurePin {
+    AotClosureData* data = nullptr;
+    explicit AotClosurePin(AotClosureData* d) noexcept : data(d) {
+        if (data != nullptr) ++data->active_calls;
+    }
+    ~AotClosurePin() {
+        if (data != nullptr && --data->active_calls == 0 && data->pending_delete) {
+            delete data;
+        }
+    }
+    AotClosurePin(const AotClosurePin&) = delete;
+    AotClosurePin& operator=(const AotClosurePin&) = delete;
 };
 
 struct AotClosureObject {
@@ -1169,7 +1185,13 @@ inline int aot_closure_clear(PyObject* self) {
     auto* cl = reinterpret_cast<AotClosureObject*>(self);
     AotClosureData* old_data = cl->data;
     cl->data = nullptr;
-    delete old_data;
+    if (old_data != nullptr) {
+        if (old_data->active_calls > 0) {
+            old_data->pending_delete = true;
+        } else {
+            delete old_data;
+        }
+    }
     return 0;
 }
 
@@ -1178,7 +1200,13 @@ inline void aot_closure_dealloc(PyObject* self) {
     auto* cl = reinterpret_cast<AotClosureObject*>(self);
     AotClosureData* old_data = cl->data;
     cl->data = nullptr;
-    delete old_data;
+    if (old_data != nullptr) {
+        if (old_data->active_calls > 0) {
+            old_data->pending_delete = true;
+        } else {
+            delete old_data;
+        }
+    }
     Py_TYPE(self)->tp_free(self);
 }
 
@@ -1188,6 +1216,8 @@ inline PyObject* aot_closure_tp_call(PyObject* self, PyObject* args, PyObject* k
         PyErr_SetString(PyExc_RuntimeError, "cannot call cleared closure");
         return nullptr;
     }
+    PyRef keep_self(Py_NewRef(self));
+    AotClosurePin pin(cl->data);
     TlsOverrideSaveRestore tls_guard;
     try {
         const Py_ssize_t nargs = PyTuple_GET_SIZE(args);
@@ -1208,7 +1238,7 @@ inline PyObject* aot_closure_tp_call(PyObject* self, PyObject* args, PyObject* k
                 kws.emplace_back(std::string(kstr, static_cast<std::size_t>(klen)), Value::from_borrowed(v));
             }
         }
-        Value res = invoke_aot_closure_data(*cl->data, pos, kws);
+        Value res = invoke_aot_closure_data(*pin.data, pos, kws);
         PyException ov_exc;
         bool ov_base = false;
         if (consume_finally_override(ov_exc, ov_base)) {
@@ -1556,12 +1586,14 @@ inline Value call_obj(
     const std::vector<std::pair<std::string, Value>>& kwargs = {}
 ) {
     if (callee.tag == Value::Tag::PYOBJ && Py_TYPE(callee.data.obj) == &aot_closure_type()) {
-        auto* cl = reinterpret_cast<AotClosureObject*>(callee.data.obj);
+        PyRef keep_callee(Py_NewRef(callee.data.obj));
+        auto* cl = reinterpret_cast<AotClosureObject*>(keep_callee.ptr);
         if (!cl->data) {
             PyErr_SetString(PyExc_RuntimeError, "cannot call cleared closure");
             throw_current_py_error();
         }
-        return invoke_aot_closure_data(*cl->data, args, kwargs);
+        AotClosurePin pin(cl->data);
+        return invoke_aot_closure_data(*pin.data, args, kwargs);
     }
     PyRef fn(callee.to_python_new_ref());
     return call_py_callable(fn.ptr, args, kwargs);
@@ -2274,6 +2306,48 @@ struct BufIterState {
     std::size_t len = 0;
 };
 
+// Function-scoped idempotent RAII export lock for `unboxed_buf_loops` and BCE loops.
+// Locks `TypedArrayObj` / `TypedViewObj` owner `export_count` for the duration of a
+// proven-safe loop only (preserving normal `a.append()` / `a.pop()` outside hot loops)
+// while guaranteeing `release_export` on normal exit, `break`, `return`, or exception unwind.
+struct SpExportGuard {
+    const SpStdCAPI* capi_ = nullptr;
+    PyObject* obj_ = nullptr;
+    bool locked_ = false;
+
+    SpExportGuard() noexcept = default;
+    SpExportGuard(const SpExportGuard&) = delete;
+    SpExportGuard& operator=(const SpExportGuard&) = delete;
+
+    void lock(const SpStdCAPI* capi, PyObject* obj) noexcept {
+        if (locked_) {
+            unlock();
+        }
+        if (capi != nullptr && capi->acquire_export != nullptr && obj != nullptr) {
+            if (capi->acquire_export(obj)) {
+                capi_ = capi;
+                obj_ = obj;
+                Py_INCREF(obj_);
+                locked_ = true;
+            }
+        }
+    }
+
+    void unlock() noexcept {
+        if (locked_) {
+            capi_->release_export(obj_);
+            Py_DECREF(obj_);
+            capi_ = nullptr;
+            obj_ = nullptr;
+            locked_ = false;
+        }
+    }
+
+    ~SpExportGuard() noexcept {
+        unlock();
+    }
+};
+
 inline bool buf_format_matches_i64(const char* fmt, Py_ssize_t itemsize) noexcept {
     if (itemsize != 8) return false;
     if (fmt == nullptr) return false;
@@ -2361,6 +2435,12 @@ struct PyBufGuard {
             PyBuffer_Release(&view);
             has_pybuf = false;
             PyErr_SetString(PyExc_TypeError, "buffer format/itemsize mismatch for @jit parameter");
+            return false;
+        }
+        if (view.len > 0 && (reinterpret_cast<std::uintptr_t>(view.buf) % alignof(T)) != 0) {
+            PyBuffer_Release(&view);
+            has_pybuf = false;
+            PyErr_SetString(PyExc_BufferError, "misaligned buffer memory for @jit parameter");
             return false;
         }
         span = BufSpan<T>{

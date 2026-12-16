@@ -177,4 +177,21 @@ TEST(StdKernelsLexer, LexSpAsciiValidCrlfAndErrorRejection) {
     }
 }
 
+TEST(StdKernelsAuditRound1, ZeroModGuardAndNanLowerBound) {
+    // mod == 0 must never divide by zero (SIGFPE / UB).
+    EXPECT_EQ(sp::std_k::mulmod_u64(123, 456, 0ULL), 0ULL);
+    EXPECT_EQ(sp::std_k::powmod_u64(2, 10, 0ULL), 0ULL);
+
+    // lower_bound_f64(NaN) matches sort_f64 tail-partitioning.
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> vals = {3.0, qnan, -1.0, 2.0, qnan, 0.5};
+    sp::std_k::sort_f64(vals);
+    EXPECT_EQ(sp::std_k::lower_bound_f64(vals, qnan), 4);
+    EXPECT_EQ(sp::std_k::lower_bound_f64(vals, 2.0), 2);
+    EXPECT_EQ(sp::std_k::lower_bound_f64(vals, 99.0), 4);
+
+    std::vector<double> finite_only = {1.0, 2.0, 3.0};
+    EXPECT_EQ(sp::std_k::lower_bound_f64(finite_only, qnan), 3);
+}
+
 }  // namespace

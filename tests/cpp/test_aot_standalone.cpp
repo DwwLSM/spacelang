@@ -313,4 +313,83 @@ TEST(AotStandaloneM2, UnboxedTypedBuffersAndLocalListHelpers) {
     EXPECT_EQ(sp::buf_len(vec), 0);
 }
 
+TEST(AotStandaloneAuditRound1, ExceptionSafeSortHashabilityNanDeepChainAndClosureSelfDrop) {
+    // 1. Exception-safe list.sort() must leave items untouched when compare_values throws mid-sort.
+    sp::Value mixed = sp::make_list({
+        sp::Value::from_int(3),
+        sp::Value::from_int(1),
+        sp::make_str("boom"),
+        sp::Value::from_int(2),
+    });
+    EXPECT_THROW(sp::call_method(mixed, "sort", {}), sp::Error);
+    ASSERT_EQ(sp::length_of(mixed), 4u);
+    EXPECT_EQ(sp::as_i64(sp::index_get(mixed, sp::Value::from_int(0))), 3);
+    EXPECT_EQ(sp::as_i64(sp::index_get(mixed, sp::Value::from_int(1))), 1);
+    EXPECT_EQ(sp::as_str(sp::index_get(mixed, sp::Value::from_int(2))).text, "boom");
+    EXPECT_EQ(sp::as_i64(sp::index_get(mixed, sp::Value::from_int(3))), 2);
+
+    // 2. Dict/Set reject unhashable mutable keys and handle NaN keys without unbounded duplicates.
+    sp::Value d = sp::make_dict();
+    sp::Value s = sp::make_set();
+    sp::Value bad_list = sp::make_list({sp::Value::from_int(1)});
+    sp::Value bad_tup = sp::make_tuple({bad_list});
+    EXPECT_THROW(sp::dict_set_val(d, bad_list, sp::Value::from_int(1)), sp::Error);
+    EXPECT_THROW(sp::dict_set_val(d, bad_tup, sp::Value::from_int(1)), sp::Error);
+    EXPECT_THROW(sp::set_add(sp::as_set(s), bad_list), sp::Error);
+    EXPECT_THROW(sp::set_contains(sp::as_set(s), bad_list), sp::Error);
+
+    const sp::Value nan_v = sp::Value::from_float(std::numeric_limits<double>::quiet_NaN());
+    sp::dict_set_val(d, nan_v, sp::Value::from_int(77));
+    ASSERT_EQ(sp::dict_find(sp::as_dict(d), nan_v) != nullptr, true);
+    EXPECT_EQ(sp::as_i64(*sp::dict_find(sp::as_dict(d), nan_v)), 77);
+    sp::dict_set_val(d, nan_v, sp::Value::from_int(88));
+    EXPECT_EQ(sp::length_of(d), 1u);
+    EXPECT_EQ(sp::as_i64(*sp::dict_find(sp::as_dict(d), nan_v)), 88);
+
+    sp::set_add(sp::as_set(s), nan_v);
+    sp::set_add(sp::as_set(s), nan_v);
+    EXPECT_EQ(sp::length_of(s), 1u);
+    EXPECT_TRUE(sp::set_contains(sp::as_set(s), nan_v));
+
+    // 3. NaN `is` NaN (op 14) and int() 64-bit base validation & missing args throw sp::Error.
+    EXPECT_TRUE(sp::truthy(sp::binop(14, nan_v, nan_v)));
+    EXPECT_FALSE(sp::truthy(sp::binop(15, nan_v, nan_v)));
+    EXPECT_THROW(sp::builtin_int({sp::make_str("10"), sp::Value::from_int(1LL << 32)}), sp::Error);
+    EXPECT_THROW(sp::call_builtin(17, {}), sp::Error);
+    {
+        auto arr = sp::make_int_array_rc_fill(2, 5);
+        auto vw = sp::make_rc<sp::IntViewObj>(arr, 0, 2);
+        sp::Value vval = sp::Value::from_obj(sp::Tag::IntView, std::move(vw));
+        EXPECT_THROW(sp::call_method(vval, "fill", {}), sp::Error);
+    }
+
+    // 4. Deep acyclic chain destruction must not overflow the C stack.
+    {
+        sp::Value head = sp::Value::from_int(0);
+        for (int i = 0; i < 60000; ++i) {
+            head = sp::make_list({std::move(head)});
+        }
+        head = sp::Value::nil();
+    }
+
+    // 5. Closure dropping its own last external reference mid-call must NOT UAF `fn.cells`.
+    {
+        static sp::Value holder;
+        holder = sp::make_list();
+        sp::Value cell = sp::make_cell();
+        sp::as_cell(cell).value = sp::Value::from_int(12345);
+        sp::as_cell(cell).initialized = true;
+        auto self_drop_tramp = [](const std::vector<sp::Value>&, const std::vector<sp::Value>& cells) -> sp::Value {
+            // Clear the only external container holding the closure while executing!
+            sp::as_list(holder).items.clear();
+            return sp::cell_get(cells[0]);
+        };
+        sp::Value cl = sp::make_closure_legacy(self_drop_tramp, {cell}, 0);
+        sp::as_list(holder).items.push_back(std::move(cl));
+        sp::Value out = sp::call_obj(sp::as_list(holder).items[0], {});
+        EXPECT_EQ(sp::as_i64(out), 12345);
+        holder = sp::Value::nil();
+    }
+}
+
 }  // namespace

@@ -14,9 +14,9 @@
 //   Ownership & Boundaries:
 //     - Every `TypedViewObj<T>` holds a strong reference to its `owner`
 //       `TypedArrayObj<T>` and decrements `owner->export_count` in `tp_dealloc`.
-//     - Exports versioned `SpStdCAPI` (`SPACELANG_STD_CAPI_VERSION == 1`) via
-//       `PyCapsule` `_C_API` for ~2 ns `@spacelang.jit` unboxing across DLL/.so
-//       boundaries without cross-linking extension binaries.
+//     - Exports versioned `SpStdCAPI` (`SPACELANG_STD_CAPI_VERSION == 2`) via
+//       `PyCapsule` `_C_API` for ~2 ns `@spacelang.jit` unboxing and scoped
+//       `acquire_export`/`release_export` locks across DLL/.so boundaries.
 //   Concurrency & Complexity:
 //     - All CPython object operations execute under the GIL (`O(1)` view/buffer
 //       export, `O(n)` slice reductions via `sp::std_k` C++20 `std::span` kernels).
@@ -24,9 +24,10 @@
 //     - Why keep `SpStdCAPI` on raw C pointers (`T**`, `Py_ssize_t*`) instead of
 //       `std::span`? ABI stability across independently compiled `@jit` modules
 //       and C++ compilers; `std::span` is constructed immediately inside each TU.
-//     - Why raw CPython `PyTypeObject` + `METH_FASTCALL` instead of pybind11?
-//       Zero-overhead ~2 ns `Py_TYPE(obj) == capi->*_type` checks and exact
-//       CPython `bf_getbuffer`/`bf_releasebuffer` `export_count` control.
+//     - Why static `PyTypeObject`s + single-phase init instead of PEP 489/684
+//       per-interpreter heap types? Keeps ~2 ns `Py_TYPE(obj) == capi->*_type`
+//       pointer-identity checks ABI-simple for `@jit` modules; PEP 684 sub-
+//       interpreter isolation is intentionally deferred to a dedicated future PR.
 // =============================================================================
 
 #define PY_SSIZE_T_CLEAN
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <new>
 #include <span>
@@ -91,6 +93,9 @@ inline bool py_to_u64(PyObject* obj, std::uint64_t& out) noexcept {
         const int cmp = zero ? PyObject_RichCompareBool(idx, zero, Py_LT) : -1;
         Py_XDECREF(zero);
         Py_DECREF(idx);
+        if (cmp < 0) {
+            return false;
+        }
         if (cmp == 1) {
             PyErr_SetString(PyExc_ValueError, "expected a non-negative integer");
         } else {
@@ -264,6 +269,11 @@ TypedArrayObj<T>* alloc_array(std::size_t n = 0, T fill_val = Traits<T>::zero())
         Py_DECREF(self);
         PyErr_NoMemory();
         return nullptr;
+    } catch (const std::length_error&) {
+        self->initialized = false;
+        Py_DECREF(self);
+        PyErr_NoMemory();
+        return nullptr;
     }
     return self;
 }
@@ -388,7 +398,11 @@ bool append_from_iterable(std::vector<T>& dst, PyObject* iterable) {
     if (extract_slice<T>(iterable, src_ptr, src_len)) {
         try {
             if (src_len > 0) {
-                if (src_ptr >= dst.data() && src_ptr < dst.data() + dst.size()) {
+                const T* dst_begin = dst.data();
+                const T* dst_end = dst_begin + dst.size();
+                if (!dst.empty()
+                    && std::greater_equal<const T*>{}(src_ptr, dst_begin)
+                    && std::less<const T*>{}(src_ptr, dst_end)) {
                     // Self-extend snapshot
                     std::vector<T> copy(src_ptr, src_ptr + src_len);
                     dst.insert(dst.end(), copy.begin(), copy.end());
@@ -398,6 +412,9 @@ bool append_from_iterable(std::vector<T>& dst, PyObject* iterable) {
             }
             return true;
         } catch (const std::bad_alloc&) {
+            PyErr_NoMemory();
+            return false;
+        } catch (const std::length_error&) {
             PyErr_NoMemory();
             return false;
         }
@@ -427,27 +444,40 @@ bool append_from_iterable(std::vector<T>& dst, PyObject* iterable) {
             }
         }
     }
-    // Fast path: list / tuple
+    // Fast path: list (re-check length and pin strong ref each iteration against re-entrant __index__/__float__).
     if (PyList_CheckExact(iterable)) {
-        const Py_ssize_t n = PyList_GET_SIZE(iterable);
         std::vector<T> staged;
         try {
-            staged.reserve(static_cast<std::size_t>(n));
+            staged.reserve(static_cast<std::size_t>(PyList_GET_SIZE(iterable)));
         } catch (const std::bad_alloc&) {
             PyErr_NoMemory();
             return false;
+        } catch (const std::length_error&) {
+            PyErr_NoMemory();
+            return false;
         }
-        for (Py_ssize_t i = 0; i < n; ++i) {
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(iterable); ++i) {
+            PyObject* elem = Py_NewRef(PyList_GET_ITEM(iterable, i));
             T val{};
-            if (!Traits<T>::from_py(PyList_GET_ITEM(iterable, i), val)) {
+            const bool ok = Traits<T>::from_py(elem, val);
+            Py_DECREF(elem);
+            if (!ok) {
                 return false;
             }
-            staged.push_back(val);
+            try {
+                staged.push_back(val);
+            } catch (const std::bad_alloc&) {
+                PyErr_NoMemory();
+                return false;
+            }
         }
         try {
             dst.insert(dst.end(), staged.begin(), staged.end());
             return true;
         } catch (const std::bad_alloc&) {
+            PyErr_NoMemory();
+            return false;
+        } catch (const std::length_error&) {
             PyErr_NoMemory();
             return false;
         }
@@ -557,12 +587,13 @@ PyObject* array_sq_item(PyObject* obj, Py_ssize_t idx) {
 template <typename T>
 PyObject* array_mp_subscript(PyObject* obj, PyObject* key) {
     auto* self = reinterpret_cast<TypedArrayObj<T>*>(obj);
-    const Py_ssize_t n = static_cast<Py_ssize_t>(self->data.size());
     if (PyIndex_Check(key)) {
         Py_ssize_t idx = PyNumber_AsSsize_t(key, PyExc_IndexError);
         if (idx == -1 && PyErr_Occurred()) {
             return nullptr;
         }
+        // Read live size AFTER PyNumber_AsSsize_t (re-entrant __index__ may resize self).
+        const Py_ssize_t n = static_cast<Py_ssize_t>(self->data.size());
         if (!normalize_index(idx, n)) {
             return nullptr;
         }
@@ -573,11 +604,16 @@ PyObject* array_mp_subscript(PyObject* obj, PyObject* key) {
         if (PySlice_Unpack(key, &start, &stop, &step) < 0) {
             return nullptr;
         }
+        // Read live size AFTER PySlice_Unpack (re-entrant __index__ may resize self).
+        const Py_ssize_t n = static_cast<Py_ssize_t>(self->data.size());
         slicelength = PySlice_AdjustIndices(n, &start, &stop, step);
         std::vector<T> out;
         try {
             out.reserve(static_cast<std::size_t>(slicelength));
         } catch (const std::bad_alloc&) {
+            PyErr_NoMemory();
+            return nullptr;
+        } catch (const std::length_error&) {
             PyErr_NoMemory();
             return nullptr;
         }
@@ -593,7 +629,6 @@ PyObject* array_mp_subscript(PyObject* obj, PyObject* key) {
 template <typename T>
 int array_mp_ass_subscript(PyObject* obj, PyObject* key, PyObject* value) {
     auto* self = reinterpret_cast<TypedArrayObj<T>*>(obj);
-    const Py_ssize_t n = static_cast<Py_ssize_t>(self->data.size());
     if (value == nullptr) {
         PyErr_SetString(PyExc_TypeError, "item deletion is not supported; use pop() or resize()");
         return -1;
@@ -603,11 +638,13 @@ int array_mp_ass_subscript(PyObject* obj, PyObject* key, PyObject* value) {
         if (idx == -1 && PyErr_Occurred()) {
             return -1;
         }
-        if (!normalize_index(idx, n)) {
-            return -1;
-        }
         T val{};
         if (!Traits<T>::from_py(value, val)) {
+            return -1;
+        }
+        // Read live size AFTER all Python conversions (re-entrant callbacks may resize self).
+        const Py_ssize_t n = static_cast<Py_ssize_t>(self->data.size());
+        if (!normalize_index(idx, n)) {
             return -1;
         }
         self->data[static_cast<std::size_t>(idx)] = val;
@@ -618,11 +655,13 @@ int array_mp_ass_subscript(PyObject* obj, PyObject* key, PyObject* value) {
         if (PySlice_Unpack(key, &start, &stop, &step) < 0) {
             return -1;
         }
-        slicelength = PySlice_AdjustIndices(n, &start, &stop, step);
         std::vector<T> incoming;
         if (!append_from_iterable<T>(incoming, value)) {
             return -1;
         }
+        // Read live size & adjust indices AFTER PySlice_Unpack and iterable consumption.
+        const Py_ssize_t n = static_cast<Py_ssize_t>(self->data.size());
+        slicelength = PySlice_AdjustIndices(n, &start, &stop, step);
         if (step != 1) {
             if (static_cast<Py_ssize_t>(incoming.size()) != slicelength) {
                 PyErr_SetString(PyExc_ValueError, "attempt to assign sequence of wrong size to extended slice");
@@ -641,6 +680,9 @@ int array_mp_ass_subscript(PyObject* obj, PyObject* key, PyObject* value) {
                 self->data.erase(self->data.begin() + start, self->data.begin() + stop);
                 self->data.insert(self->data.begin() + start, incoming.begin(), incoming.end());
             } catch (const std::bad_alloc&) {
+                PyErr_NoMemory();
+                return -1;
+            } catch (const std::length_error&) {
                 PyErr_NoMemory();
                 return -1;
             }
@@ -676,7 +718,12 @@ int array_getbuffer(PyObject* obj, Py_buffer* view, int flags) {
     }
     if ((flags & PyBUF_ND) == PyBUF_ND) {
         view->ndim = 1;
-        auto* shape_arr = new Py_ssize_t[2]{n, itemsize};
+        auto* shape_arr = new (std::nothrow) Py_ssize_t[2]{n, itemsize};
+        if (shape_arr == nullptr) {
+            Py_CLEAR(view->obj);
+            PyErr_NoMemory();
+            return -1;
+        }
         view->internal = shape_arr;
         view->shape = &shape_arr[0];
         if ((flags & PyBUF_STRIDES) == PyBUF_STRIDES) {
@@ -742,13 +789,21 @@ PyObject* slice_repr_impl(const char* kind_name, const T* data, Py_ssize_t n) {
         if (i > 0) out += ", ";
         if constexpr (std::is_same_v<T, double>) {
             PyObject* p = PyFloat_FromDouble(data[i]);
-            PyObject* r = p ? PyObject_Repr(p) : nullptr;
-            if (r) {
-                const char* cs = PyUnicode_AsUTF8(r);
-                if (cs) out += cs;
-                Py_DECREF(r);
+            if (p == nullptr) {
+                return nullptr;
             }
-            Py_XDECREF(p);
+            PyObject* r = PyObject_Repr(p);
+            Py_DECREF(p);
+            if (r == nullptr) {
+                return nullptr;
+            }
+            const char* cs = PyUnicode_AsUTF8(r);
+            if (cs == nullptr) {
+                Py_DECREF(r);
+                return nullptr;
+            }
+            out += cs;
+            Py_DECREF(r);
         } else {
             out += std::to_string(data[i]);
         }
@@ -769,16 +824,20 @@ PyObject* array_repr(PyObject* obj) {
 template <typename T>
 PyObject* array_append(PyObject* obj, PyObject* arg) {
     auto* self = reinterpret_cast<TypedArrayObj<T>*>(obj);
-    if (!check_not_exported(self->export_count)) {
-        return nullptr;
-    }
     T val{};
     if (!Traits<T>::from_py(arg, val)) {
+        return nullptr;
+    }
+    // Check export_count AFTER argument conversion (re-entrant __index__/__float__ may export self).
+    if (!check_not_exported(self->export_count)) {
         return nullptr;
     }
     try {
         self->data.push_back(val);
     } catch (const std::bad_alloc&) {
+        PyErr_NoMemory();
+        return nullptr;
+    } catch (const std::length_error&) {
         PyErr_NoMemory();
         return nullptr;
     }
@@ -788,10 +847,21 @@ PyObject* array_append(PyObject* obj, PyObject* arg) {
 template <typename T>
 PyObject* array_extend(PyObject* obj, PyObject* arg) {
     auto* self = reinterpret_cast<TypedArrayObj<T>*>(obj);
+    // Stage iterable completely before checking export_count or mutating self->data.
+    std::vector<T> staged;
+    if (!append_from_iterable<T>(staged, arg)) {
+        return nullptr;
+    }
     if (!check_not_exported(self->export_count)) {
         return nullptr;
     }
-    if (!append_from_iterable<T>(self->data, arg)) {
+    try {
+        self->data.insert(self->data.end(), staged.begin(), staged.end());
+    } catch (const std::bad_alloc&) {
+        PyErr_NoMemory();
+        return nullptr;
+    } catch (const std::length_error&) {
+        PyErr_NoMemory();
         return nullptr;
     }
     Py_RETURN_NONE;
@@ -804,6 +874,14 @@ PyObject* array_pop(PyObject* obj, PyObject* const* args, Py_ssize_t nargs) {
         PyErr_SetString(PyExc_TypeError, "pop() takes at most 1 argument");
         return nullptr;
     }
+    Py_ssize_t raw_idx = -1;
+    if (nargs == 1) {
+        raw_idx = PyNumber_AsSsize_t(args[0], PyExc_IndexError);
+        if (raw_idx == -1 && PyErr_Occurred()) {
+            return nullptr;
+        }
+    }
+    // Check export_count and live size AFTER PyNumber_AsSsize_t (re-entrant __index__ may mutate/export self).
     if (!check_not_exported(self->export_count)) {
         return nullptr;
     }
@@ -812,15 +890,9 @@ PyObject* array_pop(PyObject* obj, PyObject* const* args, Py_ssize_t nargs) {
         PyErr_SetString(PyExc_IndexError, "pop from empty array");
         return nullptr;
     }
-    Py_ssize_t idx = n - 1;
-    if (nargs == 1) {
-        idx = PyNumber_AsSsize_t(args[0], PyExc_IndexError);
-        if (idx == -1 && PyErr_Occurred()) {
-            return nullptr;
-        }
-        if (!normalize_index(idx, n)) {
-            return nullptr;
-        }
+    Py_ssize_t idx = (nargs == 1) ? raw_idx : (n - 1);
+    if (!normalize_index(idx, n)) {
+        return nullptr;
     }
     const T val = self->data[static_cast<std::size_t>(idx)];
     self->data.erase(self->data.begin() + idx);
@@ -844,9 +916,6 @@ PyObject* array_resize(PyObject* obj, PyObject* const* args, Py_ssize_t nargs) {
         PyErr_SetString(PyExc_TypeError, "resize() expects 1 or 2 arguments");
         return nullptr;
     }
-    if (!check_not_exported(self->export_count)) {
-        return nullptr;
-    }
     Py_ssize_t new_n = PyNumber_AsSsize_t(args[0], PyExc_OverflowError);
     if (new_n == -1 && PyErr_Occurred()) {
         return nullptr;
@@ -859,9 +928,16 @@ PyObject* array_resize(PyObject* obj, PyObject* const* args, Py_ssize_t nargs) {
     if (nargs == 2 && !Traits<T>::from_py(args[1], fill_val)) {
         return nullptr;
     }
+    // Check export_count AFTER all Python conversions (re-entrant callbacks may export self).
+    if (!check_not_exported(self->export_count)) {
+        return nullptr;
+    }
     try {
         self->data.resize(static_cast<std::size_t>(new_n), fill_val);
     } catch (const std::bad_alloc&) {
+        PyErr_NoMemory();
+        return nullptr;
+    } catch (const std::length_error&) {
         PyErr_NoMemory();
         return nullptr;
     }
@@ -1043,7 +1119,12 @@ int view_getbuffer(PyObject* obj, Py_buffer* view, int flags) {
     }
     if ((flags & PyBUF_ND) == PyBUF_ND) {
         view->ndim = 1;
-        auto* shape_arr = new Py_ssize_t[2]{v->length, itemsize};
+        auto* shape_arr = new (std::nothrow) Py_ssize_t[2]{v->length, itemsize};
+        if (shape_arr == nullptr) {
+            Py_CLEAR(view->obj);
+            PyErr_NoMemory();
+            return -1;
+        }
         view->internal = shape_arr;
         view->shape = &shape_arr[0];
         if ((flags & PyBUF_STRIDES) == PyBUF_STRIDES) {
@@ -1345,6 +1426,9 @@ void init_type_objects() noexcept {
 // ------------------------------------------------------------------ PyCapsule C-API Export
 
 int capi_int_data(PyObject* obj, std::int64_t** out_ptr, Py_ssize_t* out_len) {
+    if (obj == nullptr || out_ptr == nullptr || out_len == nullptr) {
+        return 0;
+    }
     std::int64_t* p = nullptr;
     Py_ssize_t n = 0;
     if (!extract_slice<std::int64_t>(obj, p, n)) {
@@ -1356,6 +1440,9 @@ int capi_int_data(PyObject* obj, std::int64_t** out_ptr, Py_ssize_t* out_len) {
 }
 
 int capi_float_data(PyObject* obj, double** out_ptr, Py_ssize_t* out_len) {
+    if (obj == nullptr || out_ptr == nullptr || out_len == nullptr) {
+        return 0;
+    }
     double* p = nullptr;
     Py_ssize_t n = 0;
     if (!extract_slice<double>(obj, p, n)) {
@@ -1367,6 +1454,9 @@ int capi_float_data(PyObject* obj, double** out_ptr, Py_ssize_t* out_len) {
 }
 
 int capi_byte_data(PyObject* obj, std::uint8_t** out_ptr, Py_ssize_t* out_len) {
+    if (obj == nullptr || out_ptr == nullptr || out_len == nullptr) {
+        return 0;
+    }
     std::uint8_t* p = nullptr;
     Py_ssize_t n = 0;
     if (!extract_slice<std::uint8_t>(obj, p, n)) {
@@ -1378,18 +1468,91 @@ int capi_byte_data(PyObject* obj, std::uint8_t** out_ptr, Py_ssize_t* out_len) {
 }
 
 Py_ssize_t capi_export_count(PyObject* obj) {
+    if (obj == nullptr) return -1;
     PyTypeObject* tp = Py_TYPE(obj);
     if (tp == &IntArrayType) return reinterpret_cast<IntArrayObj*>(obj)->export_count;
     if (tp == &FloatArrayType) return reinterpret_cast<FloatArrayObj*>(obj)->export_count;
     if (tp == &ByteBufferType) return reinterpret_cast<ByteBufferObj*>(obj)->export_count;
-    if (tp == &IntViewType) return reinterpret_cast<IntViewObj*>(obj)->owner->export_count;
-    if (tp == &FloatViewType) return reinterpret_cast<FloatViewObj*>(obj)->owner->export_count;
-    if (tp == &ByteViewType) return reinterpret_cast<ByteViewObj*>(obj)->owner->export_count;
+    if (tp == &IntViewType) {
+        auto* owner = reinterpret_cast<IntViewObj*>(obj)->owner;
+        return owner ? owner->export_count : -1;
+    }
+    if (tp == &FloatViewType) {
+        auto* owner = reinterpret_cast<FloatViewObj*>(obj)->owner;
+        return owner ? owner->export_count : -1;
+    }
+    if (tp == &ByteViewType) {
+        auto* owner = reinterpret_cast<ByteViewObj*>(obj)->owner;
+        return owner ? owner->export_count : -1;
+    }
     return -1;
+}
+
+int capi_acquire_export(PyObject* obj) {
+    if (obj == nullptr) return 0;
+    PyTypeObject* tp = Py_TYPE(obj);
+    if (tp == &IntArrayType) { reinterpret_cast<IntArrayObj*>(obj)->export_count += 1; return 1; }
+    if (tp == &FloatArrayType) { reinterpret_cast<FloatArrayObj*>(obj)->export_count += 1; return 1; }
+    if (tp == &ByteBufferType) { reinterpret_cast<ByteBufferObj*>(obj)->export_count += 1; return 1; }
+    if (tp == &IntViewType) {
+        auto* owner = reinterpret_cast<IntViewObj*>(obj)->owner;
+        if (owner == nullptr) return 0;
+        owner->export_count += 1;
+        return 1;
+    }
+    if (tp == &FloatViewType) {
+        auto* owner = reinterpret_cast<FloatViewObj*>(obj)->owner;
+        if (owner == nullptr) return 0;
+        owner->export_count += 1;
+        return 1;
+    }
+    if (tp == &ByteViewType) {
+        auto* owner = reinterpret_cast<ByteViewObj*>(obj)->owner;
+        if (owner == nullptr) return 0;
+        owner->export_count += 1;
+        return 1;
+    }
+    return 0;
+}
+
+void capi_release_export(PyObject* obj) {
+    if (obj == nullptr) return;
+    PyTypeObject* tp = Py_TYPE(obj);
+    if (tp == &IntArrayType) {
+        auto& ec = reinterpret_cast<IntArrayObj*>(obj)->export_count;
+        if (ec > 0) ec -= 1;
+        return;
+    }
+    if (tp == &FloatArrayType) {
+        auto& ec = reinterpret_cast<FloatArrayObj*>(obj)->export_count;
+        if (ec > 0) ec -= 1;
+        return;
+    }
+    if (tp == &ByteBufferType) {
+        auto& ec = reinterpret_cast<ByteBufferObj*>(obj)->export_count;
+        if (ec > 0) ec -= 1;
+        return;
+    }
+    if (tp == &IntViewType) {
+        auto* owner = reinterpret_cast<IntViewObj*>(obj)->owner;
+        if (owner != nullptr && owner->export_count > 0) owner->export_count -= 1;
+        return;
+    }
+    if (tp == &FloatViewType) {
+        auto* owner = reinterpret_cast<FloatViewObj*>(obj)->owner;
+        if (owner != nullptr && owner->export_count > 0) owner->export_count -= 1;
+        return;
+    }
+    if (tp == &ByteViewType) {
+        auto* owner = reinterpret_cast<ByteViewObj*>(obj)->owner;
+        if (owner != nullptr && owner->export_count > 0) owner->export_count -= 1;
+        return;
+    }
 }
 
 SpStdCAPI g_std_capi = {
     SPACELANG_STD_CAPI_VERSION,
+    sizeof(SpStdCAPI),
     &IntArrayType,
     &FloatArrayType,
     &ByteBufferType,
@@ -1400,26 +1563,56 @@ SpStdCAPI g_std_capi = {
     &capi_float_data,
     &capi_byte_data,
     &capi_export_count,
+    &capi_acquire_export,
+    &capi_release_export,
 };
 
 // ------------------------------------------------------------------ Module-Level Functions
 
-template <typename T>
-PyObject* make_clamped_view(TypedArrayObj<T>* owner, Py_ssize_t base_off, Py_ssize_t base_len,
-                            PyObject* start_obj, PyObject* stop_obj) {
-    Py_ssize_t start = 0;
-    Py_ssize_t stop = base_len;
+inline bool parse_view_bounds(
+    PyObject* start_obj,
+    PyObject* stop_obj,
+    bool& has_start,
+    Py_ssize_t& raw_start,
+    bool& has_stop,
+    Py_ssize_t& raw_stop
+) {
+    has_start = false;
+    raw_start = 0;
+    has_stop = false;
+    raw_stop = 0;
     if (start_obj != nullptr && start_obj != Py_None) {
-        start = PyNumber_AsSsize_t(start_obj, PyExc_OverflowError);
-        if (start == -1 && PyErr_Occurred()) return nullptr;
+        // nullptr clamps out-of-range integers to PY_SSIZE_T_MIN/MAX, matching Python slice clamping.
+        raw_start = PyNumber_AsSsize_t(start_obj, nullptr);
+        if (raw_start == -1 && PyErr_Occurred()) return false;
+        has_start = true;
     }
     if (stop_obj != nullptr && stop_obj != Py_None) {
-        stop = PyNumber_AsSsize_t(stop_obj, PyExc_OverflowError);
-        if (stop == -1 && PyErr_Occurred()) return nullptr;
+        raw_stop = PyNumber_AsSsize_t(stop_obj, nullptr);
+        if (raw_stop == -1 && PyErr_Occurred()) return false;
+        has_stop = true;
     }
-    if (start < 0) start += base_len;
-    if (stop < 0) stop += base_len;
-    if (start < 0) start = 0;
+    return true;
+}
+
+template <typename T>
+PyObject* make_clamped_view_from_parsed(
+    TypedArrayObj<T>* owner,
+    Py_ssize_t base_off,
+    Py_ssize_t base_len,
+    bool has_start,
+    Py_ssize_t raw_start,
+    bool has_stop,
+    Py_ssize_t raw_stop
+) {
+    Py_ssize_t start = has_start ? raw_start : 0;
+    Py_ssize_t stop = has_stop ? raw_stop : base_len;
+    if (start < 0) {
+        start = (start < -base_len) ? 0 : (start + base_len);
+    }
+    if (stop < 0) {
+        stop = (stop < -base_len) ? 0 : (stop + base_len);
+    }
     if (start > base_len) start = base_len;
     if (stop < start) stop = start;
     if (stop > base_len) stop = base_len;
@@ -1432,35 +1625,54 @@ PyObject* fn_view(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
         return nullptr;
     }
     PyObject* src = args[0];
+    PyTypeObject* tp = Py_TYPE(src);
+    if (tp != &IntArrayType && tp != &FloatArrayType && tp != &ByteBufferType
+        && tp != &IntViewType && tp != &FloatViewType && tp != &ByteViewType) {
+        PyErr_SetString(PyExc_TypeError, "view() expects IntArray, FloatArray, ByteBuffer, or view");
+        return nullptr;
+    }
     PyObject* start_obj = nargs >= 2 ? args[1] : nullptr;
     PyObject* stop_obj = nargs >= 3 ? args[2] : nullptr;
-    PyTypeObject* tp = Py_TYPE(src);
+    bool has_start = false, has_stop = false;
+    Py_ssize_t raw_start = 0, raw_stop = 0;
+    // Parse start/stop BEFORE reading live container length (re-entrant __index__ may shrink src).
+    if (!parse_view_bounds(start_obj, stop_obj, has_start, raw_start, has_stop, raw_stop)) {
+        return nullptr;
+    }
     if (tp == &IntArrayType) {
         auto* a = reinterpret_cast<IntArrayObj*>(src);
-        return make_clamped_view<std::int64_t>(a, 0, static_cast<Py_ssize_t>(a->data.size()), start_obj, stop_obj);
+        return make_clamped_view_from_parsed<std::int64_t>(
+            a, 0, static_cast<Py_ssize_t>(a->data.size()), has_start, raw_start, has_stop, raw_stop
+        );
     }
     if (tp == &FloatArrayType) {
         auto* a = reinterpret_cast<FloatArrayObj*>(src);
-        return make_clamped_view<double>(a, 0, static_cast<Py_ssize_t>(a->data.size()), start_obj, stop_obj);
+        return make_clamped_view_from_parsed<double>(
+            a, 0, static_cast<Py_ssize_t>(a->data.size()), has_start, raw_start, has_stop, raw_stop
+        );
     }
     if (tp == &ByteBufferType) {
         auto* a = reinterpret_cast<ByteBufferObj*>(src);
-        return make_clamped_view<std::uint8_t>(a, 0, static_cast<Py_ssize_t>(a->data.size()), start_obj, stop_obj);
+        return make_clamped_view_from_parsed<std::uint8_t>(
+            a, 0, static_cast<Py_ssize_t>(a->data.size()), has_start, raw_start, has_stop, raw_stop
+        );
     }
     if (tp == &IntViewType) {
         auto* v = reinterpret_cast<IntViewObj*>(src);
-        return make_clamped_view<std::int64_t>(v->owner, v->offset, v->length, start_obj, stop_obj);
+        return make_clamped_view_from_parsed<std::int64_t>(
+            v->owner, v->offset, v->length, has_start, raw_start, has_stop, raw_stop
+        );
     }
     if (tp == &FloatViewType) {
         auto* v = reinterpret_cast<FloatViewObj*>(src);
-        return make_clamped_view<double>(v->owner, v->offset, v->length, start_obj, stop_obj);
+        return make_clamped_view_from_parsed<double>(
+            v->owner, v->offset, v->length, has_start, raw_start, has_stop, raw_stop
+        );
     }
-    if (tp == &ByteViewType) {
-        auto* v = reinterpret_cast<ByteViewObj*>(src);
-        return make_clamped_view<std::uint8_t>(v->owner, v->offset, v->length, start_obj, stop_obj);
-    }
-    PyErr_SetString(PyExc_TypeError, "view() expects IntArray, FloatArray, ByteBuffer, or view");
-    return nullptr;
+    auto* v = reinterpret_cast<ByteViewObj*>(src);
+    return make_clamped_view_from_parsed<std::uint8_t>(
+        v->owner, v->offset, v->length, has_start, raw_start, has_stop, raw_stop
+    );
 }
 
 PyObject* fn_sum(PyObject*, PyObject* arg) {
@@ -1616,23 +1828,28 @@ PyObject* fn_lower_bound(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
         PyErr_SetString(PyExc_TypeError, "lower_bound(arr, target) expects 2 arguments");
         return nullptr;
     }
+    PyTypeObject* tp = Py_TYPE(args[0]);
     std::int64_t* pi = nullptr;
     double* pf = nullptr;
     std::uint8_t* pb = nullptr;
     Py_ssize_t n = 0;
-    if (extract_slice<std::int64_t>(args[0], pi, n)) {
+    // Convert target BEFORE extracting live data pointer/length (re-entrant __index__/__float__ may resize args[0]).
+    if (tp == &IntArrayType || tp == &IntViewType) {
         std::int64_t target = 0;
         if (!py_to_i64(args[1], target)) return nullptr;
+        extract_slice<std::int64_t>(args[0], pi, n);
         return PyLong_FromLongLong(sp::std_k::lower_bound_i64(std::span<const std::int64_t>{pi, static_cast<std::size_t>(n)}, target));
     }
-    if (extract_slice<double>(args[0], pf, n)) {
+    if (tp == &FloatArrayType || tp == &FloatViewType) {
         double target = 0.0;
         if (!py_to_f64(args[1], target)) return nullptr;
+        extract_slice<double>(args[0], pf, n);
         return PyLong_FromLongLong(sp::std_k::lower_bound_f64(std::span<const double>{pf, static_cast<std::size_t>(n)}, target));
     }
-    if (extract_slice<std::uint8_t>(args[0], pb, n)) {
+    if (tp == &ByteBufferType || tp == &ByteViewType) {
         std::uint8_t target = 0;
         if (!py_to_u8(args[1], target)) return nullptr;
+        extract_slice<std::uint8_t>(args[0], pb, n);
         const auto* it = std::lower_bound(pb, pb + n, target);
         return PyLong_FromSsize_t(it - pb);
     }
@@ -1669,25 +1886,30 @@ PyObject* fn_fill(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
         PyErr_SetString(PyExc_TypeError, "fill(arr, value) expects 2 arguments");
         return nullptr;
     }
+    PyTypeObject* tp = Py_TYPE(args[0]);
     std::int64_t* pi = nullptr;
     double* pf = nullptr;
     std::uint8_t* pb = nullptr;
     Py_ssize_t n = 0;
-    if (extract_slice<std::int64_t>(args[0], pi, n)) {
+    // Convert fill value BEFORE extracting live data pointer/length (re-entrant __index__/__float__ may resize args[0]).
+    if (tp == &IntArrayType || tp == &IntViewType) {
         std::int64_t val = 0;
         if (!py_to_i64(args[1], val)) return nullptr;
+        extract_slice<std::int64_t>(args[0], pi, n);
         sp::std_k::fill_i64(std::span{pi, static_cast<std::size_t>(n)}, val);
         Py_RETURN_NONE;
     }
-    if (extract_slice<double>(args[0], pf, n)) {
+    if (tp == &FloatArrayType || tp == &FloatViewType) {
         double val = 0.0;
         if (!py_to_f64(args[1], val)) return nullptr;
+        extract_slice<double>(args[0], pf, n);
         sp::std_k::fill_f64(std::span{pf, static_cast<std::size_t>(n)}, val);
         Py_RETURN_NONE;
     }
-    if (extract_slice<std::uint8_t>(args[0], pb, n)) {
+    if (tp == &ByteBufferType || tp == &ByteViewType) {
         std::uint8_t val = 0;
         if (!py_to_u8(args[1], val)) return nullptr;
+        extract_slice<std::uint8_t>(args[0], pb, n);
         sp::std_k::fill_u8(std::span{pb, static_cast<std::size_t>(n)}, val);
         Py_RETURN_NONE;
     }
@@ -1709,6 +1931,10 @@ PyObject* fn_popcount(PyObject*, PyObject* arg) {
         PyObject* zero = PyLong_FromLong(0);
         const int is_neg = zero ? PyObject_RichCompareBool(idx, zero, Py_LT) : -1;
         Py_XDECREF(zero);
+        if (is_neg < 0) {
+            Py_DECREF(idx);
+            return nullptr;
+        }
         if (is_neg == 1) {
             Py_DECREF(idx);
             PyErr_SetString(PyExc_ValueError, "popcount() requires a non-negative integer");
@@ -1812,6 +2038,9 @@ PyObject* fn_is_prime(PyObject*, PyObject* arg) {
         const int is_neg = zero ? PyObject_RichCompareBool(idx, zero, Py_LT) : -1;
         Py_XDECREF(zero);
         Py_DECREF(idx);
+        if (is_neg < 0) {
+            return nullptr;
+        }
         if (is_neg == 1) {
             Py_RETURN_FALSE;
         }
@@ -1914,21 +2143,25 @@ PyModuleDef std_module_def = {
 }  // namespace
 
 PyMODINIT_FUNC PyInit__spacelang_std(void) {
-    static bool types_initialized = false;
-    if (!types_initialized) {
+    static bool types_populated = false;
+    static bool type_ready_flags[10] = {};
+    if (!types_populated) {
         init_type_objects();
-        PyTypeObject* types[] = {
-            &IntArrayType, &FloatArrayType, &ByteBufferType,
-            &IntViewType, &FloatViewType, &ByteViewType,
-            &IntIterType, &FloatIterType, &ByteIterType,
-            &FastRngType,
-        };
-        for (PyTypeObject* tp : types) {
-            if (PyType_Ready(tp) < 0) {
+        types_populated = true;
+    }
+    PyTypeObject* types[10] = {
+        &IntArrayType, &FloatArrayType, &ByteBufferType,
+        &IntViewType, &FloatViewType, &ByteViewType,
+        &IntIterType, &FloatIterType, &ByteIterType,
+        &FastRngType,
+    };
+    for (std::size_t i = 0; i < 10; ++i) {
+        if (!type_ready_flags[i]) {
+            if (PyType_Ready(types[i]) < 0) {
                 return nullptr;
             }
+            type_ready_flags[i] = true;
         }
-        types_initialized = true;
     }
     PyObject* mod = PyModule_Create(&std_module_def);
     if (mod == nullptr) {

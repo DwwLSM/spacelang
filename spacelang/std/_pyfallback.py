@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import builtins
 import math
 import operator
 from typing import Any, Iterable
@@ -106,7 +107,8 @@ class _BaseTypedArray:
             self._data[start:stop] = incoming
             return
         idx = operator.index(key)
-        self._data[idx] = self._coerce(value)
+        coerced = self._coerce(value)
+        self._data[idx] = coerced
 
     def __eq__(self, other: object) -> Any:
         if isinstance(other, (type(self), self._view_cls)):
@@ -122,35 +124,37 @@ class _BaseTypedArray:
         return f"{self._kind_name}([{shown}])"
 
     def append(self, value: Any) -> None:
+        val = self._coerce(value)
         _check_not_exported(self._export_count)
-        self._data.append(self._coerce(value))
+        self._data.append(val)
 
     def extend(self, iterable: Iterable[Any]) -> None:
-        _check_not_exported(self._export_count)
         if iterable is self:
             staged = list(self._data)
         elif isinstance(iterable, _BaseTypedView) and iterable._owner is self:
             staged = iterable.to_list()
         else:
             staged = [self._coerce(x) for x in iterable]
+        _check_not_exported(self._export_count)
         self._data.extend(staged)
 
     def pop(self, index: int = -1) -> Any:
+        idx = operator.index(index)
         _check_not_exported(self._export_count)
         if not self._data:
             raise IndexError("pop from empty array")
-        return self._data.pop(operator.index(index))
+        return self._data.pop(idx)
 
     def clear(self) -> None:
         _check_not_exported(self._export_count)
         self._data.clear()
 
     def resize(self, new_len: int, fill_value: Any = None) -> None:
-        _check_not_exported(self._export_count)
         n = operator.index(new_len)
         if n < 0:
             raise ValueError("resize length must be non-negative")
         fv = self._zero if fill_value is None else self._coerce(fill_value)
+        _check_not_exported(self._export_count)
         cur = len(self._data)
         if n < cur:
             del self._data[n:]
@@ -226,7 +230,7 @@ class _BaseTypedView:
         return NotImplemented
 
     def __repr__(self) -> str:
-        items = self._owner._data[self._offset : self._offset + min(self._length, 16)]
+        items = self._owner._data[self._offset : self._offset + builtins.min(self._length, 16)]
         shown = ", ".join(repr(x) for x in items)
         if self._length > 16:
             shown += ", ..."
@@ -310,19 +314,25 @@ def _slice_items(arr: Any) -> tuple[str, list[Any]]:
 
 def view(arr: Any, start: int | None = 0, stop: int | None = None) -> _BaseTypedView:
     if isinstance(arr, _BaseTypedArray):
+        is_array = True
         owner = arr
-        base_off = 0
-        base_len = len(arr._data)
         vcls = arr._view_cls
     elif isinstance(arr, _BaseTypedView):
+        is_array = False
         owner = arr._owner
-        base_off = arr._offset
-        base_len = arr._length
         vcls = type(arr)
     else:
         raise TypeError("view() expects IntArray, FloatArray, ByteBuffer, or view")
-    s = 0 if start is None else operator.index(start)
-    e = base_len if stop is None else operator.index(stop)
+    s_raw = None if start is None else operator.index(start)
+    e_raw = None if stop is None else operator.index(stop)
+    if is_array:
+        base_off = 0
+        base_len = len(arr._data)
+    else:
+        base_off = arr._offset
+        base_len = arr._length
+    s = 0 if s_raw is None else s_raw
+    e = base_len if e_raw is None else e_raw
     if s < 0:
         s += base_len
     if e < 0:
@@ -423,10 +433,12 @@ def lower_bound(arr: Any, target: Any) -> int:
         return bisect.bisect_left(items, t)
     if kind == "f":
         tf = _to_f64(target)
+        t_nan = math.isnan(tf)
         lo, hi = 0, len(items)
         while lo < hi:
             mid = (lo + hi) >> 1
-            if items[mid] < tf:
+            v = items[mid]
+            if (not math.isnan(v)) if t_nan else (not math.isnan(v) and v < tf):
                 lo = mid + 1
             else:
                 hi = mid
