@@ -16,6 +16,14 @@
 //     - `BufSpan<T>::writable` is checked on every mutating buffer write/sort/fill
 //       (including `bounds_check=False` paths) so read-only PEP 3118 buffers
 //       never segfault on writes.
+//     - `BufSpan<T>` implements the full C++ Rule of Five with optional
+//       ownership (`owns_ref`) and caller-origin tracking (`caller_owned`):
+//       borrowed parameter spans incur zero refcount ops, owned local spans
+//       manage a strong `PyObject*` reference safely across copy/move/unwind.
+//     - `JitMutationGuard` isolates `thread_local` caller-buffer mutation state
+//       per `py_sp_jit_call` invocation; if `Int64OverflowFallback` is raised
+//       after any in-place write to a `caller_owned` buffer, `py_sp_jit_call`
+//       raises `OverflowError` instead of double-mutating via Python fallback.
 //   Ownership & Boundaries:
 //     - `PyBufGuard<T>` tries the ~2 ns `SpStdCAPI` `PyCapsule` fast path first
 //       (borrowed `PyObject*`, zero `Py_buffer` lock so `.append()` stays valid
@@ -1882,16 +1890,384 @@ inline std::int64_t as_i64_jit_checked(const Value& v) {
     return static_cast<std::int64_t>(out);
 }
 
+inline bool& tls_jit_caller_mutated() noexcept {
+    static thread_local bool flag = false;
+    return flag;
+}
+
+inline void note_buf_mutation(bool caller_owned) noexcept {
+    if (caller_owned) {
+        tls_jit_caller_mutated() = true;
+    }
+}
+
+inline bool jit_caller_mutated() noexcept {
+    return tls_jit_caller_mutated();
+}
+
+struct JitMutationGuard {
+    bool saved = false;
+    JitMutationGuard() noexcept : saved(tls_jit_caller_mutated()) {
+        tls_jit_caller_mutated() = false;
+    }
+    ~JitMutationGuard() noexcept {
+        tls_jit_caller_mutated() = saved;
+    }
+    JitMutationGuard(const JitMutationGuard&) = delete;
+    JitMutationGuard& operator=(const JitMutationGuard&) = delete;
+};
+
 template <typename T>
 struct BufSpan {
     T* ptr = nullptr;
     std::size_t len = 0;
     PyObject* py_obj = nullptr;
     bool writable = true;
+    bool owns_ref = false;
+    bool caller_owned = false;
+
+    BufSpan() noexcept = default;
+    BufSpan(
+        T* p,
+        std::size_t n,
+        PyObject* obj,
+        bool is_writable,
+        bool take_ownership = false,
+        bool is_caller_owned = false
+    ) noexcept
+        : ptr(p),
+          len(n),
+          py_obj(obj),
+          writable(is_writable),
+          owns_ref(take_ownership),
+          caller_owned(is_caller_owned) {}
+
+    // Complete Rule of Five: borrowed spans (`owns_ref == false`) do zero refcount ops;
+    // owned spans (`owns_ref == true`) manage a strong PyObject* reference safely.
+    BufSpan(const BufSpan& other) noexcept
+        : ptr(other.ptr),
+          len(other.len),
+          py_obj(other.py_obj),
+          writable(other.writable),
+          owns_ref(other.owns_ref),
+          caller_owned(other.caller_owned) {
+        if (owns_ref && py_obj != nullptr) {
+            Py_INCREF(py_obj);
+        }
+    }
+
+    BufSpan(BufSpan&& other) noexcept
+        : ptr(other.ptr),
+          len(other.len),
+          py_obj(other.py_obj),
+          writable(other.writable),
+          owns_ref(other.owns_ref),
+          caller_owned(other.caller_owned) {
+        other.ptr = nullptr;
+        other.len = 0;
+        other.py_obj = nullptr;
+        other.writable = true;
+        other.owns_ref = false;
+        other.caller_owned = false;
+    }
+
+    BufSpan& operator=(const BufSpan& other) noexcept {
+        if (this == &other) return *this;
+        if (py_obj == other.py_obj && owns_ref == other.owns_ref) {
+            ptr = other.ptr;
+            len = other.len;
+            writable = other.writable;
+            caller_owned = other.caller_owned;
+            return *this;
+        }
+        PyObject* old_owned = owns_ref ? py_obj : nullptr;
+        if (other.owns_ref && other.py_obj != nullptr) {
+            Py_INCREF(other.py_obj);
+        }
+        ptr = other.ptr;
+        len = other.len;
+        py_obj = other.py_obj;
+        writable = other.writable;
+        owns_ref = other.owns_ref;
+        caller_owned = other.caller_owned;
+        if (old_owned != nullptr && Py_IsInitialized()) {
+            Py_DECREF(old_owned);
+        }
+        return *this;
+    }
+
+    BufSpan& operator=(BufSpan&& other) noexcept {
+        if (this == &other) return *this;
+        PyObject* old_owned = owns_ref ? py_obj : nullptr;
+        ptr = other.ptr;
+        len = other.len;
+        py_obj = other.py_obj;
+        writable = other.writable;
+        owns_ref = other.owns_ref;
+        caller_owned = other.caller_owned;
+        other.ptr = nullptr;
+        other.len = 0;
+        other.py_obj = nullptr;
+        other.writable = true;
+        other.owns_ref = false;
+        other.caller_owned = false;
+        if (old_owned != nullptr && Py_IsInitialized()) {
+            Py_DECREF(old_owned);
+        }
+        return *this;
+    }
+
+    ~BufSpan() noexcept {
+        if (owns_ref && py_obj != nullptr && Py_IsInitialized()) {
+            PyObject* old = py_obj;
+            py_obj = nullptr;
+            owns_ref = false;
+            Py_DECREF(old);
+        }
+    }
+
+    [[nodiscard]] PyObject* to_python_new_ref() const noexcept {
+        PyObject* out = py_obj != nullptr ? py_obj : Py_None;
+        Py_INCREF(out);
+        return out;
+    }
+
+    [[nodiscard]] PyObject* release_or_incref() noexcept {
+        if (py_obj == nullptr) {
+            Py_INCREF(Py_None);
+            return Py_None;
+        }
+        PyObject* out = py_obj;
+        if (owns_ref) {
+            ptr = nullptr;
+            len = 0;
+            py_obj = nullptr;
+            owns_ref = false;
+            caller_owned = false;
+            return out;
+        }
+        Py_INCREF(out);
+        return out;
+    }
 
     [[nodiscard]] constexpr std::span<T> as_span() const noexcept { return {ptr, len}; }
     [[nodiscard]] constexpr std::span<const T> as_cspan() const noexcept { return {ptr, len}; }
 };
+
+template <typename T>
+inline Value box_buf(const BufSpan<T>& s) noexcept {
+    return Value::from_stolen(s.to_python_new_ref());
+}
+
+template <typename T>
+inline Value box_buf(BufSpan<T>&& s) noexcept {
+    return Value::from_stolen(s.release_or_incref());
+}
+
+template <typename T>
+inline std::int64_t buf_len(const BufSpan<T>& s) noexcept {
+    return static_cast<std::int64_t>(s.len);
+}
+
+template <typename T>
+inline std::int64_t buf_len(const std::vector<T>& v) noexcept {
+    return static_cast<std::int64_t>(v.size());
+}
+
+template <typename T>
+inline T* buf_data(const BufSpan<T>& s) noexcept {
+    return s.ptr;
+}
+
+template <typename T>
+inline T* buf_data(std::vector<T>& v) noexcept {
+    return v.data();
+}
+
+template <typename T>
+inline const T* buf_data(const std::vector<T>& v) noexcept {
+    return v.data();
+}
+
+template <typename T>
+inline bool buf_truthy(const BufSpan<T>& s) noexcept {
+    return s.len != 0;
+}
+
+template <typename T>
+inline bool buf_truthy(const std::vector<T>& v) noexcept {
+    return !v.empty();
+}
+
+template <typename T>
+inline BufSpan<T> unbox_buf_owned_from_pyref(const SpStdCAPI* capi, PyObject* owned_obj) {
+    if (owned_obj == nullptr) [[unlikely]] throw_current_py_error();
+    if (capi == nullptr) [[unlikely]] {
+        Py_DECREF(owned_obj);
+        PyErr_SetString(PyExc_RuntimeError, "spacelang._spacelang_std C-API unavailable");
+        throw_current_py_error();
+    }
+    T* p = nullptr;
+    Py_ssize_t n = 0;
+    int ok = 0;
+    if constexpr (std::is_same_v<T, std::int64_t>) {
+        ok = capi->int_data(owned_obj, &p, &n);
+    } else if constexpr (std::is_same_v<T, double>) {
+        ok = capi->float_data(owned_obj, &p, &n);
+    } else if constexpr (std::is_same_v<T, std::uint8_t>) {
+        ok = capi->byte_data(owned_obj, &p, &n);
+    }
+    if (!ok) [[unlikely]] {
+        Py_DECREF(owned_obj);
+        PyErr_SetString(PyExc_TypeError, "expected spacelang.std typed buffer");
+        throw_current_py_error();
+    }
+    return BufSpan<T>{p, static_cast<std::size_t>(n), owned_obj, true, /*take_ownership=*/true, /*is_caller_owned=*/false};
+}
+
+template <typename T>
+inline BufSpan<T> unbox_buf_owned(const SpStdCAPI* capi, const Value& v) {
+    return unbox_buf_owned_from_pyref<T>(capi, v.to_python_new_ref());
+}
+
+template <typename T>
+inline PyObject* std_type_object(const SpStdCAPI* capi) {
+    if (capi == nullptr) [[unlikely]] {
+        PyErr_SetString(PyExc_RuntimeError, "spacelang._spacelang_std C-API unavailable");
+        throw_current_py_error();
+    }
+    if constexpr (std::is_same_v<T, std::int64_t>) {
+        return reinterpret_cast<PyObject*>(capi->int_array_type);
+    } else if constexpr (std::is_same_v<T, double>) {
+        return reinterpret_cast<PyObject*>(capi->float_array_type);
+    } else {
+        return reinterpret_cast<PyObject*>(capi->byte_buffer_type);
+    }
+}
+
+template <typename T>
+inline BufSpan<T> make_owned_buf_empty(const SpStdCAPI* capi) {
+    PyObject* tp = std_type_object<T>(capi);
+    PyObject* raw = PyObject_Vectorcall(tp, nullptr, 0, nullptr);
+    return unbox_buf_owned_from_pyref<T>(capi, raw);
+}
+
+template <typename T>
+inline BufSpan<T> make_owned_buf_n(const SpStdCAPI* capi, std::int64_t n) {
+    PyObject* tp = std_type_object<T>(capi);
+    PyRef n_obj(PyLong_FromLongLong(n));
+    if (!n_obj.ptr) [[unlikely]] throw_current_py_error();
+    PyObject* vargs[1] = {n_obj.ptr};
+    PyObject* raw = PyObject_Vectorcall(tp, vargs, 1, nullptr);
+    return unbox_buf_owned_from_pyref<T>(capi, raw);
+}
+
+template <typename T, typename FillT>
+inline BufSpan<T> make_owned_buf_fill(const SpStdCAPI* capi, std::int64_t n, FillT fill) {
+    PyObject* tp = std_type_object<T>(capi);
+    PyRef n_obj(PyLong_FromLongLong(n));
+    if (!n_obj.ptr) [[unlikely]] throw_current_py_error();
+    PyRef f_obj([&]() -> PyObject* {
+        if constexpr (std::is_same_v<FillT, double>) {
+            return PyFloat_FromDouble(fill);
+        } else {
+            return PyLong_FromLongLong(static_cast<long long>(fill));
+        }
+    }());
+    if (!f_obj.ptr) [[unlikely]] throw_current_py_error();
+    PyObject* vargs[2] = {n_obj.ptr, f_obj.ptr};
+    PyObject* raw = PyObject_Vectorcall(tp, vargs, 2, nullptr);
+    return unbox_buf_owned_from_pyref<T>(capi, raw);
+}
+
+template <typename T>
+inline BufSpan<T> make_owned_buf_any(const SpStdCAPI* capi, const std::vector<Value>& args) {
+    PyObject* tp = std_type_object<T>(capi);
+    std::vector<PyRef> owned;
+    owned.reserve(args.size());
+    std::vector<PyObject*> vargs;
+    vargs.reserve(args.size());
+    for (const auto& a : args) {
+        owned.emplace_back(a.to_python_new_ref());
+        vargs.push_back(owned.back().ptr);
+    }
+    PyObject* raw = PyObject_Vectorcall(
+        tp,
+        vargs.empty() ? nullptr : vargs.data(),
+        static_cast<Py_ssize_t>(vargs.size()),
+        nullptr
+    );
+    return unbox_buf_owned_from_pyref<T>(capi, raw);
+}
+
+template <typename T>
+inline std::vector<T> list_make_fill(std::int64_t n, T val) {
+    if (n <= 0) return {};
+    try {
+        return std::vector<T>(static_cast<std::size_t>(n), val);
+    } catch (const std::bad_alloc&) {
+        PyErr_NoMemory();
+        throw_current_py_error();
+    }
+}
+
+template <typename T>
+inline T buf_get_checked(const std::vector<T>& v, std::int64_t idx) {
+    const std::int64_t n = static_cast<std::int64_t>(v.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] {
+        PyErr_SetString(PyExc_IndexError, "list index out of range");
+        throw_current_py_error();
+    }
+    return v[static_cast<std::size_t>(idx)];
+}
+
+template <typename T>
+inline T buf_get_unchecked(const std::vector<T>& v, std::int64_t idx) noexcept {
+    return v[static_cast<std::size_t>(idx)];
+}
+
+template <typename T>
+inline void buf_set_checked(std::vector<T>& v, std::int64_t idx, T val) {
+    const std::int64_t n = static_cast<std::int64_t>(v.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] {
+        PyErr_SetString(PyExc_IndexError, "list assignment index out of range");
+        throw_current_py_error();
+    }
+    v[static_cast<std::size_t>(idx)] = val;
+}
+
+template <typename T>
+inline void buf_set_unchecked(std::vector<T>& v, std::int64_t idx, T val) noexcept {
+    v[static_cast<std::size_t>(idx)] = val;
+}
+
+template <typename T>
+inline void buf_append(std::vector<T>& v, T val) {
+    try {
+        v.push_back(val);
+    } catch (const std::bad_alloc&) {
+        PyErr_NoMemory();
+        throw_current_py_error();
+    }
+}
+
+template <typename T>
+inline T buf_pop(std::vector<T>& v) {
+    if (v.empty()) [[unlikely]] {
+        PyErr_SetString(PyExc_IndexError, "pop from empty list");
+        throw_current_py_error();
+    }
+    const T out = v.back();
+    v.pop_back();
+    return out;
+}
+
+template <typename T>
+inline void buf_clear(std::vector<T>& v) noexcept {
+    v.clear();
+}
 
 struct BufIterState {
     std::size_t idx = 0;
@@ -1944,7 +2320,7 @@ struct PyBufGuard {
                 std::int64_t* p = nullptr;
                 if (Py_TYPE(obj) == capi->int_array_type || Py_TYPE(obj) == capi->int_view_type) [[likely]] {
                     if (capi->int_data(obj, &p, &n)) {
-                        span = BufSpan<std::int64_t>{p, static_cast<std::size_t>(n), obj, true};
+                        span = BufSpan<std::int64_t>{p, static_cast<std::size_t>(n), obj, true, false, true};
                         return true;
                     }
                 }
@@ -1952,7 +2328,7 @@ struct PyBufGuard {
                 double* p = nullptr;
                 if (Py_TYPE(obj) == capi->float_array_type || Py_TYPE(obj) == capi->float_view_type) [[likely]] {
                     if (capi->float_data(obj, &p, &n)) {
-                        span = BufSpan<double>{p, static_cast<std::size_t>(n), obj, true};
+                        span = BufSpan<double>{p, static_cast<std::size_t>(n), obj, true, false, true};
                         return true;
                     }
                 }
@@ -1960,7 +2336,7 @@ struct PyBufGuard {
                 std::uint8_t* p = nullptr;
                 if (Py_TYPE(obj) == capi->byte_buffer_type || Py_TYPE(obj) == capi->byte_view_type) [[likely]] {
                     if (capi->byte_data(obj, &p, &n)) {
-                        span = BufSpan<std::uint8_t>{p, static_cast<std::size_t>(n), obj, true};
+                        span = BufSpan<std::uint8_t>{p, static_cast<std::size_t>(n), obj, true, false, true};
                         return true;
                     }
                 }
@@ -1991,7 +2367,9 @@ struct PyBufGuard {
             static_cast<T*>(view.buf),
             static_cast<std::size_t>(view.len) / sizeof(T),
             obj,
-            view.readonly == 0
+            view.readonly == 0,
+            false,
+            true
         };
         return true;
     }
@@ -2057,6 +2435,7 @@ inline void buf_set_checked(const BufSpan<std::int64_t>& s, std::int64_t idx, st
         PyErr_SetString(PyExc_IndexError, "buffer assignment index out of range");
         throw_current_py_error();
     }
+    note_buf_mutation(s.caller_owned);
     s.ptr[static_cast<std::size_t>(idx)] = val;
 }
 
@@ -2065,6 +2444,7 @@ inline void buf_set_unchecked(const BufSpan<std::int64_t>& s, std::int64_t idx, 
         PyErr_SetString(PyExc_TypeError, "buffer is read-only");
         throw_current_py_error();
     }
+    note_buf_mutation(s.caller_owned);
     s.ptr[static_cast<std::size_t>(idx)] = val;
 }
 
@@ -2079,6 +2459,7 @@ inline void buf_set_checked(const BufSpan<double>& s, std::int64_t idx, double v
         PyErr_SetString(PyExc_IndexError, "buffer assignment index out of range");
         throw_current_py_error();
     }
+    note_buf_mutation(s.caller_owned);
     s.ptr[static_cast<std::size_t>(idx)] = val;
 }
 
@@ -2087,6 +2468,7 @@ inline void buf_set_unchecked(const BufSpan<double>& s, std::int64_t idx, double
         PyErr_SetString(PyExc_TypeError, "buffer is read-only");
         throw_current_py_error();
     }
+    note_buf_mutation(s.caller_owned);
     s.ptr[static_cast<std::size_t>(idx)] = val;
 }
 
@@ -2105,6 +2487,7 @@ inline void buf_set_checked(const BufSpan<std::uint8_t>& s, std::int64_t idx, st
         PyErr_SetString(PyExc_ValueError, "byte must be in range(0, 256)");
         throw_current_py_error();
     }
+    note_buf_mutation(s.caller_owned);
     s.ptr[static_cast<std::size_t>(idx)] = static_cast<std::uint8_t>(val);
 }
 
@@ -2117,6 +2500,7 @@ inline void buf_set_unchecked(const BufSpan<std::uint8_t>& s, std::int64_t idx, 
         PyErr_SetString(PyExc_ValueError, "byte must be in range(0, 256)");
         throw_current_py_error();
     }
+    note_buf_mutation(s.caller_owned);
     s.ptr[static_cast<std::size_t>(idx)] = static_cast<std::uint8_t>(val);
 }
 
@@ -2331,16 +2715,19 @@ inline std::int64_t jit_argmax_buf(const BufSpan<std::uint8_t>& s) {
 
 inline Value jit_sort_buf(const BufSpan<std::int64_t>& s) {
     if (!s.writable) [[unlikely]] { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    note_buf_mutation(s.caller_owned);
     std_k::sort_i64(s.as_span());
     return Value::nil();
 }
 inline Value jit_sort_buf(const BufSpan<double>& s) {
     if (!s.writable) [[unlikely]] { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    note_buf_mutation(s.caller_owned);
     std_k::sort_f64(s.as_span());
     return Value::nil();
 }
 inline Value jit_sort_buf(const BufSpan<std::uint8_t>& s) {
     if (!s.writable) [[unlikely]] { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    note_buf_mutation(s.caller_owned);
     if (s.len > 1) std::sort(s.ptr, s.ptr + s.len);
     return Value::nil();
 }
@@ -2360,17 +2747,20 @@ inline std::int64_t jit_lower_bound_buf(const BufSpan<std::uint8_t>& s, std::int
 
 inline Value jit_fill_buf(const BufSpan<std::int64_t>& s, std::int64_t val) {
     if (!s.writable) [[unlikely]] { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    note_buf_mutation(s.caller_owned);
     std_k::fill_i64(s.as_span(), val);
     return Value::nil();
 }
 inline Value jit_fill_buf(const BufSpan<double>& s, double val) {
     if (!s.writable) [[unlikely]] { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    note_buf_mutation(s.caller_owned);
     std_k::fill_f64(s.as_span(), val);
     return Value::nil();
 }
 inline Value jit_fill_buf(const BufSpan<std::uint8_t>& s, std::int64_t val) {
     if (!s.writable) [[unlikely]] { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
     if (val < 0 || val > 255) [[unlikely]] { PyErr_SetString(PyExc_ValueError, "byte must be in range(0, 256)"); throw_current_py_error(); }
+    note_buf_mutation(s.caller_owned);
     std_k::fill_u8(s.as_span(), static_cast<std::uint8_t>(val));
     return Value::nil();
 }

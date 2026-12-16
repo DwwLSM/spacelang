@@ -9,7 +9,8 @@
 //       `resize`) MUST check `export_count == 0` first and raise `BufferError`
 //       otherwise, preventing reallocation UAF across active views/memoryviews.
 //     - `popcount`, `clz`, `ctz`, and `isqrt` reject negative integers with
-//       `ValueError` (matching `int.bit_count()` / `math.isqrt()`).
+//       `ValueError` as SpaceLang's intentional unsigned-domain contract
+//       (avoiding 64-bit two's-complement bit-width ambiguity).
 //   Ownership & Boundaries:
 //     - Every `TypedViewObj<T>` holds a strong reference to its `owner`
 //       `TypedArrayObj<T>` and decrements `owner->export_count` in `tp_dealloc`.
@@ -1851,7 +1852,7 @@ PyMethodDef std_module_methods[] = {
 PyModuleDef std_module_def = {
     PyModuleDef_HEAD_INIT,
     "_spacelang_std",
-    "SpaceLang native C++17 standard acceleration kernels and contiguous buffers.",
+    "SpaceLang native C++20 standard acceleration kernels and contiguous buffers.",
     -1,
     std_module_methods,
     nullptr, nullptr, nullptr, nullptr,

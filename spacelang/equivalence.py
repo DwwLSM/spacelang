@@ -2,7 +2,7 @@
 
 Compares two SpaceLang ``Program`` instances by executing them on top-level
 code, deterministic ``input()`` feeds, and generated function arguments.
-Uses the native C++17 sandboxed kernel (``spacelang.vm_cpp``) when available,
+Uses the native C++20 sandboxed kernel (``spacelang.vm_cpp``) when available,
 and falls back transparently to a pure-Python ``SafeVM`` subclass of
 ``spacelang.vm_py.VM`` (for Pyodide and unbuilt checkouts).
 

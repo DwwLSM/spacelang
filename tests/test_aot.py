@@ -372,3 +372,135 @@ def test_aot_standalone_m1_intrusive_rc_and_cycles(tmp_path: Path):
     assert "sp::break_all_cycles();" in res.cpp_source
     assert "sp_reset_globals();" in res.cpp_source
 
+
+@needs_cxx
+def test_aot_standalone_m2_owned_std_containers_and_views(tmp_path: Path):
+    src = (
+        "import spacelang.std as std\n"
+        "from spacelang.std import FloatArray, ByteBuffer\n"
+        "def make_squares(n):\n"
+        "    a = std.IntArray(n, 0)\n"
+        "    for i in range(n):\n"
+        "        a[i] = i * i\n"
+        "    return a\n"
+        "def sum_and_mutate(a):\n"
+        "    total = 0\n"
+        "    for x in a:\n"
+        "        total = total + x\n"
+        "    a.append(99)\n"
+        "    last = a.pop()\n"
+        "    return total + last + a[-1]\n"
+        "def work(n):\n"
+        "    ints = make_squares(n)\n"
+        "    s1 = sum_and_mutate(ints)\n"
+        "    s2 = std.sum(ints)\n"
+        "    floats = FloatArray(n, 1.5)\n"
+        "    for i in range(len(floats)):\n"
+        "        floats[i] = floats[i] + i\n"
+        "    fsum = std.sum(floats)\n"
+        "    buf = ByteBuffer(4, 65)\n"
+        "    buf[1] = 66\n"
+        "    buf.append(67)\n"
+        "    bpop = buf.pop()\n"
+        "    bsum = 0\n"
+        "    for b in buf:\n"
+        "        bsum = bsum + b\n"
+        "    buf.clear()\n"
+        "    return (s1, s2, fsum, bpop, bsum, len(buf))\n"
+        "print(work(6))\n"
+    )
+    expected = _run_py_and_vms(src)
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_std_containers")
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == expected
+    assert res.warnings == []
+    assert "sp::Rc<sp::IntArrayObj>" in res.cpp_source
+    assert "sp::Rc<sp::FloatArrayObj>" in res.cpp_source
+    assert "sp::Rc<sp::ByteBufferObj>" in res.cpp_source
+    assert "sp::buf_set_unchecked" in res.cpp_source
+    assert "sp::buf_append" in res.cpp_source
+    assert "sp::buf_pop" in res.cpp_source
+    assert "sp::buf_clear" in res.cpp_source
+    assert "sp::jit_sum_buf" in res.cpp_source
+    assert res.unboxed_buf_loops >= 2
+
+    # Standalone export_count safety: mutating an unboxed IntArray while a view is live MUST raise BufferError!
+    view_err_src = (
+        "import spacelang.std as std\n"
+        "def f():\n"
+        "    a = std.IntArray(4, 1)\n"
+        "    v = std.view(a, 0, 2)\n"
+        "    a.append(5)\n"
+        "    return len(v)\n"
+        "print(f())\n"
+    )
+    err_proc, err_res = _build_and_run_standalone(view_err_src, tmp_path, name="m2_view_export_guard")
+    assert err_proc.returncode != 0
+    assert "BufferError" in err_proc.stderr
+    assert "sp::buf_append" in err_res.cpp_source
+
+
+@needs_cxx
+def test_aot_standalone_m2_local_list_repeat_fast_path_and_demotions(tmp_path: Path):
+    src = (
+        "def sieve_count(n):\n"
+        "    is_prime = [1] * (n + 1)\n"
+        "    is_prime[0] = 0\n"
+        "    is_prime[1] = 0\n"
+        "    p = 2\n"
+        "    while p * p <= n:\n"
+        "        if is_prime[p]:\n"
+        "            m = p * p\n"
+        "            while m <= n:\n"
+        "                is_prime[m] = 0\n"
+        "                m = m + p\n"
+        "        p = p + 1\n"
+        "    cnt = 0\n"
+        "    for x in is_prime:\n"
+        "        cnt = cnt + x\n"
+        "    return cnt\n"
+        "def dp_and_float(n):\n"
+        "    dp = n * [0]\n"
+        "    dp[0] = 1\n"
+        "    for i in range(1, n):\n"
+        "        dp[i] = dp[i - 1] + i\n"
+        "    dp.append(100)\n"
+        "    popped = dp.pop()\n"
+        "    last = dp[-1]\n"
+        "    dp.clear()\n"
+        "    neg = [0] * -5\n"
+        "    zero = [0] * 0\n"
+        "    fl = [1.5] * n\n"
+        "    for i in range(n):\n"
+        "        fl[i] = fl[i] + i * 0.5\n"
+        "    ftot = 0.0\n"
+        "    for v in fl:\n"
+        "        ftot = ftot + v\n"
+        "    return (popped, last, len(dp), len(neg), len(zero), ftot)\n"
+        "def demotion_checks():\n"
+        "    b = [True] * 3\n"
+        "    a = [0] * 3\n"
+        "    alias = a\n"
+        "    alias[1] = 42\n"
+        "    p = [10] * 3\n"
+        "    p[1] = 20\n"
+        "    first = p.pop(0)\n"
+        "    mix = [0.0] * 2\n"
+        "    mix[0] = 7\n"
+        "    return (str(b[0]), a[1], first, len(p), str(mix[0]))\n"
+        "print(sieve_count(50), dp_and_float(8), demotion_checks())\n"
+    )
+    expected = _run_py_and_vms(src)
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_local_lists")
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == expected
+    assert res.warnings == []
+    assert res.unboxed_lists >= 4
+    assert res.to_dict()["unboxed_lists"] >= 4
+    assert "std::vector<std::int64_t>" in res.cpp_source
+    assert "std::vector<double>" in res.cpp_source
+    assert "sp::list_make_fill<std::int64_t>" in res.cpp_source
+    assert "sp::list_make_fill<double>" in res.cpp_source
+    assert "sp::buf_set_unchecked" in res.cpp_source
+
+

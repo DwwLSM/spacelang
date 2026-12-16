@@ -63,6 +63,14 @@
 #define SP_UNREACHABLE() std::abort()
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SP_LIKELY(x) (__builtin_expect(!!(x), 1) != 0)
+#define SP_UNLIKELY(x) (__builtin_expect(!!(x), 0) != 0)
+#else
+#define SP_LIKELY(x) (!!(x))
+#define SP_UNLIKELY(x) (!!(x))
+#endif
+
 namespace sp {
 
 struct Error : std::runtime_error {
@@ -3241,5 +3249,455 @@ inline void cellify(Value& slot_val, bool& slot_init) {
         slot_init = true;
     }
 }
+
+// ------------------------------------------------------------------ Unboxed Typed Buffers, Local Lists & Direct Intrinsics
+
+struct BufIterState {
+    std::size_t idx = 0;
+    std::size_t len = 0;
+};
+
+inline Rc<IntArrayObj> as_int_array_rc(const Value& v) {
+    if (v.tag != Tag::IntArray) [[unlikely]] throw Error("TypeError: expected IntArray");
+    return Rc<IntArrayObj>::retain(&as_int_array(v));
+}
+
+inline Rc<FloatArrayObj> as_float_array_rc(const Value& v) {
+    if (v.tag != Tag::FloatArray) [[unlikely]] throw Error("TypeError: expected FloatArray");
+    return Rc<FloatArrayObj>::retain(&as_float_array(v));
+}
+
+inline Rc<ByteBufferObj> as_byte_buffer_rc(const Value& v) {
+    if (v.tag != Tag::ByteBuffer) [[unlikely]] throw Error("TypeError: expected ByteBuffer");
+    return Rc<ByteBufferObj>::retain(&as_byte_buffer(v));
+}
+
+inline Value box_buf(const Rc<IntArrayObj>& arr) noexcept {
+    if (!arr) return Value::nil();
+    return Value::from_obj(Tag::IntArray, arr);
+}
+inline Value box_buf(Rc<IntArrayObj>&& arr) noexcept {
+    if (!arr) return Value::nil();
+    return Value::from_obj(Tag::IntArray, std::move(arr));
+}
+inline Value box_buf(const Rc<FloatArrayObj>& arr) noexcept {
+    if (!arr) return Value::nil();
+    return Value::from_obj(Tag::FloatArray, arr);
+}
+inline Value box_buf(Rc<FloatArrayObj>&& arr) noexcept {
+    if (!arr) return Value::nil();
+    return Value::from_obj(Tag::FloatArray, std::move(arr));
+}
+inline Value box_buf(const Rc<ByteBufferObj>& arr) noexcept {
+    if (!arr) return Value::nil();
+    return Value::from_obj(Tag::ByteBuffer, arr);
+}
+inline Value box_buf(Rc<ByteBufferObj>&& arr) noexcept {
+    if (!arr) return Value::nil();
+    return Value::from_obj(Tag::ByteBuffer, std::move(arr));
+}
+
+template <typename ObjT>
+inline std::int64_t buf_len(const Rc<ObjT>& arr) noexcept {
+    return arr ? static_cast<std::int64_t>(arr->data.size()) : 0;
+}
+template <typename T>
+inline std::int64_t buf_len(const std::vector<T>& v) noexcept {
+    return static_cast<std::int64_t>(v.size());
+}
+
+template <typename ObjT>
+inline auto* buf_data(const Rc<ObjT>& arr) noexcept {
+    return arr ? arr->data.data() : nullptr;
+}
+template <typename T>
+inline T* buf_data(std::vector<T>& v) noexcept {
+    return v.data();
+}
+template <typename T>
+inline const T* buf_data(const std::vector<T>& v) noexcept {
+    return v.data();
+}
+
+template <typename ObjT>
+inline bool buf_truthy(const Rc<ObjT>& arr) noexcept {
+    return arr && !arr->data.empty();
+}
+template <typename T>
+inline bool buf_truthy(const std::vector<T>& v) noexcept {
+    return !v.empty();
+}
+
+inline Rc<IntArrayObj> make_int_array_rc_empty() { return make_rc<IntArrayObj>(); }
+inline Rc<FloatArrayObj> make_float_array_rc_empty() { return make_rc<FloatArrayObj>(); }
+inline Rc<ByteBufferObj> make_byte_buffer_rc_empty() { return make_rc<ByteBufferObj>(); }
+
+inline Rc<IntArrayObj> make_int_array_rc_fill(std::int64_t n, std::int64_t fill = 0) {
+    if (n < 0) [[unlikely]] throw Error("ValueError: array length must be non-negative");
+    return make_rc<IntArrayObj>(static_cast<std::size_t>(n), fill);
+}
+inline Rc<FloatArrayObj> make_float_array_rc_fill(std::int64_t n, double fill = 0.0) {
+    if (n < 0) [[unlikely]] throw Error("ValueError: array length must be non-negative");
+    return make_rc<FloatArrayObj>(static_cast<std::size_t>(n), fill);
+}
+inline Rc<ByteBufferObj> make_byte_buffer_rc_fill(std::int64_t n, std::int64_t fill = 0) {
+    if (n < 0) [[unlikely]] throw Error("ValueError: array length must be non-negative");
+    if (fill < 0 || fill > 255) [[unlikely]] throw Error("ValueError: byte must be in range(0, 256)");
+    return make_rc<ByteBufferObj>(static_cast<std::size_t>(n), static_cast<std::uint8_t>(fill));
+}
+
+inline Rc<IntArrayObj> make_int_array_rc_any(const std::vector<Value>& args) {
+    return as_int_array_rc(std_module_call("IntArray", args));
+}
+inline Rc<FloatArrayObj> make_float_array_rc_any(const std::vector<Value>& args) {
+    return as_float_array_rc(std_module_call("FloatArray", args));
+}
+inline Rc<ByteBufferObj> make_byte_buffer_rc_any(const std::vector<Value>& args) {
+    return as_byte_buffer_rc(std_module_call("ByteBuffer", args));
+}
+
+inline std::int64_t buf_get_checked(const Rc<IntArrayObj>& arr, std::int64_t idx) {
+    const std::int64_t n = static_cast<std::int64_t>(arr->data.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] throw Error("IndexError: index out of range");
+    return arr->data[static_cast<std::size_t>(idx)];
+}
+inline std::int64_t buf_get_unchecked(const Rc<IntArrayObj>& arr, std::int64_t idx) noexcept {
+    return arr->data[static_cast<std::size_t>(idx)];
+}
+inline double buf_get_checked(const Rc<FloatArrayObj>& arr, std::int64_t idx) {
+    const std::int64_t n = static_cast<std::int64_t>(arr->data.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] throw Error("IndexError: index out of range");
+    return arr->data[static_cast<std::size_t>(idx)];
+}
+inline double buf_get_unchecked(const Rc<FloatArrayObj>& arr, std::int64_t idx) noexcept {
+    return arr->data[static_cast<std::size_t>(idx)];
+}
+inline std::int64_t buf_get_checked(const Rc<ByteBufferObj>& arr, std::int64_t idx) {
+    const std::int64_t n = static_cast<std::int64_t>(arr->data.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] throw Error("IndexError: index out of range");
+    return static_cast<std::int64_t>(arr->data[static_cast<std::size_t>(idx)]);
+}
+inline std::int64_t buf_get_unchecked(const Rc<ByteBufferObj>& arr, std::int64_t idx) noexcept {
+    return static_cast<std::int64_t>(arr->data[static_cast<std::size_t>(idx)]);
+}
+
+inline void buf_set_checked(const Rc<IntArrayObj>& arr, std::int64_t idx, std::int64_t val) {
+    const std::int64_t n = static_cast<std::int64_t>(arr->data.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] throw Error("IndexError: index out of range");
+    arr->data[static_cast<std::size_t>(idx)] = val;
+}
+inline void buf_set_unchecked(const Rc<IntArrayObj>& arr, std::int64_t idx, std::int64_t val) noexcept {
+    arr->data[static_cast<std::size_t>(idx)] = val;
+}
+inline void buf_set_checked(const Rc<FloatArrayObj>& arr, std::int64_t idx, double val) {
+    const std::int64_t n = static_cast<std::int64_t>(arr->data.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] throw Error("IndexError: index out of range");
+    arr->data[static_cast<std::size_t>(idx)] = val;
+}
+inline void buf_set_unchecked(const Rc<FloatArrayObj>& arr, std::int64_t idx, double val) noexcept {
+    arr->data[static_cast<std::size_t>(idx)] = val;
+}
+inline void buf_set_checked(const Rc<ByteBufferObj>& arr, std::int64_t idx, std::int64_t val) {
+    const std::int64_t n = static_cast<std::int64_t>(arr->data.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] throw Error("IndexError: index out of range");
+    if (val < 0 || val > 255) [[unlikely]] throw Error("ValueError: byte must be in range(0, 256)");
+    arr->data[static_cast<std::size_t>(idx)] = static_cast<std::uint8_t>(val);
+}
+inline void buf_set_unchecked(const Rc<ByteBufferObj>& arr, std::int64_t idx, std::int64_t val) {
+    if (val < 0 || val > 255) [[unlikely]] throw Error("ValueError: byte must be in range(0, 256)");
+    arr->data[static_cast<std::size_t>(idx)] = static_cast<std::uint8_t>(val);
+}
+
+inline void buf_append(const Rc<IntArrayObj>& arr, std::int64_t val) {
+    if (arr->export_count > 0) [[unlikely]] throw Error("BufferError: Existing exports of data: object cannot be re-sized");
+    arr->data.push_back(val);
+}
+inline void buf_append(const Rc<FloatArrayObj>& arr, double val) {
+    if (arr->export_count > 0) [[unlikely]] throw Error("BufferError: Existing exports of data: object cannot be re-sized");
+    arr->data.push_back(val);
+}
+inline void buf_append(const Rc<ByteBufferObj>& arr, std::int64_t val) {
+    if (arr->export_count > 0) [[unlikely]] throw Error("BufferError: Existing exports of data: object cannot be re-sized");
+    if (val < 0 || val > 255) [[unlikely]] throw Error("ValueError: byte must be in range(0, 256)");
+    arr->data.push_back(static_cast<std::uint8_t>(val));
+}
+
+inline std::int64_t buf_pop(const Rc<IntArrayObj>& arr) {
+    if (arr->export_count > 0) [[unlikely]] throw Error("BufferError: Existing exports of data: object cannot be re-sized");
+    if (arr->data.empty()) [[unlikely]] throw Error("IndexError: pop from empty array");
+    const std::int64_t out = arr->data.back();
+    arr->data.pop_back();
+    return out;
+}
+inline double buf_pop(const Rc<FloatArrayObj>& arr) {
+    if (arr->export_count > 0) [[unlikely]] throw Error("BufferError: Existing exports of data: object cannot be re-sized");
+    if (arr->data.empty()) [[unlikely]] throw Error("IndexError: pop from empty array");
+    const double out = arr->data.back();
+    arr->data.pop_back();
+    return out;
+}
+inline std::int64_t buf_pop(const Rc<ByteBufferObj>& arr) {
+    if (arr->export_count > 0) [[unlikely]] throw Error("BufferError: Existing exports of data: object cannot be re-sized");
+    if (arr->data.empty()) [[unlikely]] throw Error("IndexError: pop from empty array");
+    const auto out = static_cast<std::int64_t>(arr->data.back());
+    arr->data.pop_back();
+    return out;
+}
+
+template <typename ObjT>
+inline void buf_clear(const Rc<ObjT>& arr) {
+    if (arr->export_count > 0) [[unlikely]] throw Error("BufferError: Existing exports of data: object cannot be re-sized");
+    arr->data.clear();
+}
+
+template <typename T>
+inline std::vector<T> list_make_fill(std::int64_t n, T val) {
+    if (n <= 0) return {};
+    return std::vector<T>(static_cast<std::size_t>(n), val);
+}
+
+template <typename T>
+inline T buf_get_checked(const std::vector<T>& v, std::int64_t idx) {
+    const std::int64_t n = static_cast<std::int64_t>(v.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] throw Error("IndexError: list index out of range");
+    return v[static_cast<std::size_t>(idx)];
+}
+template <typename T>
+inline T buf_get_unchecked(const std::vector<T>& v, std::int64_t idx) noexcept {
+    return v[static_cast<std::size_t>(idx)];
+}
+template <typename T>
+inline void buf_set_checked(std::vector<T>& v, std::int64_t idx, T val) {
+    const std::int64_t n = static_cast<std::int64_t>(v.size());
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) [[unlikely]] throw Error("IndexError: list assignment index out of range");
+    v[static_cast<std::size_t>(idx)] = val;
+}
+template <typename T>
+inline void buf_set_unchecked(std::vector<T>& v, std::int64_t idx, T val) noexcept {
+    v[static_cast<std::size_t>(idx)] = val;
+}
+template <typename T>
+inline void buf_append(std::vector<T>& v, T val) {
+    v.push_back(val);
+}
+template <typename T>
+inline T buf_pop(std::vector<T>& v) {
+    if (v.empty()) [[unlikely]] throw Error("IndexError: pop from empty list");
+    const T out = v.back();
+    v.pop_back();
+    return out;
+}
+template <typename T>
+inline void buf_clear(std::vector<T>& v) noexcept {
+    v.clear();
+}
+
+inline Value call_std_py(const char* name, const std::vector<Value>& args) {
+    return std_module_call(name, args);
+}
+
+inline std::int64_t jit_popcount_i64(std::int64_t x) {
+    if (x < 0) [[unlikely]] throw Error("ValueError: popcount() requires a non-negative integer");
+    return std_k::popcount_u64(static_cast<std::uint64_t>(x));
+}
+inline std::int64_t jit_clz_i64(std::int64_t x) {
+    if (x < 0) [[unlikely]] throw Error("ValueError: clz() requires a non-negative integer");
+    return std_k::clz_u64(static_cast<std::uint64_t>(x));
+}
+inline std::int64_t jit_ctz_i64(std::int64_t x) {
+    if (x < 0) [[unlikely]] throw Error("ValueError: ctz() requires a non-negative integer");
+    return std_k::ctz_u64(static_cast<std::uint64_t>(x));
+}
+inline std::int64_t jit_isqrt_i64(std::int64_t n) {
+    if (n < 0) [[unlikely]] throw Error("ValueError: isqrt() requires a non-negative integer");
+    return static_cast<std::int64_t>(std_k::isqrt_u64(static_cast<std::uint64_t>(n)));
+}
+inline bool jit_is_prime_i64(std::int64_t n) noexcept {
+    if (n < 2) return false;
+    return std_k::is_prime_u64(static_cast<std::uint64_t>(n));
+}
+inline Value jit_rotl64(std::int64_t x, std::int64_t s) {
+    return Value::from_int(static_cast<std::int64_t>(std_k::rotl64(static_cast<std::uint64_t>(x), s)));
+}
+inline Value jit_rotr64(std::int64_t x, std::int64_t s) {
+    return Value::from_int(static_cast<std::int64_t>(std_k::rotr64(static_cast<std::uint64_t>(x), s)));
+}
+inline std::int64_t jit_gcd_i64(std::int64_t a, std::int64_t b, bool) {
+    const std::uint64_t g = std_k::gcd_u64(std_k::abs_to_u64(a), std_k::abs_to_u64(b));
+    if (g > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) [[unlikely]] {
+        throw Error("integer overflow");
+    }
+    return static_cast<std::int64_t>(g);
+}
+inline std::int64_t jit_powmod_i64(std::int64_t base, std::int64_t exp, std::int64_t mod) {
+    if (exp < 0 || mod <= 0) [[unlikely]] throw Error("ValueError: powmod() requires exp >= 0 and mod > 0");
+    const auto umod = static_cast<std::uint64_t>(mod);
+    std::uint64_t norm = 0ULL;
+    if (base >= 0) norm = static_cast<std::uint64_t>(base) % umod;
+    else {
+        const std::uint64_t mag = std_k::abs_to_u64(base) % umod;
+        norm = (mag == 0ULL) ? 0ULL : (umod - mag);
+    }
+    return static_cast<std::int64_t>(std_k::powmod_u64(norm, static_cast<std::uint64_t>(exp), umod));
+}
+
+inline std::int64_t jit_sum_buf(const Rc<IntArrayObj>& arr, bool fast_i64, bool) {
+    if (fast_i64) {
+        std::uint64_t acc = 0;
+        for (const std::int64_t x : arr->data) acc += static_cast<std::uint64_t>(x);
+        return static_cast<std::int64_t>(acc);
+    }
+    std::int64_t out = 0;
+    if (!std_k::sum_i64_checked(std::span<const std::int64_t>{arr->data}, out)) [[unlikely]] {
+        throw Error("integer overflow");
+    }
+    return out;
+}
+inline double jit_sum_buf(const Rc<FloatArrayObj>& arr, bool, bool) noexcept {
+    return std_k::sum_f64(std::span<const double>{arr->data});
+}
+inline std::int64_t jit_sum_buf(const Rc<ByteBufferObj>& arr, bool, bool) noexcept {
+    std::int64_t acc = 0;
+    for (const std::uint8_t x : arr->data) acc += static_cast<std::int64_t>(x);
+    return acc;
+}
+
+inline std::int64_t jit_dot_buf(const Rc<IntArrayObj>& a, const Rc<IntArrayObj>& b, bool fast_i64, bool) {
+    if (a->data.size() != b->data.size()) [[unlikely]] throw Error("ValueError: dot() arguments must have equal length");
+    if (fast_i64) {
+        std::uint64_t acc = 0;
+        for (std::size_t i = 0; i < a->data.size(); ++i) {
+            acc += static_cast<std::uint64_t>(a->data[i]) * static_cast<std::uint64_t>(b->data[i]);
+        }
+        return static_cast<std::int64_t>(acc);
+    }
+    std::int64_t out = 0;
+    if (!std_k::dot_i64_checked(std::span<const std::int64_t>{a->data}, std::span<const std::int64_t>{b->data}, out)) [[unlikely]] {
+        throw Error("integer overflow");
+    }
+    return out;
+}
+inline double jit_dot_buf(const Rc<FloatArrayObj>& a, const Rc<FloatArrayObj>& b, bool, bool) {
+    if (a->data.size() != b->data.size()) [[unlikely]] throw Error("ValueError: dot() arguments must have equal length");
+    return std_k::dot_f64(std::span<const double>{a->data}, std::span<const double>{b->data});
+}
+
+inline std::int64_t jit_min_buf(const Rc<IntArrayObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    return std_k::min_i64(std::span<const std::int64_t>{a->data});
+}
+inline double jit_min_buf(const Rc<FloatArrayObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    return std_k::min_f64(std::span<const double>{a->data});
+}
+inline std::int64_t jit_min_buf(const Rc<ByteBufferObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    std::uint8_t best = a->data[0];
+    for (std::size_t i = 1; i < a->data.size(); ++i) if (a->data[i] < best) best = a->data[i];
+    return static_cast<std::int64_t>(best);
+}
+
+inline std::int64_t jit_max_buf(const Rc<IntArrayObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    return std_k::max_i64(std::span<const std::int64_t>{a->data});
+}
+inline double jit_max_buf(const Rc<FloatArrayObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    return std_k::max_f64(std::span<const double>{a->data});
+}
+inline std::int64_t jit_max_buf(const Rc<ByteBufferObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    std::uint8_t best = a->data[0];
+    for (std::size_t i = 1; i < a->data.size(); ++i) if (a->data[i] > best) best = a->data[i];
+    return static_cast<std::int64_t>(best);
+}
+
+inline std::int64_t jit_argmin_buf(const Rc<IntArrayObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    return std_k::argmin_i64(std::span<const std::int64_t>{a->data});
+}
+inline std::int64_t jit_argmin_buf(const Rc<FloatArrayObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    return std_k::argmin_f64(std::span<const double>{a->data});
+}
+inline std::int64_t jit_argmin_buf(const Rc<ByteBufferObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    std::size_t best_i = 0; std::uint8_t best = a->data[0];
+    for (std::size_t i = 1; i < a->data.size(); ++i) if (a->data[i] < best) { best = a->data[i]; best_i = i; }
+    return static_cast<std::int64_t>(best_i);
+}
+
+inline std::int64_t jit_argmax_buf(const Rc<IntArrayObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    return std_k::argmax_i64(std::span<const std::int64_t>{a->data});
+}
+inline std::int64_t jit_argmax_buf(const Rc<FloatArrayObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    return std_k::argmax_f64(std::span<const double>{a->data});
+}
+inline std::int64_t jit_argmax_buf(const Rc<ByteBufferObj>& a) {
+    if (a->data.empty()) [[unlikely]] throw Error("ValueError: empty sequence");
+    std::size_t best_i = 0; std::uint8_t best = a->data[0];
+    for (std::size_t i = 1; i < a->data.size(); ++i) if (a->data[i] > best) { best = a->data[i]; best_i = i; }
+    return static_cast<std::int64_t>(best_i);
+}
+
+inline Value jit_sort_buf(const Rc<IntArrayObj>& a) {
+    std_k::sort_i64(std::span<std::int64_t>{a->data});
+    return Value::nil();
+}
+inline Value jit_sort_buf(const Rc<FloatArrayObj>& a) {
+    std_k::sort_f64(std::span<double>{a->data});
+    return Value::nil();
+}
+inline Value jit_sort_buf(const Rc<ByteBufferObj>& a) {
+    if (a->data.size() > 1) std::sort(a->data.begin(), a->data.end());
+    return Value::nil();
+}
+
+inline std::int64_t jit_lower_bound_buf(const Rc<IntArrayObj>& a, std::int64_t target) noexcept {
+    return std_k::lower_bound_i64(std::span<const std::int64_t>{a->data}, target);
+}
+inline std::int64_t jit_lower_bound_buf(const Rc<FloatArrayObj>& a, double target) noexcept {
+    return std_k::lower_bound_f64(std::span<const double>{a->data}, target);
+}
+inline std::int64_t jit_lower_bound_buf(const Rc<ByteBufferObj>& a, std::int64_t target) noexcept {
+    if (target <= 0) return 0;
+    if (target > 255) return static_cast<std::int64_t>(a->data.size());
+    const auto it = std::lower_bound(a->data.begin(), a->data.end(), static_cast<std::uint8_t>(target));
+    return static_cast<std::int64_t>(it - a->data.begin());
+}
+
+inline Value jit_fill_buf(const Rc<IntArrayObj>& a, std::int64_t val) noexcept {
+    std_k::fill_i64(std::span<std::int64_t>{a->data}, val);
+    return Value::nil();
+}
+inline Value jit_fill_buf(const Rc<FloatArrayObj>& a, double val) noexcept {
+    std_k::fill_f64(std::span<double>{a->data}, val);
+    return Value::nil();
+}
+inline Value jit_fill_buf(const Rc<ByteBufferObj>& a, std::int64_t val) {
+    if (val < 0 || val > 255) [[unlikely]] throw Error("ValueError: byte must be in range(0, 256)");
+    std_k::fill_u8(std::span<std::uint8_t>{a->data}, static_cast<std::uint8_t>(val));
+    return Value::nil();
+}
+
+inline double jit_math_sqrt(double x) { return sqrt_checked(x); }
+inline double jit_math_log(double x) { return log_checked(x); }
+inline double jit_math_exp(double x) { return std::exp(x); }
+inline double jit_math_sin(double x) { return std::sin(x); }
+inline double jit_math_cos(double x) { return std::cos(x); }
+inline double jit_math_tan(double x) { return std::tan(x); }
+inline double jit_math_fabs(double x) noexcept { return std::fabs(x); }
+inline std::int64_t jit_math_floor_i64(double x, bool) { return double_to_i64_checked(std::floor(x)); }
+inline std::int64_t jit_math_ceil_i64(double x, bool) { return double_to_i64_checked(std::ceil(x)); }
 
 }  // namespace sp

@@ -1367,6 +1367,10 @@ def _lower_function(
     )
 
     # 4. Detect structured native RangeLoop candidates!
+    # 4. Bind single-predecessor `for_iter` body entry ops directly to the loop's unique
+    #    SSA `yield_reg` (eliminating cross-loop type pollution on shared stack `Slot(k)`),
+    #    then detect structured unboxed `range(...)` loops.
+    _bind_for_iter_yield_regs(mid_fn)
     _detect_range_loops(mid_fn)
 
     # 5. Validate structured TRY regions (for Phase 4 pyext).
@@ -1374,6 +1378,27 @@ def _lower_function(
         _validate_try_regions(mid_fn, func_tries, ip_to_block, get_fallthrough_block, reachable_bids)
 
     return mid_fn
+
+
+def _bind_for_iter_yield_regs(fn: MidFunction) -> None:
+    """Rewrite single-pred `for_iter` body's leading `item_slot` read to its unique `yield_reg`."""
+    blocks = fn.blocks
+    for blk in blocks:
+        if blk.terminator.kind != "for_iter":
+            continue
+        _iter_slot, yield_reg, item_slot, body_bid, _exit_bid = blk.terminator.args
+        if not isinstance(yield_reg, Reg) or not isinstance(item_slot, Slot):
+            continue
+        body_blk = blocks[body_bid]
+        if len(body_blk.preds) != 1 or body_blk.preds[0] != blk.block_id or not body_blk.ops:
+            continue
+        first = body_blk.ops[0]
+        if first.kind == "store_local" and first.args[1] == item_slot:
+            first.args = (first.args[0], yield_reg)
+        elif first.kind == "store_global" and first.args[1] == item_slot:
+            first.args = (first.args[0], yield_reg)
+        elif first.kind == "unpack_sequence" and first.args[0] == item_slot:
+            first.args = (yield_reg, first.args[1])
 
 
 def _detect_range_loops(fn: MidFunction) -> None:

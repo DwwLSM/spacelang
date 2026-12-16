@@ -269,4 +269,48 @@ TEST(AotStandaloneRcValue, IntrusiveCycleTeardownZeroLeaks) {
     EXPECT_EQ(sp::cycle_live_count(), 0u);
 }
 
+TEST(AotStandaloneM2, UnboxedTypedBuffersAndLocalListHelpers) {
+    // 1. Owned IntArrayObj / FloatArrayObj / ByteBufferObj unboxed helpers & export_count guard.
+    auto ia = sp::make_int_array_rc_fill(3, 7);
+    EXPECT_EQ(sp::buf_len(ia), 3);
+    EXPECT_EQ(sp::buf_get_checked(ia, -1), 7);
+    sp::buf_set_checked(ia, 1, 42);
+    EXPECT_EQ(sp::buf_get_unchecked(ia, 1), 42);
+    sp::buf_append(ia, 99);
+    EXPECT_EQ(sp::buf_len(ia), 4);
+    EXPECT_EQ(sp::buf_pop(ia), 99);
+    EXPECT_EQ(sp::jit_sum_buf(ia, false, false), 56);
+
+    // Live view increments export_count; direct buf_append/pop/clear MUST throw BufferError.
+    {
+        auto view = sp::make_rc<sp::IntViewObj>(ia, 0, 2);
+        EXPECT_THROW(sp::buf_append(ia, 1), sp::Error);
+        EXPECT_THROW(sp::buf_pop(ia), sp::Error);
+        EXPECT_THROW(sp::buf_clear(ia), sp::Error);
+        (void)view;
+    }
+    sp::buf_clear(ia);
+    EXPECT_EQ(sp::buf_len(ia), 0);
+    EXPECT_THROW(sp::buf_pop(ia), sp::Error);
+    EXPECT_THROW(sp::make_int_array_rc_fill(-1, 0), sp::Error);
+    EXPECT_THROW(sp::make_byte_buffer_rc_fill(2, 300), sp::Error);
+
+    // 2. Local unboxed std::vector helpers (`[val] * n` fast path).
+    auto empty_neg = sp::list_make_fill<std::int64_t>(-5, 1);
+    EXPECT_EQ(sp::buf_len(empty_neg), 0);
+    EXPECT_FALSE(sp::buf_truthy(empty_neg));
+    EXPECT_THROW(sp::buf_pop(empty_neg), sp::Error);
+
+    auto vec = sp::list_make_fill<double>(4, 1.5);
+    EXPECT_EQ(sp::buf_len(vec), 4);
+    EXPECT_TRUE(sp::buf_truthy(vec));
+    sp::buf_set_checked(vec, -1, 9.5);
+    EXPECT_DOUBLE_EQ(sp::buf_get_checked(vec, 3), 9.5);
+    EXPECT_THROW(sp::buf_get_checked(vec, 4), sp::Error);
+    sp::buf_append(vec, 12.0);
+    EXPECT_DOUBLE_EQ(sp::buf_pop(vec), 12.0);
+    sp::buf_clear(vec);
+    EXPECT_EQ(sp::buf_len(vec), 0);
+}
+
 }  // namespace

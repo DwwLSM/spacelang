@@ -115,6 +115,9 @@ def _intrinsic_identity_pairs() -> list[tuple[Any, str]]:
         (math, "mod.math"),
     ]
     std_names = (
+        "IntArray",
+        "FloatArray",
+        "ByteBuffer",
         "popcount",
         "clz",
         "ctz",
@@ -700,10 +703,19 @@ class JITFunction:
                 "bounds_check": self._bounds_check,
                 "specializations": [[t.value for t in k] for k in self._specs],
             }
-        from .aot.types import ValType
+        from .aot.types import BUF_VAL_TYPES, ValType
 
         ft = spec.module_types.func_types[self._entry_func_id]
         boxed_locals = [idx for idx, t in enumerate(ft.local_types) if t == ValType.ANY]
+        unboxed_buffers = [
+            {"slot": idx, "type": t.value}
+            for idx, t in enumerate(ft.local_types)
+            if t in BUF_VAL_TYPES
+        ]
+        unboxed_lists = [
+            {"slot": slot, "type": lt.value}
+            for slot, lt in sorted(ft.unboxed_list_slots.items())
+        ]
         return {
             "name": self._orig_fn.__name__,
             "compiled": True,
@@ -723,6 +735,10 @@ class JITFunction:
             "warnings": list(spec.warnings),
             "unboxed_range_loops": len(ft.unboxed_range_loops),
             "unboxed_buf_loops": len(ft.unboxed_buf_loops),
+            "unboxed_buffers": unboxed_buffers,
+            "unboxed_lists": len(unboxed_lists),
+            "unboxed_list_slots": unboxed_lists,
+            "list_demotions": list(ft.list_demotions),
             "bce_elided_count": len(ft.bce_elided_ops),
             "bce_active": len(ft.bce_elided_ops) > 0 or len(ft.unboxed_buf_loops) > 0,
             "bce_notes": list(ft.bce_notes),

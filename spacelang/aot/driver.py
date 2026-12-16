@@ -59,6 +59,8 @@ class AOTResult:
     warnings: list[str] | None = None
     unboxed_functions: int = 0
     unboxed_range_loops: int = 0
+    unboxed_buf_loops: int = 0
+    unboxed_lists: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +75,8 @@ class AOTResult:
             "warnings": self.warnings or [],
             "unboxed_functions": self.unboxed_functions,
             "unboxed_range_loops": self.unboxed_range_loops,
+            "unboxed_buf_loops": self.unboxed_buf_loops,
+            "unboxed_lists": self.unboxed_lists,
         }
 
 
@@ -287,10 +291,16 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
     unboxed_funcs = sum(
         1
         for ft in cg.module_types.func_types.values()
-        if ft.return_type.value in ("int64", "double", "bool")
+        if ft.return_type.value in ("int64", "double", "bool", "int_buf", "float_buf", "byte_buf")
     )
     unboxed_loops = len(cg.module_types.main_types.unboxed_range_loops) + sum(
         len(ft.unboxed_range_loops) for ft in cg.module_types.func_types.values()
+    )
+    unboxed_buf_loops = len(cg.module_types.main_types.unboxed_buf_loops) + sum(
+        len(ft.unboxed_buf_loops) for ft in cg.module_types.func_types.values()
+    )
+    unboxed_lists = len(cg.module_types.main_types.unboxed_list_slots) + sum(
+        len(ft.unboxed_list_slots) for ft in cg.module_types.func_types.values()
     )
 
     # Emit-C++-only mode (when emit_cpp_path is given and output_path is None).
@@ -307,6 +317,8 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
             cpp_source=cg.cpp_source,
             unboxed_functions=unboxed_funcs,
             unboxed_range_loops=unboxed_loops,
+            unboxed_buf_loops=unboxed_buf_loops,
+            unboxed_lists=unboxed_lists,
         )
 
     compiler_argv = _resolve_cxx_argv(options.cxx)
@@ -391,6 +403,8 @@ def build_aot(program: Program, opts: AOTOptions | None = None) -> AOTResult:
         warnings=warnings,
         unboxed_functions=unboxed_funcs,
         unboxed_range_loops=unboxed_loops,
+        unboxed_buf_loops=unboxed_buf_loops,
+        unboxed_lists=unboxed_lists,
     )
 
 

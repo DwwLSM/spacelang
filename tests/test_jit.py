@@ -502,3 +502,282 @@ def test_jit_disk_cache_hit_and_invalidation(tmp_path):
     assert fn3(5) == 101
     assert fn3.report()["cache_hit"] is False
     assert spacelang.jit is jit
+
+
+# ------------------------------------------------------------------ 7. Milestone 2: Owned Containers, `[val] * n` & Overflow Safety
+
+
+@_NEED_CXX
+def test_jit_m2_owned_std_containers_and_returning_buffers(tmp_path):
+    cache = tmp_path / "jit_m2_bufs"
+
+    @jit(lazy=False, cache_dir=cache)
+    def build_int_array(n: int, fill: int) -> IntArray:
+        a = IntArray(n, fill)
+        for i in range(n):
+            a[i] = a[i] + i * 2
+        return a
+
+    @jit(lazy=False, cache_dir=cache)
+    def scratchpad_pipeline(n: int) -> float:
+        fa = sp_std.FloatArray(n, 1.0)
+        for i in range(len(fa)):
+            fa[i] = fa[i] + i * 0.5
+        bb = ByteBuffer(4, 10)
+        bb[0] = 20
+        bb.append(30)
+        b_last = bb.pop()
+        bb.clear()
+        acc = 0.0
+        for x in fa:
+            acc = acc + x
+        return acc + b_last + len(bb)
+
+    # Repeated calls verify Rule-of-Five BufSpan ownership (zero leaks / zero UAF).
+    out = None
+    for _ in range(30):
+        out = build_int_array(8, 5)
+    assert type(out) is IntArray
+    assert list(out) == [5 + i * 2 for i in range(8)]
+    rep_i = build_int_array.report()
+    assert rep_i["warnings"] == []
+    assert rep_i["return_type"] == "int_buf"
+    assert rep_i["bce_active"] is True
+    assert len(rep_i["unboxed_buffers"]) >= 1
+    cpp_i = build_int_array.inspect_cpp()
+    assert "sp::make_owned_buf_fill<std::int64_t>" in cpp_i
+    assert "sp::buf_set_unchecked" in cpp_i
+    assert "jres.release_or_incref()" in cpp_i
+
+    assert scratchpad_pipeline(10) == pytest.approx(scratchpad_pipeline.__wrapped__(10))
+    rep_f = scratchpad_pipeline.report()
+    assert rep_f["warnings"] == []
+    assert rep_f["bce_active"] is True
+    assert rep_f["unboxed_buf_loops"] >= 1
+    assert len(rep_f["unboxed_buffers"]) >= 2
+
+    # Constructor validation parity: negative length & out-of-range byte raise ValueError.
+    with pytest.raises(ValueError):
+        build_int_array(-1, 0)
+
+    @jit(lazy=False, cache_dir=cache)
+    def bad_byte(v: int) -> ByteBuffer:
+        return ByteBuffer(2, v)
+
+    with pytest.raises(ValueError):
+        bad_byte(300)
+
+
+@_NEED_CXX
+def test_jit_m2_local_list_repeat_fast_path_and_report_guidance(tmp_path):
+    cache = tmp_path / "jit_m2_lists"
+
+    @jit(lazy=False, cache_dir=cache)
+    def sieve_primes(n: int) -> int:
+        is_prime = [1] * (n + 1)
+        is_prime[0] = 0
+        is_prime[1] = 0
+        p = 2
+        while p * p <= n:
+            if is_prime[p]:
+                m = p * p
+                while m <= n:
+                    is_prime[m] = 0
+                    m = m + p
+            p = p + 1
+        total = 0
+        for x in is_prime:
+            total = total + x
+        return total
+
+    @jit(lazy=False, cache_dir=cache)
+    def dp_prefix_and_float(n: int) -> float:
+        dp = n * [0]
+        dp[0] = 1
+        for i in range(1, n):
+            dp[i] = dp[i - 1] + i
+        dp.append(10)
+        popped = dp.pop()
+        last = dp[-1]
+        dp.clear()
+        empty = [0] * -3
+        acc = [0.5] * n
+        for i in range(n):
+            acc[i] = acc[i] + i * 0.25
+        ftot = 0.0
+        for v in acc:
+            ftot = ftot + v
+        return ftot + popped + last + len(dp) + len(empty)
+
+    assert sieve_primes(200) == sieve_primes.__wrapped__(200)
+    rep_s = sieve_primes.report()
+    assert rep_s["warnings"] == []
+    assert rep_s["unboxed_lists"] == 1
+    assert rep_s["unboxed_buf_loops"] >= 1
+    assert rep_s["list_demotions"] == []
+    cpp_s = sieve_primes.inspect_cpp()
+    assert "std::vector<std::int64_t>" in cpp_s
+    assert "sp::list_make_fill<std::int64_t>" in cpp_s
+    assert "sp::make_list" not in cpp_s
+
+    assert dp_prefix_and_float(12) == pytest.approx(dp_prefix_and_float.__wrapped__(12))
+    rep_d = dp_prefix_and_float.report()
+    assert rep_d["warnings"] == []
+    assert rep_d["unboxed_lists"] == 3
+    assert rep_d["bce_active"] is True
+    assert "sp::list_make_fill<double>" in dp_prefix_and_float.inspect_cpp()
+
+    # Empty pop() raises IndexError cleanly.
+    @jit(lazy=False, cache_dir=cache)
+    def pop_empty(n: int) -> int:
+        a = [0] * n
+        return a.pop()
+
+    with pytest.raises(IndexError):
+        pop_empty(0)
+    with pytest.raises(IndexError):
+        pop_empty(-4)
+
+    # Conservative demotions + actionable IntArray/FloatArray upgrade hints in fn.report():
+    @jit(lazy=False, cache_dir=cache)
+    def demote_return(n: int):
+        a = [0] * n
+        return a
+
+    assert demote_return(4) == [0, 0, 0, 0]
+    rep_ret = demote_return.report()
+    assert rep_ret["unboxed_lists"] == 0
+    assert any("returned" in msg and "IntArray(n, val)" in msg for msg in rep_ret["list_demotions"])
+
+    @jit(lazy=False, cache_dir=cache)
+    def demote_alias(n: int) -> int:
+        a = [0] * n
+        b = a
+        b[0] = 77
+        return a[0]
+
+    assert demote_alias(3) == 77
+    rep_al = demote_alias.report()
+    assert rep_al["unboxed_lists"] == 0
+    assert any("aliased" in msg and "IntArray(n, val)" in msg for msg in rep_al["list_demotions"])
+
+    @jit(lazy=False, cache_dir=cache)
+    def demote_pop_idx(n: int) -> int:
+        a = [5] * n
+        a[0] = 99
+        return a.pop(0)
+
+    assert demote_pop_idx(3) == 99
+    rep_pi = demote_pop_idx.report()
+    assert rep_pi["unboxed_lists"] == 0
+    assert any("pop(i)" in msg and "IntArray(n, val)" in msg for msg in rep_pi["list_demotions"])
+
+    @jit(lazy=False, cache_dir=cache)
+    def demote_bool_and_hetero(n: int):
+        bs = [True] * n
+        fs = [0.0] * n
+        fs[0] = 1
+        return (bs[0], fs[0], fs[1])
+
+    bh_res = demote_bool_and_hetero(3)
+    assert bh_res == (True, 1, 0.0)
+    assert type(bh_res[0]) is bool
+    assert type(bh_res[1]) is int
+    assert type(bh_res[2]) is float
+    rep_bh = demote_bool_and_hetero.report()
+    assert rep_bh["unboxed_lists"] == 0
+    assert len(rep_bh["list_demotions"]) >= 2
+
+    @jit(lazy=False, cache_dir=cache)
+    def demote_opaque_call(n: int) -> int:
+        a = [1] * n
+        return len(str(a))
+
+    assert demote_opaque_call(3) == len(str([1, 1, 1]))
+    rep_op = demote_opaque_call.report()
+    assert rep_op["unboxed_lists"] == 0
+    assert any("IntArray(n, val)" in msg for msg in rep_op["list_demotions"])
+
+    @jit(lazy=False, cache_dir=cache)
+    def demote_closure_capture(n: int) -> int:
+        a = [7] * n
+        def read_first():
+            return a[0]
+        return read_first()
+
+    assert demote_closure_capture(3) == 7
+    rep_cl = demote_closure_capture.report()
+    assert rep_cl["unboxed_lists"] == 0
+    assert any("closure cell" in msg and "IntArray(n, val)" in msg for msg in rep_cl["list_demotions"])
+
+
+@_NEED_CXX
+def test_jit_m2_checked_i64_post_mutation_overflow_safety(tmp_path):
+    cache = tmp_path / "jit_m2_overflow"
+
+    # 1. Direct in-place mutation before int64 overflow MUST raise OverflowError (no double mutation!).
+    @jit(int_mode="checked-i64", lazy=False, cache_dir=cache)
+    def mutate_then_overflow(arr: IntArray, big: int) -> int:
+        arr[0] = arr[0] + 10
+        return big * big
+
+    a1 = IntArray([5, 6, 7])
+    with pytest.raises(OverflowError, match="in-place buffer mutation"):
+        mutate_then_overflow(a1, 1 << 40)
+    assert list(a1) == [15, 6, 7]  # Mutated ONCE, never re-executed in pure Python!
+
+    # 2. Mutating via std.fill / .append before int64 overflow also raises OverflowError cleanly.
+    @jit(int_mode="checked-i64", lazy=False, cache_dir=cache)
+    def fill_then_overflow(arr: IntArray, big: int) -> int:
+        sp_std.fill(arr, 7)
+        return big * big
+
+    a2 = IntArray([1, 2, 3])
+    with pytest.raises(OverflowError, match="in-place buffer mutation"):
+        fill_then_overflow(a2, 1 << 40)
+    assert list(a2) == [7, 7, 7]
+
+    @jit(int_mode="checked-i64", lazy=False, cache_dir=cache)
+    def append_then_overflow(arr: IntArray, big: int) -> int:
+        arr.append(42)
+        return big * big
+
+    a3 = IntArray([1, 2])
+    with pytest.raises(OverflowError, match="in-place buffer mutation"):
+        append_then_overflow(a3, 1 << 40)
+    assert list(a3) == [1, 2, 42]
+
+    # 3. Read-only buffer access before overflow STILL falls back seamlessly to exact Python bigint.
+    @jit(int_mode="checked-i64", lazy=False, cache_dir=cache)
+    def readonly_then_overflow(arr: IntArray, big: int) -> int:
+        return arr[0] + big * big
+
+    a4 = IntArray([5, 6])
+    assert readonly_then_overflow(a4, 1 << 40) == 5 + (1 << 80)
+    assert list(a4) == [5, 6]
+
+    # 4. Mutating ONLY a locally allocated IntArray scratchpad (not a caller buffer) STILL falls back safely!
+    @jit(int_mode="checked-i64", lazy=False, cache_dir=cache)
+    def local_scratchpad_then_overflow(arr: IntArray, big: int) -> int:
+        tmp = IntArray(4, 1)
+        tmp[0] = arr[0] + 10
+        return tmp[0] + big * big
+
+    a5 = IntArray([5, 6])
+    assert local_scratchpad_then_overflow(a5, 1 << 40) == 15 + (1 << 80)
+    assert list(a5) == [5, 6]
+
+    # 5. Mutating caller buffer inside a nested helper before overflow ALSO raises OverflowError!
+    @jit(int_mode="checked-i64", lazy=False, cache_dir=cache)
+    def helper_mutate_then_overflow(arr: IntArray, big: int) -> int:
+        def bump(b):
+            b[0] = b[0] + 10
+            return b[0]
+        bump(arr)
+        return big * big
+
+    a6 = IntArray([5, 6])
+    with pytest.raises(OverflowError, match="in-place buffer mutation"):
+        helper_mutate_then_overflow(a6, 1 << 40)
+    assert list(a6) == [15, 6]
+

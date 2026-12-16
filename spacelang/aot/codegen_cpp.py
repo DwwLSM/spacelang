@@ -21,6 +21,8 @@ from .cfg_ir import (
 )
 from .types import (
     BUF_VAL_TYPES,
+    LIST_VAL_TYPES,
+    SEQ_VAL_TYPES,
     BufLoopInfo,
     FunctionTypes,
     ModuleTypes,
@@ -68,7 +70,7 @@ def sanitize_module_name(raw: str) -> str:
     return cleaned
 
 
-def _cpp_type(ty: ValType) -> str:
+def _cpp_type(ty: ValType, *, target: str = "pyext", list_as_ptr: bool = False) -> str:
     if ty == ValType.INT64:
         return "std::int64_t"
     if ty == ValType.DOUBLE:
@@ -76,31 +78,37 @@ def _cpp_type(ty: ValType) -> str:
     if ty == ValType.BOOL:
         return "bool"
     if ty == ValType.INT_BUF:
-        return "sp::BufSpan<std::int64_t>"
+        return "sp::Rc<sp::IntArrayObj>" if target == "standalone" else "sp::BufSpan<std::int64_t>"
     if ty == ValType.FLOAT_BUF:
-        return "sp::BufSpan<double>"
+        return "sp::Rc<sp::FloatArrayObj>" if target == "standalone" else "sp::BufSpan<double>"
     if ty == ValType.BYTE_BUF:
-        return "sp::BufSpan<std::uint8_t>"
+        return "sp::Rc<sp::ByteBufferObj>" if target == "standalone" else "sp::BufSpan<std::uint8_t>"
+    if ty == ValType.LIST_I64:
+        return "std::vector<std::int64_t>*" if list_as_ptr else "std::vector<std::int64_t>"
+    if ty == ValType.LIST_F64:
+        return "std::vector<double>*" if list_as_ptr else "std::vector<double>"
     return "sp::Value"
 
 
 def _buf_cpp_elem_type(ty: ValType) -> str:
-    if ty == ValType.INT_BUF:
+    if ty in (ValType.INT_BUF, ValType.LIST_I64):
         return "std::int64_t"
-    if ty == ValType.FLOAT_BUF:
+    if ty in (ValType.FLOAT_BUF, ValType.LIST_F64):
         return "double"
     if ty == ValType.BYTE_BUF:
         return "std::uint8_t"
-    raise AOTError(f"expected buffer ValType, got {ty!r}")
+    raise AOTError(f"expected sequence ValType, got {ty!r}")
 
 
-def _cpp_default(ty: ValType) -> str:
+def _cpp_default(ty: ValType, *, list_as_ptr: bool = False) -> str:
     if ty == ValType.INT64:
         return "0"
     if ty == ValType.DOUBLE:
         return "0.0"
     if ty == ValType.BOOL:
         return "false"
+    if list_as_ptr and ty in LIST_VAL_TYPES:
+        return "nullptr"
     return "{}"
 
 
@@ -183,11 +191,18 @@ def _box_expr(expr: str, ty: ValType) -> str:
     if ty == ValType.BOOL:
         return f"sp::Value::from_bool({expr})"
     if ty in BUF_VAL_TYPES:
-        return f"sp::Value::from_borrowed({expr}.py_obj ? {expr}.py_obj : Py_None)"
+        return f"sp::box_buf({expr})"
     return expr
 
 
-def _coerce_expr(expr: str, src_ty: ValType, dst_ty: ValType, *, jit_checked: bool = False) -> str:
+def _coerce_expr(
+    expr: str,
+    src_ty: ValType,
+    dst_ty: ValType,
+    *,
+    target: str = "pyext",
+    jit_checked: bool = False,
+) -> str:
     if src_ty == dst_ty:
         return expr
     if dst_ty == ValType.ANY:
@@ -199,6 +214,15 @@ def _coerce_expr(expr: str, src_ty: ValType, dst_ty: ValType, *, jit_checked: bo
             return f"sp::as_f64({expr})"
         if dst_ty == ValType.BOOL:
             return f"sp::truthy({expr})"
+        if dst_ty in BUF_VAL_TYPES:
+            if target == "standalone":
+                if dst_ty == ValType.INT_BUF:
+                    return f"sp::as_int_array_rc({expr})"
+                if dst_ty == ValType.FLOAT_BUF:
+                    return f"sp::as_float_array_rc({expr})"
+                return f"sp::as_byte_buffer_rc({expr})"
+            elem_c = _buf_cpp_elem_type(dst_ty)
+            return f"sp::unbox_buf_owned<{elem_c}>(g_std_capi, {expr})"
     if src_ty == ValType.INT64 and dst_ty == ValType.DOUBLE:
         return f"static_cast<double>({expr})"
     if src_ty == ValType.BOOL and dst_ty == ValType.INT64:
@@ -206,10 +230,10 @@ def _coerce_expr(expr: str, src_ty: ValType, dst_ty: ValType, *, jit_checked: bo
     if src_ty == ValType.BOOL and dst_ty == ValType.DOUBLE:
         return f"({expr} ? 1.0 : 0.0)"
     if dst_ty == ValType.BOOL:
-        if src_ty in BUF_VAL_TYPES:
-            return f"({expr}.len != 0)"
+        if src_ty in SEQ_VAL_TYPES:
+            return f"sp::buf_truthy({expr})"
         return f"sp::truthy({expr})"
-    return _coerce_expr(_box_expr(expr, src_ty), ValType.ANY, dst_ty, jit_checked=jit_checked)
+    return _coerce_expr(_box_expr(expr, src_ty), ValType.ANY, dst_ty, target=target, jit_checked=jit_checked)
 
 
 def _truthy_expr(expr: str, ty: ValType) -> str:
@@ -219,8 +243,8 @@ def _truthy_expr(expr: str, ty: ValType) -> str:
         return f"({expr} != 0)"
     if ty == ValType.DOUBLE:
         return f"({expr} != 0.0)"
-    if ty in BUF_VAL_TYPES:
-        return f"({expr}.len != 0)"
+    if ty in SEQ_VAL_TYPES:
+        return f"sp::buf_truthy({expr})"
     return f"sp::truthy({expr})"
 
 
@@ -257,9 +281,19 @@ class _CppEmitter:
         self._used_labels: set[str] = set()
         self._fn_reg_uses: dict[int, int] = {}
         self._fn_stored_globals: set[int] = set()
+        self._fn_list_owned_regs: set[int] = set()
+
+    def _ty(self, ty: ValType, *, list_as_ptr: bool = False) -> str:
+        return _cpp_type(ty, target=self.target, list_as_ptr=list_as_ptr)
+
+    def _seq_ref(self, opnd: Operand, ty: ValType) -> str:
+        name = _op_name(opnd)
+        if ty in LIST_VAL_TYPES and isinstance(opnd, Reg) and opnd.index not in self._fn_list_owned_regs:
+            return f"(*{name})"
+        return name
 
     def _coerce(self, expr: str, src_ty: ValType, dst_ty: ValType) -> str:
-        return _coerce_expr(expr, src_ty, dst_ty, jit_checked=self.jit_checked)
+        return _coerce_expr(expr, src_ty, dst_ty, target=self.target, jit_checked=self.jit_checked)
 
     def _collect_method_names(self) -> None:
         self._method_name_ids.clear()
@@ -369,7 +403,7 @@ class _CppEmitter:
         sorted_gids = sorted(self.module.used_globals)
         for gid in sorted_gids:
             gty = self.mtypes.global_types.get(gid, ValType.ANY)
-            self.emit(f"static {_cpp_type(gty)} g_{gid} = {_cpp_default(gty)};")
+            self.emit(f"static {self._ty(gty)} g_{gid} = {_cpp_default(gty)};")
             self.emit(f"static bool g_{gid}_init = false;")
         if self.target == "standalone":
             self.emit("static void sp_reset_globals() noexcept {")
@@ -438,10 +472,10 @@ class _CppEmitter:
             return "static sp::Value sp_main_entry()"
         params: list[str] = []
         for idx in range(fn.param_count):
-            params.append(f"{_cpp_type(ft.param_types[idx])} p_{idx}")
+            params.append(f"{self._ty(ft.param_types[idx])} p_{idx}")
         if fn.uses_closure_cells:
             params.append("const std::vector<sp::Value>& sp_cells")
-        ret_t = _cpp_type(ft.return_type)
+        ret_t = self._ty(ft.return_type)
         return f"static {ret_t} sp_fn_{fn.func_id}({', '.join(params)})"
 
     def _emit_trampoline(self, fn: MidFunction, ft: FunctionTypes) -> None:
@@ -459,7 +493,7 @@ class _CppEmitter:
         call_args: list[str] = []
         for idx in range(fn.param_count):
             pty = ft.param_types[idx]
-            if pty in BUF_VAL_TYPES:
+            if pty in BUF_VAL_TYPES and self.target == "pyext":
                 elem_c = _buf_cpp_elem_type(pty)
                 self.emit(f"    sp::PyRef sp_tb_{idx}(args[{idx}].to_python_new_ref());")
                 self.emit(f"    sp::PyBufGuard<{elem_c}> sp_tg_{idx};")
@@ -484,6 +518,21 @@ class _CppEmitter:
             for mop in blk.ops
             if mop.kind == "store_global"
         }
+        # Track Regs holding freshly constructed owned `[val] * n` vectors (moved into local slots);
+        # all other `LIST_VAL_TYPES` Regs are non-owning pointers (`std::vector<T>*`) into their local slot.
+        owned_list_regs: set[int] = set()
+        for blk in fn.blocks:
+            for op_idx, mop in enumerate(blk.ops):
+                if (blk.block_id, op_idx) in ft.list_repeat_ops and isinstance(mop.dst, Reg):
+                    owned_list_regs.add(mop.dst.index)
+                elif (
+                    mop.kind == "move"
+                    and isinstance(mop.dst, Reg)
+                    and isinstance(mop.args[0], Reg)
+                    and mop.args[0].index in owned_list_regs
+                ):
+                    owned_list_regs.add(mop.dst.index)
+        self._fn_list_owned_regs = owned_list_regs
         self.emit(self._fn_signature(fn, ft) + " {")
 
         # Collect reachable blocks in emission order and compute only non-fallthrough jump targets
@@ -548,11 +597,11 @@ class _CppEmitter:
             lty = ft.local_types[idx]
             if idx < fn.param_count:
                 init_val = self._coerce(f"p_{idx}", ft.param_types[idx], lty)
-                self.emit(f"    {_cpp_type(lty)} l_{idx} = {init_val};")
+                self.emit(f"    {self._ty(lty)} l_{idx} = {init_val};")
                 self.emit(f"    bool l_{idx}_init = true;")
                 self.emit(f"    (void)l_{idx}; (void)l_{idx}_init;")
             else:
-                self.emit(f"    {_cpp_type(lty)} l_{idx} = {_cpp_default(lty)};")
+                self.emit(f"    {self._ty(lty)} l_{idx} = {_cpp_default(lty)};")
                 self.emit(f"    bool l_{idx}_init = false;")
                 self.emit(f"    (void)l_{idx}; (void)l_{idx}_init;")
 
@@ -562,12 +611,13 @@ class _CppEmitter:
         # Declare virtual registers.
         for idx in range(fn.num_regs):
             rty = ft.reg_types[idx]
-            self.emit(f"    {_cpp_type(rty)} v{idx} = {_cpp_default(rty)}; (void)v{idx};")
+            as_ptr = rty in LIST_VAL_TYPES and idx not in self._fn_list_owned_regs
+            self.emit(f"    {self._ty(rty, list_as_ptr=as_ptr)} v{idx} = {_cpp_default(rty, list_as_ptr=as_ptr)}; (void)v{idx};")
 
         # Declare stack-boundary slots.
         for idx in range(fn.num_slots):
             sty = ft.slot_types[idx]
-            self.emit(f"    {_cpp_type(sty)} s{idx} = {_cpp_default(sty)}; (void)s{idx};")
+            self.emit(f"    {self._ty(sty)} s{idx} = {_cpp_default(sty)}; (void)s{idx};")
 
         # Declare native RangeState & BufIterState variables.
         for rslot in sorted(range_slots_used):
@@ -861,9 +911,10 @@ class _CppEmitter:
                         f"{indent}r_{rl_init.iter_slot} = sp::make_range_state({', '.join(arg_exprs)});"
                     )
                 elif bl_init is not None and op_idx == bl_init.get_iter_op_index:
+                    seq_ref = self._seq_ref(bl_init.buf_operand, bl_init.buf_type)
                     self.emit(
                         f"{indent}b_{bl_init.iter_slot}.idx = 0; "
-                        f"b_{bl_init.iter_slot}.len = {_op_name(bl_init.buf_operand)}.len;"
+                        f"b_{bl_init.iter_slot}.len = static_cast<std::size_t>(sp::buf_len({seq_ref}));"
                     )
                 continue
             if op_idx in folded_literals:
@@ -896,7 +947,8 @@ class _CppEmitter:
                 self.emit(f"{indent}{self._mark_goto(f'L_bb{target_bid}')}")
         elif kind == "branch":
             cond_op, true_bid, false_bid = term.args
-            cond_expr = _truthy_expr(_op_name(cond_op), _op_type(ft, cond_op))
+            cond_ty = _op_type(ft, cond_op)
+            cond_expr = _truthy_expr(self._seq_ref(cond_op, cond_ty), cond_ty)
             if true_bid == next_bid:
                 self.emit(f"{indent}if (!({cond_expr})) {self._mark_goto(f'L_bb{false_bid}')}")
             elif false_bid == next_bid:
@@ -926,7 +978,8 @@ class _CppEmitter:
                     f"{indent}if (b_{bl.iter_slot}.idx >= b_{bl.iter_slot}.len) "
                     f"{self._mark_goto(f'L_bb{exit_bid}')}"
                 )
-                raw_elem = f"{_op_name(bl.buf_operand)}.ptr[b_{bl.iter_slot}.idx++]"
+                seq_ref = self._seq_ref(bl.buf_operand, bl.buf_type)
+                raw_elem = f"sp::buf_data({seq_ref})[b_{bl.iter_slot}.idx++]"
                 if bl.buf_type == ValType.BYTE_BUF:
                     raw_elem = f"static_cast<std::int64_t>({raw_elem})"
                 elem_ty = buf_elem_type(bl.buf_type)
@@ -998,7 +1051,14 @@ class _CppEmitter:
 
         if kind == "move":
             src = mop.args[0]
-            self.emit(f"{indent}{dst_name} = {self._coerce(_op_name(src), _op_type(ft, src), dst_ty)};")
+            src_ty = _op_type(ft, src)
+            if src_ty in LIST_VAL_TYPES and dst_ty in LIST_VAL_TYPES:
+                if isinstance(src, Reg) and src.index in self._fn_list_owned_regs:
+                    self.emit(f"{indent}{dst_name} = std::move({_op_name(src)});")
+                else:
+                    self.emit(f"{indent}{dst_name} = {_op_name(src)};")
+            else:
+                self.emit(f"{indent}{dst_name} = {self._coerce(_op_name(src), src_ty, dst_ty)};")
             return
 
         if kind == "load_local":
@@ -1006,6 +1066,8 @@ class _CppEmitter:
             self.emit(f'{indent}if (!l_{slot}_init) sp::throw_error("undefined local slot {slot}");')
             if slot in fn.cellified_locals:
                 self.emit(f"{indent}{dst_name} = {self._coerce(f'sp::cell_get(l_{slot})', ValType.ANY, dst_ty)};")
+            elif ft.local_types[slot] in LIST_VAL_TYPES:
+                self.emit(f"{indent}{dst_name} = &l_{slot};")
             else:
                 self.emit(f"{indent}{dst_name} = {self._coerce(f'l_{slot}', ft.local_types[slot], dst_ty)};")
             return
@@ -1016,6 +1078,9 @@ class _CppEmitter:
             vty = _op_type(ft, val_op)
             if slot in fn.cellified_locals:
                 self.emit(f"{indent}sp::cell_set(l_{slot}, {_box_expr(vexpr, vty)});")
+                self.emit(f"{indent}l_{slot}_init = true;")
+            elif ft.local_types[slot] in LIST_VAL_TYPES:
+                self.emit(f"{indent}l_{slot} = std::move({vexpr});")
                 self.emit(f"{indent}l_{slot}_init = true;")
             else:
                 self.emit(f"{indent}l_{slot} = {self._coerce(vexpr, vty, ft.local_types[slot])};")
@@ -1077,6 +1142,13 @@ class _CppEmitter:
             return
 
         if kind == "binop":
+            if (block_id, op_idx) in ft.list_repeat_ops:
+                val_op, count_op, lty = ft.list_repeat_ops[(block_id, op_idx)]
+                elem_c = _buf_cpp_elem_type(lty)
+                self.emit(
+                    f"{indent}{dst_name} = sp::list_make_fill<{elem_c}>({_op_name(count_op)}, {_op_name(val_op)});"
+                )
+                return
             self._emit_binop(ft, mop, dst_name, dst_ty, indent)
             return
 
@@ -1093,11 +1165,12 @@ class _CppEmitter:
             obj, key = mop.args
             oty = _op_type(ft, obj)
             kty = _op_type(ft, key)
-            if self.target == "pyext" and oty in BUF_VAL_TYPES and kty == ValType.INT64:
+            if oty in SEQ_VAL_TYPES and kty == ValType.INT64:
                 elided = (block_id, op_idx) in ft.bce_elided_ops
                 fn_nm = "sp::buf_get_unchecked" if elided else "sp::buf_get_checked"
                 ety = buf_elem_type(oty)
-                expr = f"{fn_nm}({_op_name(obj)}, {_op_name(key)})"
+                seq_ref = self._seq_ref(obj, oty)
+                expr = f"{fn_nm}({seq_ref}, {_op_name(key)})"
                 self.emit(f"{indent}{dst_name} = {self._coerce(expr, ety, dst_ty)};")
                 return
             expr = f"sp::index_get({_box_expr(_op_name(obj), oty)}, {_box_expr(_op_name(key), kty)})"
@@ -1109,12 +1182,13 @@ class _CppEmitter:
             oty = _op_type(ft, obj)
             kty = _op_type(ft, key)
             vty = _op_type(ft, val)
-            if self.target == "pyext" and oty in BUF_VAL_TYPES and kty == ValType.INT64:
+            if oty in SEQ_VAL_TYPES and kty == ValType.INT64:
                 elided = (block_id, op_idx) in ft.bce_elided_ops
                 fn_nm = "sp::buf_set_unchecked" if elided else "sp::buf_set_checked"
                 ety = buf_elem_type(oty)
                 vexpr = self._coerce(_op_name(val), vty, ety)
-                self.emit(f"{indent}{fn_nm}({_op_name(obj)}, {_op_name(key)}, {vexpr});")
+                seq_ref = self._seq_ref(obj, oty)
+                self.emit(f"{indent}{fn_nm}({seq_ref}, {_op_name(key)}, {vexpr});")
                 return
             self.emit(
                 f"{indent}sp::index_set({_box_expr(_op_name(obj), oty)}, "
@@ -1226,15 +1300,21 @@ class _CppEmitter:
                 args_cpp.append("std::vector<sp::Value>{}")
             call_expr = f"sp_fn_{callee_fid}({', '.join(args_cpp)})"
             self.emit(f"{indent}{dst_name} = {self._coerce(call_expr, callee_ft.return_type, dst_ty)};")
+            # Refresh live pyext BufSpan locals in case the helper resized an aliased typed container.
+            if self.target == "pyext":
+                for slot_idx, lty in enumerate(ft.local_types):
+                    if lty in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
             return
 
         if kind == "call_builtin":
             bid_val, cargs = mop.args
-            # Direct fast paths for hot scalar builtins & typed buffers!
+            # Direct fast paths for hot scalar builtins & typed buffers/unboxed lists!
             if bid_val == int(BuiltinID.LEN) and len(cargs) == 1:
                 aty = _op_type(ft, cargs[0])
-                if aty in BUF_VAL_TYPES:
-                    expr = f"static_cast<std::int64_t>({_op_name(cargs[0])}.len)"
+                if aty in SEQ_VAL_TYPES:
+                    seq_ref = self._seq_ref(cargs[0], aty)
+                    expr = f"sp::buf_len({seq_ref})"
                     self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.INT64, dst_ty)};")
                     return
             if bid_val == int(BuiltinID.ABS) and len(cargs) == 1:
@@ -1289,13 +1369,39 @@ class _CppEmitter:
 
         if kind == "call_method":
             recv_op, nid, cargs = mop.args
-            if self.target == "pyext" and (block_id, op_idx) in ft.intrinsic_calls:
+            if (block_id, op_idx) in ft.intrinsic_calls:
                 self._emit_intrinsic_call(
                     ft, ft.intrinsic_calls[(block_id, op_idx)], cargs, dst_name, dst_ty, indent
                 )
                 return
             mname = self.module.id_to_name.get(nid, str(nid))
-            recv_expr = _box_expr(_op_name(recv_op), _op_type(ft, recv_op))
+            recv_ty = _op_type(ft, recv_op)
+            # Direct native `.append()` / `.pop()` / `.clear()` for unboxed local lists (both targets)
+            # and standalone owned `IntArray`/`FloatArray`/`ByteBuffer` (with `export_count` guard).
+            if recv_ty in LIST_VAL_TYPES or (self.target == "standalone" and recv_ty in BUF_VAL_TYPES):
+                seq_ref = self._seq_ref(recv_op, recv_ty)
+                ety = buf_elem_type(recv_ty)
+                if mname == "append" and len(cargs) == 1:
+                    aty0 = _op_type(ft, cargs[0])
+                    if recv_ty in LIST_VAL_TYPES or (
+                        (ety == ValType.INT64 and aty0 in (ValType.INT64, ValType.BOOL))
+                        or (ety == ValType.DOUBLE and aty0 in (ValType.DOUBLE, ValType.INT64, ValType.BOOL))
+                    ):
+                        val_expr = self._coerce(_op_name(cargs[0]), aty0, ety)
+                        self.emit(f"{indent}sp::buf_append({seq_ref}, {val_expr});")
+                        if dst_name:
+                            self.emit(f"{indent}{dst_name} = {self._coerce('sp::Value::nil()', ValType.ANY, dst_ty)};")
+                        return
+                if mname == "pop" and len(cargs) == 0:
+                    expr = f"sp::buf_pop({seq_ref})"
+                    self.emit(f"{indent}{dst_name} = {self._coerce(expr, ety, dst_ty)};")
+                    return
+                if mname == "clear" and len(cargs) == 0:
+                    self.emit(f"{indent}sp::buf_clear({seq_ref});")
+                    if dst_name:
+                        self.emit(f"{indent}{dst_name} = {self._coerce('sp::Value::nil()', ValType.ANY, dst_ty)};")
+                    return
+            recv_expr = _box_expr(_op_name(recv_op), recv_ty)
             if self.target == "pyext":
                 m_lit = _cpp_str_literal(mname)
                 m_idx = self._method_name_ids[mname]
@@ -1311,6 +1417,11 @@ class _CppEmitter:
                     expr = f"sp::call_method_interned({recv_expr}, sp_mn, std::vector<sp::Value>{{{', '.join(boxed)}}})"
                     self.emit(f"{indent}  {dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
                     self.emit(f"{indent}}}")
+                if recv_ty in BUF_VAL_TYPES and mname in (_RESIZING_BUF_METHODS | {"sort", "fill"}):
+                    self.emit(f"{indent}sp::note_buf_mutation({_op_name(recv_op)}.caller_owned);")
+                for a in cargs:
+                    if _op_type(ft, a) in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::note_buf_mutation({_op_name(a)}.caller_owned);")
                 # Refresh all live typed-buffer locals after any resizing method call (alias-safe!).
                 if mname in _RESIZING_BUF_METHODS:
                     for slot_idx, lty in enumerate(ft.local_types):
@@ -1327,7 +1438,7 @@ class _CppEmitter:
 
         if kind == "call_obj":
             callee_op, cargs = mop.args
-            if self.target == "pyext" and (block_id, op_idx) in ft.intrinsic_calls:
+            if (block_id, op_idx) in ft.intrinsic_calls:
                 self._emit_intrinsic_call(
                     ft, ft.intrinsic_calls[(block_id, op_idx)], cargs, dst_name, dst_ty, indent
                 )
@@ -1338,6 +1449,13 @@ class _CppEmitter:
                 f"std::vector<sp::Value>{{{', '.join(boxed)}}})"
             )
             self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
+            if self.target == "pyext":
+                for a in cargs:
+                    if _op_type(ft, a) in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::note_buf_mutation({_op_name(a)}.caller_owned);")
+                for slot_idx, lty in enumerate(ft.local_types):
+                    if lty in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
             return
 
         if kind == "call_obj_kw":
@@ -1352,7 +1470,17 @@ class _CppEmitter:
                 f"std::vector<sp::Value>{{{', '.join(boxed)}}}, "
                 f"std::vector<std::pair<std::string, sp::Value>>{{{', '.join(kws)}}})"
             )
-            self.emit(f"{indent}{dst_name} = {_coerce_expr(expr, ValType.ANY, dst_ty)};")
+            self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
+            if self.target == "pyext":
+                for a in cargs:
+                    if _op_type(ft, a) in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::note_buf_mutation({_op_name(a)}.caller_owned);")
+                for _k, v in kw_pairs:
+                    if _op_type(ft, v) in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::note_buf_mutation({_op_name(v)}.caller_owned);")
+                for slot_idx, lty in enumerate(ft.local_types):
+                    if lty in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
             return
 
         if kind == "call_obj_ex":
@@ -1362,7 +1490,11 @@ class _CppEmitter:
                 f"{_box_expr(_op_name(pos_op), _op_type(ft, pos_op))}, "
                 f"{_box_expr(_op_name(kw_op), _op_type(ft, kw_op))})"
             )
-            self.emit(f"{indent}{dst_name} = {_coerce_expr(expr, ValType.ANY, dst_ty)};")
+            self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
+            if self.target == "pyext":
+                for slot_idx, lty in enumerate(ft.local_types):
+                    if lty in BUF_VAL_TYPES:
+                        self.emit(f"{indent}sp::refresh_buf_span(g_std_capi, l_{slot_idx});")
             return
 
         if kind == "make_closure_legacy":
@@ -1464,7 +1596,7 @@ class _CppEmitter:
                     expr = f"sp::jit_math_{mfn}({x_dbl})"
                     self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.DOUBLE, dst_ty)};")
                     return
-                if mfn in ("floor", "ceil") and (self.fast_i64 or self.jit_checked):
+                if mfn in ("floor", "ceil") and (self.target == "standalone" or self.fast_i64 or self.jit_checked):
                     expr = f"sp::jit_math_{mfn}_i64({x_dbl}, {jit_chk_flag})"
                     self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.INT64, dst_ty)};")
                     return
@@ -1485,6 +1617,62 @@ class _CppEmitter:
             return
 
         short = cname.split(".", 1)[1]
+        if short in ("IntArray", "FloatArray", "ByteBuffer"):
+            ctor_ty_map = {
+                "IntArray": ValType.INT_BUF,
+                "FloatArray": ValType.FLOAT_BUF,
+                "ByteBuffer": ValType.BYTE_BUF,
+            }
+            buf_ty = ctor_ty_map[short]
+            if dst_ty == buf_ty:
+                ety = buf_elem_type(buf_ty)
+                if self.target == "standalone":
+                    fn_prefix = {
+                        "IntArray": "sp::make_int_array_rc",
+                        "FloatArray": "sp::make_float_array_rc",
+                        "ByteBuffer": "sp::make_byte_buffer_rc",
+                    }[short]
+                    if len(cargs) == 0:
+                        self.emit(f"{indent}{dst_name} = {fn_prefix}_empty();")
+                        return
+                    if len(cargs) == 1 and arg_tys[0] == ValType.INT64:
+                        self.emit(f"{indent}{dst_name} = {fn_prefix}_fill({arg_names[0]});")
+                        return
+                    if len(cargs) == 2 and arg_tys[0] == ValType.INT64 and (
+                        (ety == ValType.INT64 and arg_tys[1] in (ValType.INT64, ValType.BOOL))
+                        or (ety == ValType.DOUBLE and arg_tys[1] in (ValType.DOUBLE, ValType.INT64, ValType.BOOL))
+                    ):
+                        f_expr = self._coerce(arg_names[1], arg_tys[1], ety)
+                        self.emit(f"{indent}{dst_name} = {fn_prefix}_fill({arg_names[0]}, {f_expr});")
+                        return
+                    boxed = [_box_expr(n, t) for n, t in zip(arg_names, arg_tys)]
+                    self.emit(f"{indent}{dst_name} = {fn_prefix}_any(std::vector<sp::Value>{{{', '.join(boxed)}}});")
+                    return
+                elem_c = _buf_cpp_elem_type(buf_ty)
+                if len(cargs) == 0:
+                    self.emit(f"{indent}{dst_name} = sp::make_owned_buf_empty<{elem_c}>(g_std_capi);")
+                    return
+                if len(cargs) == 1 and arg_tys[0] == ValType.INT64:
+                    self.emit(f"{indent}{dst_name} = sp::make_owned_buf_n<{elem_c}>(g_std_capi, {arg_names[0]});")
+                    return
+                if len(cargs) == 2 and arg_tys[0] == ValType.INT64 and (
+                    (ety == ValType.INT64 and arg_tys[1] in (ValType.INT64, ValType.BOOL))
+                    or (ety == ValType.DOUBLE and arg_tys[1] in (ValType.DOUBLE, ValType.INT64, ValType.BOOL))
+                ):
+                    f_expr = self._coerce(arg_names[1], arg_tys[1], ety)
+                    self.emit(
+                        f"{indent}{dst_name} = sp::make_owned_buf_fill<{elem_c}>(g_std_capi, {arg_names[0]}, {f_expr});"
+                    )
+                    return
+                boxed = [_box_expr(n, t) for n, t in zip(arg_names, arg_tys)]
+                self.emit(
+                    f"{indent}{dst_name} = sp::make_owned_buf_any<{elem_c}>(g_std_capi, std::vector<sp::Value>{{{', '.join(boxed)}}});"
+                )
+                return
+            boxed = [_box_expr(n, t) for n, t in zip(arg_names, arg_tys)]
+            expr = f'sp::call_std_py("{short}", std::vector<sp::Value>{{{", ".join(boxed)}}})'
+            self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.ANY, dst_ty)};")
+            return
         if short in ("popcount", "clz", "ctz", "isqrt") and arg_tys[0] == ValType.INT64:
             expr = f"sp::jit_{short}_i64({arg_names[0]})"
             self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.INT64, dst_ty)};")
@@ -1863,9 +2051,10 @@ class _CppEmitter:
                 self.emit("    const std::vector<sp::Value> sp_empty_cells;")
                 jit_call_args.append("sp_empty_cells")
             self.emit("    sp::TlsOverrideSaveRestore sp_tls_guard;")
+            self.emit("    sp::JitMutationGuard sp_mut_guard;")
             self.emit("    try {")
             ret_t = entry_ft.return_type
-            self.emit(f"        const {_cpp_type(ret_t)} jres = sp_fn_{self.jit_entry_fid}({', '.join(jit_call_args)});")
+            self.emit(f"        {self._ty(ret_t)} jres = sp_fn_{self.jit_entry_fid}({', '.join(jit_call_args)});")
             self.emit("        sp::PyException ov_exc; bool ov_base = false;")
             self.emit("        if (sp::consume_finally_override(ov_exc, ov_base)) [[unlikely]] {")
             self.emit("            ov_exc.restore();")
@@ -1880,12 +2069,18 @@ class _CppEmitter:
                 self.emit("        Py_INCREF(out);")
                 self.emit("        return out;")
             elif ret_t in BUF_VAL_TYPES:
-                self.emit("        PyObject* out = jres.py_obj ? jres.py_obj : Py_None;")
-                self.emit("        Py_INCREF(out);")
-                self.emit("        return out;")
+                self.emit("        return jres.release_or_incref();")
             else:
                 self.emit("        return jres.to_python_new_ref();")
             self.emit("    } catch (const sp::Int64OverflowFallback&) {")
+            self.emit("        if (sp::jit_caller_mutated()) [[unlikely]] {")
+            self.emit(
+                '            PyErr_SetString(PyExc_OverflowError, '
+                '"int64 overflow after in-place buffer mutation in @spacelang.jit '
+                '(use int_mode=\'checked\' or \'fast-i64\')");'
+            )
+            self.emit("            return nullptr;")
+            self.emit("        }")
             self.emit("        Py_INCREF(g_overflow_sentinel);")
             self.emit("        return g_overflow_sentinel;")
             self.emit("    } catch (const sp::PyBaseException& exc) {")
