@@ -1067,6 +1067,7 @@ using TrampolineFn = Value (*)(const std::vector<Value>& args, const std::vector
 
 struct FuncObj : CycleObj {
     TrampolineFn fn = nullptr;
+    std::int64_t vm_func_id = -1;
     std::vector<Value> cells;
     bool legacy = false;
     bool variadic_builtin = false;
@@ -2337,6 +2338,7 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
                 case Tag::Nil: break;
                 case Tag::Bool: identical = left.num.b == right.num.b; break;
                 case Tag::Int: identical = left.num.i == right.num.i; break;
+                case Tag::BigInt: identical = BigInt::compare(as_bigint(left), as_bigint(right)) == 0; break;
                 case Tag::Float:
                     identical = (std::isnan(left.num.f) && std::isnan(right.num.f))
                         || (left.num.f == right.num.f && std::signbit(left.num.f) == std::signbit(right.num.f));
@@ -2604,6 +2606,8 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
 
 // ------------------------------------------------------------------ Builtins
 
+inline Value random_module_call(const std::string& method, const std::vector<Value>& args);
+
 inline Value builtin_print(
     const std::vector<Value>& args,
     const std::vector<std::pair<std::string, Value>>& kwargs = {}
@@ -2787,6 +2791,8 @@ inline Value call_builtin(
         case 23: if (args.size() != 1) throw Error("math.fabs() takes exactly 1 argument"); return Value::from_float(std::fabs(as_f64(args[0])));
         case 24: if (args.size() != 1) throw Error("math.exp() takes exactly 1 argument"); return Value::from_float(std::exp(as_f64(args[0])));
         case 25: if (args.size() != 1) throw Error("math.log() takes exactly 1 argument"); return Value::from_float(log_checked(as_f64(args[0])));
+        case 26: return random_module_call("random", args);
+        case 27: return random_module_call("randint", args);
         case 30: {
             int code = 0;
             if (!args.empty() && args[0].tag != Tag::Nil) code = static_cast<int>(as_i64(args[0]));

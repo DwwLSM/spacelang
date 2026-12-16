@@ -73,6 +73,7 @@ if(SPACELANG_BUILD_CPP_TESTS)
         tests/cpp/test_bigint.cpp
         tests/cpp/test_exec_ir.cpp
         tests/cpp/test_sandbox_helpers.cpp
+        tests/cpp/test_standalone_vm.cpp
         tests/cpp/test_std_kernels.cpp
     )
     target_compile_features(spacelang_cpp_tests PRIVATE cxx_std_20)
