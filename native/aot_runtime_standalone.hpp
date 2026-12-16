@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "std_kernels.hpp"
+#include "sp_bigint.hpp"
 
 #if __cplusplus >= 202302L
 #define SP_UNREACHABLE() std::unreachable()
@@ -75,16 +76,177 @@
 
 namespace sp {
 
-struct Error : std::runtime_error {
-    explicit Error(const std::string& msg) : std::runtime_error(msg) {}
+// ------------------------------------------------------------------ Thread-local stdout capture
+
+inline std::string*& stdout_sink() noexcept {
+    static thread_local std::string* sink = nullptr;
+    return sink;
+}
+
+inline std::size_t& max_output_chars() noexcept {
+    static thread_local std::size_t limit = 0;  // 0 == unlimited
+    return limit;
+}
+
+struct StdoutCaptureGuard {
+    std::string* prev_sink;
+    std::size_t prev_limit;
+
+    explicit StdoutCaptureGuard(std::string* sink, std::size_t limit = 0) noexcept
+        : prev_sink(stdout_sink()), prev_limit(max_output_chars()) {
+        stdout_sink() = sink;
+        max_output_chars() = limit;
+    }
+
+    ~StdoutCaptureGuard() noexcept {
+        stdout_sink() = prev_sink;
+        max_output_chars() = prev_limit;
+    }
+
+    StdoutCaptureGuard(const StdoutCaptureGuard&) = delete;
+    StdoutCaptureGuard& operator=(const StdoutCaptureGuard&) = delete;
 };
 
-struct ExitSignal {
-    int code = 0;
-};
+inline void write_stdout(std::string_view text) {
+    std::string* sink = stdout_sink();
+    if (sink == nullptr) {
+        std::cout.write(text.data(), static_cast<std::streamsize>(text.size()));
+        return;
+    }
+    const std::size_t limit = max_output_chars();
+    if (limit > 0 && (sink->size() > limit || text.size() > limit - sink->size())) {
+        throw Error(ErrorKind::RuntimeError, "output exceeds maximum character limit");
+    }
+    sink->append(text.data(), text.size());
+}
 
-[[noreturn]] inline void throw_error(const std::string& msg) {
-    throw Error(msg);
+// ------------------------------------------------------------------ Portable int64 overflow probes
+
+inline bool add_i64_ov(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, &out);
+#else
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if ((b > 0 && a > kMax - b) || (b < 0 && a < kMin - b)) return true;
+    out = a + b;
+    return false;
+#endif
+}
+
+inline bool sub_i64_ov(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_sub_overflow(a, b, &out);
+#else
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if ((b < 0 && a > kMax + b) || (b > 0 && a < kMin + b)) return true;
+    out = a - b;
+    return false;
+#endif
+}
+
+inline bool mul_i64_ov(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, b, &out);
+#else
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if (a == 0 || b == 0) { out = 0; return false; }
+    if ((a == -1 && b == kMin) || (b == -1 && a == kMin)) return true;
+    if (a > 0) {
+        if ((b > 0 && a > kMax / b) || (b < 0 && b < kMin / a)) return true;
+    } else {
+        if ((b > 0 && a < kMin / b) || (b < 0 && a < kMax / b)) return true;
+    }
+    out = a * b;
+    return false;
+#endif
+}
+
+inline bool lshift_i64_try(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
+    if (a == 0 || b == 0) { out = a; return true; }
+    if (b < 0 || b >= 64) return false;
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if (b == 63) {
+        if (a == -1) { out = kMin; return true; }
+        return false;
+    }
+    if (a > 0 && a > (kMax >> b)) return false;
+    if (a < 0 && a < (kMin / (std::int64_t{1} << b))) return false;
+    out = static_cast<std::int64_t>(static_cast<std::uint64_t>(a) << b);
+    return true;
+}
+
+// Exact Python true division of two BigInts (even when operands exceed DBL_MAX).
+inline double truediv_bigint(const BigInt& a, const BigInt& b) {
+    if (b.is_zero()) {
+        throw Error(ErrorKind::ZeroDivisionError, "division by zero");
+    }
+    if (a.is_zero()) {
+        return b.neg ? -0.0 : 0.0;
+    }
+    const std::size_t ab = a.bit_length();
+    const std::size_t bb = b.bit_length();
+    if (ab <= 53u && bb <= 53u) {
+        return a.to_double() / b.to_double();
+    }
+    const std::int64_t diff = static_cast<std::int64_t>(ab) - static_cast<std::int64_t>(bb);
+    if (diff > 1025) {
+        throw Error(ErrorKind::OverflowError, "integer division result too large for a float");
+    }
+    if (diff < -1076) {
+        return (a.neg != b.neg) ? -0.0 : 0.0;
+    }
+    // Scale numerator/denominator so quotient has ~60 bits of precision, then round-to-nearest-even.
+    constexpr std::int64_t kPrecBits = 60;
+    const std::int64_t shift = kPrecBits - diff;
+    BigInt num = a.abs();
+    BigInt den = b.abs();
+    if (shift > 0) {
+        num = num.lshift(BigInt::from_i64(shift));
+    } else if (shift < 0) {
+        den = den.lshift(BigInt::from_i64(-shift));
+    }
+    auto [q, r] = BigInt::divmod_mag(num.limbs, den.limbs);
+    BigInt q_bi;
+    q_bi.limbs = std::move(q);
+    q_bi.normalize();
+    // Apply sticky bit to LSB if remainder != 0 before IEEE-754 rounding.
+    std::uint64_t q64 = 0;
+    if (!q_bi.try_to_u64(q64)) {
+        // Rare 65-bit quotient: drop 1 bit with sticky.
+        const bool lsb = q_bi.is_odd() || !r.empty();
+        q_bi = q_bi.rshift(BigInt::from_u64(1));
+        q_bi.try_to_u64(q64);
+        if (lsb) q64 |= 1ULL;
+        const double scaled = std::ldexp(static_cast<double>(q64), static_cast<int>(1 - shift));
+        if (!std::isfinite(scaled)) {
+            throw Error(ErrorKind::OverflowError, "integer division result too large for a float");
+        }
+        return (a.neg != b.neg) ? -scaled : scaled;
+    }
+    // Round q64 (+ sticky remainder) down to 53 bits with IEEE-754 round-to-nearest-even.
+    const unsigned qbits = q64 == 0ULL ? 0u : static_cast<unsigned>(64 - std::countl_zero(q64));
+    double mag_val = 0.0;
+    if (qbits <= 53u) {
+        mag_val = std::ldexp(static_cast<double>(q64), static_cast<int>(-shift));
+    } else {
+        const unsigned drop = qbits - 53u;
+        std::uint64_t top53 = q64 >> drop;
+        const std::uint64_t guard = (q64 >> (drop - 1u)) & 1ULL;
+        const std::uint64_t low_mask = drop > 1u ? ((std::uint64_t{1} << (drop - 1u)) - 1ULL) : 0ULL;
+        const bool sticky = ((q64 & low_mask) != 0ULL) || !r.empty();
+        if (guard != 0ULL && (sticky || ((top53 & 1ULL) != 0ULL))) {
+            ++top53;
+        }
+        mag_val = std::ldexp(static_cast<double>(top53), static_cast<int>(static_cast<std::int64_t>(drop) - shift));
+    }
+    if (!std::isfinite(mag_val)) {
+        throw Error(ErrorKind::OverflowError, "integer division result too large for a float");
+    }
+    return (a.neg != b.neg) ? -mag_val : mag_val;
 }
 
 // ------------------------------------------------------------------ Checked & fast int64 ops
@@ -383,6 +545,7 @@ enum class Tag : std::uint8_t {
     Int,
     Float,
     Str,
+    BigInt,
     List,
     Tuple,
     Dict,
@@ -707,6 +870,9 @@ struct Value {
         r.num.obj = ptr.detach();
         return r;
     }
+    static Value from_bigint(BigInt bi);
+    static Value from_bigint_str(std::string_view s, int base = 10);
+    static Value from_double_trunc(double v);
 };
 
 static_assert(sizeof(Value) <= 16, "sp::Value must fit within 16 bytes");
@@ -717,6 +883,52 @@ struct StrObj : Obj {
     std::string text;
     explicit StrObj(std::string s) : text(std::move(s)) {}
 };
+
+struct BigIntObj : Obj {
+    BigInt value;
+    explicit BigIntObj(BigInt v) : value(std::move(v)) {}
+};
+
+inline Value Value::from_bigint(BigInt bi) {
+    bi.normalize();
+    std::int64_t i64 = 0;
+    if (bi.try_to_i64(i64)) {
+        return from_int(i64);
+    }
+    return from_obj(Tag::BigInt, make_rc<BigIntObj>(std::move(bi)));
+}
+
+inline Value Value::from_bigint_str(std::string_view s, int base) {
+    return from_bigint(BigInt::from_string(s, base));
+}
+
+inline Value make_bigint_from_str(const char* s) {
+    return Value::from_bigint_str(s != nullptr ? std::string_view(s) : std::string_view("0"), 10);
+}
+
+inline Value Value::from_double_trunc(double v) {
+    if (!std::isfinite(v)) {
+        throw Error(ErrorKind::OverflowError, "cannot convert non-finite float to int");
+    }
+    const double t = std::trunc(v);
+    constexpr double kMinDouble = -9223372036854775808.0;
+    constexpr double kMaxExclusive = 9223372036854775808.0;
+    if (t >= kMinDouble && t < kMaxExclusive) {
+        return from_int(static_cast<std::int64_t>(t));
+    }
+    int exp = 0;
+    const double frac = std::frexp(std::fabs(t), &exp);
+    const std::uint64_t mant = static_cast<std::uint64_t>(std::ldexp(frac, 53));
+    const int shift = exp - 53;
+    BigInt out = BigInt::from_u64(mant);
+    if (shift > 0) {
+        out = out.lshift(BigInt::from_i64(shift));
+    } else if (shift < 0) {
+        out = out.rshift(BigInt::from_i64(-shift));
+    }
+    if (t < 0.0) out = out.negated();
+    return from_bigint(std::move(out));
+}
 
 struct ListObj : CycleObj {
     std::vector<Value> items;
@@ -892,6 +1104,7 @@ inline Value make_module(std::string name) {
 }
 
 inline StrObj& as_str(const Value& v) noexcept { return *static_cast<StrObj*>(v.num.obj); }
+inline BigInt& as_bigint(const Value& v) noexcept { return static_cast<BigIntObj*>(v.num.obj)->value; }
 inline ListObj& as_list(const Value& v) noexcept { return *static_cast<ListObj*>(v.num.obj); }
 inline TupleObj& as_tuple(const Value& v) noexcept { return *static_cast<TupleObj*>(v.num.obj); }
 inline DictObj& as_dict(const Value& v) noexcept { return *static_cast<DictObj*>(v.num.obj); }
@@ -969,31 +1182,83 @@ inline bool std_slice(const Value& v, T*& ptr, std::size_t& len) noexcept {
     return false;
 }
 
+inline bool is_int_like(const Value& v) noexcept {
+    return v.tag == Tag::Int || v.tag == Tag::Bool || v.tag == Tag::BigInt;
+}
+
 inline bool is_number(const Value& v) noexcept {
-    return v.tag == Tag::Int || v.tag == Tag::Float || v.tag == Tag::Bool;
+    return v.tag == Tag::Int || v.tag == Tag::BigInt || v.tag == Tag::Float || v.tag == Tag::Bool;
+}
+
+inline BigInt as_bigint_val(const Value& v) {
+    switch (v.tag) {
+        case Tag::Int: return BigInt::from_i64(v.num.i);
+        case Tag::Bool: return BigInt::from_i64(v.num.b ? 1 : 0);
+        case Tag::BigInt: return as_bigint(v);
+        default: throw Error(ErrorKind::TypeError, "TypeError: expected an integer");
+    }
 }
 
 inline std::int64_t as_i64(const Value& v) {
     switch (v.tag) {
         case Tag::Int: return v.num.i;
         case Tag::Bool: return v.num.b ? 1 : 0;
-        default: throw Error("TypeError: expected an integer");
+        case Tag::BigInt: throw Error(ErrorKind::OverflowError, "OverflowError: Python int too large to convert to C int64");
+        default: throw Error(ErrorKind::TypeError, "TypeError: expected an integer");
+    }
+}
+
+inline std::uint64_t as_u64_exact(const Value& v) {
+    switch (v.tag) {
+        case Tag::Bool: return v.num.b ? 1ULL : 0ULL;
+        case Tag::Int:
+            if (v.num.i < 0) throw Error(ErrorKind::ValueError, "ValueError: expected a non-negative integer");
+            return static_cast<std::uint64_t>(v.num.i);
+        case Tag::BigInt: {
+            const auto& bi = as_bigint(v);
+            if (bi.is_negative()) throw Error(ErrorKind::ValueError, "ValueError: expected a non-negative integer");
+            std::uint64_t out = 0;
+            if (!bi.try_to_u64(out)) {
+                throw Error(ErrorKind::OverflowError, "OverflowError: integer exceeds 64-bit unsigned range");
+            }
+            return out;
+        }
+        default: throw Error(ErrorKind::TypeError, "TypeError: expected an integer");
+    }
+}
+
+inline std::uint64_t as_u64_masked(const Value& v) {
+    switch (v.tag) {
+        case Tag::Bool: return v.num.b ? 1ULL : 0ULL;
+        case Tag::Int: return static_cast<std::uint64_t>(v.num.i);
+        case Tag::BigInt: {
+            const auto& bi = as_bigint(v);
+            std::uint64_t mag = 0;
+            if (!bi.limbs.empty()) mag |= bi.limbs[0];
+            if (bi.limbs.size() >= 2) mag |= static_cast<std::uint64_t>(bi.limbs[1]) << 32;
+            return bi.neg ? (std::uint64_t{0} - mag) : mag;
+        }
+        default: throw Error(ErrorKind::TypeError, "TypeError: expected an integer");
     }
 }
 
 inline double as_f64(const Value& v) {
     switch (v.tag) {
         case Tag::Int: return static_cast<double>(v.num.i);
+        case Tag::BigInt: return as_bigint(v).to_double();
         case Tag::Float: return v.num.f;
         case Tag::Bool: return v.num.b ? 1.0 : 0.0;
-        default: throw Error("expected a number");
+        default: throw Error(ErrorKind::TypeError, "expected a number");
     }
 }
 
 inline std::uint8_t as_u8(const Value& v) {
+    if (v.tag == Tag::BigInt) {
+        throw Error(ErrorKind::ValueError, "ValueError: byte must be in range(0, 256)");
+    }
     const std::int64_t x = as_i64(v);
     if (x < 0 || x > 255) {
-        throw Error("ValueError: byte must be in range(0, 256)");
+        throw Error(ErrorKind::ValueError, "ValueError: byte must be in range(0, 256)");
     }
     return static_cast<std::uint8_t>(x);
 }
@@ -1003,6 +1268,7 @@ inline bool truthy(const Value& v) noexcept {
         case Tag::Nil: return false;
         case Tag::Bool: return v.num.b;
         case Tag::Int: return v.num.i != 0;
+        case Tag::BigInt: return true;  // Canonical invariant: BigInt is never 0.
         case Tag::Float: return v.num.f != 0.0;
         case Tag::Str: return !as_str(v).text.empty();
         case Tag::List: return !as_list(v).items.empty();
@@ -1038,10 +1304,21 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
             return left.num.f == right.num.f;
         }
         if (left.tag == Tag::Float) {
+            if (std::isnan(left.num.f)) return false;
+            if (right.tag == Tag::BigInt) return as_bigint(right).cmp_double(left.num.f) == 0;
             return compare_int_double(as_i64(right), left.num.f) == PartialOrder::Equal;
         }
         if (right.tag == Tag::Float) {
+            if (std::isnan(right.num.f)) return false;
+            if (left.tag == Tag::BigInt) return as_bigint(left).cmp_double(right.num.f) == 0;
             return compare_int_double(as_i64(left), right.num.f) == PartialOrder::Equal;
+        }
+        if (left.tag == Tag::BigInt && right.tag == Tag::BigInt) {
+            return as_bigint(left) == as_bigint(right);
+        }
+        // Canonical invariant: BigInt is strictly outside int64_t, so it never equals Int or Bool.
+        if (left.tag == Tag::BigInt || right.tag == Tag::BigInt) {
+            return false;
         }
         return as_i64(left) == as_i64(right);
     }
@@ -1068,6 +1345,7 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
         case Tag::Nil: return true;
         case Tag::Bool: return left.num.b == right.num.b;
         case Tag::Int: return left.num.i == right.num.i;
+        case Tag::BigInt: return as_bigint(left) == as_bigint(right);
         case Tag::Float: return left.num.f == right.num.f;
         case Tag::Str: return as_str(left).text == as_str(right).text;
         case Tag::List:
@@ -1132,13 +1410,33 @@ inline PartialOrder compare_values(const Value& left, const Value& right, int de
                 : (left.num.f > right.num.f ? PartialOrder::Greater : PartialOrder::Equal);
         }
         if (left.tag == Tag::Float) {
+            if (std::isnan(left.num.f)) return PartialOrder::Unordered;
+            if (right.tag == Tag::BigInt) {
+                const int c = as_bigint(right).cmp_double(left.num.f);
+                return c < 0 ? PartialOrder::Greater : (c > 0 ? PartialOrder::Less : PartialOrder::Equal);
+            }
             const PartialOrder rev = compare_int_double(as_i64(right), left.num.f);
             if (rev == PartialOrder::Less) return PartialOrder::Greater;
             if (rev == PartialOrder::Greater) return PartialOrder::Less;
             return rev;
         }
         if (right.tag == Tag::Float) {
+            if (std::isnan(right.num.f)) return PartialOrder::Unordered;
+            if (left.tag == Tag::BigInt) {
+                const int c = as_bigint(left).cmp_double(right.num.f);
+                return c < 0 ? PartialOrder::Less : (c > 0 ? PartialOrder::Greater : PartialOrder::Equal);
+            }
             return compare_int_double(as_i64(left), right.num.f);
+        }
+        if (left.tag == Tag::BigInt && right.tag == Tag::BigInt) {
+            const int c = BigInt::compare(as_bigint(left), as_bigint(right));
+            return c < 0 ? PartialOrder::Less : (c > 0 ? PartialOrder::Greater : PartialOrder::Equal);
+        }
+        if (left.tag == Tag::BigInt) {
+            return as_bigint(left).neg ? PartialOrder::Less : PartialOrder::Greater;
+        }
+        if (right.tag == Tag::BigInt) {
+            return as_bigint(right).neg ? PartialOrder::Greater : PartialOrder::Less;
         }
         const std::int64_t a = as_i64(left);
         const std::int64_t b = as_i64(right);
@@ -1199,6 +1497,7 @@ inline std::string format_value(const Value& v, bool repr_mode = false, int dept
         case Tag::Nil: return "None";
         case Tag::Bool: return v.num.b ? "True" : "False";
         case Tag::Int: return std::to_string(v.num.i);
+        case Tag::BigInt: return as_bigint(v).to_decimal_str();
         case Tag::Float: return format_double(v.num.f);
         case Tag::Str: return repr_mode ? repr_string(as_str(v).text) : as_str(v).text;
         case Tag::List: {
@@ -1309,6 +1608,7 @@ inline bool is_hashable(const Value& v, int depth = 0) {
         case Tag::Nil:
         case Tag::Bool:
         case Tag::Int:
+        case Tag::BigInt:
         case Tag::Float:
         case Tag::Str:
         case Tag::Func:
@@ -1329,7 +1629,56 @@ inline bool is_hashable(const Value& v, int depth = 0) {
 
 inline void ensure_hashable(const Value& v) {
     if (!is_hashable(v)) {
-        throw Error("unhashable type");
+        throw Error(ErrorKind::TypeError, "unhashable type");
+    }
+}
+
+// Unified Python-compatible hash preserving `a == b => hash_value(a) == hash_value(b)`
+// across `Bool`, `Int`, `BigInt`, and exact integer-valued `Float`.
+inline std::int64_t hash_value(const Value& v, int depth = 0) {
+    if (depth > 64) {
+        throw Error(ErrorKind::RecursionError, "maximum hash recursion depth exceeded");
+    }
+    switch (v.tag) {
+        case Tag::Nil: return 0x12345678LL;
+        case Tag::Bool: return hash_int64(v.num.b ? 1 : 0);
+        case Tag::Int: return hash_int64(v.num.i);
+        case Tag::BigInt: return as_bigint(v).hash_i64();
+        case Tag::Float: return hash_double(v.num.f);
+        case Tag::Str: {
+            std::uint64_t h = 14695981039346656037ULL;
+            for (unsigned char ch : as_str(v).text) {
+                h ^= static_cast<std::uint64_t>(ch);
+                h *= 1099511628211ULL;
+            }
+            const std::int64_t s = static_cast<std::int64_t>(h);
+            return s == -1 ? -2 : s;
+        }
+        case Tag::Tuple: {
+            std::uint64_t acc = 0x345678ULL;
+            for (const auto& el : as_tuple(v).items) {
+                acc = (acc * 1000003ULL) ^ static_cast<std::uint64_t>(hash_value(el, depth + 1));
+            }
+            const std::int64_t s = static_cast<std::int64_t>(acc ^ as_tuple(v).items.size());
+            return s == -1 ? -2 : s;
+        }
+        case Tag::Range: {
+            const auto& r = as_range(v);
+            const std::uint64_t h = static_cast<std::uint64_t>(r.start) * 1000003ULL
+                                  ^ static_cast<std::uint64_t>(r.stop) * 1000033ULL
+                                  ^ static_cast<std::uint64_t>(r.step);
+            const std::int64_t s = static_cast<std::int64_t>(h);
+            return s == -1 ? -2 : s;
+        }
+        case Tag::Func:
+        case Tag::File:
+        case Tag::Module:
+        case Tag::FastRng: {
+            const auto ptr_h = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(v.num.obj));
+            return ptr_h == -1 ? -2 : ptr_h;
+        }
+        default:
+            throw Error(ErrorKind::TypeError, "unhashable type");
     }
 }
 
@@ -1920,7 +2269,8 @@ inline Value concat_values(const std::vector<Value>& parts) {
 inline Value unary_invert(const Value& operand) {
     if (operand.tag == Tag::Int) return Value::from_int(~operand.num.i);
     if (operand.tag == Tag::Bool) return Value::from_int(~static_cast<std::int64_t>(operand.num.b ? 1 : 0));
-    throw Error("bad operand type for unary ~");
+    if (operand.tag == Tag::BigInt) return Value::from_bigint(as_bigint(operand).bit_not());
+    throw Error(ErrorKind::TypeError, "bad operand type for unary ~");
 }
 
 inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 = false) {
@@ -2013,17 +2363,35 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
             }
             return res;
         }
-        if ((left.tag != Tag::Int && left.tag != Tag::Bool) || (right.tag != Tag::Int && right.tag != Tag::Bool)) {
-            throw Error("unsupported operands for bitwise operation");
+        if (!is_int_like(left) || !is_int_like(right)) {
+            throw Error(ErrorKind::TypeError, "unsupported operands for bitwise operation");
         }
-        const std::int64_t a = as_i64(left);
-        const std::int64_t b = as_i64(right);
+        if (left.tag != Tag::BigInt && right.tag != Tag::BigInt) {
+            const std::int64_t a = as_i64(left);
+            const std::int64_t b = as_i64(right);
+            switch (op) {
+                case 18: {
+                    if (b < 0) throw Error(ErrorKind::ValueError, "negative shift count");
+                    std::int64_t res = 0;
+                    if (lshift_i64_try(a, b, res)) return Value::from_int(res);
+                    if (fast_i64) return Value::from_int(lshift_checked(a, b));
+                    return Value::from_bigint(BigInt::from_i64(a).lshift(BigInt::from_i64(b)));
+                }
+                case 19: return Value::from_int(rshift_i64(a, b));
+                case 20: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b && right.num.b) : Value::from_int(a & b);
+                case 21: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b || right.num.b) : Value::from_int(a | b);
+                case 22: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b != right.num.b) : Value::from_int(a ^ b);
+                default: break;
+            }
+        }
+        const BigInt ba = as_bigint_val(left);
+        const BigInt bb = as_bigint_val(right);
         switch (op) {
-            case 18: return Value::from_int(lshift_checked(a, b));
-            case 19: return Value::from_int(rshift_i64(a, b));
-            case 20: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b && right.num.b) : Value::from_int(a & b);
-            case 21: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b || right.num.b) : Value::from_int(a | b);
-            case 22: return (left.tag == Tag::Bool && right.tag == Tag::Bool) ? Value::from_bool(left.num.b != right.num.b) : Value::from_int(a ^ b);
+            case 18: return Value::from_bigint(ba.lshift(bb));
+            case 19: return Value::from_bigint(ba.rshift(bb));
+            case 20: return Value::from_bigint(ba & bb);
+            case 21: return Value::from_bigint(ba | bb);
+            case 22: return Value::from_bigint(ba ^ bb);
             default: break;
         }
     }
@@ -2083,43 +2451,129 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
             }
             throw Error("unsupported sequence repetition");
         };
+        const auto repeat_seq_val = [&](const Value& seq, const Value& cnt_val) -> Value {
+            if (cnt_val.tag == Tag::BigInt) {
+                const auto& bi = as_bigint(cnt_val);
+                if (bi.is_negative()) return repeat_seq(seq, 0);
+                // Positive BigInt count (> INT64_MAX): empty sequences return empty in O(1), non-empty overflow.
+                if (seq.tag == Tag::Str && as_str(seq).text.empty()) return make_str("");
+                if (seq.tag == Tag::List && as_list(seq).items.empty()) return make_list();
+                if (seq.tag == Tag::Tuple && as_tuple(seq).items.empty()) return make_tuple();
+                throw Error(ErrorKind::OverflowError, "OverflowError: repeated sequence is too long");
+            }
+            return repeat_seq(seq, as_i64(cnt_val));
+        };
         if ((left.tag == Tag::Str || left.tag == Tag::List || left.tag == Tag::Tuple)
-            && (right.tag == Tag::Int || right.tag == Tag::Bool)) {
-            return repeat_seq(left, as_i64(right));
+            && is_int_like(right)) {
+            return repeat_seq_val(left, right);
         }
         if ((right.tag == Tag::Str || right.tag == Tag::List || right.tag == Tag::Tuple)
-            && (left.tag == Tag::Int || left.tag == Tag::Bool)) {
-            return repeat_seq(right, as_i64(left));
+            && is_int_like(left)) {
+            return repeat_seq_val(right, left);
         }
     }
     if (!is_number(left) || !is_number(right)) {
-        throw Error("unsupported operands for arithmetic");
+        throw Error(ErrorKind::TypeError, "unsupported operands for arithmetic");
     }
     if (left.tag != Tag::Float && right.tag != Tag::Float) {
-        const std::int64_t a = as_i64(left);
-        const std::int64_t b = as_i64(right);
-        switch (op) {
-            case 1: return Value::from_int(fast_i64 ? add_fast(a, b) : add_checked(a, b));
-            case 2: return Value::from_int(fast_i64 ? sub_fast(a, b) : sub_checked(a, b));
-            case 3: return Value::from_int(fast_i64 ? mul_fast(a, b) : mul_checked(a, b));
-            case 4: return Value::from_float(truediv_i64(a, b));
-            case 5: return Value::from_int(mod_i64(a, b));
-            case 16: return Value::from_int(floordiv_i64(a, b));
-            case 17: {
-                if (b < 0) {
-                    if (a == 0) throw Error("0.0 cannot be raised to a negative power");
-                    return Value::from_float(std::pow(static_cast<double>(a), static_cast<double>(b)));
+        if (left.tag != Tag::BigInt && right.tag != Tag::BigInt) {
+            const std::int64_t a = as_i64(left);
+            const std::int64_t b = as_i64(right);
+            if (fast_i64) {
+                switch (op) {
+                    case 1: return Value::from_int(add_fast(a, b));
+                    case 2: return Value::from_int(sub_fast(a, b));
+                    case 3: return Value::from_int(mul_fast(a, b));
+                    case 4: return Value::from_float(truediv_i64(a, b));
+                    case 5: return Value::from_int(mod_i64(a, b));
+                    case 16: return Value::from_int(floordiv_i64(a, b));
+                    case 17: {
+                        if (b < 0) {
+                            if (a == 0) throw Error(ErrorKind::ZeroDivisionError, "0.0 cannot be raised to a negative power");
+                            return Value::from_float(std::pow(static_cast<double>(a), static_cast<double>(b)));
+                        }
+                        std::int64_t result = 1;
+                        std::int64_t base = a;
+                        std::int64_t exp = b;
+                        while (exp > 0) {
+                            if (exp & 1) result = mul_fast(result, base);
+                            exp >>= 1;
+                            if (exp > 0) base = mul_fast(base, base);
+                        }
+                        return Value::from_int(result);
+                    }
+                    default: break;
                 }
-                std::int64_t result = 1;
-                std::int64_t base = a;
-                std::int64_t exp = b;
-                while (exp > 0) {
-                    if (exp & 1) result = fast_i64 ? mul_fast(result, base) : mul_checked(result, base);
-                    exp >>= 1;
-                    if (exp > 0) base = fast_i64 ? mul_fast(base, base) : mul_checked(base, base);
+            } else {
+                // Zero-allocation Tag::Int fast path with seamless promotion to Tag::BigInt on overflow.
+                std::int64_t res = 0;
+                switch (op) {
+                    case 1:
+                        if (!add_i64_ov(a, b, res)) return Value::from_int(res);
+                        return Value::from_bigint(BigInt::from_i64(a) + BigInt::from_i64(b));
+                    case 2:
+                        if (!sub_i64_ov(a, b, res)) return Value::from_int(res);
+                        return Value::from_bigint(BigInt::from_i64(a) - BigInt::from_i64(b));
+                    case 3:
+                        if (!mul_i64_ov(a, b, res)) return Value::from_int(res);
+                        return Value::from_bigint(BigInt::from_i64(a) * BigInt::from_i64(b));
+                    case 4:
+                        return Value::from_float(truediv_i64(a, b));
+                    case 5:
+                        if (b == 0) throw Error(ErrorKind::ZeroDivisionError, "integer division or modulo by zero");
+                        if (a == std::numeric_limits<std::int64_t>::min() && b == -1) return Value::from_int(0);
+                        return Value::from_int(mod_i64(a, b));
+                    case 16:
+                        if (b == 0) throw Error(ErrorKind::ZeroDivisionError, "integer division or modulo by zero");
+                        if (a == std::numeric_limits<std::int64_t>::min() && b == -1) {
+                            return Value::from_bigint(BigInt::from_u64(std::uint64_t{1} << 63));
+                        }
+                        return Value::from_int(floordiv_i64(a, b));
+                    case 17: {
+                        if (b < 0) {
+                            if (a == 0) throw Error(ErrorKind::ZeroDivisionError, "0.0 cannot be raised to a negative power");
+                            return Value::from_float(std::pow(static_cast<double>(a), static_cast<double>(b)));
+                        }
+                        if (b == 0) return Value::from_int(1);
+                        if (a == 0) return Value::from_int(0);
+                        if (a == 1) return Value::from_int(1);
+                        if (a == -1) return Value::from_int((b & 1) ? -1 : 1);
+                        std::int64_t acc = 1;
+                        std::int64_t base = a;
+                        std::int64_t exp = b;
+                        bool overflowed = false;
+                        while (exp > 0) {
+                            if (exp & 1) {
+                                if (mul_i64_ov(acc, base, acc)) { overflowed = true; break; }
+                            }
+                            exp >>= 1;
+                            if (exp > 0) {
+                                if (mul_i64_ov(base, base, base)) { overflowed = true; break; }
+                            }
+                        }
+                        if (!overflowed) return Value::from_int(acc);
+                        return Value::from_bigint(BigInt::pow_nonneg(BigInt::from_i64(a), BigInt::from_i64(b)));
+                    }
+                    default: break;
                 }
-                return Value::from_int(result);
             }
+        }
+        // At least one operand is Tag::BigInt.
+        const BigInt ba = as_bigint_val(left);
+        const BigInt bb = as_bigint_val(right);
+        switch (op) {
+            case 1: return Value::from_bigint(ba + bb);
+            case 2: return Value::from_bigint(ba - bb);
+            case 3: return Value::from_bigint(ba * bb);
+            case 4: return Value::from_float(truediv_bigint(ba, bb));
+            case 5: return Value::from_bigint(ba.mod(bb));
+            case 16: return Value::from_bigint(ba.floordiv(bb));
+            case 17:
+                if (bb.is_negative()) {
+                    if (ba.is_zero()) throw Error(ErrorKind::ZeroDivisionError, "0.0 cannot be raised to a negative power");
+                    return Value::from_float(std::pow(ba.to_double(), bb.to_double()));
+                }
+                return Value::from_bigint(BigInt::pow_nonneg(ba, bb));
             default: break;
         }
     }
@@ -2166,10 +2620,10 @@ inline Value builtin_print(
         }
     }
     for (std::size_t i = 0; i < args.size(); ++i) {
-        if (i > 0) std::cout << sep;
-        std::cout << format_value(args[i]);
+        if (i > 0) write_stdout(sep);
+        write_stdout(format_value(args[i]));
     }
-    std::cout << end;
+    write_stdout(end);
     return Value::nil();
 }
 
@@ -2177,44 +2631,21 @@ inline Value builtin_int(const std::vector<Value>& args) {
     if (args.empty()) return Value::from_int(0);
     if (args.size() == 1) {
         const auto& v = args[0];
-        if (v.tag == Tag::Int) return v;
+        if (v.tag == Tag::Int || v.tag == Tag::BigInt) return v;
         if (v.tag == Tag::Bool) return Value::from_int(v.num.b ? 1 : 0);
-        if (v.tag == Tag::Float) return Value::from_int(double_to_i64_checked(v.num.f));
+        if (v.tag == Tag::Float) return Value::from_double_trunc(v.num.f);
         if (v.tag == Tag::Str) {
-            const std::string& s = as_str(v).text;
-            std::size_t pos = 0;
-            while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
-            std::size_t end_ws = s.size();
-            while (end_ws > pos && std::isspace(static_cast<unsigned char>(s[end_ws - 1]))) --end_ws;
-            if (pos >= end_ws) throw Error("invalid literal for int()");
-            const std::string trimmed = s.substr(pos, end_ws - pos);
-            char* endptr = nullptr;
-            errno = 0;
-            const long long parsed = std::strtoll(trimmed.c_str(), &endptr, 10);
-            if (errno != 0 || endptr != trimmed.c_str() + trimmed.size()) {
-                throw Error("invalid literal for int() with base 10");
-            }
-            return Value::from_int(static_cast<std::int64_t>(parsed));
+            return Value::from_bigint(BigInt::from_string(as_str(v).text, 10));
         }
-        throw Error("int() argument must be a string or number");
+        throw Error(ErrorKind::TypeError, "int() argument must be a string or number");
     }
     if (args.size() == 2) {
-        if (args[0].tag != Tag::Str) throw Error("int() can't convert non-string with explicit base");
+        if (args[0].tag != Tag::Str) throw Error(ErrorKind::TypeError, "int() can't convert non-string with explicit base");
         const std::int64_t base64 = as_i64(args[1]);
-        if (base64 != 0 && (base64 < 2 || base64 > 36)) throw Error("int() base must be >= 2 and <= 36, or 0");
-        const int base = static_cast<int>(base64);
-        const std::string& s = as_str(args[0]).text;
-        char* endptr = nullptr;
-        errno = 0;
-        const long long parsed = std::strtoll(s.c_str(), &endptr, base);
-        if (endptr == nullptr || endptr == s.c_str()) throw Error("invalid literal for int()");
-        while (*endptr != '\0' && std::isspace(static_cast<unsigned char>(*endptr))) ++endptr;
-        if (errno != 0 || static_cast<std::size_t>(endptr - s.c_str()) != s.size()) {
-            throw Error("invalid literal for int()");
-        }
-        return Value::from_int(static_cast<std::int64_t>(parsed));
+        if (base64 != 0 && (base64 < 2 || base64 > 36)) throw Error(ErrorKind::ValueError, "int() base must be >= 2 and <= 36, or 0");
+        return Value::from_bigint(BigInt::from_string(as_str(args[0]).text, static_cast<int>(base64)));
     }
-    throw Error("int() takes at most 2 arguments");
+    throw Error(ErrorKind::TypeError, "int() takes at most 2 arguments");
 }
 
 inline Value builtin_float(const std::vector<Value>& args) {
@@ -2266,14 +2697,17 @@ inline Value call_builtin(
             return Value::from_bool(truthy(args[0]));
         }
         case 7: {
-            if (args.size() != 1) throw Error("abs() takes exactly one argument");
+            if (args.size() != 1) throw Error(ErrorKind::TypeError, "abs() takes exactly one argument");
             if (args[0].tag == Tag::Int) {
-                if (args[0].num.i == std::numeric_limits<std::int64_t>::min()) throw Error("integer overflow");
+                if (args[0].num.i == std::numeric_limits<std::int64_t>::min()) {
+                    return Value::from_bigint(BigInt::from_u64(std::uint64_t{1} << 63));
+                }
                 return Value::from_int(args[0].num.i < 0 ? -args[0].num.i : args[0].num.i);
             }
+            if (args[0].tag == Tag::BigInt) return Value::from_bigint(as_bigint(args[0]).abs());
             if (args[0].tag == Tag::Bool) return Value::from_int(args[0].num.b ? 1 : 0);
             if (args[0].tag == Tag::Float) return Value::from_float(std::fabs(args[0].num.f));
-            throw Error("bad operand type for abs()");
+            throw Error(ErrorKind::TypeError, "bad operand type for abs()");
         }
         case 8: {
             if (args.size() == 1) return make_range(0, as_i64(args[0]), 1);
@@ -2286,7 +2720,9 @@ inline Value call_builtin(
             switch (args[0].tag) {
                 case Tag::Nil: return make_str("NoneType");
                 case Tag::Bool: return make_str("bool");
-                case Tag::Int: return make_str("int");
+                case Tag::Int:
+                case Tag::BigInt:
+                    return make_str("int");
                 case Tag::Float: return make_str("float");
                 case Tag::Str: return make_str("str");
                 case Tag::List: return make_str("list");
@@ -2299,7 +2735,10 @@ inline Value call_builtin(
             }
         }
         case 10: {
-            if (args.empty() || args[0].tag != Tag::Str) throw Error("open() expects a path string");
+#ifdef __EMSCRIPTEN__
+            throw Error(ErrorKind::RuntimeError, "file I/O is disabled in browser runtime");
+#else
+            if (args.empty() || args[0].tag != Tag::Str) throw Error(ErrorKind::TypeError, "open() expects a path string");
             std::string mode = "r";
             if (args.size() >= 2 && args[1].tag == Tag::Str) mode = as_str(args[1]).text;
             std::string c_mode = "rb";
@@ -2310,8 +2749,9 @@ inline Value call_builtin(
             }
             auto f = make_rc<FileObj>();
             f->handle = std::fopen(as_str(args[0]).text.c_str(), c_mode.c_str());
-            if (f->handle == nullptr) throw Error("failed to open file: " + as_str(args[0]).text);
+            if (f->handle == nullptr) throw Error(ErrorKind::RuntimeError, "failed to open file: " + as_str(args[0]).text);
             return Value::from_obj(Tag::File, std::move(f));
+#endif
         }
         case 13: {
             if (args.size() != 1) throw Error("callable() takes exactly one argument");
@@ -2334,8 +2774,16 @@ inline Value call_builtin(
         case 18: if (args.size() != 1) throw Error("math.sin() takes exactly 1 argument"); return Value::from_float(std::sin(as_f64(args[0])));
         case 19: if (args.size() != 1) throw Error("math.cos() takes exactly 1 argument"); return Value::from_float(std::cos(as_f64(args[0])));
         case 20: if (args.size() != 1) throw Error("math.tan() takes exactly 1 argument"); return Value::from_float(std::tan(as_f64(args[0])));
-        case 21: if (args.size() != 1) throw Error("math.floor() takes exactly 1 argument"); return Value::from_int(double_to_i64_checked(std::floor(as_f64(args[0]))));
-        case 22: if (args.size() != 1) throw Error("math.ceil() takes exactly 1 argument"); return Value::from_int(double_to_i64_checked(std::ceil(as_f64(args[0]))));
+        case 21:
+            if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.floor() takes exactly 1 argument");
+            if (args[0].tag == Tag::Int || args[0].tag == Tag::BigInt) return args[0];
+            if (args[0].tag == Tag::Bool) return Value::from_int(args[0].num.b ? 1 : 0);
+            return Value::from_double_trunc(std::floor(as_f64(args[0])));
+        case 22:
+            if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.ceil() takes exactly 1 argument");
+            if (args[0].tag == Tag::Int || args[0].tag == Tag::BigInt) return args[0];
+            if (args[0].tag == Tag::Bool) return Value::from_int(args[0].num.b ? 1 : 0);
+            return Value::from_double_trunc(std::ceil(as_f64(args[0])));
         case 23: if (args.size() != 1) throw Error("math.fabs() takes exactly 1 argument"); return Value::from_float(std::fabs(as_f64(args[0])));
         case 24: if (args.size() != 1) throw Error("math.exp() takes exactly 1 argument"); return Value::from_float(std::exp(as_f64(args[0])));
         case 25: if (args.size() != 1) throw Error("math.log() takes exactly 1 argument"); return Value::from_float(log_checked(as_f64(args[0])));
@@ -2394,7 +2842,11 @@ inline Value std_hints_call(const std::string& method, const std::vector<Value>&
 inline Value std_module_call(const std::string& method, const std::vector<Value>& args) {
     if (method == "IntArray") {
         if (args.empty()) return make_int_array();
-        if (args.size() > 2) throw Error("IntArray() expects at most 2 arguments");
+        if (args.size() > 2) throw Error(ErrorKind::TypeError, "IntArray() expects at most 2 arguments");
+        if (args[0].tag == Tag::BigInt) {
+            if (as_bigint(args[0]).is_negative()) throw Error(ErrorKind::ValueError, "ValueError: array length must be non-negative");
+            throw Error(ErrorKind::OverflowError, "OverflowError: array length exceeds limit");
+        }
         if (args[0].tag == Tag::Int) {
             const std::int64_t n = args[0].num.i;
             if (n < 0) throw Error("ValueError: array length must be non-negative");
@@ -2408,7 +2860,11 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
     }
     if (method == "FloatArray") {
         if (args.empty()) return make_float_array();
-        if (args.size() > 2) throw Error("FloatArray() expects at most 2 arguments");
+        if (args.size() > 2) throw Error(ErrorKind::TypeError, "FloatArray() expects at most 2 arguments");
+        if (args[0].tag == Tag::BigInt) {
+            if (as_bigint(args[0]).is_negative()) throw Error(ErrorKind::ValueError, "ValueError: array length must be non-negative");
+            throw Error(ErrorKind::OverflowError, "OverflowError: array length exceeds limit");
+        }
         if (args[0].tag == Tag::Int) {
             const std::int64_t n = args[0].num.i;
             if (n < 0) throw Error("ValueError: array length must be non-negative");
@@ -2422,7 +2878,11 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
     }
     if (method == "ByteBuffer") {
         if (args.empty()) return make_byte_buffer();
-        if (args.size() > 2) throw Error("ByteBuffer() expects at most 2 arguments");
+        if (args.size() > 2) throw Error(ErrorKind::TypeError, "ByteBuffer() expects at most 2 arguments");
+        if (args[0].tag == Tag::BigInt) {
+            if (as_bigint(args[0]).is_negative()) throw Error(ErrorKind::ValueError, "ValueError: array length must be non-negative");
+            throw Error(ErrorKind::OverflowError, "OverflowError: array length exceeds limit");
+        }
         if (args[0].tag == Tag::Int) {
             const std::int64_t n = args[0].num.i;
             if (n < 0) throw Error("ValueError: array length must be non-negative");
@@ -2435,8 +2895,8 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         return out;
     }
     if (method == "FastRng") {
-        if (args.size() > 1) throw Error("FastRng() expects at most 1 argument");
-        const std::uint64_t seed = args.empty() ? 0ULL : static_cast<std::uint64_t>(as_i64(args[0]));
+        if (args.size() > 1) throw Error(ErrorKind::TypeError, "FastRng() expects at most 1 argument");
+        const std::uint64_t seed = args.empty() ? 0ULL : as_u64_masked(args[0]);
         return make_fast_rng(seed);
     }
     if (method == "view") {
@@ -2598,49 +3058,72 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         throw Error("fill() expects typed array or view");
     }
     if (method == "popcount") {
-        if (args.size() != 1) throw Error("popcount() takes 1 argument");
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "popcount() takes 1 argument");
+        if (args[0].tag == Tag::BigInt) {
+            return Value::from_bigint(BigInt::from_u64(as_bigint(args[0]).popcount_nonneg()));
+        }
         const std::int64_t x = as_i64(args[0]);
-        if (x < 0) throw Error("ValueError: popcount() requires a non-negative integer");
+        if (x < 0) throw Error(ErrorKind::ValueError, "ValueError: popcount() requires a non-negative integer");
         return Value::from_int(std_k::popcount_u64(static_cast<std::uint64_t>(x)));
     }
     if (method == "clz") {
-        if (args.size() != 1) throw Error("clz() takes 1 argument");
-        const std::int64_t x = as_i64(args[0]);
-        if (x < 0) throw Error("ValueError: clz() requires a non-negative integer");
-        return Value::from_int(std_k::clz_u64(static_cast<std::uint64_t>(x)));
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "clz() takes 1 argument");
+        return Value::from_int(std_k::clz_u64(as_u64_exact(args[0])));
     }
     if (method == "ctz") {
-        if (args.size() != 1) throw Error("ctz() takes 1 argument");
-        const std::int64_t x = as_i64(args[0]);
-        if (x < 0) throw Error("ValueError: ctz() requires a non-negative integer");
-        return Value::from_int(std_k::ctz_u64(static_cast<std::uint64_t>(x)));
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "ctz() takes 1 argument");
+        return Value::from_int(std_k::ctz_u64(as_u64_exact(args[0])));
     }
     if (method == "rotl64") {
-        if (args.size() != 2) throw Error("rotl64() takes 2 arguments");
-        return Value::from_int(static_cast<std::int64_t>(std_k::rotl64(static_cast<std::uint64_t>(as_i64(args[0])), as_i64(args[1]))));
+        if (args.size() != 2) throw Error(ErrorKind::TypeError, "rotl64() takes 2 arguments");
+        return Value::from_bigint(BigInt::from_u64(std_k::rotl64(as_u64_masked(args[0]), as_i64(args[1]))));
     }
     if (method == "rotr64") {
-        if (args.size() != 2) throw Error("rotr64() takes 2 arguments");
-        return Value::from_int(static_cast<std::int64_t>(std_k::rotr64(static_cast<std::uint64_t>(as_i64(args[0])), as_i64(args[1]))));
+        if (args.size() != 2) throw Error(ErrorKind::TypeError, "rotr64() takes 2 arguments");
+        return Value::from_bigint(BigInt::from_u64(std_k::rotr64(as_u64_masked(args[0]), as_i64(args[1]))));
     }
     if (method == "gcd") {
-        if (args.size() != 2) throw Error("gcd() takes 2 arguments");
+        if (args.size() != 2) throw Error(ErrorKind::TypeError, "gcd() takes 2 arguments");
+        if (args[0].tag == Tag::BigInt || args[1].tag == Tag::BigInt) {
+            return Value::from_bigint(BigInt::gcd(as_bigint_val(args[0]), as_bigint_val(args[1])));
+        }
         const std::uint64_t g = std_k::gcd_u64(std_k::abs_to_u64(as_i64(args[0])), std_k::abs_to_u64(as_i64(args[1])));
-        if (g > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) throw Error("integer overflow");
-        return Value::from_int(static_cast<std::int64_t>(g));
+        return Value::from_bigint(BigInt::from_u64(g));
     }
     if (method == "isqrt") {
-        if (args.size() != 1) throw Error("isqrt() takes 1 argument");
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "isqrt() takes 1 argument");
+        if (args[0].tag == Tag::BigInt) {
+            return Value::from_bigint(BigInt::isqrt(as_bigint(args[0])));
+        }
         const std::int64_t n = as_i64(args[0]);
-        if (n < 0) throw Error("ValueError: isqrt() requires a non-negative integer");
+        if (n < 0) throw Error(ErrorKind::ValueError, "ValueError: isqrt() requires a non-negative integer");
         return Value::from_int(static_cast<std::int64_t>(std_k::isqrt_u64(static_cast<std::uint64_t>(n))));
     }
     if (method == "powmod") {
-        if (args.size() != 3) throw Error("powmod() takes 3 arguments");
+        if (args.size() != 3) throw Error(ErrorKind::TypeError, "powmod() takes 3 arguments");
+        if (args[0].tag == Tag::BigInt || args[1].tag == Tag::BigInt || args[2].tag == Tag::BigInt) {
+            const BigInt base = as_bigint_val(args[0]);
+            const BigInt exp = as_bigint_val(args[1]);
+            const BigInt mod = as_bigint_val(args[2]);
+            if (exp.is_negative() || mod.sign() <= 0) {
+                throw Error(ErrorKind::ValueError, "ValueError: powmod() requires exp >= 0 and mod > 0");
+            }
+            if (mod.limbs.size() == 1 && mod.limbs[0] == 1u) return Value::from_int(0);
+            BigInt acc = BigInt::from_u64(1);
+            BigInt cur = base.mod(mod);
+            const std::size_t bits = exp.bit_length();
+            for (std::size_t i = 0; i < bits; ++i) {
+                if (((exp.limbs[i / 32u] >> (i % 32u)) & 1u) != 0u) {
+                    acc = (acc * cur).mod(mod);
+                }
+                if (i + 1u < bits) cur = (cur * cur).mod(mod);
+            }
+            return Value::from_bigint(std::move(acc));
+        }
         const std::int64_t base = as_i64(args[0]);
         const std::int64_t exp = as_i64(args[1]);
         const std::int64_t mod = as_i64(args[2]);
-        if (exp < 0 || mod <= 0) throw Error("ValueError: powmod() requires exp >= 0 and mod > 0");
+        if (exp < 0 || mod <= 0) throw Error(ErrorKind::ValueError, "ValueError: powmod() requires exp >= 0 and mod > 0");
         const auto umod = static_cast<std::uint64_t>(mod);
         std::uint64_t norm = 0ULL;
         if (base >= 0) norm = static_cast<std::uint64_t>(base) % umod;
@@ -2651,12 +3134,157 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         return Value::from_int(static_cast<std::int64_t>(std_k::powmod_u64(norm, static_cast<std::uint64_t>(exp), umod)));
     }
     if (method == "is_prime") {
-        if (args.size() != 1) throw Error("is_prime() takes 1 argument");
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "is_prime() takes 1 argument");
+        if (args[0].tag == Tag::BigInt) {
+            const auto& bi = as_bigint(args[0]);
+            if (bi.is_negative()) return Value::from_bool(false);
+            std::uint64_t u = 0;
+            if (!bi.try_to_u64(u)) {
+                throw Error(ErrorKind::OverflowError, "OverflowError: integer exceeds 64-bit unsigned range");
+            }
+            return Value::from_bool(std_k::is_prime_u64(u));
+        }
         const std::int64_t n = as_i64(args[0]);
         if (n < 2) return Value::from_bool(false);
         return Value::from_bool(std_k::is_prime_u64(static_cast<std::uint64_t>(n)));
     }
     throw Error("unsupported spacelang.std function '" + method + "'");
+}
+
+// ------------------------------------------------------------------ random & math Module Helpers
+
+inline std_k::FastRng& default_random_rng() noexcept {
+    static thread_local std_k::FastRng rng(0x5A17C0DECAFEBABEULL);
+    return rng;
+}
+
+inline Value random_module_call(const std::string& method, const std::vector<Value>& args) {
+    auto& rng = default_random_rng();
+    if (method == "seed") {
+        if (args.size() > 1) throw Error(ErrorKind::TypeError, "random.seed() takes at most 1 argument");
+        std::uint64_t s = 0x5A17C0DECAFEBABEULL;
+        if (!args.empty() && args[0].tag != Tag::Nil) {
+            s = static_cast<std::uint64_t>(hash_value(args[0]));
+        }
+        rng.reseed(s);
+        return Value::nil();
+    }
+    if (method == "random") {
+        if (!args.empty()) throw Error(ErrorKind::TypeError, "random.random() takes no arguments");
+        return Value::from_float(rng.next_f64());
+    }
+    if (method == "uniform") {
+        if (args.size() != 2) throw Error(ErrorKind::TypeError, "random.uniform() takes 2 arguments");
+        const double a = as_f64(args[0]);
+        const double b = as_f64(args[1]);
+        return Value::from_float(a + (b - a) * rng.next_f64());
+    }
+    if (method == "randint") {
+        if (args.size() != 2) throw Error(ErrorKind::TypeError, "random.randint() takes 2 arguments");
+        const std::int64_t lo = as_i64(args[0]);
+        const std::int64_t hi = as_i64(args[1]);
+        if (lo > hi) throw Error(ErrorKind::ValueError, "empty range for randint()");
+        return Value::from_int(rng.randint(lo, hi));
+    }
+    if (method == "randrange") {
+        if (args.empty() || args.size() > 3) throw Error(ErrorKind::TypeError, "random.randrange() takes 1 to 3 arguments");
+        std::int64_t start = 0;
+        std::int64_t stop = 0;
+        std::int64_t step = 1;
+        if (args.size() == 1) {
+            stop = as_i64(args[0]);
+        } else {
+            start = as_i64(args[0]);
+            stop = as_i64(args[1]);
+            if (args.size() == 3) step = as_i64(args[2]);
+        }
+        if (step == 0) throw Error(ErrorKind::ValueError, "zero step for randrange()");
+        const std::uint64_t cnt = range_count_u64(start, stop, step);
+        if (cnt == 0) throw Error(ErrorKind::ValueError, "empty range for randrange()");
+        const std::uint64_t idx = rng.next_u64() % cnt;
+        const std::uint64_t val_u = static_cast<std::uint64_t>(start) + idx * static_cast<std::uint64_t>(step);
+        return Value::from_int(static_cast<std::int64_t>(val_u));
+    }
+    if (method == "choice") {
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "random.choice() takes 1 argument");
+        const std::size_t n = length_of(args[0]);
+        if (n == 0) throw Error(ErrorKind::IndexError, "Cannot choose from an empty sequence");
+        const std::uint64_t idx = rng.next_u64() % static_cast<std::uint64_t>(n);
+        return index_get(args[0], Value::from_int(static_cast<std::int64_t>(idx)));
+    }
+    if (method == "shuffle") {
+        if (args.size() != 1 || args[0].tag != Tag::List) {
+            throw Error(ErrorKind::TypeError, "random.shuffle() requires a list");
+        }
+        auto& items = as_list(args[0]).items;
+        for (std::size_t i = items.size(); i > 1; --i) {
+            const std::size_t j = static_cast<std::size_t>(rng.next_u64() % static_cast<std::uint64_t>(i));
+            std::swap(items[i - 1], items[j]);
+        }
+        return Value::nil();
+    }
+    throw Error(ErrorKind::AttributeError, "unsupported random function '" + method + "'");
+}
+
+inline Value math_module_call(const std::string& method, const std::vector<Value>& args) {
+    if (method == "sqrt") return call_builtin(17, args);
+    if (method == "sin") return call_builtin(18, args);
+    if (method == "cos") return call_builtin(19, args);
+    if (method == "tan") return call_builtin(20, args);
+    if (method == "floor") return call_builtin(21, args);
+    if (method == "ceil") return call_builtin(22, args);
+    if (method == "fabs") return call_builtin(23, args);
+    if (method == "exp") return call_builtin(24, args);
+    if (method == "log") return call_builtin(25, args);
+    if (method == "gcd") return std_module_call("gcd", args);
+    if (method == "isqrt") return std_module_call("isqrt", args);
+    if (method == "isnan") {
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.isnan() takes 1 argument");
+        return Value::from_bool(std::isnan(as_f64(args[0])));
+    }
+    if (method == "isinf") {
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.isinf() takes 1 argument");
+        return Value::from_bool(std::isinf(as_f64(args[0])));
+    }
+    if (method == "isfinite") {
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.isfinite() takes 1 argument");
+        return Value::from_bool(std::isfinite(as_f64(args[0])));
+    }
+    if (method == "pow") {
+        if (args.size() != 2) throw Error(ErrorKind::TypeError, "math.pow() takes 2 arguments");
+        return Value::from_float(std::pow(as_f64(args[0]), as_f64(args[1])));
+    }
+    if (method == "atan2") {
+        if (args.size() != 2) throw Error(ErrorKind::TypeError, "math.atan2() takes 2 arguments");
+        return Value::from_float(std::atan2(as_f64(args[0]), as_f64(args[1])));
+    }
+    if (method == "asin") {
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.asin() takes 1 argument");
+        const double x = as_f64(args[0]);
+        if (x < -1.0 || x > 1.0) throw Error(ErrorKind::ValueError, "math domain error");
+        return Value::from_float(std::asin(x));
+    }
+    if (method == "acos") {
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.acos() takes 1 argument");
+        const double x = as_f64(args[0]);
+        if (x < -1.0 || x > 1.0) throw Error(ErrorKind::ValueError, "math domain error");
+        return Value::from_float(std::acos(x));
+    }
+    if (method == "atan") {
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.atan() takes 1 argument");
+        return Value::from_float(std::atan(as_f64(args[0])));
+    }
+    if (method == "factorial") {
+        if (args.size() != 1) throw Error(ErrorKind::TypeError, "math.factorial() takes 1 argument");
+        const std::int64_t n = as_i64(args[0]);
+        if (n < 0) throw Error(ErrorKind::ValueError, "factorial() not defined for negative values");
+        BigInt acc = BigInt::from_u64(1);
+        for (std::int64_t k = 2; k <= n; ++k) {
+            acc = acc * BigInt::from_i64(k);
+        }
+        return Value::from_bigint(std::move(acc));
+    }
+    throw Error(ErrorKind::AttributeError, "unsupported math function '" + method + "'");
 }
 
 inline Value std_callable_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
@@ -2665,6 +3293,20 @@ inline Value std_callable_trampoline(const std::vector<Value>& args, const std::
 
 inline Value std_hints_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
     return std_hints_call(as_str(cells[0]).text, args);
+}
+
+inline Value math_callable_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
+    return math_module_call(as_str(cells[0]).text, args);
+}
+
+inline Value random_callable_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
+    return random_module_call(as_str(cells[0]).text, args);
+}
+
+inline Value sys_callable_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
+    const std::string& name = as_str(cells[0]).text;
+    if (name == "exit") return call_builtin(30, args);
+    throw Error(ErrorKind::AttributeError, "unsupported sys function '" + name + "'");
 }
 
 inline Value make_variadic_builtin(TrampolineFn fn, std::string name) {
@@ -2681,15 +3323,13 @@ inline Value call_method(const Value& recv, const std::string& method, const std
     if (recv.tag == Tag::Module) {
         const std::string& m = as_module(recv).name;
         if (m == "math") {
-            if (method == "sqrt") return call_builtin(17, args);
-            if (method == "sin") return call_builtin(18, args);
-            if (method == "cos") return call_builtin(19, args);
-            if (method == "tan") return call_builtin(20, args);
-            if (method == "floor") return call_builtin(21, args);
-            if (method == "ceil") return call_builtin(22, args);
-            if (method == "fabs") return call_builtin(23, args);
-            if (method == "exp") return call_builtin(24, args);
-            if (method == "log") return call_builtin(25, args);
+            return math_module_call(method, args);
+        }
+        if (m == "random") {
+            return random_module_call(method, args);
+        }
+        if (m == "sys") {
+            if (method == "exit") return call_builtin(30, args);
         }
         if (m == "spacelang.std") {
             return std_module_call(method, args);
@@ -2697,17 +3337,17 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         if (m == "spacelang.std.hints") {
             return std_hints_call(method, args);
         }
-        throw Error("unsupported module method '" + m + "." + method + "' in standalone AOT");
+        throw Error(ErrorKind::AttributeError, "unsupported module method '" + m + "." + method + "' in standalone AOT");
     }
     if (recv.tag == Tag::FastRng) {
         auto& r = as_fast_rng(recv).rng;
         if (method == "reseed") {
-            if (args.size() != 1) throw Error("reseed() takes 1 argument");
-            r.reseed(static_cast<std::uint64_t>(as_i64(args[0])));
+            if (args.size() != 1) throw Error(ErrorKind::TypeError, "reseed() takes 1 argument");
+            r.reseed(as_u64_masked(args[0]));
             return Value::nil();
         }
         if (method == "next_u64") {
-            return Value::from_int(static_cast<std::int64_t>(r.next_u64()));
+            return Value::from_bigint(BigInt::from_u64(r.next_u64()));
         }
         if (method == "next_f64") {
             return Value::from_float(r.next_f64());
@@ -3211,6 +3851,13 @@ inline Value get_attr(const Value& recv, const std::string& attr) {
             if (attr == "inf") return Value::from_float(std::numeric_limits<double>::infinity());
             if (attr == "nan") return Value::from_float(std::numeric_limits<double>::quiet_NaN());
             if (attr == "tau") return Value::from_float(6.28318530717958647692);
+            return make_variadic_builtin(&math_callable_trampoline, attr);
+        }
+        if (m == "random") {
+            return make_variadic_builtin(&random_callable_trampoline, attr);
+        }
+        if (m == "sys") {
+            if (attr == "exit") return make_variadic_builtin(&sys_callable_trampoline, attr);
         }
         if (m == "spacelang.std") {
             if (attr == "hints") return make_module("spacelang.std.hints");

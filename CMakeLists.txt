@@ -45,6 +45,7 @@ if(SPACELANG_BUILD_PYTHON_EXT)
     install(
         FILES
             csrc/aot_runtime_py.hpp
+            csrc/sp_bigint.hpp
             csrc/std_capi.hpp
             csrc/std_kernels.hpp
             native/aot_runtime_standalone.hpp
@@ -69,6 +70,7 @@ if(SPACELANG_BUILD_CPP_TESTS)
 
     add_executable(spacelang_cpp_tests
         tests/cpp/test_aot_standalone.cpp
+        tests/cpp/test_bigint.cpp
         tests/cpp/test_exec_ir.cpp
         tests/cpp/test_sandbox_helpers.cpp
         tests/cpp/test_std_kernels.cpp

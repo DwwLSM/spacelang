@@ -505,7 +505,7 @@ def _aot_toolchain_fingerprint(compiler_argv: list[str]) -> bytes:
             h.update(fpath.read_bytes())
     csrc_dir = _repo_root() / "csrc"
     pkg_inc = _packaged_include_dir()
-    for hname in ("aot_runtime_py.hpp", "std_kernels.hpp", "std_capi.hpp"):
+    for hname in ("aot_runtime_py.hpp", "sp_bigint.hpp", "std_kernels.hpp", "std_capi.hpp"):
         hpath = csrc_dir / hname
         if not hpath.is_file():
             hpath = pkg_inc / hname

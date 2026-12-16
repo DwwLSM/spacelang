@@ -164,7 +164,7 @@ def build_spc_aot(spc_sp: Path, exe: Path) -> float:
         prog,
         AOTOptions(
             target="standalone",
-            int_mode="checked",
+            int_mode="checked-i64",
             std="c++20",
             opt_level=2,
             output_path=exe,
