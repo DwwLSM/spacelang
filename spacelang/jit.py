@@ -13,6 +13,24 @@ Core IR -> CFG Mid-IR -> C++20 `METH_FASTCALL` CPython extension pipeline with:
 - Split failure contract: missing C++ toolchain / Pyodide / `SPACELANG_DISABLE_NATIVE=1`
   gracefully falls back to pure Python (unless `strict=True` or `SPACELANG_JIT_STRICT=1`),
   while unsupported Python syntax or invalid `@jit` contracts always raise `AOTError`.
+
+Core Invariant Contract (docs/ENGINEERING_PRINCIPLES.md):
+- State Invariants: `JITFunction` rejects `global`, `nonlocal`, `*args`, `**kwargs`,
+  and keyword-only parameters unconditionally at decoration time (`AOTError`). Scalar
+  read-only globals captured into `const_globals` are frozen by value at decoration time
+  (intentional compile-time constant semantics). Dynamic specializations are capped at
+  `_MAX_SPECIALIZATIONS` (8) before widening to `ValType.ANY`.
+- Ownership & Boundaries: `JITFunction` owns no raw C pointers; compiled `.pyd`/`.so`
+  modules are verified via `os.lstat` before loading and held alive in the driver cache.
+  External side effects and caller-buffer mutations trigger `JitMutationGuard`, turning
+  subsequent `int64` overflow into an explicit `OverflowError` instead of double execution.
+- Concurrency & Complexity: Per-function `threading.RLock` + driver per-key locks serialize
+  concurrent specialization compilation cleanly; `_JIT_TLS.compiling` prevents recursive
+  re-entry during compilation. Fully annotated calls run in O(1) zero-dispatch overhead.
+- Why Not: We compile via portable C++20 extensions instead of embedding LLVM/MCJIT so
+  wheels stay tiny, auditable (`fn.inspect_cpp()`), and zero-external-dependency; we freeze
+  scalar `const_globals` at decoration time instead of emitting module-dict guards on every
+  loop iteration so hot numeric loops stay 100% unboxed and auto-vectorizable.
 """
 
 from __future__ import annotations

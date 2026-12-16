@@ -941,6 +941,17 @@ class PyFront:
         if isinstance(node, ast.Import):
             line = getattr(node, "lineno", 0)
             for alias in node.names:
+                if alias.name == "spacelang.std.hints":
+                    if not alias.asname:
+                        raise ParseError(
+                            line=line,
+                            ip=0,
+                            msg="use 'import spacelang.std.hints as <alias>' or 'from spacelang.std import hints'",
+                        )
+                    _emit(self.instrs, OP.IMPORT, int(ModuleID.STD), line=line)
+                    _emit(self.instrs, OP.GET_ATTR, self._name_id("hints"), line=line)
+                    self._store_name(alias.asname, line)
+                    continue
                 mid = MODULE_IDS.get(alias.name)
                 if mid is not None:
                     if "." in alias.name and not alias.asname:

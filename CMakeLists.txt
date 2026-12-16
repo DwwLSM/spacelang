@@ -21,6 +21,11 @@ if(SPACELANG_BUILD_PYTHON_EXT)
     )
     target_compile_features(_spacelang_cpp PRIVATE cxx_std_20)
     target_include_directories(_spacelang_cpp PRIVATE csrc)
+    if(MSVC)
+        target_compile_options(_spacelang_cpp PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(_spacelang_cpp PRIVATE -Wall -Wextra)
+    endif()
     install(TARGETS _spacelang_cpp LIBRARY DESTINATION spacelang)
 
     pybind11_add_module(_spacelang_std MODULE
@@ -28,7 +33,23 @@ if(SPACELANG_BUILD_PYTHON_EXT)
     )
     target_compile_features(_spacelang_std PRIVATE cxx_std_20)
     target_include_directories(_spacelang_std PRIVATE csrc)
+    if(MSVC)
+        target_compile_options(_spacelang_std PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(_spacelang_std PRIVATE -Wall -Wextra)
+    endif()
     install(TARGETS _spacelang_std LIBRARY DESTINATION spacelang)
+
+    # Install C++20 AOT/JIT runtime headers into wheels so `spacelang aot` and `@spacelang.jit`
+    # work from an installed wheel without needing the source repository tree.
+    install(
+        FILES
+            csrc/aot_runtime_py.hpp
+            csrc/std_capi.hpp
+            csrc/std_kernels.hpp
+            native/aot_runtime_standalone.hpp
+        DESTINATION spacelang/_include
+    )
 endif()
 
 if(SPACELANG_BUILD_CPP_TESTS)

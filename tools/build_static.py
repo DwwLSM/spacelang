@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import tarfile
 import tempfile
@@ -36,6 +37,34 @@ PYODIDE_EXCLUDED_MODULES = frozenset(
         "vm_cpp.py",
     }
 )
+PYODIDE_EXCLUDED_DIRS = frozenset({"_include", "aot", "opt_sp"})
+
+
+def _project_version() -> str:
+    pyproject = ROOT / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    try:
+        import tomllib  # Python 3.11+
+
+        data = tomllib.loads(text)
+        ver = data.get("project", {}).get("version")
+        if isinstance(ver, str) and ver:
+            return ver
+    except ModuleNotFoundError:
+        pass
+    match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+    if match:
+        return match.group(1)
+    return "0.2.5"
+
+
+def _pyodide_init_bytes() -> bytes:
+    version = _project_version()
+    return (
+        f"__version__ = {version!r}\n"
+        "from .jit import jit\n\n"
+        "__all__ = ['__version__', 'jit']\n"
+    ).encode("utf-8")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -150,7 +179,18 @@ def _check() -> int:
             print(f"SHA-256 mismatch for {_display_path(module)}; rerun tools/build_static.py.")
             return 1
         rel_in_pkg = module.relative_to(pkg_dir).as_posix()
-        if rel_in_pkg != "__init__.py":
+        top_part = rel_in_pkg.split("/", 1)[0]
+        if top_part in PYODIDE_EXCLUDED_DIRS:
+            print(f"Excluded directory listed in manifest: {_display_path(module)}")
+            return 1
+        if rel_in_pkg == "__init__.py":
+            if module.read_bytes() != _pyodide_init_bytes():
+                print(
+                    f"Stale: {_display_path(module)} does not match generated Pyodide __init__.py; "
+                    "rerun tools/build_static.py."
+                )
+                return 1
+        else:
             live_source = PACKAGE / rel_in_pkg
             if not live_source.is_file() or module.read_bytes() != live_source.read_bytes():
                 print(
@@ -160,6 +200,10 @@ def _check() -> int:
                 return 1
         listed_paths.add(module.resolve())
     if pkg_dir.is_dir():
+        for excl_dir in sorted(PYODIDE_EXCLUDED_DIRS):
+            if (pkg_dir / excl_dir).exists():
+                print(f"Excluded directory present in spacelang_pkg: {_display_path(pkg_dir / excl_dir)}")
+                return 1
         for existing in sorted(pkg_dir.rglob("*.py")):
             if existing.resolve() not in listed_paths:
                 print(f"Unreferenced module in spacelang_pkg: {_display_path(existing)}")
@@ -237,7 +281,7 @@ def _copy_spacelang_modules() -> None:
         if source.name in PYODIDE_EXCLUDED_MODULES:
             continue
         if source.name == "__init__.py":
-            raw = b"__version__ = '0.2.5'\n"
+            raw = _pyodide_init_bytes()
         else:
             raw = source.read_bytes()
         target = destination / source.name

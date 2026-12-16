@@ -59,6 +59,7 @@ cmake.build-type = "Release"
 sdist.include = [
   "LICENSE",
   "csrc/**",
+  "native/aot_runtime_standalone.hpp",
   "CMakeLists.txt",
   "spacelang/opt_sp/static/**",
   "tools/build_static.py",

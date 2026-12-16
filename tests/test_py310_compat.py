@@ -1,4 +1,4 @@
-"""Guardrail verifying Python 3.10+ syntax compatibility across spacelang/ and tests/."""
+"""Guardrail verifying Python 3.10+ syntax compatibility across spacelang/, tests/, tools/, and benchmarks/."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _iter_python_sources() -> list[Path]:
     files: list[Path] = []
-    for root_name in ("spacelang", "tests"):
+    for root_name in ("spacelang", "tests", "tools", "benchmarks"):
         root = REPO_ROOT / root_name
         if not root.is_dir():
             continue

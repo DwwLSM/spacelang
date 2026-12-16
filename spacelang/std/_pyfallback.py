@@ -11,6 +11,7 @@ from typing import Any, Iterable
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
 _U64_MASK = (1 << 64) - 1
+_UNSET = object()
 
 
 def _to_i64(val: Any) -> int:
@@ -34,7 +35,22 @@ def _to_u64_masked(val: Any) -> int:
 
 
 def _to_f64(val: Any) -> float:
-    return float(val)
+    if isinstance(val, (str, bytes, bytearray)):
+        raise TypeError(f"must be real number, not {type(val).__name__}")
+    if isinstance(val, float):
+        return val
+    if isinstance(val, int):
+        return float(val)
+    dunder_float = getattr(type(val), "__float__", None)
+    if dunder_float is not None:
+        res = dunder_float(val)
+        if not isinstance(res, float):
+            raise TypeError(f"__float__ returned non-float (type {type(res).__name__})")
+        return res
+    dunder_index = getattr(type(val), "__index__", None)
+    if dunder_index is not None:
+        return float(operator.index(val))
+    raise TypeError(f"must be real number, not {type(val).__name__}")
 
 
 def _to_u8(val: Any) -> int:
@@ -62,20 +78,21 @@ class _BaseTypedArray:
     _coerce: Any
     _zero: Any
 
-    def __init__(self, init: Any = None, fill_value: Any = None) -> None:
+    def __init__(self, init: Any = _UNSET, fill_value: Any = _UNSET) -> None:
         self._data: list[Any] = []
         self._export_count: int = 0
-        if init is None:
-            if fill_value is not None:
+        if init is _UNSET:
+            if fill_value is not _UNSET:
                 raise TypeError("fill value is only accepted when initializing with an integer length")
             return
-        if isinstance(init, int) and not isinstance(init, bool):
-            if init < 0:
+        if not isinstance(init, bool) and getattr(type(init), "__index__", None) is not None:
+            count = operator.index(init)
+            if count < 0:
                 raise ValueError("array length must be non-negative")
-            fv = self._zero if fill_value is None else self._coerce(fill_value)
-            self._data = [fv] * init
+            fv = self._zero if fill_value is _UNSET else self._coerce(fill_value)
+            self._data = [fv] * count
             return
-        if fill_value is not None:
+        if fill_value is not _UNSET:
             raise TypeError("fill value is only accepted when initializing with an integer length")
         self.extend(init)
 
@@ -113,7 +130,9 @@ class _BaseTypedArray:
     def __eq__(self, other: object) -> Any:
         if isinstance(other, (type(self), self._view_cls)):
             other_list = other.to_list() if isinstance(other, _BaseTypedView) else other._data
-            return self._data == other_list
+            if len(self._data) != len(other_list):
+                return False
+            return all(a == b for a, b in zip(self._data, other_list))
         return NotImplemented
 
     def __repr__(self) -> str:
@@ -149,11 +168,11 @@ class _BaseTypedArray:
         _check_not_exported(self._export_count)
         self._data.clear()
 
-    def resize(self, new_len: int, fill_value: Any = None) -> None:
+    def resize(self, new_len: int, fill_value: Any = _UNSET) -> None:
         n = operator.index(new_len)
         if n < 0:
             raise ValueError("resize length must be non-negative")
-        fv = self._zero if fill_value is None else self._coerce(fill_value)
+        fv = self._zero if fill_value is _UNSET else self._coerce(fill_value)
         _check_not_exported(self._export_count)
         cur = len(self._data)
         if n < cur:
@@ -225,8 +244,11 @@ class _BaseTypedView:
 
     def __eq__(self, other: object) -> Any:
         if isinstance(other, (type(self), self._owner_cls)):
+            left = self.to_list()
             other_list = other.to_list() if isinstance(other, _BaseTypedView) else other._data
-            return self.to_list() == other_list
+            if len(left) != len(other_list):
+                return False
+            return all(a == b for a, b in zip(left, other_list))
         return NotImplemented
 
     def __repr__(self) -> str:

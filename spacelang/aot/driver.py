@@ -190,6 +190,39 @@ def _windows_mingw_static_flags(compiler: str) -> list[str]:
     return flags
 
 
+def _packaged_include_dir() -> Path:
+    """Return the wheel-installed `spacelang/_include` runtime header directory."""
+    return Path(__file__).resolve().parents[1] / "_include"
+
+
+def _resolve_runtime_include_dirs(target: str) -> list[Path]:
+    """Resolve C++ runtime header directories (editable repo tree first, wheel `_include` fallback)."""
+    root = _repo_root()
+    native_dir = root / "native"
+    csrc_dir = root / "csrc"
+    pkg_inc = _packaged_include_dir()
+    dirs: list[Path] = []
+    if target == "standalone":
+        has_native = (native_dir / "aot_runtime_standalone.hpp").is_file()
+        has_csrc = (csrc_dir / "std_kernels.hpp").is_file()
+        if has_native:
+            dirs.append(native_dir)
+        if has_csrc:
+            dirs.append(csrc_dir)
+        if pkg_inc.is_dir() and (not has_native or not has_csrc):
+            dirs.append(pkg_inc)
+        if not dirs:
+            dirs.extend([native_dir, csrc_dir])
+    else:
+        if (csrc_dir / "aot_runtime_py.hpp").is_file():
+            dirs.append(csrc_dir)
+        elif pkg_inc.is_dir():
+            dirs.append(pkg_inc)
+        else:
+            dirs.append(csrc_dir)
+    return dirs
+
+
 def _build_compile_command(
     compiler_argv: list[str],
     cpp_path: Path,
@@ -199,9 +232,7 @@ def _build_compile_command(
     msvc_obj_path: Path | None = None,
     msvc_implib_path: Path | None = None,
 ) -> list[str]:
-    root = _repo_root()
-    native_dir = root / "native"
-    csrc_dir = root / "csrc"
+    inc_dirs = _resolve_runtime_include_dirs(options.target)
     compiler = compiler_argv[0]
     cpp_path = cpp_path.resolve()
     out_path = out_path.resolve()
@@ -216,7 +247,7 @@ def _build_compile_command(
         if msvc_obj_path is not None:
             cmd.append(f"/Fo:{msvc_obj_path}")
         if options.target == "standalone":
-            cmd.extend([f"/I{native_dir}", f"/I{csrc_dir}", str(cpp_path), f"/Fe:{out_path}"])
+            cmd.extend([*(f"/I{d}" for d in inc_dirs), str(cpp_path), f"/Fe:{out_path}"])
         else:
             inc = sysconfig.get_paths().get("include", "")
             ver = f"{sys.version_info.major}{sys.version_info.minor}"
@@ -224,7 +255,7 @@ def _build_compile_command(
             cmd.extend(
                 [
                     "/LD",
-                    f"/I{csrc_dir}",
+                    *(f"/I{d}" for d in inc_dirs),
                     f"/I{inc}",
                     str(cpp_path),
                     str(lib_file),
@@ -243,7 +274,9 @@ def _build_compile_command(
         "-Wextra",
     ]
     if options.target == "standalone":
-        cmd.extend(["-I", str(native_dir), "-I", str(csrc_dir), str(cpp_path)])
+        for d in inc_dirs:
+            cmd.extend(["-I", str(d)])
+        cmd.append(str(cpp_path))
         cmd.extend(_windows_mingw_static_flags(compiler))
         cmd.extend(["-o", str(out_path)])
     else:
@@ -254,7 +287,8 @@ def _build_compile_command(
         if is_win and sys.maxsize > 2**32 and sys.version_info < (3, 12):
             # Python <3.12 pyconfig.h expects MS_WIN64 under MinGW64; 3.12+ defines it unconditionally.
             cmd.append("-DMS_WIN64")
-        cmd.extend(["-I", str(csrc_dir)])
+        for d in inc_dirs:
+            cmd.extend(["-I", str(d)])
         inc = sysconfig.get_paths().get("include")
         if inc:
             cmd.extend(["-I", inc])
@@ -470,8 +504,11 @@ def _aot_toolchain_fingerprint(compiler_argv: list[str]) -> bytes:
             h.update(b"\x00")
             h.update(fpath.read_bytes())
     csrc_dir = _repo_root() / "csrc"
+    pkg_inc = _packaged_include_dir()
     for hname in ("aot_runtime_py.hpp", "std_kernels.hpp", "std_capi.hpp"):
         hpath = csrc_dir / hname
+        if not hpath.is_file():
+            hpath = pkg_inc / hname
         if hpath.is_file():
             h.update(hname.encode("utf-8"))
             h.update(b"\x00")

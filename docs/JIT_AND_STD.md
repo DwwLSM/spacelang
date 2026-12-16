@@ -79,7 +79,7 @@ Import via `from spacelang import jit` or `from spacelang.jit import jit`. Both 
 | `opt_level` | `2` | `0`, `1`, `2`, `3` | Downstream C++ compiler optimization level (`-O0`..`-O3`; MSVC `/Od` or `/O2`). |
 | `std` | `"c++20"` | `"c++20"`, `"c++23"` | C++ standard passed to the compiler (`-std=c++20`/`c++23`, MSVC `/std:c++20`/`/std:c++latest`). |
 | `strict` | `False` | `bool` | If `True` (or `SPACELANG_JIT_STRICT=1`), raise `AOTError` when the native C++ toolchain is unavailable instead of falling back to pure Python. |
-| `fallback` | `"warn"` | `"warn"`, `"silent"` | Emit a `RuntimeWarning` once when falling back to pure Python due to a missing toolchain or `SPACELANG_DISABLE_NATIVE=1`, or fall back silently. |
+| `fallback` | `"warn"` | `"warn"`, `"silent"` | Emit a `UserWarning` once when falling back to pure Python due to a missing toolchain or `SPACELANG_DISABLE_NATIVE=1`, or fall back silently. |
 | `source` | `None` | `str \| None` | Explicit function source string when `inspect.getsource(fn)` is unavailable (e.g. `exec`-defined functions). |
 | `cache_dir` | `None` | `str \| Path \| None` | Override the user-private content-addressed disk cache directory. |
 | `cxx` | `None` | `str \| None` | Explicit C++ compiler executable (overrides `$CXX` and `PATH` discovery). |
@@ -88,7 +88,7 @@ Import via `from spacelang import jit` or `from spacelang.jit import jit`. Both 
 
 - **`"checked-i64"` (default):** Runs unboxed 64-bit signed integer math (`int64_t`) with overflow checking.
   - **Pure functions & local-only mutations:** If an intermediate integer overflows signed 64-bit range (`[-2^63, 2^63 - 1]`), the native extension returns an internal sentinel and `@jit` transparently re-executes the original pure-Python function, preserving exact arbitrary-precision Python `int` results. Functions that only mutate locally constructed `IntArray` / `FloatArray` / `ByteBuffer` / `[val] * n` scratchpads still fall back cleanly because caller state is untouched.
-  - **Post-mutation overflow contract:** Once a `@jit` invocation writes into a **caller-supplied** mutable buffer (`IntArray`, `FloatArray`, `ByteBuffer`, view, `bytearray`, or writable `memoryview` — tracked across helper calls via an RAII `JitMutationGuard`), silent re-execution would double-apply mutations or leave partial corruption. If an `int64` overflow occurs *after* mutating caller memory, `@jit` raises `OverflowError` explicitly instead of silently re-running.
+  - **Post-mutation & side-effect overflow contract:** Once a `@jit` invocation produces an observable side effect or writes into caller-visible mutable state (caller typed buffers/views, Python `list`/`dict`/attribute/slice mutations, `print()`/I/O, or dynamic `ANY` calls — tracked across helper calls via an RAII `JitMutationGuard`), silent re-execution would double-apply side effects or leave partial corruption. If an `int64` overflow occurs *after* such a side effect, `@jit` raises `OverflowError` explicitly instead of silently re-running. When overflowing *before* any side effect inside a `try/finally`, native `finally` unwinding is skipped so pure-Python fallback runs `finally` exactly once.
 - **`"checked"`:** Keeps `int` parameters and arithmetic on boxed arbitrary-precision CPython integers (`PyObject*`) with no overflow fallback needed.
 - **`"fast-i64"`:** Unboxed `int64_t` math without overflow checks (wrapping / C++ signed-int fast path; use only when domain bounds are guaranteed).
 
@@ -99,15 +99,15 @@ Import via `from spacelang import jit` or `from spacelang.jit import jit`. Both 
 | Condition | Default (`strict=False`) | Strict (`strict=True` or `SPACELANG_JIT_STRICT=1`) |
 | --- | --- | --- |
 | Missing C++20 compiler, `SPACELANG_DISABLE_NATIVE=1`, or Pyodide/Wasm | Falls back to pure Python (`fallback="warn"` warns once; `fallback="silent"` is quiet) | Raises `AOTError` |
-| Unsupported Python syntax, `*args`, `**kwargs`, keyword-only params, `nonlocal`, invalid options, or unparseable source | **Always raises `AOTError`** | **Always raises `AOTError`** |
+| Unsupported Python syntax, `*args`, `**kwargs`, keyword-only params, `global`, `nonlocal`, invalid options, or unparseable source | **Always raises `AOTError`** | **Always raises `AOTError`** |
 
 ### Type specialization, PEP 3118 interop, and disk caching
 
 - **Static annotations:** Annotating all parameters with `int`, `float`, `bool`, `IntArray`/`IntView`, `FloatArray`/`FloatView`, or `ByteBuffer`/`ByteView`/`bytes`/`bytearray` (including stringified annotations under `from __future__ import annotations`) enables a zero-classification fixed dispatch path.
 - **Dynamic specialization:** Unannotated or partially annotated functions specialize lazily on observed argument types up to `_MAX_SPECIALIZATIONS = 8` signatures before widening new combinations to `ValType.ANY`.
-- **~2 ns `PyCapsule` unboxing + PEP 3118 fallback:** `IntArray`, `FloatArray`, `ByteBuffer`, and their views unbox via `spacelang._spacelang_std._C_API` (`PyCapsule`, ABI v1) in ~2 ns with zero cross-DLL linking. Any other C-contiguous PEP 3118 buffer (`memoryview`, `array.array`, `bytes`, `bytearray`, NumPy `ndarray`) with format `q`/`l` (8-byte signed int), `d` (`float64`), or `B` (`uint8`) unboxes automatically through the buffer protocol.
-- **Identity-based (`is`) intrinsic resolution:** References to `spacelang.std`, `spacelang.std.hints`, and `math` (`sqrt`, `sin`, `cos`, `tan`, `fabs`, `exp`, `log`, `floor`, `ceil`) are resolved by Python object identity at decoration time, so module aliases (`import spacelang.std as s`, `from spacelang.std import popcount as pc`) lower to direct C++ intrinsics without fragile name matching. Read-only scalar module globals and constant closure values are captured cleanly into `const_globals`.
-- **Content-addressed disk cache:** Compiled extensions are keyed by normalized AST, specialization signature, options, C++ compiler version, and Python ABI tag, stored in a user-private directory (owner-only `0o700` on POSIX, symlink-checked). Warm imports hit disk cache with zero recompilation.
+- **~2 ns `PyCapsule` unboxing + PEP 3118 fallback & scoped export locks:** `IntArray`, `FloatArray`, `ByteBuffer`, and their views unbox via `spacelang._spacelang_std._C_API` (`PyCapsule`, ABI v2 with `struct_size` + `acquire_export`/`release_export`) in ~2 ns with zero cross-DLL linking. Any other C-contiguous PEP 3118 buffer (`memoryview`, `array.array`, `bytes`, `bytearray`, NumPy `ndarray`) with format `q`/`l` (8-byte signed int), `d` (`float64`), or `B` (`uint8`) unboxes automatically through the buffer protocol. Around BCE and unboxed pointer loops, a scoped `SpExportGuard` pins `export_count` so re-entrant callbacks cannot reallocate the buffer mid-loop while still permitting normal `.append()`/`.pop()` outside those loops.
+- **Identity-based (`is`) intrinsic resolution & compile-time `const_globals` freezing:** References to `spacelang.std`, `spacelang.std.hints`, and `math` (`sqrt`, `sin`, `cos`, `tan`, `fabs`, `exp`, `log`, `floor`, `ceil`) are resolved by Python object identity at decoration time, so module aliases (`import spacelang.std as s`, `from spacelang.std import popcount as pc`) lower to direct C++ intrinsics without fragile name matching. Read-only scalar module globals (`int`, `float` including `inf`/`nan`, `bool`) and constant closure values are **frozen by value at decoration time** into `const_globals` so inner loops stay unboxed and vectorizable; mutating a module global later does not alter an already-decorated `@jit` function (pass mutable values as parameters instead).
+- **Recursion guard, cooperative `SIGINT` polling, thread safety & wheel header bundling:** Recursive call-graph SCCs and functions with indirect calls enforce a thread-local recursion limit (`RecursionError`, preventing C++ stack overflow), and hot loops poll `PyErr_CheckSignals()` on an `[[unlikely]]` cold path every `2^20` iterations so `Ctrl-C` (`KeyboardInterrupt`) interrupts tight loops cleanly without hurting auto-vectorization. Per-function and per-cache-key locks make concurrent compilation thread-safe, cached binaries are verified with `os.lstat` before loading, and installed wheels bundle the C++20 runtime headers under `spacelang/_include/` so `@jit` and `spacelang aot` work outside the source repository.
 
 ### Inspection: `fn.report()` and `fn.inspect_cpp()`
 
@@ -137,7 +137,7 @@ Check `spacelang.std.USING_NATIVE` to see whether the native C++20 extension is 
 **Common operations on all three containers:**
 
 - Sequence protocol: `len(a)`, `a[i]`, `a[i] = v`, `a[start:stop:step]` (returns a new owned array), slice assignment `a[start:stop] = seq`, iteration (`for x in a:`), equality (`==` against same-kind array or view).
-- Methods: `append(value)`, `extend(iterable)`, `pop(index=-1)`, `clear()`, `resize(new_len, fill_value=None)`, `copy()`, `fill(value)`, `sort()`, `to_list()`.
+- Methods: `append(value)`, `extend(iterable)`, `pop(index=-1)`, `clear()`, `resize(new_len[, fill_value])`, `copy()`, `fill(value)`, `sort()`, `to_list()`.
 - `ByteBuffer` also exposes `to_bytes() -> bytes`.
 - Native PEP 3118 buffer protocol support (`memoryview(a)`).
 
@@ -281,7 +281,7 @@ print(res.to_dict())
 
 ### Native AOT self-hosting (`spc_aot`)
 
-Standalone C++20 AOT supports `__argv__`, `__file__`, and deterministic binary `open()` (`"r"`/`"w"`/`"a"` mapped to binary I/O matching `native/spvm.cpp`), allowing SpaceLang's own self-hosting compiler (`native/spc.py`) to compile directly into a native zero-Python executable (`spc_aot`):
+Standalone C++20 AOT supports `__argv__`, `__file__`, and deterministic binary `open()` (`"r"`/`"w"`/`"a"` mapped to binary I/O matching `native/spvm.cpp`), allowing SpaceLang's self-hosted stage-1 compiler bytecode (`build/spc2.sp`) to be parsed and AOT-compiled directly into a native zero-Python executable (`spc_aot`):
 
 ```bash
 python tools/bootstrap_check.py --aot

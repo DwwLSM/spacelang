@@ -95,8 +95,20 @@ def stage0(output: Path, *, hashseed: str | None) -> None:
         raise RuntimeError(f"stage 0 failed (exit {result.returncode})\n{result.stdout}\n{result.stderr}")
 
 
+def _resolve_cxx_compiler() -> list[str]:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from spacelang.aot.driver import _resolve_cxx_argv
+
+    return _resolve_cxx_argv(os.environ.get("CXX") or None)
+
+
 def build_compiler(spc_sp: Path, exe: Path) -> None:
-    """Compile compiler.cpp + spvm.cpp with `spc_sp` embedded as spc_blob.h."""
+    """Compile compiler.cpp + spvm.cpp (C++17) with `spc_sp` embedded as spc_blob.h."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from spacelang.aot.driver import _is_msvc
+
     source_dir = BUILD / "src"
     source_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(NATIVE / "compiler.cpp", source_dir / "compiler_main.cpp")
@@ -105,9 +117,21 @@ def build_compiler(spc_sp: Path, exe: Path) -> None:
     result = run([sys.executable, "-S", str(NATIVE / "make_blob.py"), str(spc_sp), str(blob)])
     if result.returncode != 0:
         raise RuntimeError(f"make_blob failed\n{result.stdout}\n{result.stderr}")
-    compiler = os.environ.get("CXX") or "g++"
-    common = [compiler, "-O2", "-std=c++17", "-o", str(exe), str(source_dir / "compiler_main.cpp")]
-    first = run([*common[:5], "-static", *common[5:]])
+    cxx_argv = _resolve_cxx_compiler()
+    src_cpp = source_dir / "compiler_main.cpp"
+    if _is_msvc(cxx_argv[0]):
+        obj = source_dir / (exe.stem + ".obj")
+        res = run([*cxx_argv, "/nologo", "/utf-8", "/EHsc", "/O2", "/std:c++17", f"/Fo:{obj}", str(src_cpp), f"/Fe:{exe}"])
+        if res.returncode != 0:
+            raise RuntimeError(f"C++ build failed\n{res.stdout}\n{res.stderr}")
+        return
+    common = [*cxx_argv, "-O2", "-std=c++17", "-o", str(exe), str(src_cpp)]
+    if sys.platform == "darwin":
+        res = run(common)
+        if res.returncode != 0:
+            raise RuntimeError(f"C++ build failed\n{res.stderr}")
+        return
+    first = run([*cxx_argv, "-O2", "-std=c++17", "-static", "-o", str(exe), str(src_cpp)])
     if first.returncode != 0:
         # Some toolchains have no static libstdc++; the artifact still runs.
         second = run(common)
@@ -127,14 +151,15 @@ def compile_with_compiler(exe: Path, source: Path, output: Path) -> float:
     return elapsed
 
 
-def build_spc_aot(exe: Path) -> float:
-    """Compile `native/spc.py` via SpaceLang's standalone C++20 AOT backend into `exe`."""
+def build_spc_aot(spc_sp: Path, exe: Path) -> float:
+    """Parse `spc_sp` (the self-hosted `spc2.sp` artifact) and AOT-compile it via C++20 standalone backend."""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from spacelang.aot.driver import AOTOptions, build_aot
-    from spacelang.pyfront import compile_py
+    from spacelang.lexer import tokenize
+    from spacelang.parser import parse
 
-    prog = compile_py(SPC_PY.read_text(encoding="utf-8"))
+    prog = parse(tokenize(spc_sp.read_text(encoding="utf-8")))
     res = build_aot(
         prog,
         AOTOptions(
@@ -215,8 +240,10 @@ def main(argv: list[str] | None = None) -> int:
 
     BUILD = args.build_dir.resolve()
     BUILD.mkdir(parents=True, exist_ok=True)
-    if shutil.which(os.environ.get("CXX") or "g++") is None:
-        print("bootstrap_check: no C++ compiler found (set CXX or put g++ on PATH)", file=sys.stderr)
+    try:
+        _resolve_cxx_compiler()
+    except Exception as exc:
+        print(f"bootstrap_check: no C++ compiler found ({exc})", file=sys.stderr)
         return 2
     if not SPC_PY.is_file():
         print(f"bootstrap_check: {SPC_PY} not found", file=sys.stderr)
@@ -323,8 +350,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.aot:
         spc_aot_exe = BUILD / ("spc_aot.exe" if os.name == "nt" else "spc_aot")
         spc_aot_out = BUILD / "spc_aot.sp"
-        print("\n[aot] compile native/spc.py via standalone C++20 AOT -> build/spc_aot")
-        aot_build_sec = build_spc_aot(spc_aot_exe)
+        print("\n[aot] compile build/spc2.sp via standalone C++20 AOT -> build/spc_aot")
+        aot_build_sec = build_spc_aot(spc2, spc_aot_exe)
         print(f"  built {spc_aot_exe.name} in {aot_build_sec:.2f}s")
         aot_run_sec = compile_with_compiler(spc_aot_exe, SPC_PY, spc_aot_out)
         aot_hash = sha256(spc_aot_out)

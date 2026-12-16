@@ -1,4 +1,26 @@
-"""C++20/23 AOT code generator for SpaceLang Mid-IR (standalone & pyext)."""
+"""C++20/23 AOT code generator for SpaceLang Mid-IR (standalone & pyext).
+
+Core Invariant Contract (docs/ENGINEERING_PRINCIPLES.md):
+- State Invariants: Every CFG register (`v_k`), local slot (`l_k`), and virtual stack
+  slot (`s_k`) has a single statically inferred `ValType` per function. Every resizing
+  operation on a `BufSpan<T>` refreshes all live `BufSpan<T>` aliases (`l_k`, `s_k`, live
+  `v_k`); every BCE / unboxed-buffer loop holds a function-scoped idempotent
+  `SpExportGuard` preventing re-entrant container reallocation across loop execution.
+- Ownership & Boundaries: Generated `pyext` code manages CPython references exclusively
+  via RAII (`sp::PyRef`, `sp::BufSpan<T>`, `sp::PyBufGuard`, `sp::SpExportGuard`,
+  `sp::FinallyGuard`, `sp::JitMutationGuard`, `sp::JitRecursionGuard`). Generated
+  `standalone` code uses intrusive `sp::Rc<T>` and 16-byte `sp::Value` with teardown
+  cycle breaking. Every CPython entry point catches `Int64OverflowFallback`, `PyException`,
+  `PyBaseException`, `std::exception`, and `...` (never letting C++ exceptions cross `extern "C"`).
+- Concurrency & Complexity: Codegen is single-pass O(|MidIR|) over basic blocks and
+  instructions. Emitted `pyext` code runs under the CPython GIL, protects recursive SCCs
+  and indirect-call functions with O(1) `thread_local` recursion depth checks, and polls
+  `PyErr_CheckSignals()` on a `0xFFFFF`-masked `[[unlikely]]` cold path to preserve `-O2`/`-O3`
+  auto-vectorization.
+- Why Not: We emit readable, structured C++20 rather than raw LLVM IR or C macros so
+  users can inspect exact generated loops via `fn.inspect_cpp()`, rely on host GCC/Clang/MSVC
+  auto-vectorizers, and share one backend across standalone executables and CPython extensions.
+"""
 
 from __future__ import annotations
 

@@ -2,18 +2,30 @@
 #
 #   powershell -ExecutionPolicy Bypass -File native/build.ps1
 #
-# Needs a C++20 compiler on PATH (g++/clang++/cl).  `-static` makes the result
-# independent of the compiler's runtime DLLs; drop it if your toolchain lacks
-# static libstdc++.
+# Needs a C++17 compiler on PATH (g++/clang++/cl).  `-static` makes the result
+# independent of the compiler's runtime DLLs; falls back to dynamic linking if
+# your toolchain lacks static libstdc++.
 $ErrorActionPreference = "Stop"
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $compiler = if ($env:CXX) { $env:CXX } else { "g++" }
 $output = Join-Path $here "spvm.exe"
+$src = Join-Path $here "spvm.cpp"
+$base = [System.IO.Path]::GetFileNameWithoutExtension($compiler).ToLowerInvariant()
 
-& $compiler -O2 -std=c++20 -static -o $output (Join-Path $here "spvm.cpp")
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "build failed ($compiler exited with $LASTEXITCODE)"
+if ($base -eq "cl") {
+    & $compiler /nologo /utf-8 /EHsc /O2 /std:c++17 $src "/Fe:$output"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "build failed ($compiler exited with $LASTEXITCODE)"
+    }
+} else {
+    & $compiler -O2 -std=c++17 -static -o $output $src
+    if ($LASTEXITCODE -ne 0) {
+        & $compiler -O2 -std=c++17 -o $output $src
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "build failed ($compiler exited with $LASTEXITCODE)"
+        }
+    }
 }
 
 Write-Host ("built {0} ({1:N0} bytes)" -f $output, (Get-Item $output).Length)

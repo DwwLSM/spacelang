@@ -12,6 +12,7 @@ to `spvm.exe program.sp`, where the program stays a separate file.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -87,7 +88,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     data = args.program.read_bytes()
-    output = (args.output or args.program.with_suffix(".exe")).resolve()
+    default_out = args.program.with_suffix(".exe") if os.name == "nt" else args.program.with_suffix("")
+    output = (args.output or default_out).resolve()
     generated = output.parent / (output.stem + ".embed.cpp")
     generated.write_text(
         TEMPLATE.format(
@@ -98,18 +100,22 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
     )
 
-    command = [
+    base_command = [
         compiler,
         "-O2",
-        "-std=c++20",
+        "-std=c++17",
         f"-I{HERE}",
         "-o",
         str(output),
         str(generated),
     ]
-    if not args.no_static:
-        command.insert(1, "-static")
-    subprocess.run(command, check=True)
+    use_static = (not args.no_static) and sys.platform != "darwin"
+    if use_static:
+        first = subprocess.run([base_command[0], "-static", *base_command[1:]], check=False)
+        if first.returncode != 0:
+            subprocess.run(base_command, check=True)
+    else:
+        subprocess.run(base_command, check=True)
 
     print(f"{args.program} ({len(data):,} bytes) -> {output} ({output.stat().st_size:,} bytes)")
     print(f"  generated source: {generated}")
