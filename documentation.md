@@ -50,7 +50,8 @@ to explore programming-language construction. It provides:
 - A compact instruction model and stack-based instruction set.
 - A `.sp` source representation with whitespace-token serialization; `.spz` is a gzip container.
 - A Python reference VM used to execute `.sp` artifacts.
-- An experimental native C++20 virtual machine exposed through pybind11.
+- A native C++20 virtual machine (`_spacelang_cpp`) and standard-kernel extension (`_spacelang_std`) exposed through pybind11 / the CPython C-API.
+- A C++20 AOT compiler (`spacelang aot`, targeting standalone executables or CPython extensions), a drop-in `@spacelang.jit` function accelerator, and contiguous typed containers (`spacelang.std`).
 - A peephole optimizer and tooling to inspect, encode, compress, run, and
   self-copy programs.
 - An optional browser visualizer, benchmark, and introduction animation.
@@ -69,6 +70,11 @@ into canonical v1 Core IR, see [LEGACY_V0.md](LEGACY_V0.md).
 For SpaceLang's standing Core architecture standards (complexity sinking,
 Core vs. Shell boundaries, portable C++20 subset, and Invariant Contracts),
 see [docs/ENGINEERING_PRINCIPLES.md](docs/ENGINEERING_PRINCIPLES.md).
+
+For `@spacelang.jit`, `spacelang.std` (`IntArray`, `FloatArray`, `ByteBuffer`,
+views, kernels, native `.sp` lexer), `spacelang.std.hints`, and C++20 AOT
+(`spacelang aot` and `spc_aot`), see [docs/JIT_AND_STD.md](docs/JIT_AND_STD.md)
+and the benchmark records in [docs/PERF.md](docs/PERF.md).
 
 The implementation is experimental. The compiler does not accept arbitrary
 Python programs, and the native VM is not a drop-in replacement for the
@@ -133,7 +139,7 @@ Representing programs or hidden payloads exclusively with whitespace characters 
 | **Alphabet** | `space`, `tab`, `LF` (other chars ignored as comments) | Trailing `space` and `tab` appended to text lines | `space` and `LF`/`CRLF` only (non-whitespace rejected) |
 | **Number / token encoding** | Binary (`space`/`tab`), logarithmic length | 3-bit space runs separated by tabs | Unary (`N` spaces per integer token; capped at `MAX_LINE = 65535`) |
 | **High-level frontend** | None built in (third-party assemblers/compilers exist) | N/A (data encoder/decoder) | Built-in Python-subset compiler (`pyfront.py`), bidirectional `.spasm` assembler/disassembler, peephole optimizer |
-| **Execution engines** | Reference Haskell interpreter (and community VMs) | N/A | Python reference VM, differentially tested `pybind11` C++17 VM, and standalone zero-Python C++17 VM (`native/spvm.cpp`) |
+| **Execution engines** | Reference Haskell interpreter (and community VMs) | N/A | Python reference VM, differentially tested `pybind11` C++20 VM, C++20 AOT compiler (`standalone`/`pyext`/`@spacelang.jit`), and standalone zero-Python C++17 VM (`native/spvm.cpp`) |
 | **Self-hosting** | Not part of the original distribution | N/A | Depth-2 self-hosted VM (`bootstrap/sp_vm.sp`) and three-stage byte-identical compiler fixed point (`native/spc.py` / `compiler.exe`) |
 | **Interactive tooling** | External / community tools | CLI only | Pyodide browser debugger (`OPT_SP`) and three-pane `/studio` with compiler-verified AI mirror sync |
 
@@ -142,7 +148,7 @@ Representing programs or hidden payloads exclusively with whitespace characters 
 SpaceLang does not claim novelty for encoding instructions in whitespace; in fact, its unary space-count encoding is deliberately simpler and significantly larger per token than Whitespace's binary `{space, tab}` encoding (for instance, integer literals above `32767` exceed `MAX_LINE = 65535` unless transformed with `--compress-source`, while `.sp` v2 UTF-8 byte-encoding keeps every string payload byte within `0..255` spaces so full Unicode including CJK and astral emoji fits compactly). SpaceLang's contribution is the **full systems and developer-tooling pipeline** built around the format:
 
 1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, bitwise operations, and `*args`/`**kwargs` into a contiguous 49-opcode stack-machine Core IR (`0..48`, with `49` as the embedded name-table trailer and `[55, 2]` as the canonical v2 whitespace magic header with UTF-8 `PUSH_STR`; v1 `[55, 1]` and legacy v0 `.sp` files are automatically decoded/lifted), paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
-2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++17 engine (`csrc/`), alongside a standalone Python-free C++17 runner (`native/spvm.cpp`).
+2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++20 engine (`csrc/`) and C++20 AOT backends (`spacelang/aot/`), alongside a standalone Python-free C++17 runner (`native/spvm.cpp`).
 3. **Verified runtime and compiler bootstrapping:** Both a self-hosted interpreter (`bootstrap/sp_vm.sp`, demonstrated to depth 2) and a standalone self-hosting compiler (`native/spc.py` embedded in `compiler.exe`) that reproduces itself to a byte-identical fixed point (`stage2 == stage3`).
 4. **Browser-based visual debugging and verified sync:** The `OPT_SP` web debugger and `/studio` workspace run the reference toolchain in-browser via Pyodide, visualizing stacks, frames, and heap objects step by step and gating optional LLM-assisted Python mirror rewrites behind a two-tier verifier (exact instruction equality first, followed by sandboxed differential behavioral testing on generated inputs).
 
@@ -164,8 +170,8 @@ cd spacelang
 python -m pip install -e ".[dev]"
 ```
 
-Editable installation builds the C++ extension as part of package
-installation, so a usable C++17 toolchain and CMake 3.18+ are required. The
+Editable installation builds the C++ extensions as part of package
+installation, so a usable C++20 toolchain and CMake 3.18+ are required. The
 same applies when installing from a source distribution or local checkout
 without editable mode (`python -m pip install .`); supported PyPI wheel installs
 do not need these build tools.
@@ -1143,7 +1149,7 @@ Every answer is verified locally before it is shown through a two-tier gate
    and symbol tables.
 2. **Sandboxed differential behavioral testing** (`behavioral` mode) runs when
    instructions differ, executing both programs on top-level code, scripted
-   `input()` feeds, and generated function arguments using the native C++17
+   `input()` feeds, and generated function arguments using the native C++20
    `csrc` sandboxed kernel (with an automatic pure-Python `SafeVM` fallback).
    Impure, non-deterministic, or sandbox-restricted programs — including `open`,
    `os`, `sys`, `random`, `re` (omitted to prevent ReDoS), super-linear `math`
@@ -1311,8 +1317,11 @@ optional toolchain is installed on every contributor machine.
 ### Build and distribution
 
 The build backend is `scikit-build-core`; build requirements include pybind11.
-`CMakeLists.txt` builds `_spacelang_cpp` from `csrc/binding.cpp` and
-`csrc/vm.cpp`, requests C++17, and installs the extension into `spacelang`.
+`CMakeLists.txt` builds `_spacelang_cpp` (from `csrc/binding.cpp`,
+`csrc/lowering.cpp`, `csrc/sandbox.cpp`, and `csrc/vm.cpp`) and
+`_spacelang_std` (from `csrc/std_binding.cpp`), requests C++20, and installs
+both extensions into `spacelang` (plus an opt-in `SPACELANG_BUILD_CPP_TESTS`
+C++20 GoogleTest target for `tests/cpp/`).
 `pyproject.toml` configures wheel package selection, release metadata, CLI
 entry points, and optional dependency groups. `MANIFEST.in` includes OPT_SP
 static files in source distributions.
