@@ -301,10 +301,10 @@ def _sp_worker_trace_close():
 
 def _sp_worker_run(source, mode, max_steps):
     buf = StringIO()
+    steps = 0
     try:
         prog = _parse_for_mode(source, mode)
         vm = VM(prog)
-        steps = 0
         orig_before = vm._before_step
         def _count_before(instr):
             nonlocal steps
@@ -330,7 +330,7 @@ def _sp_worker_run(source, mode, max_steps):
             "output": buf.getvalue(),
             "result": None,
             "result_type": None,
-            "steps": 0,
+            "steps": steps,
             "error": _fmt_exc(exc),
             "fallback_reason": None,
         })

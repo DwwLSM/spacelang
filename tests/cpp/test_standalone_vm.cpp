@@ -243,6 +243,14 @@ TEST(StandaloneVMTest, StreamingTraceSessionDeterminismCyclesAndPiLimit) {
     EXPECT_NE(err_step.find("\"opcode\":\"OP\""), std::string::npos);
     EXPECT_NE(err_step.find("division"), std::string::npos);
     EXPECT_EQ(sp::vm_trace_close_json(), "{\"ok\":true}");
+
+    // 4. Fast run error preserves executed step count (both runtime errors and StepLimitError).
+    const std::string crash_run = sp::vm_run_json(crash_asm, "asm", 1000);
+    EXPECT_NE(crash_run.find("\"ok\":false"), std::string::npos);
+    EXPECT_NE(crash_run.find("\"steps\":3"), std::string::npos);
+    const std::string limit_run = sp::vm_run_json(inf_asm, "asm", 75);
+    EXPECT_NE(limit_run.find("\"ok\":false"), std::string::npos);
+    EXPECT_NE(limit_run.find("\"steps\":75"), std::string::npos);
 }
 
 }  // namespace

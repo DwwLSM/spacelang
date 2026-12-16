@@ -1344,6 +1344,9 @@ def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
         assert "DEFAULT_TRACE_MAX_STEPS = 3_141_592" in kernel_js
         assert "DEFAULT_PYODIDE_TRACE_MAX_STEPS = 314_159" in kernel_js
         assert "openTraceSession(" in kernel_js
+        py_worker_js = (STATIC_ROOT / "js" / "pyodide-worker.js").read_text(encoding="utf-8")
+        assert '"steps": steps,' in py_worker_js
+        assert '"steps": 0,' not in py_worker_js
 
         # 6. Worker scripts served with JavaScript MIME type
         for js_name in ("wasm-worker.js", "pyodide-worker.js", "spacelang-kernel.js"):

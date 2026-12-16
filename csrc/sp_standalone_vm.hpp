@@ -2353,14 +2353,20 @@ inline std::string vm_run_json(
     StdoutCaptureGuard io_guard(&out_buf, cfg.max_output_chars);
 
     JsonWriter jw(512);
+    std::uint64_t executed_steps = 0;
     try {
         IrProgram prog = parse_source_for_mode(source, mode);
         StandaloneVM vm(prog, cfg);
         Value ret = Value::nil();
         try {
             ret = vm.run_fast(&out_buf);
+            executed_steps = vm.steps;
         } catch (const ExitSignal& sig) {
             ret = Value::from_int(sig.code);
+            executed_steps = vm.steps;
+        } catch (...) {
+            executed_steps = vm.steps;
+            throw;
         }
         jw.raw("{\"ok\":true,\"output\":");
         jw.str_val(out_buf);
@@ -2369,7 +2375,7 @@ inline std::string vm_run_json(
         jw.raw(",\"result_type\":");
         jw.str_val(detail::trace_type_name(ret));
         jw.raw(",\"steps\":");
-        jw.uint_val(vm.steps);
+        jw.uint_val(executed_steps);
         jw.raw(",\"error\":null,\"fallback_reason\":null}");
         return jw.take();
     } catch (const LegacyV0Signal& sig) {
@@ -2391,7 +2397,9 @@ inline std::string vm_run_json(
     } catch (const std::exception& exc) {
         jw.raw("{\"ok\":false,\"output\":");
         jw.str_val(out_buf);
-        jw.raw(",\"result\":null,\"result_type\":null,\"steps\":0,\"error\":");
+        jw.raw(",\"result\":null,\"result_type\":null,\"steps\":");
+        jw.uint_val(executed_steps);
+        jw.raw(",\"error\":");
         jw.str_val(exc.what());
         jw.raw(",\"fallback_reason\":null}");
         return jw.take();

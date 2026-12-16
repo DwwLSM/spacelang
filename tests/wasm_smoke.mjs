@@ -170,6 +170,7 @@ HALT
   const infAsm = ".label loop\nJMP loop\nHALT\n";
   const infRun = callJson(mod, "_sp_run_json", [infAsm, "asm"], [500]);
   assert.equal(infRun.ok, false);
+  assert.equal(infRun.steps, 500);
   assert.match(infRun.error, /StepLimitError/);
 
   const infTrace = callJson(mod, "_sp_trace_json", [infAsm, "asm"], [15]);
