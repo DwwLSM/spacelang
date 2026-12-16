@@ -99,12 +99,17 @@ def test_aot_recursive_fib_and_loop_unboxing_in_generated_cpp():
         "    total = total + i\n"
         "print(fib(10), total)\n"
     )
-    cg = emit_cpp(compile_py(src), AOTOptions(target="standalone", int_mode="checked"))
-    # Recursive fib(n) must converge to unboxed std::int64_t(std::int64_t)!
+    cg = emit_cpp(compile_py(src), AOTOptions(target="standalone", int_mode="checked-i64"))
+    # Recursive fib(n) must converge to unboxed std::int64_t(std::int64_t) under checked-i64!
     assert "static std::int64_t sp_fn_0(std::int64_t p_0)" in cg.cpp_source
     # Native range loop must emit sp::make_range_state / sp::range_next!
     assert "sp::make_range_state(" in cg.cpp_source
     assert "sp::range_next(" in cg.cpp_source
+
+    # Under --int-mode=checked (arbitrary-precision BigInt), range loop still stays unboxed!
+    cg_bi = emit_cpp(compile_py(src), AOTOptions(target="standalone", int_mode="checked"))
+    assert "sp::make_range_state(" in cg_bi.cpp_source
+    assert "sp::range_next(" in cg_bi.cpp_source
 
 
 def test_aot_standalone_rejects_pyext_only_features():
@@ -116,9 +121,10 @@ def test_aot_standalone_rejects_pyext_only_features():
     with pytest.raises(AOTError, match="--target=pyext"):
         emit_cpp(os_prog, AOTOptions(target="standalone"))
 
+    # Large integer literals (>64-bit) are now natively supported in standalone AOT via sp::BigInt!
     big_prog = compile_py(f"x = {1 << 80}\n")
-    with pytest.raises(AOTError, match="--target=pyext"):
-        emit_cpp(big_prog, AOTOptions(target="standalone"))
+    cg_big = emit_cpp(big_prog, AOTOptions(target="standalone", int_mode="checked"))
+    assert f'sp::make_bigint_from_str("{1 << 80}")' in cg_big.cpp_source
 
 
 @needs_cxx
@@ -235,9 +241,13 @@ def test_aot_standalone_checked_overflow_and_fast_i64_and_cpp20(tmp_path: Path):
         "y = x + 1\n"
         "print(y)\n"
     )
-    proc_checked, _ = _build_and_run_standalone(overflow_src, tmp_path, name="ovf_checked", int_mode="checked")
-    assert proc_checked.returncode != 0
-    assert "overflow" in proc_checked.stderr.lower()
+    proc_checked_bi, _ = _build_and_run_standalone(overflow_src, tmp_path, name="ovf_checked_bi", int_mode="checked")
+    assert proc_checked_bi.returncode == 0, proc_checked_bi.stderr
+    assert proc_checked_bi.stdout.strip() == "9223372036854775808"
+
+    proc_checked_i64, _ = _build_and_run_standalone(overflow_src, tmp_path, name="ovf_checked_i64", int_mode="checked-i64")
+    assert proc_checked_i64.returncode != 0
+    assert "overflow" in proc_checked_i64.stderr.lower()
 
     fast_src = (
         "total = 0\n"
@@ -337,11 +347,16 @@ def test_aot_standalone_hardening_edge_cases(tmp_path: Path):
             "import math\nx = math.log(0)\n",
             "x = int('')\n",
             "x = float('')\n",
-            "x = 2 << 62\n",
         )
     ):
         err_proc, _ = _build_and_run_standalone(bad_src, tmp_path, name=f"hardening_err_{idx}")
         assert err_proc.returncode != 0, (idx, bad_src, err_proc.stdout)
+
+    # 2 << 62 overflows under checked-i64 and promotes to BigInt under checked.
+    sh_ovf, _ = _build_and_run_standalone("x = 2 << 62\n", tmp_path, name="hardening_sh_i64", int_mode="checked-i64")
+    assert sh_ovf.returncode != 0
+    sh_bi, _ = _build_and_run_standalone("print(2 << 62)\n", tmp_path, name="hardening_sh_bi", int_mode="checked")
+    assert sh_bi.returncode == 0 and sh_bi.stdout.strip() == str(2 << 62)
 
 
 @needs_cxx
@@ -491,7 +506,7 @@ def test_aot_standalone_m2_local_list_repeat_fast_path_and_demotions(tmp_path: P
         "print(sieve_count(50), dp_and_float(8), demotion_checks())\n"
     )
     expected = _run_py_and_vms(src)
-    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_local_lists")
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_local_lists", int_mode="checked-i64")
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert proc.stdout == expected
     assert res.warnings == []

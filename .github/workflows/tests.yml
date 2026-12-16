@@ -49,3 +49,23 @@ jobs:
         run: cmake --build build-cpp-tests --config Release --parallel
       - name: Run C++20 tests
         run: ctest --test-dir build-cpp-tests -C Release --output-on-failure
+
+  wasm-tests:
+    name: WebAssembly VM / ubuntu-latest
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: mymindstorm/setup-emsdk@v14
+      - name: Build and verify SpaceLang Wasm VM
+        run: |
+          python tools/build_wasm.py
+          python tools/build_wasm.py --check --strict-sources
+      - name: Run Node.js Wasm smoke and Worker termination tests
+        run: node tests/wasm_smoke.mjs

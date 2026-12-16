@@ -137,6 +137,65 @@
   color: var(--accent);
   border-color: var(--accent-border);
 }
+.pane-actions .pane-trace {
+  color: var(--text);
+}
+.trace-header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+}
+.run-engine-badge {
+  font-size: .64rem;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: .01em;
+  font-variant-numeric: tabular-nums;
+}
+.run-engine-badge[data-engine="wasm"] {
+  color: #7ee787;
+  border-color: #2ea04366;
+}
+.run-engine-badge[data-engine="pyodide"] {
+  color: #79c0ff;
+  border-color: #388bfd66;
+}
+.run-engine-badge[data-engine="running"] {
+  color: var(--highlight);
+  border-color: #d2992266;
+}
+.run-engine-badge[data-engine="stopped"] {
+  color: #ff7b72;
+  border-color: #f8514966;
+}
+.pane-stop {
+  color: #ff7b72;
+  border-color: #f8514966;
+}
+.fast-run-summary {
+  display: flex;
+  flex-direction: column;
+  gap: .45rem;
+  white-space: pre-wrap;
+  font-family: ui-monospace, "JetBrains Mono", monospace;
+}
+.fast-run-meta {
+  color: var(--muted);
+  font-size: .74rem;
+}
+.fast-run-result {
+  padding: .45rem .6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+  color: var(--text);
+}
+.fast-run-hint {
+  color: var(--muted);
+  font-size: .72rem;
+  font-style: italic;
+}
 
 /* Side-by-side panes are narrow: give the actions their own row. */
 .studio-editors[data-orientation="horizontal"] .pane-actions {
@@ -259,10 +318,20 @@
 .trace-column {
   display: grid;
   grid-template-rows:
-    minmax(110px, var(--trace-a, 1fr)) var(--splitter, 6px)
+    minmax(64px, var(--trace-a, 1fr)) var(--splitter, 6px)
     minmax(160px, var(--trace-b, 2.2fr));
   gap: 0;
   min-height: 0;
+}
+.trace-column.execution-collapsed {
+  grid-template-rows: auto 0px minmax(0, 1fr);
+}
+.trace-column.execution-collapsed #trace-code,
+.trace-column.execution-collapsed .trace-splitter {
+  display: none;
+}
+.trace-column.execution-collapsed .trace-code-header {
+  border-bottom: 0;
 }
 
 .trace-splitter {
@@ -348,7 +417,7 @@
 }
 
 #trace-code:empty::before {
-  content: "Run to see the trace";
+  content: "Click Run for fast execution or Trace to step through instructions";
   color: var(--muted);
   font-style: italic;
 }

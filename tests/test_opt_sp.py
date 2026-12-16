@@ -402,7 +402,17 @@ def test_server_assets_use_paths_relative_to_app():
 
         with urlopen(f"{url}/js/spacelang-kernel.js") as response:
             kernel = response.read().decode("utf-8")
-        assert 'fetch("spacelang_pkg/manifest.json")' in kernel
+        assert 'fetch("api/compile-py"' in kernel
+        assert 'new URL("./wasm-worker.js", import.meta.url)' in kernel
+        assert 'new URL("./pyodide-worker.js", import.meta.url)' in kernel
+
+        with urlopen(f"{url}/js/pyodide-worker.js") as response:
+            py_worker = response.read().decode("utf-8")
+        assert 'new URL("../spacelang_pkg/manifest.json", import.meta.url)' in py_worker
+
+        with urlopen(f"{url}/js/wasm-worker.js") as response:
+            wasm_worker_src = response.read().decode("utf-8")
+        assert 'new URL("../wasm/spacelang_vm.mjs", import.meta.url)' in wasm_worker_src
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -872,7 +882,11 @@ def test_batch4_opt_sp_html_and_js_bug_fixes():
     assert "runButton.disabled = false;" in app_js
 
     kernel_js = (STATIC_ROOT / "js" / "spacelang-kernel.js").read_text(encoding="utf-8")
-    assert "initialization = null;" in kernel_js
+    assert "initPromise = null;" in kernel_js
+    wasm_worker_js = (STATIC_ROOT / "js" / "wasm-worker.js").read_text(encoding="utf-8")
+    assert "modulePromise = null;" in wasm_worker_js
+    py_worker_js = (STATIC_ROOT / "js" / "pyodide-worker.js").read_text(encoding="utf-8")
+    assert "pyPromise = null;" in py_worker_js
 
     editor_js = (STATIC_ROOT / "js" / "editor.js").read_text(encoding="utf-8")
     assert "destination === null" in editor_js
@@ -1221,6 +1235,129 @@ def test_pr1_round2_server_ipv6_and_fast_413():
         finally:
             httpd6.shutdown()
             httpd6.server_close()
+
+
+def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    try:
+        # 1. /__opt_sp/health exposes boolean `wasm_vm` without breaking `ok`
+        with urlopen(f"{url}/__opt_sp/health", timeout=5) as resp:
+            assert resp.status == 200
+            health = json.loads(resp.read().decode("utf-8"))
+        assert isinstance(health.get("wasm_vm"), bool)
+
+        # 2. POST /api/compile-py compiles Python -> spasm + sp without executing code
+        body = json.dumps({"source": "x = 2 ** 80\nprint(x)\n"}).encode("utf-8")
+        req = Request(
+            f"{url}/api/compile-py",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert "PUSH_INT" in data["texts"]["spasm"]
+        assert data["texts"]["sp"].startswith(" " * 55 + "\n")
+
+        # 3. Compile syntax error returns ok=False cleanly
+        bad_body = json.dumps({"source": "def broken(:\n"}).encode("utf-8")
+        req_bad = Request(
+            f"{url}/api/compile-py",
+            data=bad_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_bad, timeout=5) as resp:
+            assert resp.status == 200
+            bad_data = json.loads(resp.read().decode("utf-8"))
+        assert bad_data["ok"] is False
+        assert bad_data["error"]
+
+        # 4. Security guards: non-JSON -> 415, unknown field -> 400, cross-origin -> 403
+        req_ct = Request(
+            f"{url}/api/compile-py",
+            data=body,
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc_415:
+            urlopen(req_ct, timeout=5)
+        assert exc_415.value.code == 415
+
+        req_extra = Request(
+            f"{url}/api/compile-py",
+            data=json.dumps({"source": "x = 1", "extra": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc_400:
+            urlopen(req_extra, timeout=5)
+        assert exc_400.value.code == 400
+
+        req_csrf = Request(
+            f"{url}/api/compile-py",
+            data=body,
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc_403:
+            urlopen(req_csrf, timeout=5)
+        assert exc_403.value.code == 403
+
+        # 5. Studio page includes Run, Trace, Stop, Execution collapse controls and proportional flex layout
+        with urlopen(f"{url}/studio", timeout=5) as resp:
+            studio_html = resp.read().decode("utf-8")
+        assert 'id="py-run-button"' in studio_html
+        assert 'id="py-trace-button"' in studio_html
+        assert 'id="run-stop-button"' in studio_html
+        assert 'id="execution-collapse-toggle"' in studio_html
+        assert 'id="spasm-annotations-toggle" type="button" aria-pressed="false"' in studio_html
+
+        # 5b. Proportional flex layout, streaming trace limits, prefetch LRU, speed fix, & live timer
+        opt_css = (STATIC_ROOT / "css" / "opt-sp.css").read_text(encoding="utf-8")
+        assert "flex: var(--panel-weight, 1) 1 0px;" in opt_css
+        assert "height: calc((100% - 1.4rem - 12px) / 4);" not in opt_css
+        assert "font-variant-numeric: tabular-nums;" in opt_css
+        trace_panel_js = (STATIC_ROOT / "js" / "trace-panel.js").read_text(encoding="utf-8")
+        assert "STEP_CACHE_LIMIT = 512" in trace_panel_js
+        assert "reply.prefetch" in trace_panel_js
+        assert "setTraceSession(" in trace_panel_js
+        assert "syncSpeedLabel(" in trace_panel_js
+        assert "--panel-weight" in trace_panel_js
+        step_controls_html = (STATIC_ROOT / "partials" / "step-controls.html").read_text(encoding="utf-8")
+        assert 'min="10" max="1500" step="10" value="1000"' in step_controls_html
+        assert "1.00 s / step" in step_controls_html
+        sync_engine_js = (STATIC_ROOT / "js" / "sync-engine.js").read_text(encoding="utf-8")
+        assert "annotations = false" in sync_engine_js
+        assert "this.annotated = text;" in sync_engine_js
+        app_js = (STATIC_ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        assert "startElapsedTimer(" in app_js
+        assert "maxStepsCap" in app_js
+        assert 'name === "spasm" ? stripAnnotations(source) : source' in app_js
+        kernel_js = (STATIC_ROOT / "js" / "spacelang-kernel.js").read_text(encoding="utf-8")
+        assert "DEFAULT_RUN_MAX_STEPS = 1_618_033_988" in kernel_js
+        assert "DEFAULT_TRACE_MAX_STEPS = 3_141_592" in kernel_js
+        assert "DEFAULT_PYODIDE_TRACE_MAX_STEPS = 314_159" in kernel_js
+        assert "openTraceSession(" in kernel_js
+        py_worker_js = (STATIC_ROOT / "js" / "pyodide-worker.js").read_text(encoding="utf-8")
+        assert '"steps": steps,' in py_worker_js
+        assert '"steps": 0,' not in py_worker_js
+
+        # 6. Worker scripts served with JavaScript MIME type
+        for js_name in ("wasm-worker.js", "pyodide-worker.js", "spacelang-kernel.js"):
+            with urlopen(f"{url}/js/{js_name}", timeout=5) as resp:
+                assert resp.status == 200
+                ctype = resp.headers.get("Content-Type", "")
+                assert "javascript" in ctype.lower(), (js_name, ctype)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
 
 
 

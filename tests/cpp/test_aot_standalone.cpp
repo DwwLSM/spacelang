@@ -73,7 +73,9 @@ TEST(AotStandaloneArithmetic, ShiftsPowersAndMathErrors) {
     EXPECT_DOUBLE_EQ(p_neg.num.f, 0.25);
 
     EXPECT_THROW(sp::binop(17, sp::Value::from_float(0.0), sp::Value::from_float(-1.0)), sp::Error);
-    EXPECT_THROW(sp::binop(17, sp::Value::from_int(2), sp::Value::from_int(63)), sp::Error);
+    const sp::Value p_big = sp::binop(17, sp::Value::from_int(2), sp::Value::from_int(63));
+    ASSERT_EQ(p_big.tag, sp::Tag::BigInt);
+    EXPECT_EQ(sp::format_value(p_big), "9223372036854775808");
     EXPECT_THROW(sp::sqrt_checked(-1.0), sp::Error);
     EXPECT_THROW(sp::log_checked(0.0), sp::Error);
     EXPECT_THROW(sp::log_checked(-5.0), sp::Error);

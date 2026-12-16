@@ -48,6 +48,7 @@ def test_r3_wheel_include_fallback_and_fingerprint(tmp_path: Path, monkeypatch) 
     pkg_inc.mkdir(parents=True)
     for hdr in (
         "aot_runtime_py.hpp",
+        "sp_bigint.hpp",
         "std_capi.hpp",
         "std_kernels.hpp",
         "aot_runtime_standalone.hpp",
@@ -83,6 +84,7 @@ def test_r3_packaging_metadata_includes_headers_and_warnings() -> None:
     cmake = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     for hdr in (
         "csrc/aot_runtime_py.hpp",
+        "csrc/sp_bigint.hpp",
         "csrc/std_capi.hpp",
         "csrc/std_kernels.hpp",
         "native/aot_runtime_standalone.hpp",

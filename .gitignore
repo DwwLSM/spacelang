@@ -9,6 +9,7 @@ dist/
 *.egg-info/
 spacelang/opt_sp/static/pyodide/
 spacelang/opt_sp/static/spacelang_pkg/
+spacelang/opt_sp/static/wasm/
 spacelang/opt_sp/static/documentation.md
 /media/
 

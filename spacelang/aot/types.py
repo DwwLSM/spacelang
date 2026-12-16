@@ -141,8 +141,7 @@ class ModuleTypes:
 
 def _allow_unboxed_int_math(target: str, int_mode: str) -> bool:
     """Return True if general integer arithmetic may unbox to raw std::int64_t."""
-    if target == "standalone":
-        return True
+    _ = target
     return int_mode in ("fast-i64", "checked-i64")
 
 

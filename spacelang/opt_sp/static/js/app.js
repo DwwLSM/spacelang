@@ -490,7 +490,8 @@ if (page === "editor") {
     try {
       const { kernel } = await import("./spacelang-kernel.js");
       const mode = sourceModeSelect.value;
-      const result = await kernel.trace(editor.value, mode);
+      const traceSource = mode === "asm" ? stripAnnotations(editor.value) : editor.value;
+      const result = await kernel.trace(traceSource, mode);
       sessionStorage.setItem("opt-sp-trace", JSON.stringify({
         trace: result.trace,
         error: result.ok ? null : result.error,
@@ -973,8 +974,10 @@ if (page === "editor") {
     preview.textContent = panes.sp.value.replace(/ /g, "\u00b7");
   };
 
+  const annotationsToggle = document.querySelector("#spasm-annotations-toggle");
   const engine = new SyncEngine({
     panes,
+    annotations: annotationsToggle?.getAttribute("aria-pressed") === "true",
     onStateChange: (name, state) => {
       const badge = badges[name];
       if (badge) {
@@ -1002,7 +1005,6 @@ if (page === "editor") {
     renderPreview();
   });
 
-  const annotationsToggle = document.querySelector("#spasm-annotations-toggle");
   annotationsToggle?.addEventListener("click", () => {
     const next = annotationsToggle.getAttribute("aria-pressed") !== "true";
     annotationsToggle.setAttribute("aria-pressed", String(next));
@@ -1196,14 +1198,17 @@ if (page === "editor") {
     trace: [],
     sourceText: "",
   });
-  let controlsBound = false;
+  // Bind step controls, proportional panel resizers, and drag-reordering right away
+  // so panel resizing works in both Fast Run and Trace modes from initial load.
+  panel.bindControls();
   let tracedPane = "py";
+  let activeTraceSession = null;
 
   window.addEventListener("keydown", (event) => {
     if (event.target instanceof HTMLElement &&
       event.target.closest("input, textarea, select, [contenteditable='true']")) return;
-    if (event.key === "ArrowLeft") panel.render(panel.stepIndex - 1);
-    if (event.key === "ArrowRight") panel.render(panel.stepIndex + 1);
+    if (event.key === "ArrowLeft") void panel.render(panel.stepIndex - 1);
+    if (event.key === "ArrowRight") void panel.render(panel.stepIndex + 1);
   });
 
   const followToggle = document.querySelector("#trace-follow-toggle");
@@ -1230,7 +1235,114 @@ if (page === "editor") {
     }
   };
 
-  const tracePane = async (name) => {
+  const stopButton = document.querySelector("#run-stop-button");
+  const engineBadge = document.querySelector("#run-engine-badge");
+  let activeRunToken = 0;
+  let elapsedTimerId = null;
+  let elapsedStartMs = 0;
+
+  const stopElapsedTimer = () => {
+    if (elapsedTimerId !== null) {
+      clearInterval(elapsedTimerId);
+      elapsedTimerId = null;
+    }
+  };
+
+  const startElapsedTimer = (verb, targetEl) => {
+    stopElapsedTimer();
+    elapsedStartMs = performance.now();
+    const tick = () => {
+      const sec = ((performance.now() - elapsedStartMs) / 1000).toFixed(1);
+      const statusText = `${verb}\u2026 ${sec}s`;
+      if (targetEl) targetEl.textContent = statusText;
+      if (engineBadge) {
+        engineBadge.dataset.engine = "running";
+        engineBadge.textContent = statusText;
+        engineBadge.hidden = false;
+      }
+    };
+    tick();
+    elapsedTimerId = setInterval(tick, 100);
+  };
+
+  const setRunning = (isRunning) => {
+    if (stopButton) stopButton.hidden = !isRunning;
+  };
+
+  const updateEngineBadge = (result, suffix = "") => {
+    if (!engineBadge) return;
+    if (!result || !result.engine) {
+      engineBadge.hidden = true;
+      return;
+    }
+    const ms = Number.isFinite(result.elapsed_ms) ? `${result.elapsed_ms.toFixed(1)} ms` : "";
+    const fb = result.fallback_reason ? ` (${result.fallback_reason.replace(/^unsupported_\w+:/, "")})` : "";
+    const cap = result.engine === "pyodide" && Number.isFinite(result.maxStepsCap)
+      ? `cap ${result.maxStepsCap.toLocaleString()}`
+      : "";
+    const parts = [`${result.engine}${fb}`, cap, ms, suffix].filter(Boolean);
+    engineBadge.dataset.engine = result.engine;
+    engineBadge.textContent = parts.join(" \u00b7 ");
+    engineBadge.hidden = false;
+  };
+
+  const closeActiveSession = async () => {
+    const prev = activeTraceSession;
+    activeTraceSession = null;
+    if (!prev) return;
+    try {
+      const { kernel } = await import("./spacelang-kernel.js");
+      await kernel.closeTraceSession(prev);
+    } catch {
+      // Ignore cleanup errors if worker is unavailable.
+    }
+  };
+
+  stopButton?.addEventListener("click", async () => {
+    const stoppedSec = elapsedStartMs > 0 ? ((performance.now() - elapsedStartMs) / 1000).toFixed(1) : null;
+    activeRunToken += 1;
+    stopElapsedTimer();
+    activeTraceSession = null;
+    panel.stopAutoplay();
+    setRunning(false);
+    if (engineBadge) {
+      engineBadge.dataset.engine = "stopped";
+      engineBadge.textContent = stoppedSec ? `stopped \u00b7 ${stoppedSec}s` : "stopped";
+      engineBadge.hidden = false;
+    }
+    try {
+      const { kernel } = await import("./spacelang-kernel.js");
+      kernel.abort();
+    } catch {
+      // Ignore abort errors if kernel hasn't loaded yet.
+    }
+    const traceCode = document.querySelector("#trace-code");
+    if (traceCode) traceCode.textContent = "Execution stopped.";
+  });
+
+  const renderFastRunOutput = (text) => {
+    const outputPanel = document.querySelector("#output .panel-content");
+    if (!outputPanel) return;
+    const pre = document.createElement("pre");
+    pre.className = "output-text";
+    pre.textContent = text ?? "";
+    outputPanel.replaceChildren(pre);
+  };
+
+  const clearTraceDetailPanels = () => {
+    for (const id of ["call-stack", "operand-stack", "heap"]) {
+      const el = document.querySelector(`#${id} .panel-content`);
+      if (!el) continue;
+      const hint = document.createElement("div");
+      hint.className = "fast-run-hint";
+      hint.textContent = "Fast Run mode \u2014 click Trace for step-by-step state.";
+      el.replaceChildren(hint);
+    }
+    const stepLabel = document.querySelector("#step-label");
+    if (stepLabel) stepLabel.textContent = "Fast Run";
+  };
+
+  const runPane = async (name) => {
     tracedPane = name;
     const source = panes[name].value;
     const traceCode = document.querySelector("#trace-code");
@@ -1238,31 +1350,110 @@ if (page === "editor") {
       traceCode.textContent = "Nothing to run: this pane is empty.";
       return null;
     }
-    traceCode.textContent = "Running…";
+    const token = ++activeRunToken;
+    panel.stopAutoplay();
+    void closeActiveSession();
+    panel.setTrace([], "");
+    setRunning(true);
+    startElapsedTimer("Running", traceCode);
     let result;
     try {
       const { kernel } = await import("./spacelang-kernel.js");
-      result = await kernel.trace(source, MODES[name]);
+      result = await kernel.run(source, MODES[name]);
     } catch (error) {
-      result = { ok: false, trace: [], error: error?.message || String(error) };
+      result = { ok: false, output: "", error: error?.message || String(error) };
     }
-    if (!result.ok || !result.trace?.length) {
-      traceCode.textContent = result.error || "No execution trace was produced.";
-      return null;
-    }
+    if (token !== activeRunToken) return null;
+    stopElapsedTimer();
+    setRunning(false);
     markTracedPane(name);
-    panel.setTrace(result.trace, source);
-    panel.render(0);
-    if (!controlsBound) {
-      panel.bindControls();
-      controlsBound = true;
+    updateEngineBadge(result, result.steps ? `${result.steps.toLocaleString()} steps` : "");
+    renderFastRunOutput(result.output ?? "");
+    clearTraceDetailPanels();
+
+    const box = document.createElement("div");
+    box.className = "fast-run-summary";
+    if (!result.ok) {
+      const errBanner = document.createElement("div");
+      errBanner.className = "error-banner";
+      errBanner.textContent = result.error || "Execution failed.";
+      box.append(errBanner);
+    } else {
+      const meta = document.createElement("div");
+      meta.className = "fast-run-meta";
+      const ms = Number.isFinite(result.elapsed_ms) ? `${result.elapsed_ms.toFixed(1)} ms` : "";
+      meta.textContent = `Completed (${result.engine ?? "wasm"}) \u00b7 ${(result.steps ?? 0).toLocaleString()} steps${ms ? ` \u00b7 ${ms}` : ""}`;
+      box.append(meta);
+      const resLine = document.createElement("div");
+      resLine.className = "fast-run-result";
+      resLine.textContent = `return (${result.result_type ?? "NoneType"}): ${result.result ?? "None"}`;
+      box.append(resLine);
+      const hint = document.createElement("div");
+      hint.className = "fast-run-hint";
+      hint.textContent = "Standard output is shown in the Output panel below. Click Trace to step instruction-by-instruction.";
+      box.append(hint);
     }
+    traceCode.replaceChildren(box);
     return result;
   };
 
-  document.querySelector("#py-run-button")?.addEventListener("click", () => void tracePane("py"));
-  document.querySelector("#spasm-run-button")?.addEventListener("click", () => void tracePane("spasm"));
-  document.querySelector("#sp-run-button")?.addEventListener("click", () => void tracePane("sp"));
+  const tracePane = async (name) => {
+    tracedPane = name;
+    const source = panes[name].value;
+    const traceCode = document.querySelector("#trace-code");
+    if (!source) {
+      traceCode.textContent = "Nothing to trace: this pane is empty.";
+      return null;
+    }
+    const token = ++activeRunToken;
+    panel.stopAutoplay();
+    void closeActiveSession();
+    setRunning(true);
+    startElapsedTimer("Tracing", traceCode);
+    // Strip trailing `; line=N spaces=...` annotations before assembling `.spasm`
+    // so `source_line` maps 1:1 to `.spasm` line numbers instead of Python lines.
+    const traceSource = name === "spasm" ? stripAnnotations(source) : source;
+    let session;
+    try {
+      const { kernel } = await import("./spacelang-kernel.js");
+      session = await kernel.openTraceSession(traceSource, MODES[name]);
+    } catch (error) {
+      session = { ok: false, totalSteps: 0, error: error?.message || String(error) };
+    }
+    if (token !== activeRunToken) return null;
+    stopElapsedTimer();
+    setRunning(false);
+    updateEngineBadge(
+      session,
+      session.totalSteps
+        ? `${session.totalSteps.toLocaleString()} steps${session.truncated ? " (truncated)" : ""}`
+        : "",
+    );
+    if (!session.ok || !session.totalSteps) {
+      traceCode.textContent = session.error || "No execution trace was produced.";
+      return null;
+    }
+    activeTraceSession = session;
+    markTracedPane(name);
+    const { kernel } = await import("./spacelang-kernel.js");
+    panel.setTraceSession({
+      totalSteps: session.totalSteps,
+      firstStep: session.firstStep,
+      truncated: session.truncated,
+      engine: session.engine,
+      fallbackReason: session.fallback_reason,
+      fetchStep: (idx) => kernel.getTraceStep(session, idx),
+    }, source);
+    await panel.render(0);
+    return session;
+  };
+
+  document.querySelector("#py-run-button")?.addEventListener("click", () => void runPane("py"));
+  document.querySelector("#spasm-run-button")?.addEventListener("click", () => void runPane("spasm"));
+  document.querySelector("#sp-run-button")?.addEventListener("click", () => void runPane("sp"));
+  document.querySelector("#py-trace-button")?.addEventListener("click", () => void tracePane("py"));
+  document.querySelector("#spasm-trace-button")?.addEventListener("click", () => void tracePane("spasm"));
+  document.querySelector("#sp-trace-button")?.addEventListener("click", () => void tracePane("sp"));
 
   const visualizeLink = document.querySelector("#visualize-link");
   if (visualizeLink) {
@@ -1270,11 +1461,12 @@ if (page === "editor") {
     visualizeLink.addEventListener("click", async (event) => {
       event.preventDefault();
       const source = panes[tracedPane].value;
+      const traceSource = tracedPane === "spasm" ? stripAnnotations(source) : source;
       const mode = MODES[tracedPane];
       let result;
       try {
         const { kernel } = await import("./spacelang-kernel.js");
-        result = await kernel.trace(source, mode);
+        result = await kernel.trace(traceSource, mode);
       } catch (error) {
         result = { ok: false, trace: [], error: error?.message || String(error) };
       }
@@ -1326,7 +1518,7 @@ if (page === "editor") {
     if (syncStatus && !syncStatus.hidden && syncStatus.classList.contains("error")) {
       ctx.sync_error = syncStatus.textContent.trim().slice(0, 500);
     }
-    const step = panel.trace?.[panel.stepIndex];
+    const step = panel.getCurrentStep();
     const summary = summarizeTraceStep(step);
     if (summary) ctx.trace_step = summary;
     return ctx;

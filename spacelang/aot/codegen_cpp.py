@@ -394,7 +394,12 @@ class _CppEmitter:
             if self.module.uses_try or self.module.uses_raise:
                 raise AOTError("TRY/END_TRY/RAISE are not supported in --target=standalone; use --target=pyext")
             for mod_id in sorted(self.module.used_modules):
-                if mod_id not in (int(ModuleID.MATH), int(ModuleID.STD)):
+                if mod_id not in (
+                    int(ModuleID.MATH),
+                    int(ModuleID.RANDOM),
+                    int(ModuleID.SYS),
+                    int(ModuleID.STD),
+                ):
                     raise AOTError(
                         f"IMPORT of module id {mod_id} is not supported in --target=standalone; use --target=pyext"
                     )
@@ -403,16 +408,6 @@ class _CppEmitter:
                     raise AOTError(
                         f"builtin id {bid} is not supported in --target=standalone; use --target=pyext"
                     )
-            # Check no bigint constants exceed int64 in standalone.
-            for fn in [self.module.main_func, *self.module.functions.values()]:
-                for blk in fn.blocks:
-                    for mop in blk.ops:
-                        if mop.kind == "const_int":
-                            val = mop.args[0]
-                            if val < -(1 << 63) or val > (1 << 63) - 1:
-                                raise AOTError(
-                                    "integer constant exceeds 64-bit range in --target=standalone; use --target=pyext"
-                                )
         elif self.target == "pyext":
             for fn in [self.module.main_func, *self.module.functions.values()]:
                 if fn.try_validation_error is not None:
@@ -1531,7 +1526,7 @@ class _CppEmitter:
                 if aty == ValType.DOUBLE:
                     self.emit(f"{indent}{dst_name} = {self._coerce(f'std::fabs({aname})', ValType.DOUBLE, dst_ty)};")
                     return
-                if aty == ValType.INT64 and (self.target == "standalone" or self.fast_i64 or self.jit_checked):
+                if aty == ValType.INT64 and self.int_mode in ("checked-i64", "fast-i64"):
                     if self.fast_i64:
                         expr = f"sp::abs_fast({aname})"
                     elif self.jit_checked:
@@ -1767,6 +1762,18 @@ class _CppEmitter:
             if self.target == "standalone":
                 if mod_id == int(ModuleID.STD):
                     self.emit(f'{indent}{dst_name} = sp::make_module("spacelang.std");')
+                elif mod_id == int(ModuleID.RANDOM):
+                    self.emit(f'{indent}{dst_name} = sp::make_module("random");')
+                    if "random" in self.module.program.names:
+                        rgid = self.module.program.names["random"]
+                        if rgid in self.module.used_globals:
+                            self.emit(f"{indent}if (!g_{rgid}_init) {{ g_{rgid} = {dst_name}; g_{rgid}_init = true; }}")
+                elif mod_id == int(ModuleID.SYS):
+                    self.emit(f'{indent}{dst_name} = sp::make_module("sys");')
+                    if "sys" in self.module.program.names:
+                        sgid = self.module.program.names["sys"]
+                        if sgid in self.module.used_globals:
+                            self.emit(f"{indent}if (!g_{sgid}_init) {{ g_{sgid} = {dst_name}; g_{sgid}_init = true; }}")
                 else:
                     self.emit(f'{indent}{dst_name} = sp::make_module("math");')
                     if "math" in self.module.program.names:
@@ -1819,7 +1826,7 @@ class _CppEmitter:
                     expr = f"sp::jit_math_{mfn}({x_dbl})"
                     self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.DOUBLE, dst_ty)};")
                     return
-                if mfn in ("floor", "ceil") and (self.target == "standalone" or self.fast_i64 or self.jit_checked):
+                if mfn in ("floor", "ceil") and self.int_mode in ("checked-i64", "fast-i64"):
                     expr = f"sp::jit_math_{mfn}_i64({x_dbl}, {jit_chk_flag})"
                     self.emit(f"{indent}{dst_name} = {self._coerce(expr, ValType.INT64, dst_ty)};")
                     return

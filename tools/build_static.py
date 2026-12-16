@@ -111,6 +111,7 @@ def _check() -> int:
         STATIC / "js" / "llm-bridge.js",
         STATIC / "js" / "llm-settings.js",
         STATIC / "js" / "pyodide-loader.js",
+        STATIC / "js" / "pyodide-worker.js",
         STATIC / "js" / "scene-christmas-tree.js",
         STATIC / "js" / "scene-token-rain.js",
         STATIC / "js" / "visualizer.js",
@@ -118,6 +119,7 @@ def _check() -> int:
         STATIC / "js" / "studio-layout.js",
         STATIC / "js" / "sync-engine.js",
         STATIC / "js" / "trace-panel.js",
+        STATIC / "js" / "wasm-worker.js",
         STATIC / "js" / "workspace.js",
         STATIC / "partials" / "app-header.html",
         STATIC / "partials" / "chat-panel.html",
@@ -226,7 +228,26 @@ def _check() -> int:
             + "; rerun tools/build_static.py."
         )
         return 1
-    print(f"OPT_SP static files verified ({len(required) + len(manifest)} required files).")
+    wasm_manifest_path = STATIC / "wasm" / "manifest.json"
+    wasm_checked = 0
+    if wasm_manifest_path.is_file():
+        wasm_manifest = json.loads(wasm_manifest_path.read_text(encoding="utf-8"))
+        wasm_files = wasm_manifest.get("files") if isinstance(wasm_manifest, dict) else None
+        if not isinstance(wasm_files, dict):
+            print("Invalid wasm/manifest.json; rerun tools/build_wasm.py.")
+            return 1
+        for name in ("spacelang_vm.mjs", "spacelang_vm.wasm"):
+            wpath = STATIC / "wasm" / name
+            if not wpath.is_file() or wpath.stat().st_size == 0:
+                print(f"Missing or empty: {_display_path(wpath)}")
+                return 1
+            if wasm_files.get(name) != _sha256_file(wpath):
+                print(f"SHA-256 mismatch for {_display_path(wpath)}; rerun tools/build_wasm.py.")
+                return 1
+            wasm_checked += 1
+    print(
+        f"OPT_SP static files verified ({len(required) + len(manifest) + wasm_checked} required files)."
+    )
     return 0
 
 

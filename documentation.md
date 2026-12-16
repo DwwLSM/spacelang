@@ -1175,17 +1175,29 @@ binding the server to a non-loopback host disables both `/api/refine-py` and
 
 ### Prepare browser assets
 
-Generated Pyodide and SpaceLang module assets are excluded from Git. Contributors
+Generated Pyodide, WebAssembly VM, and SpaceLang module assets are excluded from Git. Contributors
 working from a source checkout prepare them from the repository root with:
 
 ```bash
+python tools/build_wasm.py --optional   # optional: compiles C++20 Wasm VM when em++ is installed
 python tools/build_static.py
 python tools/build_static.py --check
 ```
 
-The build helper pins Pyodide 0.26.2, downloads a subset of its distribution,
-copies the pure-Python SpaceLang modules, generates a module manifest, and
-copies `documentation.md` so an installed wheel can render `/docs` without the
+When Emscripten (`em++`) is available, `tools/build_wasm.py` compiles SpaceLang's unified
+49-opcode C++20 VM (`wasm/spvm_wasm.cpp` + `csrc/sp_standalone_vm.hpp` + `csrc/sp_bigint.hpp`)
+into `spacelang/opt_sp/static/wasm/spacelang_vm.{mjs,wasm}` (~231 KB gzipped). Inside `/studio`,
+execution runs off the main thread in a dedicated Web Worker (`js/wasm-worker.js`) with **Run**
+(fast execution, ~8–10 ms cold start, up to 130× faster than Pyodide), **Trace** (interactive
+step-by-step inspection), and an inline **Stop** button (`worker.terminate()`, <5 ms abort even on
+infinite loops). Python panes compile locally via loopback-only `POST /api/compile-py`, while
+Python-only modules (`import re`, `import os`), legacy v0 `.sp`/`.spasm` programs, or static
+deployments without Wasm transparently fall back to a lazy off-main-thread Pyodide Worker
+(`js/pyodide-worker.js`).
+
+`tools/build_static.py` pins Pyodide 0.26.2, downloads a subset of its distribution,
+copies the pure-Python SpaceLang modules, generates a module manifest, verifies any built Wasm
+manifest, and copies `documentation.md` so an installed wheel can render `/docs` without the
 repository root. `--check` verifies expected files, a non-empty module
 manifest, and that the copied document still matches its source; edit the
 Markdown at the root and rerun the helper rather than the copy. The smoke
