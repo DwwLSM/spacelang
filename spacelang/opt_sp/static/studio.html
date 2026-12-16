@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="opt-sp-control-token" content="__OPT_SP_CONTROL_TOKEN__">
   <title>OPT_SP Studio — SpaceLang</title>
-  <link rel="stylesheet" href="css/opt-sp.css?v=10">
-  <link rel="stylesheet" href="css/studio.css?v=10">
-  <script type="module" src="js/app.js?v=10"></script>
+  <link rel="stylesheet" href="css/opt-sp.css?v=11">
+  <link rel="stylesheet" href="css/studio.css?v=11">
+  <script type="module" src="js/app.js?v=11"></script>
 </head>
 <body data-page="studio">
   <!-- #include partials/app-header.html -->
@@ -20,7 +20,8 @@
           <span class="pane-actions">
             <button id="py-sync-button" type="button" hidden>Sync with AI</button>
             <button id="py-sync-cancel" type="button" hidden>Cancel</button>
-            <button id="py-run-button" type="button" class="pane-run">Run</button>
+            <button id="py-run-button" type="button" class="pane-run" title="Fast execution in Wasm Worker">Run</button>
+            <button id="py-trace-button" type="button" class="pane-trace" title="Interactive step-by-step trace">Trace</button>
           </span>
         </h2>
         <textarea id="py-editor" class="pane-editor" spellcheck="false" wrap="off" aria-label="Python surface syntax"></textarea>
@@ -37,7 +38,8 @@
           <span id="spasm-badge" class="pane-badge" data-state="synced">synced</span>
           <span class="pane-actions">
             <button id="spasm-annotations-toggle" type="button" aria-pressed="true">annotations</button>
-            <button id="spasm-run-button" type="button" class="pane-run">Run</button>
+            <button id="spasm-run-button" type="button" class="pane-run" title="Fast execution in Wasm Worker">Run</button>
+            <button id="spasm-trace-button" type="button" class="pane-trace" title="Interactive step-by-step trace">Trace</button>
           </span>
         </h2>
         <textarea id="spasm-editor" class="pane-editor" spellcheck="false" wrap="off" aria-label="Assembly source"></textarea>
@@ -50,7 +52,8 @@
           <span class="pane-actions">
             <button id="show-spaces-toggle" type="button" aria-pressed="false">show spaces</button>
             <button id="copy-sp-button" type="button">Copy raw</button>
-            <button id="sp-run-button" type="button" class="pane-run">Run</button>
+            <button id="sp-run-button" type="button" class="pane-run" title="Fast execution in Wasm Worker">Run</button>
+            <button id="sp-trace-button" type="button" class="pane-trace" title="Interactive step-by-step trace">Trace</button>
           </span>
         </h2>
         <textarea id="sp-editor" class="pane-editor pane-editor-sp" spellcheck="false" wrap="off" aria-label="Encoded SpaceLang source"></textarea>
@@ -61,8 +64,12 @@
     <section class="trace-column" aria-label="Trace">
       <section class="trace-code-panel">
         <h2 class="trace-code-header">
-          <span>Trace</span>
-          <button id="trace-follow-toggle" type="button" aria-pressed="true" title="Scroll the code view to follow the active line">follow</button>
+          <span>Execution</span>
+          <span id="run-engine-badge" class="pane-badge run-engine-badge" hidden></span>
+          <span class="trace-header-actions">
+            <button id="run-stop-button" type="button" class="pane-stop" hidden title="Terminate running worker immediately">Stop</button>
+            <button id="trace-follow-toggle" type="button" aria-pressed="true" title="Scroll the code view to follow the active line">follow</button>
+          </span>
         </h2>
         <pre id="trace-code" class="code-view"></pre>
       </section>

@@ -268,4 +268,36 @@ python tools/bootstrap_check.py --skip-determinism --aot
 
 For API details, unboxing rules, and Stage 0 fallback flags (`SPACELANG_DISABLE_NATIVE=1`), see [JIT_AND_STD.md](JIT_AND_STD.md).
 
+---
+
+## Fifth pass (`feat/wasm-studio-and-bigint` — WebAssembly `/studio` VM & Standalone BigInt)
+
+Measured 2026-12-16 on Windows x64, Node.js v22, Emscripten 7.0.5 (`-O3 -std=c++20 -fwasm-exceptions`), comparing SpaceLang's unified C++20 WebAssembly VM (`csrc/sp_standalone_vm.hpp` + `csrc/sp_bigint.hpp` + `native/aot_runtime_standalone.hpp`) against Pyodide 0.26.2 (`vm_py.py`) via `node benchmarks/profile_wasm_vs_pyodide.mjs`.
+
+### 1. Payload size, cold start, and Worker abort latency
+
+| Metric | Pyodide 0.26.2 (`vm_py.py`) | SpaceLang Wasm VM | Improvement |
+| --- | ---: | ---: | ---: |
+| Browser payload footprint | 13,457 KB raw | **650.2 KB raw (231.2 KB gzip)** | **`20.7x` smaller raw (`~58x` gzip)** |
+| Cold initialization (`load` -> ready) | 1,103.2 ms | **8.63 ms** | **`127.8x` faster** |
+| Infinite-loop abort (`worker.terminate()`) | Blocked main thread | **2.64 ms** (off-main-thread Worker) | Instant UI responsiveness |
+
+### 2. Execution speed (`Wasm VM` vs. `Pyodide`, 100% identical stdout)
+
+| Workload | Steps | Pyodide (ms) | Wasm VM (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `loop_arith_50k` (50k-iteration `.sp` loop) | 1,650,028 | 2,011.61 | **15.40** | **`130.7x`** |
+| `bigint_fib_500` (`fib(500)` + `math.factorial(200)`) | 5,525 | 8.81 | **0.75** | **`11.7x`** |
+| `std_intarray_dot_sort_5k` (`IntArray(5000)` + `sort` + `dot` + `sum`) | 105,034 | 188.29 | **2.38** | **`79.1x`** |
+
+### Reproduce pass 5
+
+```bash
+python tools/build_wasm.py
+python tools/build_wasm.py --check --strict-sources
+node tests/wasm_smoke.mjs
+node benchmarks/profile_wasm_vs_pyodide.mjs
+```
+
+
 

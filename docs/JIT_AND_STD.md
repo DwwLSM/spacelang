@@ -262,7 +262,17 @@ spacelang aot program.py --target pyext --int-mode fast-i64 -o mymod.pyd
 spacelang run program.sp --engine aot
 ```
 
-Supported `spacelang aot` flags: `--target {standalone,pyext}`, `--int-mode {checked,fast-i64}`, `--std {c++20,c++23}`, `--O {0,1,2,3}`, `--emit-cpp PATH`, `-o/--output PATH`, `--format {auto,py,asm,sp,spz}`, `--no-optimize`, `--module-name NAME`, `--cxx PATH`, `--json`.
+Supported `spacelang aot` flags: `--target {standalone,pyext}`, `--int-mode {checked,checked-i64,fast-i64}`, `--std {c++20,c++23}`, `--O {0,1,2,3}`, `--emit-cpp PATH`, `-o/--output PATH`, `--format {auto,py,asm,sp,spz}`, `--no-optimize`, `--module-name NAME`, `--cxx PATH`, `--json`.
+
+### Arbitrary-precision `BigInt` & unified `int_mode` in standalone AOT
+
+Standalone C++20 AOT (`--target=standalone`) shares the same `int_mode` semantics as `pyext`:
+
+- **`--int-mode=checked` (default):** Full arbitrary-precision Python integer semantics backed by `sp::BigInt` (`csrc/sp_bigint.hpp`). In-range 64-bit values stay on a zero-allocation `Tag::Int` fast path inside the 16-byte `sp::Value`, automatically promoting to `Tag::BigInt` on overflow (including `-INT64_MIN`, `abs(INT64_MIN)`, `INT64_MIN // -1`, shifts, `**`, and `math.factorial`) and demoting back when results fit in `int64_t`. Unified numeric hashing guarantees `a == b => hash(a) == hash(b)` across `bool`, `int`, `BigInt`, and exact integer-valued `float`. Unboxed `range` loops, `IntArray`/`FloatArray`/`ByteBuffer`, and BCE remain zero-cost.
+- **`--int-mode=checked-i64`:** Bare unboxed `int64_t` scalar functions with runtime overflow checks (used by `tools/bootstrap_check.py --aot` for maximum standalone native speed).
+- **`--int-mode=fast-i64`:** Bare unboxed wrapping 64-bit integers.
+
+This exact same `sp::BigInt` + `aot_runtime_standalone.hpp` + `std_kernels.hpp` C++20 runtime also powers SpaceLang's 49-opcode WebAssembly VM (`csrc/sp_standalone_vm.hpp`) inside `/studio`.
 
 ### Python API
 

@@ -29,6 +29,7 @@ import webbrowser
 
 from . import markdown_doc
 from ._locate import static_dir
+from .. import web_bridge
 from ..llm_client import LLMError
 from .llm_proxy import (
     MODES,
@@ -208,6 +209,13 @@ def _path_has_disallowed_component(path: Path, root: Path) -> bool:
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".js": "application/javascript",
+        ".mjs": "application/javascript",
+        ".wasm": "application/wasm",
+    }
+
     def __init__(
         self,
         *args,
@@ -249,7 +257,7 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         # file would survive a version bump on the page itself. Revalidate them
         # on every load instead (Last-Modified makes it a cheap 304).
         req_path = urlsplit(self.path).path
-        if req_path.startswith(("/js/", "/css/")):
+        if req_path.startswith(("/js/", "/css/", "/wasm/")):
             self.send_header("Cache-Control", "no-cache")
         if not self._csp_sent and req_path.lower().endswith((".html", ".htm")):
             self.send_header("Content-Security-Policy", _CSP_HTML)
@@ -529,6 +537,9 @@ class _QuietHandler(SimpleHTTPRequestHandler):
         if request_path == "/api/refine-py":
             self._refine_py()
             return
+        if request_path == "/api/compile-py":
+            self._compile_py()
+            return
         if request_path != "/__opt_sp/stop":
             self.send_error(404)
             return
@@ -576,12 +587,66 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             "spacelang_pkg": (root / "spacelang_pkg" / "manifest.json").is_file(),
             "studio_page": (root / "studio.html").is_file(),
         }
+        wasm_vm = (
+            (root / "wasm" / "spacelang_vm.mjs").is_file()
+            and (root / "wasm" / "spacelang_vm.wasm").is_file()
+        )
         ok = all(checks.values())
         self._send_json(200, {
             "ok": ok,
             "checks": checks,
+            "wasm_vm": wasm_vm,
             "hint": None if ok else "Run: python tools/build_static.py",
         })
+
+    def _compile_py(self) -> None:
+        """Compile Python source to `.spasm` and `.sp` locally without executing user code."""
+        if not self._local_only():
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._send_json(415, {"ok": False, "texts": {}, "error": "expected_json"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._send_json(400, {"ok": False, "texts": {}, "error": "bad_request_size"})
+            return
+        if length < 0 or length > _MAX_SOURCE_FILE_SIZE + 8192:
+            self._reject_too_large({"ok": False, "texts": {}, "error": "input_too_large"})
+            return
+        try:
+            body = self.rfile.read(length)
+        except OSError:
+            return
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            self._send_json(400, {"ok": False, "texts": {}, "error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"ok": False, "texts": {}, "error": "invalid_json"})
+            return
+        extra = set(payload) - {"source"}
+        if extra:
+            self._send_json(400, {
+                "ok": False,
+                "texts": {},
+                "error": f"unsupported fields: {', '.join(sorted(extra))}",
+            })
+            return
+        source = payload.get("source")
+        if not isinstance(source, str):
+            self._send_json(400, {"ok": False, "texts": {}, "error": "source must be a string"})
+            return
+        try:
+            encoded = source.encode("utf-8")
+        except UnicodeError:
+            self._send_json(400, {"ok": False, "texts": {}, "error": "source must be valid UTF-8"})
+            return
+        if len(encoded) > _MAX_SOURCE_FILE_SIZE:
+            self._send_json(413, {"ok": False, "texts": {}, "error": "input_too_large"})
+            return
+        self._send_json(200, web_bridge.convert(source, "py"))
 
     def _local_only(self) -> bool:
         if is_loopback(self.client_address[0]):
