@@ -2,15 +2,20 @@
 
 #include <Python.h>
 
+#include "std_capi.hpp"
+#include "std_kernels.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -22,6 +27,14 @@
 #define SP_UNREACHABLE() __assume(0)
 #else
 #define SP_UNREACHABLE() std::abort()
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SP_LIKELY(x) (__builtin_expect(!!(x), 1) != 0)
+#define SP_UNLIKELY(x) (__builtin_expect(!!(x), 0) != 0)
+#else
+#define SP_LIKELY(x) (!!(x))
+#define SP_UNLIKELY(x) (!!(x))
 #endif
 
 namespace sp {
@@ -422,6 +435,114 @@ inline std::int64_t rshift_i64(std::int64_t a, std::int64_t b) {
 }
 
 inline std::int64_t invert_i64(std::int64_t a) noexcept { return ~a; }
+
+// ------------------------------------------------------------------ @jit checked-i64 overflow fallback
+
+struct Int64OverflowFallback {};
+
+inline std::int64_t add_jit_checked(std::int64_t a, std::int64_t b) {
+    std::int64_t r = 0;
+    if (SP_UNLIKELY(!try_add_i64(a, b, r))) throw Int64OverflowFallback{};
+    return r;
+}
+
+inline std::int64_t sub_jit_checked(std::int64_t a, std::int64_t b) {
+    std::int64_t r = 0;
+    if (SP_UNLIKELY(!try_sub_i64(a, b, r))) throw Int64OverflowFallback{};
+    return r;
+}
+
+inline std::int64_t mul_jit_checked(std::int64_t a, std::int64_t b) {
+    std::int64_t r = 0;
+    if (SP_UNLIKELY(!try_mul_i64(a, b, r))) throw Int64OverflowFallback{};
+    return r;
+}
+
+inline std::int64_t abs_jit_checked(std::int64_t a) {
+    if (SP_UNLIKELY(a == std::numeric_limits<std::int64_t>::min())) throw Int64OverflowFallback{};
+    return a < 0 ? -a : a;
+}
+
+inline std::int64_t floordiv_jit_checked(std::int64_t a, std::int64_t b) {
+    if (SP_UNLIKELY(b == 0)) {
+        PyErr_SetString(PyExc_ZeroDivisionError, "integer division or modulo by zero");
+        throw_current_py_error();
+    }
+    if (SP_UNLIKELY(a == std::numeric_limits<std::int64_t>::min() && b == -1)) {
+        throw Int64OverflowFallback{};
+    }
+    std::int64_t q = a / b;
+    const std::int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) --q;
+    return q;
+}
+
+inline std::int64_t lshift_jit_checked(std::int64_t a, std::int64_t b) {
+    if (SP_UNLIKELY(b < 0)) {
+        PyErr_SetString(PyExc_ValueError, "negative shift count");
+        throw_current_py_error();
+    }
+    if (a == 0 || b == 0) return a;
+    if (SP_UNLIKELY(b >= 64)) throw Int64OverflowFallback{};
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr auto kMin = std::numeric_limits<std::int64_t>::min();
+    if (b == 63) {
+        if (a == -1) return kMin;
+        throw Int64OverflowFallback{};
+    }
+    if ((a > 0 && a > (kMax >> b)) || (a < 0 && a < (kMin / (1LL << b)))) {
+        throw Int64OverflowFallback{};
+    }
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(a) << b);
+}
+
+inline std::int64_t pow_i64_jit_checked(std::int64_t base, std::int64_t exp) {
+    std::int64_t res = 1;
+    std::int64_t b = base;
+    std::int64_t e = exp;
+    while (e > 0) {
+        if (e & 1) {
+            if (SP_UNLIKELY(!try_mul_i64(res, b, res))) throw Int64OverflowFallback{};
+        }
+        e >>= 1;
+        if (e > 0) {
+            if (SP_UNLIKELY(!try_mul_i64(b, b, b))) throw Int64OverflowFallback{};
+        }
+    }
+    return res;
+}
+
+inline std::int64_t pow_i64_fast(std::int64_t base, std::int64_t exp) noexcept {
+    std::uint64_t res = 1;
+    std::uint64_t b = static_cast<std::uint64_t>(base);
+    std::uint64_t e = static_cast<std::uint64_t>(exp);
+    while (e > 0) {
+        if (e & 1ULL) res *= b;
+        e >>= 1;
+        if (e > 0) b *= b;
+    }
+    return static_cast<std::int64_t>(res);
+}
+
+// Exact IEEE-754 double vs int64_t comparison (returns -1 if d < i, 0 if d == i, +1 if d > i; NaN handled by caller).
+inline int cmp_f64_i64_non_nan(double d, std::int64_t i) noexcept {
+    if (d < -9223372036854775808.0) return -1;
+    if (d >= 9223372036854775808.0) return 1;
+    const double t = std::trunc(d);
+    const std::int64_t di = static_cast<std::int64_t>(t);
+    if (di < i) return -1;
+    if (di > i) return 1;
+    if (d < t) return -1;
+    if (d > t) return 1;
+    return 0;
+}
+
+inline bool eq_f64_i64(double d, std::int64_t i) noexcept { return !std::isnan(d) && cmp_f64_i64_non_nan(d, i) == 0; }
+inline bool ne_f64_i64(double d, std::int64_t i) noexcept { return std::isnan(d) || cmp_f64_i64_non_nan(d, i) != 0; }
+inline bool lt_f64_i64(double d, std::int64_t i) noexcept { return !std::isnan(d) && cmp_f64_i64_non_nan(d, i) < 0; }
+inline bool le_f64_i64(double d, std::int64_t i) noexcept { return !std::isnan(d) && cmp_f64_i64_non_nan(d, i) <= 0; }
+inline bool gt_f64_i64(double d, std::int64_t i) noexcept { return !std::isnan(d) && cmp_f64_i64_non_nan(d, i) > 0; }
+inline bool ge_f64_i64(double d, std::int64_t i) noexcept { return !std::isnan(d) && cmp_f64_i64_non_nan(d, i) >= 0; }
 
 // ------------------------------------------------------------------ Native RangeState
 
@@ -1262,11 +1383,17 @@ inline PyObject*& do_import_cache() noexcept {
     return fn;
 }
 
+inline PyObject*& std_mod_cache() noexcept {
+    static PyObject* mod = nullptr;
+    return mod;
+}
+
 inline void clear_runtime_caches() noexcept {
     for (PyObject*& obj : builtin_cache()) {
         Py_CLEAR(obj);
     }
     Py_CLEAR(do_import_cache());
+    Py_CLEAR(std_mod_cache());
 }
 
 inline PyObject* resolve_builtin(int id) {
@@ -1693,6 +1820,564 @@ inline Value import_module(int mod_id, PyObject* globals_dict) {
         PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(obj.ptr)), obj.ptr);
     }
     throw_current_py_error();
+}
+
+// ------------------------------------------------------------------ @jit Buffer Spans, RAII Guards & Intrinsics
+
+inline std::int64_t as_i64_jit_checked(const Value& v) {
+    if (v.tag == Value::Tag::INT) return v.data.i;
+    if (v.tag == Value::Tag::BOOL) return v.data.b ? 1 : 0;
+    PyRef obj(v.to_python_new_ref());
+    int overflow = 0;
+    const long long out = PyLong_AsLongLongAndOverflow(obj.ptr, &overflow);
+    if (SP_UNLIKELY(overflow != 0)) {
+        throw Int64OverflowFallback{};
+    }
+    if (SP_UNLIKELY(out == -1 && PyErr_Occurred())) {
+        throw_current_py_error();
+    }
+    return static_cast<std::int64_t>(out);
+}
+
+template <typename T>
+struct BufSpan {
+    T* ptr = nullptr;
+    std::size_t len = 0;
+    PyObject* py_obj = nullptr;
+    bool writable = true;
+};
+
+struct BufIterState {
+    std::size_t idx = 0;
+    std::size_t len = 0;
+};
+
+inline bool buf_format_matches_i64(const char* fmt, Py_ssize_t itemsize) noexcept {
+    if (itemsize != 8) return false;
+    if (fmt == nullptr) return false;
+    if (*fmt == '@' || *fmt == '=' || *fmt == '<') ++fmt;
+    if (fmt[0] == 'q' && fmt[1] == '\0') return true;
+    if (sizeof(long) == 8 && fmt[0] == 'l' && fmt[1] == '\0') return true;
+    return false;
+}
+
+inline bool buf_format_matches_f64(const char* fmt, Py_ssize_t itemsize) noexcept {
+    if (itemsize != 8 || fmt == nullptr) return false;
+    if (*fmt == '@' || *fmt == '=' || *fmt == '<') ++fmt;
+    return fmt[0] == 'd' && fmt[1] == '\0';
+}
+
+inline bool buf_format_matches_u8(const char* fmt, Py_ssize_t itemsize) noexcept {
+    if (itemsize != 1) return false;
+    if (fmt == nullptr) return true;
+    if (*fmt == '@' || *fmt == '=' || *fmt == '<') ++fmt;
+    return fmt[0] == 'B' && fmt[1] == '\0';
+}
+
+template <typename T>
+struct PyBufGuard {
+    BufSpan<T> span{};
+    Py_buffer view{};
+    bool has_pybuf = false;
+
+    PyBufGuard() noexcept = default;
+    PyBufGuard(const PyBufGuard&) = delete;
+    PyBufGuard& operator=(const PyBufGuard&) = delete;
+
+    ~PyBufGuard() {
+        if (has_pybuf) {
+            PyBuffer_Release(&view);
+            has_pybuf = false;
+        }
+    }
+
+    bool acquire(const SpStdCAPI* capi, PyObject* obj) noexcept {
+        if (capi != nullptr) {
+            Py_ssize_t n = 0;
+            if constexpr (std::is_same_v<T, std::int64_t>) {
+                std::int64_t* p = nullptr;
+                if (SP_LIKELY(Py_TYPE(obj) == capi->int_array_type || Py_TYPE(obj) == capi->int_view_type)) {
+                    if (capi->int_data(obj, &p, &n)) {
+                        span = BufSpan<std::int64_t>{p, static_cast<std::size_t>(n), obj, true};
+                        return true;
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, double>) {
+                double* p = nullptr;
+                if (SP_LIKELY(Py_TYPE(obj) == capi->float_array_type || Py_TYPE(obj) == capi->float_view_type)) {
+                    if (capi->float_data(obj, &p, &n)) {
+                        span = BufSpan<double>{p, static_cast<std::size_t>(n), obj, true};
+                        return true;
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, std::uint8_t>) {
+                std::uint8_t* p = nullptr;
+                if (SP_LIKELY(Py_TYPE(obj) == capi->byte_buffer_type || Py_TYPE(obj) == capi->byte_view_type)) {
+                    if (capi->byte_data(obj, &p, &n)) {
+                        span = BufSpan<std::uint8_t>{p, static_cast<std::size_t>(n), obj, true};
+                        return true;
+                    }
+                }
+            }
+        }
+        // PEP 3118 fallback (memoryview, array.array, bytes/bytearray, NumPy ndarray).
+        // Use PyBUF_ND | PyBUF_FORMAT (not bare PyBUF_FORMAT) so CPython memoryviews accept
+        // format queries while still enforcing C-contiguity (rejecting strided views).
+        if (PyObject_GetBuffer(obj, &view, PyBUF_ND | PyBUF_FORMAT) < 0) {
+            return false;
+        }
+        has_pybuf = true;
+        bool ok = false;
+        if constexpr (std::is_same_v<T, std::int64_t>) {
+            ok = buf_format_matches_i64(view.format, view.itemsize);
+        } else if constexpr (std::is_same_v<T, double>) {
+            ok = buf_format_matches_f64(view.format, view.itemsize);
+        } else if constexpr (std::is_same_v<T, std::uint8_t>) {
+            ok = buf_format_matches_u8(view.format, view.itemsize);
+        }
+        if (!ok || view.len < 0 || (static_cast<std::size_t>(view.len) % sizeof(T)) != 0) {
+            PyBuffer_Release(&view);
+            has_pybuf = false;
+            PyErr_SetString(PyExc_TypeError, "buffer format/itemsize mismatch for @jit parameter");
+            return false;
+        }
+        span = BufSpan<T>{
+            static_cast<T*>(view.buf),
+            static_cast<std::size_t>(view.len) / sizeof(T),
+            obj,
+            view.readonly == 0
+        };
+        return true;
+    }
+};
+
+template <typename T>
+inline void refresh_buf_span(const SpStdCAPI* capi, BufSpan<T>& s) noexcept {
+    if (capi == nullptr || s.py_obj == nullptr) return;
+    Py_ssize_t n = 0;
+    if constexpr (std::is_same_v<T, std::int64_t>) {
+        std::int64_t* p = nullptr;
+        if (capi->int_data(s.py_obj, &p, &n)) {
+            s.ptr = p;
+            s.len = static_cast<std::size_t>(n);
+        }
+    } else if constexpr (std::is_same_v<T, double>) {
+        double* p = nullptr;
+        if (capi->float_data(s.py_obj, &p, &n)) {
+            s.ptr = p;
+            s.len = static_cast<std::size_t>(n);
+        }
+    } else if constexpr (std::is_same_v<T, std::uint8_t>) {
+        std::uint8_t* p = nullptr;
+        if (capi->byte_data(s.py_obj, &p, &n)) {
+            s.ptr = p;
+            s.len = static_cast<std::size_t>(n);
+        }
+    }
+}
+
+template <typename T>
+inline auto buf_get_checked(const BufSpan<T>& s, std::int64_t idx) {
+    const std::int64_t n = static_cast<std::int64_t>(s.len);
+    if (idx < 0) idx += n;
+    if (SP_UNLIKELY(idx < 0 || idx >= n)) {
+        PyErr_SetString(PyExc_IndexError, "buffer index out of range");
+        throw_current_py_error();
+    }
+    if constexpr (std::is_same_v<T, std::uint8_t>) {
+        return static_cast<std::int64_t>(s.ptr[static_cast<std::size_t>(idx)]);
+    } else {
+        return s.ptr[static_cast<std::size_t>(idx)];
+    }
+}
+
+template <typename T>
+inline auto buf_get_unchecked(const BufSpan<T>& s, std::int64_t idx) noexcept {
+    if constexpr (std::is_same_v<T, std::uint8_t>) {
+        return static_cast<std::int64_t>(s.ptr[static_cast<std::size_t>(idx)]);
+    } else {
+        return s.ptr[static_cast<std::size_t>(idx)];
+    }
+}
+
+inline void buf_set_checked(const BufSpan<std::int64_t>& s, std::int64_t idx, std::int64_t val) {
+    if (SP_UNLIKELY(!s.writable)) {
+        PyErr_SetString(PyExc_TypeError, "buffer is read-only");
+        throw_current_py_error();
+    }
+    const std::int64_t n = static_cast<std::int64_t>(s.len);
+    if (idx < 0) idx += n;
+    if (SP_UNLIKELY(idx < 0 || idx >= n)) {
+        PyErr_SetString(PyExc_IndexError, "buffer assignment index out of range");
+        throw_current_py_error();
+    }
+    s.ptr[static_cast<std::size_t>(idx)] = val;
+}
+
+inline void buf_set_unchecked(const BufSpan<std::int64_t>& s, std::int64_t idx, std::int64_t val) {
+    if (SP_UNLIKELY(!s.writable)) {
+        PyErr_SetString(PyExc_TypeError, "buffer is read-only");
+        throw_current_py_error();
+    }
+    s.ptr[static_cast<std::size_t>(idx)] = val;
+}
+
+inline void buf_set_checked(const BufSpan<double>& s, std::int64_t idx, double val) {
+    if (SP_UNLIKELY(!s.writable)) {
+        PyErr_SetString(PyExc_TypeError, "buffer is read-only");
+        throw_current_py_error();
+    }
+    const std::int64_t n = static_cast<std::int64_t>(s.len);
+    if (idx < 0) idx += n;
+    if (SP_UNLIKELY(idx < 0 || idx >= n)) {
+        PyErr_SetString(PyExc_IndexError, "buffer assignment index out of range");
+        throw_current_py_error();
+    }
+    s.ptr[static_cast<std::size_t>(idx)] = val;
+}
+
+inline void buf_set_unchecked(const BufSpan<double>& s, std::int64_t idx, double val) {
+    if (SP_UNLIKELY(!s.writable)) {
+        PyErr_SetString(PyExc_TypeError, "buffer is read-only");
+        throw_current_py_error();
+    }
+    s.ptr[static_cast<std::size_t>(idx)] = val;
+}
+
+inline void buf_set_checked(const BufSpan<std::uint8_t>& s, std::int64_t idx, std::int64_t val) {
+    if (SP_UNLIKELY(!s.writable)) {
+        PyErr_SetString(PyExc_TypeError, "buffer is read-only");
+        throw_current_py_error();
+    }
+    const std::int64_t n = static_cast<std::int64_t>(s.len);
+    if (idx < 0) idx += n;
+    if (SP_UNLIKELY(idx < 0 || idx >= n)) {
+        PyErr_SetString(PyExc_IndexError, "buffer assignment index out of range");
+        throw_current_py_error();
+    }
+    if (SP_UNLIKELY(val < 0 || val > 255)) {
+        PyErr_SetString(PyExc_ValueError, "byte must be in range(0, 256)");
+        throw_current_py_error();
+    }
+    s.ptr[static_cast<std::size_t>(idx)] = static_cast<std::uint8_t>(val);
+}
+
+inline void buf_set_unchecked(const BufSpan<std::uint8_t>& s, std::int64_t idx, std::int64_t val) {
+    if (SP_UNLIKELY(!s.writable)) {
+        PyErr_SetString(PyExc_TypeError, "buffer is read-only");
+        throw_current_py_error();
+    }
+    if (SP_UNLIKELY(val < 0 || val > 255)) {
+        PyErr_SetString(PyExc_ValueError, "byte must be in range(0, 256)");
+        throw_current_py_error();
+    }
+    s.ptr[static_cast<std::size_t>(idx)] = static_cast<std::uint8_t>(val);
+}
+
+// Fallback Python call into `spacelang.std.<name>` when a std intrinsic receives dynamic `Value` operands.
+inline Value call_std_py(const char* attr_name, const std::vector<Value>& args) {
+    PyObject*& mod = std_mod_cache();
+    if (mod == nullptr) {
+        mod = PyImport_ImportModule("spacelang.std");
+        if (!mod) throw_current_py_error();
+    }
+    PyRef fn(PyObject_GetAttrString(mod, attr_name));
+    if (!fn.ptr) throw_current_py_error();
+    return call_py_callable(fn.ptr, args);
+}
+
+inline std::int64_t jit_popcount_i64(std::int64_t x) {
+    if (SP_UNLIKELY(x < 0)) {
+        PyErr_SetString(PyExc_ValueError, "popcount() requires a non-negative integer");
+        throw_current_py_error();
+    }
+    return std_k::popcount_u64(static_cast<std::uint64_t>(x));
+}
+
+inline std::int64_t jit_clz_i64(std::int64_t x) {
+    if (SP_UNLIKELY(x < 0)) {
+        PyErr_SetString(PyExc_ValueError, "clz() requires a non-negative integer");
+        throw_current_py_error();
+    }
+    return std_k::clz_u64(static_cast<std::uint64_t>(x));
+}
+
+inline std::int64_t jit_ctz_i64(std::int64_t x) {
+    if (SP_UNLIKELY(x < 0)) {
+        PyErr_SetString(PyExc_ValueError, "ctz() requires a non-negative integer");
+        throw_current_py_error();
+    }
+    return std_k::ctz_u64(static_cast<std::uint64_t>(x));
+}
+
+inline Value jit_rotl64(std::int64_t x, std::int64_t s) {
+    const std::uint64_t r = std_k::rotl64(static_cast<std::uint64_t>(x), s);
+    PyObject* raw = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(r));
+    if (!raw) throw_current_py_error();
+    return Value::from_stolen(raw);
+}
+
+inline Value jit_rotr64(std::int64_t x, std::int64_t s) {
+    const std::uint64_t r = std_k::rotr64(static_cast<std::uint64_t>(x), s);
+    PyObject* raw = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(r));
+    if (!raw) throw_current_py_error();
+    return Value::from_stolen(raw);
+}
+
+inline std::int64_t jit_gcd_i64(std::int64_t a, std::int64_t b, bool jit_checked) {
+    const std::uint64_t g = std_k::gcd_u64(std_k::abs_to_u64(a), std_k::abs_to_u64(b));
+    if (SP_UNLIKELY(g > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))) {
+        if (jit_checked) throw Int64OverflowFallback{};
+        PyErr_SetString(PyExc_OverflowError, "gcd result exceeds int64");
+        throw_current_py_error();
+    }
+    return static_cast<std::int64_t>(g);
+}
+
+inline std::int64_t jit_isqrt_i64(std::int64_t n) {
+    if (SP_UNLIKELY(n < 0)) {
+        PyErr_SetString(PyExc_ValueError, "isqrt() argument must be nonnegative");
+        throw_current_py_error();
+    }
+    return static_cast<std::int64_t>(std_k::isqrt_u64(static_cast<std::uint64_t>(n)));
+}
+
+inline std::int64_t jit_powmod_i64(std::int64_t base, std::int64_t exp, std::int64_t mod) {
+    if (SP_UNLIKELY(mod <= 0)) {
+        PyErr_SetString(PyExc_ValueError, "powmod() modulus must be positive");
+        throw_current_py_error();
+    }
+    if (SP_UNLIKELY(exp < 0)) {
+        PyErr_SetString(PyExc_ValueError, "powmod() exponent must be non-negative");
+        throw_current_py_error();
+    }
+    const std::int64_t b = mod_i64(base, mod);
+    return static_cast<std::int64_t>(std_k::powmod_u64(
+        static_cast<std::uint64_t>(b),
+        static_cast<std::uint64_t>(exp),
+        static_cast<std::uint64_t>(mod)
+    ));
+}
+
+inline bool jit_is_prime_i64(std::int64_t n) noexcept {
+    if (n < 2) return false;
+    return std_k::is_prime_u64(static_cast<std::uint64_t>(n));
+}
+
+inline std::int64_t jit_sum_buf(const BufSpan<std::int64_t>& s, bool fast_i64, bool jit_checked) {
+    if (fast_i64) {
+        std::uint64_t acc = 0;
+        for (std::size_t i = 0; i < s.len; ++i) acc += static_cast<std::uint64_t>(s.ptr[i]);
+        return static_cast<std::int64_t>(acc);
+    }
+    std::int64_t out = 0;
+    if (SP_UNLIKELY(!std_k::sum_i64_checked(s.ptr, s.len, out))) {
+        if (jit_checked) throw Int64OverflowFallback{};
+        PyErr_SetString(PyExc_OverflowError, "sum() integer overflow");
+        throw_current_py_error();
+    }
+    return out;
+}
+
+inline double jit_sum_buf(const BufSpan<double>& s, bool, bool) noexcept {
+    return std_k::sum_f64(s.ptr, s.len);
+}
+
+inline std::int64_t jit_sum_buf(const BufSpan<std::uint8_t>& s, bool, bool) noexcept {
+    std::int64_t acc = 0;
+    for (std::size_t i = 0; i < s.len; ++i) acc += static_cast<std::int64_t>(s.ptr[i]);
+    return acc;
+}
+
+inline std::int64_t jit_dot_buf(
+    const BufSpan<std::int64_t>& a,
+    const BufSpan<std::int64_t>& b,
+    bool fast_i64,
+    bool jit_checked
+) {
+    if (SP_UNLIKELY(a.len != b.len)) {
+        PyErr_SetString(PyExc_ValueError, "dot() inputs must have equal length");
+        throw_current_py_error();
+    }
+    if (fast_i64) {
+        std::uint64_t acc = 0;
+        for (std::size_t i = 0; i < a.len; ++i) {
+            acc += static_cast<std::uint64_t>(a.ptr[i]) * static_cast<std::uint64_t>(b.ptr[i]);
+        }
+        return static_cast<std::int64_t>(acc);
+    }
+    std::int64_t out = 0;
+    if (SP_UNLIKELY(!std_k::dot_i64_checked(a.ptr, b.ptr, a.len, out))) {
+        if (jit_checked) throw Int64OverflowFallback{};
+        PyErr_SetString(PyExc_OverflowError, "dot() integer overflow");
+        throw_current_py_error();
+    }
+    return out;
+}
+
+inline double jit_dot_buf(const BufSpan<double>& a, const BufSpan<double>& b, bool, bool) {
+    if (SP_UNLIKELY(a.len != b.len)) {
+        PyErr_SetString(PyExc_ValueError, "dot() inputs must have equal length");
+        throw_current_py_error();
+    }
+    return std_k::dot_f64(a.ptr, b.ptr, a.len);
+}
+
+inline std::int64_t jit_min_buf(const BufSpan<std::int64_t>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "min() arg is an empty sequence"); throw_current_py_error(); }
+    return std_k::min_i64(s.ptr, s.len);
+}
+inline double jit_min_buf(const BufSpan<double>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "min() arg is an empty sequence"); throw_current_py_error(); }
+    return std_k::min_f64(s.ptr, s.len);
+}
+inline std::int64_t jit_min_buf(const BufSpan<std::uint8_t>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "min() arg is an empty sequence"); throw_current_py_error(); }
+    std::uint8_t best = s.ptr[0];
+    for (std::size_t i = 1; i < s.len; ++i) if (s.ptr[i] < best) best = s.ptr[i];
+    return static_cast<std::int64_t>(best);
+}
+
+inline std::int64_t jit_max_buf(const BufSpan<std::int64_t>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "max() arg is an empty sequence"); throw_current_py_error(); }
+    return std_k::max_i64(s.ptr, s.len);
+}
+inline double jit_max_buf(const BufSpan<double>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "max() arg is an empty sequence"); throw_current_py_error(); }
+    return std_k::max_f64(s.ptr, s.len);
+}
+inline std::int64_t jit_max_buf(const BufSpan<std::uint8_t>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "max() arg is an empty sequence"); throw_current_py_error(); }
+    std::uint8_t best = s.ptr[0];
+    for (std::size_t i = 1; i < s.len; ++i) if (s.ptr[i] > best) best = s.ptr[i];
+    return static_cast<std::int64_t>(best);
+}
+
+inline std::int64_t jit_argmin_buf(const BufSpan<std::int64_t>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "argmin() arg is an empty sequence"); throw_current_py_error(); }
+    return std_k::argmin_i64(s.ptr, s.len);
+}
+inline std::int64_t jit_argmin_buf(const BufSpan<double>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "argmin() arg is an empty sequence"); throw_current_py_error(); }
+    return std_k::argmin_f64(s.ptr, s.len);
+}
+inline std::int64_t jit_argmin_buf(const BufSpan<std::uint8_t>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "argmin() arg is an empty sequence"); throw_current_py_error(); }
+    std::size_t best_i = 0; std::uint8_t best = s.ptr[0];
+    for (std::size_t i = 1; i < s.len; ++i) if (s.ptr[i] < best) { best = s.ptr[i]; best_i = i; }
+    return static_cast<std::int64_t>(best_i);
+}
+
+inline std::int64_t jit_argmax_buf(const BufSpan<std::int64_t>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "argmax() arg is an empty sequence"); throw_current_py_error(); }
+    return std_k::argmax_i64(s.ptr, s.len);
+}
+inline std::int64_t jit_argmax_buf(const BufSpan<double>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "argmax() arg is an empty sequence"); throw_current_py_error(); }
+    return std_k::argmax_f64(s.ptr, s.len);
+}
+inline std::int64_t jit_argmax_buf(const BufSpan<std::uint8_t>& s) {
+    if (SP_UNLIKELY(s.len == 0)) { PyErr_SetString(PyExc_ValueError, "argmax() arg is an empty sequence"); throw_current_py_error(); }
+    std::size_t best_i = 0; std::uint8_t best = s.ptr[0];
+    for (std::size_t i = 1; i < s.len; ++i) if (s.ptr[i] > best) { best = s.ptr[i]; best_i = i; }
+    return static_cast<std::int64_t>(best_i);
+}
+
+inline Value jit_sort_buf(const BufSpan<std::int64_t>& s) {
+    if (SP_UNLIKELY(!s.writable)) { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    std_k::sort_i64(s.ptr, s.len);
+    return Value::nil();
+}
+inline Value jit_sort_buf(const BufSpan<double>& s) {
+    if (SP_UNLIKELY(!s.writable)) { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    std_k::sort_f64(s.ptr, s.len);
+    return Value::nil();
+}
+inline Value jit_sort_buf(const BufSpan<std::uint8_t>& s) {
+    if (SP_UNLIKELY(!s.writable)) { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    if (s.len > 1) std::sort(s.ptr, s.ptr + s.len);
+    return Value::nil();
+}
+
+inline std::int64_t jit_lower_bound_buf(const BufSpan<std::int64_t>& s, std::int64_t target) noexcept {
+    return std_k::lower_bound_i64(s.ptr, s.len, target);
+}
+inline std::int64_t jit_lower_bound_buf(const BufSpan<double>& s, double target) noexcept {
+    return std_k::lower_bound_f64(s.ptr, s.len, target);
+}
+inline std::int64_t jit_lower_bound_buf(const BufSpan<std::uint8_t>& s, std::int64_t target) noexcept {
+    if (target <= 0) return 0;
+    if (target > 255) return static_cast<std::int64_t>(s.len);
+    const std::uint8_t* it = std::lower_bound(s.ptr, s.ptr + s.len, static_cast<std::uint8_t>(target));
+    return static_cast<std::int64_t>(it - s.ptr);
+}
+
+inline Value jit_fill_buf(const BufSpan<std::int64_t>& s, std::int64_t val) {
+    if (SP_UNLIKELY(!s.writable)) { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    std_k::fill_i64(s.ptr, s.len, val);
+    return Value::nil();
+}
+inline Value jit_fill_buf(const BufSpan<double>& s, double val) {
+    if (SP_UNLIKELY(!s.writable)) { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    std_k::fill_f64(s.ptr, s.len, val);
+    return Value::nil();
+}
+inline Value jit_fill_buf(const BufSpan<std::uint8_t>& s, std::int64_t val) {
+    if (SP_UNLIKELY(!s.writable)) { PyErr_SetString(PyExc_TypeError, "buffer is read-only"); throw_current_py_error(); }
+    if (SP_UNLIKELY(val < 0 || val > 255)) { PyErr_SetString(PyExc_ValueError, "byte must be in range(0, 256)"); throw_current_py_error(); }
+    std_k::fill_u8(s.ptr, s.len, static_cast<std::uint8_t>(val));
+    return Value::nil();
+}
+
+inline double jit_math_sqrt(double x) {
+    if (SP_UNLIKELY(x < 0.0)) { PyErr_SetString(PyExc_ValueError, "math domain error"); throw_current_py_error(); }
+    return std::sqrt(x);
+}
+inline double jit_math_log(double x) {
+    if (SP_UNLIKELY(x <= 0.0)) { PyErr_SetString(PyExc_ValueError, "math domain error"); throw_current_py_error(); }
+    return std::log(x);
+}
+inline double jit_math_exp(double x) {
+    const double r = std::exp(x);
+    if (SP_UNLIKELY(std::isinf(r) && !std::isinf(x))) { PyErr_SetString(PyExc_OverflowError, "math range error"); throw_current_py_error(); }
+    return r;
+}
+inline double jit_math_sin(double x) {
+    if (SP_UNLIKELY(std::isinf(x))) { PyErr_SetString(PyExc_ValueError, "math domain error"); throw_current_py_error(); }
+    return std::sin(x);
+}
+inline double jit_math_cos(double x) {
+    if (SP_UNLIKELY(std::isinf(x))) { PyErr_SetString(PyExc_ValueError, "math domain error"); throw_current_py_error(); }
+    return std::cos(x);
+}
+inline double jit_math_tan(double x) {
+    if (SP_UNLIKELY(std::isinf(x))) { PyErr_SetString(PyExc_ValueError, "math domain error"); throw_current_py_error(); }
+    return std::tan(x);
+}
+inline double jit_math_fabs(double x) noexcept { return std::fabs(x); }
+
+inline std::int64_t jit_math_floor_i64(double x, bool jit_checked) {
+    if (SP_UNLIKELY(std::isnan(x))) { PyErr_SetString(PyExc_ValueError, "cannot convert float NaN to integer"); throw_current_py_error(); }
+    if (SP_UNLIKELY(std::isinf(x))) { PyErr_SetString(PyExc_OverflowError, "cannot convert float infinity to integer"); throw_current_py_error(); }
+    const double f = std::floor(x);
+    if (SP_UNLIKELY(f < -9223372036854775808.0 || f >= 9223372036854775808.0)) {
+        if (jit_checked) throw Int64OverflowFallback{};
+        PyErr_SetString(PyExc_OverflowError, "floor result exceeds int64");
+        throw_current_py_error();
+    }
+    return static_cast<std::int64_t>(f);
+}
+
+inline std::int64_t jit_math_ceil_i64(double x, bool jit_checked) {
+    if (SP_UNLIKELY(std::isnan(x))) { PyErr_SetString(PyExc_ValueError, "cannot convert float NaN to integer"); throw_current_py_error(); }
+    if (SP_UNLIKELY(std::isinf(x))) { PyErr_SetString(PyExc_OverflowError, "cannot convert float infinity to integer"); throw_current_py_error(); }
+    const double c = std::ceil(x);
+    if (SP_UNLIKELY(c < -9223372036854775808.0 || c >= 9223372036854775808.0)) {
+        if (jit_checked) throw Int64OverflowFallback{};
+        PyErr_SetString(PyExc_OverflowError, "ceil result exceeds int64");
+        throw_current_py_error();
+    }
+    return static_cast<std::int64_t>(c);
 }
 
 }  // namespace sp

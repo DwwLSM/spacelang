@@ -19,6 +19,7 @@ from .errors import (
     UndefinedName,
 )
 from .ir import Instr, OP, Program
+from .jit import jit
 from .lexer import tokenize
 from .names import NameTable
 from .parser import parse
@@ -47,6 +48,7 @@ __all__ = [
     "disasm",
     "disassemble",
     "encode",
+    "jit",
     "parse",
     "pack_bytes",
     "pack_file",
