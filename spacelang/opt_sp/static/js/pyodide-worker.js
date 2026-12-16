@@ -12,8 +12,8 @@
 
 import { loadPyodide } from "./pyodide-loader.js";
 
-const DEFAULT_RUN_MAX_STEPS = 31_415_926;
-const DEFAULT_TRACE_MAX_STEPS = 314_159;
+const DEFAULT_RUN_MAX_STEPS = 1_618_033_988;
+const DEFAULT_PYODIDE_TRACE_MAX_STEPS = 314_159;
 
 let pyPromise = null;
 
@@ -58,6 +58,8 @@ from spacelang.web_bridge import trace_program, convert, annotate
 _SESSION = None
 _SESSION_SEQ = 0
 _PY_BATCH_SIZE = 32
+_PY_CACHE_LIMIT = 512
+_PY_TRACE_CAP = 314159
 
 def _parse_for_mode(source, mode):
     if mode == "sp":
@@ -189,15 +191,16 @@ class _WindowTracedVM(TracedVM):
 def _sp_worker_trace_open(source, mode, max_steps, rng_seed):
     global _SESSION, _SESSION_SEQ
     _SESSION = None
-    eff_max = int(max_steps) if int(max_steps) > 0 else 314159
+    req_max = int(max_steps) if int(max_steps) > 0 else _PY_TRACE_CAP
+    eff_max = min(req_max, _PY_TRACE_CAP)
     eff_seed = int(rng_seed) if int(rng_seed) != 0 else 0x5A17C0DE
     try:
         prog = _parse_for_mode(source, mode)
     except BaseException as exc:
         return json.dumps({
             "ok": False, "session_id": 0, "total_steps": 0, "truncated": False,
-            "first_step": None, "output": "", "terminal_error": None,
-            "error": _fmt_exc(exc), "fallback_reason": None,
+            "max_steps_cap": eff_max, "first_step": None, "output": "",
+            "terminal_error": None, "error": _fmt_exc(exc), "fallback_reason": None,
         })
 
     # Fast counting pass (no snapshot dicts) with deterministic RNG seed.
@@ -240,12 +243,14 @@ def _sp_worker_trace_open(source, mode, max_steps, rng_seed):
         "output": buf.getvalue(),
         "terminal_error": terminal_error,
         "cache": cache,
+        "last_step": 0,
     }
     return json.dumps({
         "ok": True,
         "session_id": sid,
         "total_steps": steps,
         "truncated": truncated,
+        "max_steps_cap": eff_max,
         "first_step": first_step,
         "output": buf.getvalue(),
         "terminal_error": terminal_error,
@@ -260,7 +265,7 @@ def _replay_window(prog, rng_seed, max_steps, start_step, end_step, cache):
         tvm.run()
     except (_StopReplay, SystemExit, Exception):
         pass
-    if len(cache) > 128:
+    if len(cache) + len(tvm._recorded) > _PY_CACHE_LIMIT:
         cache.clear()
     cache.update(tvm._recorded)
     return tvm._recorded
@@ -268,18 +273,26 @@ def _replay_window(prog, rng_seed, max_steps, start_step, end_step, cache):
 def _sp_worker_trace_step(session_id, step_index):
     s = _SESSION
     if s is None or s["id"] != int(session_id):
-        return json.dumps({"ok": False, "session_id": int(session_id), "step": None, "error": "trace session expired or invalid"})
+        return json.dumps({"ok": False, "session_id": int(session_id), "step": None, "prefetch": [], "error": "trace session expired or invalid"})
     idx = int(step_index)
     if idx < 0 or idx >= s["total_steps"]:
-        return json.dumps({"ok": False, "session_id": s["id"], "step": None, "error": "trace step index out of range"})
+        return json.dumps({"ok": False, "session_id": s["id"], "step": None, "prefetch": [], "error": "trace step index out of range"})
+    prefetch = []
     step_obj = s["cache"].get(idx)
     if step_obj is None:
-        win_end = min(s["total_steps"] - 1, idx + _PY_BATCH_SIZE - 1)
-        _replay_window(s["program"], s["rng_seed"], s["max_steps"], idx, win_end, s["cache"])
-        step_obj = s["cache"].get(idx)
+        if idx < s.get("last_step", 0):
+            win_start = max(0, idx - _PY_BATCH_SIZE + 1)
+            win_end = idx
+        else:
+            win_start = idx
+            win_end = min(s["total_steps"] - 1, idx + _PY_BATCH_SIZE - 1)
+        recorded = _replay_window(s["program"], s["rng_seed"], s["max_steps"], win_start, win_end, s["cache"])
+        step_obj = recorded.get(idx) or s["cache"].get(idx)
+        prefetch = [recorded[k] for k in sorted(recorded) if k != idx]
+    s["last_step"] = idx
     if step_obj is None:
-        return json.dumps({"ok": False, "session_id": s["id"], "step": None, "error": "trace step unavailable"})
-    return json.dumps({"ok": True, "session_id": s["id"], "step": step_obj, "error": None})
+        return json.dumps({"ok": False, "session_id": s["id"], "step": None, "prefetch": [], "error": "trace step unavailable"})
+    return json.dumps({"ok": True, "session_id": s["id"], "step": step_obj, "prefetch": prefetch, "error": None})
 
 def _sp_worker_trace_close():
     global _SESSION
@@ -373,10 +386,13 @@ self.addEventListener("message", async (event) => {
       args = [msg.source ?? "", msg.mode ?? "asm", Number(msg.maxSteps) || 10_000];
     } else if (cmd === "trace_open") {
       fn = py.globals.get("_sp_worker_trace_open");
+      const reqMax = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0
+        ? Math.min(Math.floor(msg.maxSteps), DEFAULT_PYODIDE_TRACE_MAX_STEPS)
+        : DEFAULT_PYODIDE_TRACE_MAX_STEPS;
       args = [
         msg.source ?? "",
         msg.mode ?? "asm",
-        Number(msg.maxSteps) || DEFAULT_TRACE_MAX_STEPS,
+        reqMax,
         Number(msg.rngSeed) >>> 0,
       ];
     } else if (cmd === "trace_step") {

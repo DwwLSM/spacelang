@@ -151,6 +151,7 @@
   font-weight: 600;
   text-transform: none;
   letter-spacing: .01em;
+  font-variant-numeric: tabular-nums;
 }
 .run-engine-badge[data-engine="wasm"] {
   color: #7ee787;
@@ -159,6 +160,14 @@
 .run-engine-badge[data-engine="pyodide"] {
   color: #79c0ff;
   border-color: #388bfd66;
+}
+.run-engine-badge[data-engine="running"] {
+  color: var(--highlight);
+  border-color: #d2992266;
+}
+.run-engine-badge[data-engine="stopped"] {
+  color: #ff7b72;
+  border-color: #f8514966;
 }
 .pane-stop {
   color: #ff7b72;

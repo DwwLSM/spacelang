@@ -1317,16 +1317,27 @@ def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
         assert 'id="run-stop-button"' in studio_html
         assert 'id="execution-collapse-toggle"' in studio_html
 
-        # 5b. Proportional flex layout & pi-scale streaming trace session wiring
+        # 5b. Proportional flex layout, streaming trace limits, prefetch LRU, speed fix, & live timer
         opt_css = (STATIC_ROOT / "css" / "opt-sp.css").read_text(encoding="utf-8")
         assert "flex: var(--panel-weight, 1) 1 0px;" in opt_css
         assert "height: calc((100% - 1.4rem - 12px) / 4);" not in opt_css
+        assert "font-variant-numeric: tabular-nums;" in opt_css
         trace_panel_js = (STATIC_ROOT / "js" / "trace-panel.js").read_text(encoding="utf-8")
+        assert "STEP_CACHE_LIMIT = 512" in trace_panel_js
+        assert "reply.prefetch" in trace_panel_js
         assert "setTraceSession(" in trace_panel_js
+        assert "syncSpeedLabel(" in trace_panel_js
         assert "--panel-weight" in trace_panel_js
+        step_controls_html = (STATIC_ROOT / "partials" / "step-controls.html").read_text(encoding="utf-8")
+        assert 'min="10" max="1500" step="10" value="1000"' in step_controls_html
+        assert "1.00 s / step" in step_controls_html
+        app_js = (STATIC_ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        assert "startElapsedTimer(" in app_js
+        assert "maxStepsCap" in app_js
         kernel_js = (STATIC_ROOT / "js" / "spacelang-kernel.js").read_text(encoding="utf-8")
-        assert "DEFAULT_RUN_MAX_STEPS = 31_415_926" in kernel_js
-        assert "DEFAULT_TRACE_MAX_STEPS = 314_159" in kernel_js
+        assert "DEFAULT_RUN_MAX_STEPS = 1_618_033_988" in kernel_js
+        assert "DEFAULT_TRACE_MAX_STEPS = 3_141_592" in kernel_js
+        assert "DEFAULT_PYODIDE_TRACE_MAX_STEPS = 314_159" in kernel_js
         assert "openTraceSession(" in kernel_js
 
         # 6. Worker scripts served with JavaScript MIME type

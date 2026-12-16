@@ -3,13 +3,14 @@
  *
  * Supports both one-shot execution (`run`, `trace`, `convert`, `annotate`) and
  * O(1)-memory on-demand streaming trace sessions (`trace_open`, `trace_step`,
- * `trace_close`) up to 314,159+ steps with deterministic PRNG and canonical
- * heap ref IDs. Calling `worker.terminate()` from the main thread aborts any
- * long-running or infinite loop instantaneously (<50 ms).
+ * `trace_close`) up to 3,141,592+ steps with 32-step backward prefetch,
+ * deterministic PRNG, and canonical heap ref IDs. Calling `worker.terminate()`
+ * from the main thread aborts any long-running or infinite loop instantaneously
+ * (<50 ms).
  */
 
-const DEFAULT_RUN_MAX_STEPS = 31_415_926;
-const DEFAULT_TRACE_MAX_STEPS = 314_159;
+const DEFAULT_RUN_MAX_STEPS = 1_618_033_988;
+const DEFAULT_TRACE_MAX_STEPS = 3_141_592;
 
 let modulePromise = null;
 
@@ -42,14 +43,14 @@ function allocUtf8(mod, text) {
   return ptr;
 }
 
-function callJsonExport(mod, fnName, strArgs = [], u32Args = []) {
+function callJsonExport(mod, fnName, strArgs = [], numArgs = []) {
   const ptrs = [];
   let resPtr = 0;
   try {
     for (const s of strArgs) {
       ptrs.push(allocUtf8(mod, s));
     }
-    const callArgs = [...ptrs, ...u32Args.map((n) => n >>> 0)];
+    const callArgs = [...ptrs, ...numArgs.map((n) => Number(n))];
     resPtr = mod[fnName](...callArgs);
     if (!resPtr) {
       throw new Error(`Wasm export ${fnName} returned null (out of memory).`);
@@ -83,13 +84,19 @@ self.addEventListener("message", async (event) => {
 
     let result;
     if (cmd === "run") {
-      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0 ? msg.maxSteps : DEFAULT_RUN_MAX_STEPS;
+      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0
+        ? Math.floor(msg.maxSteps)
+        : DEFAULT_RUN_MAX_STEPS;
       result = callJsonExport(mod, "_sp_run_json", [msg.source ?? "", msg.mode ?? "asm"], [maxSteps]);
     } else if (cmd === "trace") {
-      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0 ? msg.maxSteps : 10_000;
+      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0
+        ? Math.floor(msg.maxSteps)
+        : 10_000;
       result = callJsonExport(mod, "_sp_trace_json", [msg.source ?? "", msg.mode ?? "asm"], [maxSteps]);
     } else if (cmd === "trace_open") {
-      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0 ? msg.maxSteps : DEFAULT_TRACE_MAX_STEPS;
+      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0
+        ? Math.floor(msg.maxSteps)
+        : DEFAULT_TRACE_MAX_STEPS;
       const rngSeed = Number.isFinite(msg.rngSeed) ? (msg.rngSeed >>> 0) : 0;
       result = callJsonExport(
         mod,

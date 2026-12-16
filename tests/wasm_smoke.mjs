@@ -17,7 +17,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..");
 const mjsPath = resolve(repoRoot, "spacelang/opt_sp/static/wasm/spacelang_vm.mjs");
 
-function callJson(mod, fnName, strArgs = [], u32Args = []) {
+function callJson(mod, fnName, strArgs = [], numArgs = []) {
   const ptrs = [];
   let resPtr = 0;
   try {
@@ -28,7 +28,7 @@ function callJson(mod, fnName, strArgs = [], u32Args = []) {
       mod.stringToUTF8(s, p, len);
       ptrs.push(p);
     }
-    const args = [...ptrs, ...u32Args.map((n) => n >>> 0)];
+    const args = [...ptrs, ...numArgs.map((n) => Number(n))];
     resPtr = mod[fnName](...args);
     assert.ok(resPtr !== 0, `${fnName} returned null`);
     return JSON.parse(mod.UTF8ToString(resPtr));
@@ -177,22 +177,37 @@ HALT
   assert.equal(infTrace.truncated, true);
   assert.equal(infTrace.trace.length, 15);
 
-  // 5b. O(1) Streaming TraceSession: 314,159 pi-limit + deterministic PRNG + canonical heap IDs
+  // 5b. 64-bit-safe double max_steps (> 2^32 does not wrap) + O(1) Streaming TraceSession:
+  //     3,141,592 pi-limit + 32-step backward prefetch + deterministic PRNG + canonical heap IDs
+  const bigCapRun = callJson(mod, "_sp_run_json", ["PUSH_INT 7\nHALT\n", "asm"], [5_000_000_000]);
+  assert.equal(bigCapRun.ok, true, bigCapRun.error);
+  assert.equal(bigCapRun.result, "7");
+
   const sessStart = performance.now();
   const piOpen = callJson(mod, "_sp_trace_open_json", [infAsm, "asm"], [0, 12345]);
   const piOpenMs = performance.now() - sessStart;
   assert.equal(piOpen.ok, true, piOpen.error);
-  assert.equal(piOpen.total_steps, 314159);
+  assert.equal(piOpen.total_steps, 3141592);
   assert.equal(piOpen.truncated, true);
   assert.equal(piOpen.first_step.step, 0);
   const scrubStart = performance.now();
-  const piLast = callJson(mod, "_sp_trace_step_json", [], [piOpen.session_id, 314158]);
-  const piBack = callJson(mod, "_sp_trace_step_json", [], [piOpen.session_id, 42]);
+  const piLast = callJson(mod, "_sp_trace_step_json", [], [piOpen.session_id >>> 0, 3141591]);
+  const piBack = callJson(mod, "_sp_trace_step_json", [], [piOpen.session_id >>> 0, 50]);
+  const piBack5 = callJson(mod, "_sp_trace_step_json", [], [piOpen.session_id >>> 0, 5]);
   const scrubMs = performance.now() - scrubStart;
   assert.equal(piLast.ok, true);
-  assert.equal(piLast.step.step, 314158);
+  assert.equal(piLast.step.step, 3141591);
+  assert.deepEqual(piLast.prefetch, []);
   assert.equal(piBack.ok, true);
-  assert.equal(piBack.step.step, 42);
+  assert.equal(piBack.step.step, 50);
+  assert.equal(piBack.prefetch.length, 31);
+  assert.equal(piBack.prefetch[0].step, 19);
+  assert.equal(piBack.prefetch[30].step, 49);
+  assert.equal(piBack5.ok, true);
+  assert.equal(piBack5.step.step, 5);
+  assert.equal(piBack5.prefetch.length, 5);
+  assert.equal(piBack5.prefetch[0].step, 0);
+  assert.equal(piBack5.prefetch[4].step, 4);
   callJson(mod, "_sp_trace_close_json", [], []);
 
   const detAsm = `
@@ -248,7 +263,7 @@ HALT
   assert.ok(abortMs < 500, `worker termination too slow: ${abortMs.toFixed(1)} ms`);
 
   console.log(
-    `Wasm smoke passed: version=${ver}, cold_init=${coldMs.toFixed(2)}ms, pi_open_314k=${piOpenMs.toFixed(2)}ms, pi_scrub=${scrubMs.toFixed(2)}ms, worker_abort=${abortMs.toFixed(2)}ms`,
+    `Wasm smoke passed: version=${ver}, cold_init=${coldMs.toFixed(2)}ms, pi_open_3.14M=${piOpenMs.toFixed(2)}ms, pi_scrub=${scrubMs.toFixed(2)}ms, worker_abort=${abortMs.toFixed(2)}ms`,
   );
 }
 

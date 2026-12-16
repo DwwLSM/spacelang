@@ -39,6 +39,15 @@ std::string_view safe_sv(const char* s) noexcept {
 
 }  // namespace
 
+namespace {
+
+std::uint64_t decode_max_steps(double raw, std::uint64_t default_val) noexcept {
+    if (!(raw > 0.0) || raw > 9007199254740991.0) return default_val;
+    return static_cast<std::uint64_t>(raw);
+}
+
+}  // namespace
+
 extern "C" {
 
 EMSCRIPTEN_KEEPALIVE
@@ -52,14 +61,14 @@ void sp_free(void* ptr) noexcept {
 }
 
 EMSCRIPTEN_KEEPALIVE
-char* sp_run_json(const char* source, const char* mode, std::uint32_t max_steps) {
-    const std::uint64_t limit = max_steps == 0U ? sp::DEFAULT_RUN_MAX_STEPS : static_cast<std::uint64_t>(max_steps);
+char* sp_run_json(const char* source, const char* mode, double max_steps) {
+    const std::uint64_t limit = decode_max_steps(max_steps, sp::DEFAULT_RUN_MAX_STEPS);
     return copy_to_heap(sp::vm_run_json(safe_sv(source), safe_sv(mode), limit));
 }
 
 EMSCRIPTEN_KEEPALIVE
-char* sp_trace_json(const char* source, const char* mode, std::uint32_t max_steps) {
-    const std::uint64_t limit = max_steps == 0U ? sp::DEFAULT_TRACE_MAX_STEPS : static_cast<std::uint64_t>(max_steps);
+char* sp_trace_json(const char* source, const char* mode, double max_steps) {
+    const std::uint64_t limit = decode_max_steps(max_steps, sp::DEFAULT_TRACE_MAX_STEPS);
     return copy_to_heap(sp::vm_trace_json(safe_sv(source), safe_sv(mode), limit));
 }
 
@@ -67,10 +76,10 @@ EMSCRIPTEN_KEEPALIVE
 char* sp_trace_open_json(
     const char* source,
     const char* mode,
-    std::uint32_t max_steps,
+    double max_steps,
     std::uint32_t rng_seed
 ) {
-    const std::uint64_t limit = max_steps == 0U ? sp::DEFAULT_TRACE_MAX_STEPS : static_cast<std::uint64_t>(max_steps);
+    const std::uint64_t limit = decode_max_steps(max_steps, sp::DEFAULT_TRACE_MAX_STEPS);
     return copy_to_heap(sp::vm_trace_open_json(safe_sv(source), safe_sv(mode), limit, static_cast<std::uint64_t>(rng_seed)));
 }
 

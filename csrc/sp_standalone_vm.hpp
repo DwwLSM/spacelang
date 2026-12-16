@@ -59,9 +59,10 @@ struct UnsupportedFeatureSignal : std::runtime_error {
         : std::runtime_error(msg), reason(std::move(r)) {}
 };
 
-inline constexpr std::uint64_t DEFAULT_RUN_MAX_STEPS = 31'415'926ULL;
-inline constexpr std::uint64_t DEFAULT_TRACE_MAX_STEPS = 314'159ULL;
+inline constexpr std::uint64_t DEFAULT_RUN_MAX_STEPS = 1'618'033'988ULL;
+inline constexpr std::uint64_t DEFAULT_TRACE_MAX_STEPS = 3'141'592ULL;
 inline constexpr std::uint64_t DEFAULT_SESSION_RNG_SEED = 0x5A17C0DECAFEBABEULL;
+inline constexpr std::uint64_t BACKWARD_PREFETCH_WINDOW = 32ULL;
 
 struct VmConfig {
     std::uint64_t max_steps = DEFAULT_RUN_MAX_STEPS;
@@ -2145,22 +2146,33 @@ inline void reset_session_cursor(TraceSessionState& s) {
     s.cursor_vm = std::make_unique<StandaloneVM>(s.program, s.config);
 }
 
-inline void advance_session_to(TraceSessionState& s, std::uint64_t target_step) {
+inline void advance_session_to(
+    TraceSessionState& s,
+    std::uint64_t target_step,
+    std::vector<std::string>* backward_prefetch = nullptr
+) {
     if (s.cursor_step == static_cast<std::int64_t>(target_step) && !s.cached_step_json.empty()) {
         return;
     }
-    if (!s.cursor_vm || static_cast<std::int64_t>(target_step) < s.cursor_step) {
+    const bool is_backward_replay =
+        static_cast<bool>(s.cursor_vm) && static_cast<std::int64_t>(target_step) < s.cursor_step;
+    if (!s.cursor_vm || is_backward_replay) {
         reset_session_cursor(s);
     }
+    const std::uint64_t prefetch_start = (is_backward_replay && backward_prefetch != nullptr)
+        ? ((target_step + 1ULL > BACKWARD_PREFETCH_WINDOW) ? (target_step + 1ULL - BACKWARD_PREFETCH_WINDOW) : 0ULL)
+        : target_step;
+
     BigIntLimitsGuard bi_guard(s.config.max_int_bits, s.config.max_str_digits);
     StdoutCaptureGuard io_guard(&s.cursor_output, s.config.max_output_chars);
 
     while (s.cursor_step < static_cast<std::int64_t>(target_step)) {
         const std::uint64_t next_idx = static_cast<std::uint64_t>(s.cursor_step + 1);
         const bool is_target = (next_idx == target_step);
-        JsonWriter step_jw(is_target ? 512 : 0);
+        const bool should_emit = is_target || (next_idx >= prefetch_start && backward_prefetch != nullptr);
+        JsonWriter step_jw(should_emit ? 512 : 0);
         const auto status = s.cursor_vm->step_one(
-            next_idx, &s.cursor_output, is_target ? &step_jw : nullptr
+            next_idx, &s.cursor_output, should_emit ? &step_jw : nullptr
         );
         if (status == StandaloneVM::StepStatus::EndOfProgram) {
             throw Error(ErrorKind::IndexError, "trace step index out of range");
@@ -2169,6 +2181,9 @@ inline void advance_session_to(TraceSessionState& s, std::uint64_t target_step) 
         if (is_target) {
             s.cached_step_json = step_jw.take();
             break;
+        }
+        if (should_emit && backward_prefetch != nullptr) {
+            backward_prefetch->push_back(step_jw.take());
         }
         if (status == StandaloneVM::StepStatus::Halted || status == StandaloneVM::StepStatus::UncaughtError) {
             throw Error(ErrorKind::IndexError, "trace step index out of range");
@@ -2296,17 +2311,23 @@ inline std::string vm_trace_step_json(std::uint64_t session_id, std::uint64_t st
         if (step_index >= slot->total_steps) {
             throw Error(ErrorKind::IndexError, "trace step index out of range");
         }
-        detail::advance_session_to(*slot, step_index);
+        std::vector<std::string> prefetch;
+        detail::advance_session_to(*slot, step_index, &prefetch);
         jw.raw("{\"ok\":true,\"session_id\":");
         jw.uint_val(session_id);
         jw.raw(",\"step\":");
         jw.raw(slot->cached_step_json);
-        jw.raw(",\"error\":null}");
+        jw.raw(",\"prefetch\":[");
+        for (std::size_t i = 0; i < prefetch.size(); ++i) {
+            if (i > 0) jw.ch(',');
+            jw.raw(prefetch[i]);
+        }
+        jw.raw("],\"error\":null}");
         return jw.take();
     } catch (const std::exception& exc) {
         jw.raw("{\"ok\":false,\"session_id\":");
         jw.uint_val(session_id);
-        jw.raw(",\"step\":null,\"error\":");
+        jw.raw(",\"step\":null,\"prefetch\":[],\"error\":");
         jw.str_val(exc.what());
         jw.ch('}');
         return jw.take();

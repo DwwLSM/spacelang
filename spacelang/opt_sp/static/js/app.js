@@ -1236,6 +1236,32 @@ if (page === "editor") {
   const stopButton = document.querySelector("#run-stop-button");
   const engineBadge = document.querySelector("#run-engine-badge");
   let activeRunToken = 0;
+  let elapsedTimerId = null;
+  let elapsedStartMs = 0;
+
+  const stopElapsedTimer = () => {
+    if (elapsedTimerId !== null) {
+      clearInterval(elapsedTimerId);
+      elapsedTimerId = null;
+    }
+  };
+
+  const startElapsedTimer = (verb, targetEl) => {
+    stopElapsedTimer();
+    elapsedStartMs = performance.now();
+    const tick = () => {
+      const sec = ((performance.now() - elapsedStartMs) / 1000).toFixed(1);
+      const statusText = `${verb}\u2026 ${sec}s`;
+      if (targetEl) targetEl.textContent = statusText;
+      if (engineBadge) {
+        engineBadge.dataset.engine = "running";
+        engineBadge.textContent = statusText;
+        engineBadge.hidden = false;
+      }
+    };
+    tick();
+    elapsedTimerId = setInterval(tick, 100);
+  };
 
   const setRunning = (isRunning) => {
     if (stopButton) stopButton.hidden = !isRunning;
@@ -1249,7 +1275,10 @@ if (page === "editor") {
     }
     const ms = Number.isFinite(result.elapsed_ms) ? `${result.elapsed_ms.toFixed(1)} ms` : "";
     const fb = result.fallback_reason ? ` (${result.fallback_reason.replace(/^unsupported_\w+:/, "")})` : "";
-    const parts = [`${result.engine}${fb}`, ms, suffix].filter(Boolean);
+    const cap = result.engine === "pyodide" && Number.isFinite(result.maxStepsCap)
+      ? `cap ${result.maxStepsCap.toLocaleString()}`
+      : "";
+    const parts = [`${result.engine}${fb}`, cap, ms, suffix].filter(Boolean);
     engineBadge.dataset.engine = result.engine;
     engineBadge.textContent = parts.join(" \u00b7 ");
     engineBadge.hidden = false;
@@ -1268,10 +1297,17 @@ if (page === "editor") {
   };
 
   stopButton?.addEventListener("click", async () => {
+    const stoppedSec = elapsedStartMs > 0 ? ((performance.now() - elapsedStartMs) / 1000).toFixed(1) : null;
     activeRunToken += 1;
+    stopElapsedTimer();
     activeTraceSession = null;
     panel.stopAutoplay();
     setRunning(false);
+    if (engineBadge) {
+      engineBadge.dataset.engine = "stopped";
+      engineBadge.textContent = stoppedSec ? `stopped \u00b7 ${stoppedSec}s` : "stopped";
+      engineBadge.hidden = false;
+    }
     try {
       const { kernel } = await import("./spacelang-kernel.js");
       kernel.abort();
@@ -1317,7 +1353,7 @@ if (page === "editor") {
     void closeActiveSession();
     panel.setTrace([], "");
     setRunning(true);
-    traceCode.textContent = "Running\u2026";
+    startElapsedTimer("Running", traceCode);
     let result;
     try {
       const { kernel } = await import("./spacelang-kernel.js");
@@ -1326,6 +1362,7 @@ if (page === "editor") {
       result = { ok: false, output: "", error: error?.message || String(error) };
     }
     if (token !== activeRunToken) return null;
+    stopElapsedTimer();
     setRunning(false);
     markTracedPane(name);
     updateEngineBadge(result, result.steps ? `${result.steps.toLocaleString()} steps` : "");
@@ -1370,7 +1407,7 @@ if (page === "editor") {
     panel.stopAutoplay();
     void closeActiveSession();
     setRunning(true);
-    traceCode.textContent = "Tracing\u2026";
+    startElapsedTimer("Tracing", traceCode);
     let session;
     try {
       const { kernel } = await import("./spacelang-kernel.js");
@@ -1379,6 +1416,7 @@ if (page === "editor") {
       session = { ok: false, totalSteps: 0, error: error?.message || String(error) };
     }
     if (token !== activeRunToken) return null;
+    stopElapsedTimer();
     setRunning(false);
     updateEngineBadge(
       session,

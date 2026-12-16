@@ -4,11 +4,11 @@
  *
  * Supports both legacy in-memory trace arrays (`setTrace`, used by `/editor`
  * and `/visualize`) and O(1)-memory streaming trace sessions (`setTraceSession`,
- * used by `/studio` up to 314,159+ steps with LRU caching and latest-request-wins
- * slider coalescing).
+ * used by `/studio` up to 3,141,592+ steps with 512-entry LRU caching,
+ * 32-step backward prefetch ingestion, and latest-request-wins slider coalescing).
  */
 
-const STEP_CACHE_LIMIT = 128;
+const STEP_CACHE_LIMIT = 512;
 const PANEL_MIN_HEIGHT = 72;
 
 export class TracePanel {
@@ -31,12 +31,28 @@ export class TracePanel {
     this.stepIndex = 0;
     this.autoplayTimer = null;
     this._autoplayActive = false;
+    this._lastAutoplayStepAt = 0;
     this.slider = root.querySelector("#step-slider");
     this.label = root.querySelector("#step-label");
     this.autoplayButton = root.querySelector("#autoplay-button");
     this.autoplaySpeed = root.querySelector("#autoplay-speed");
     this.autoplaySpeedLabel = root.querySelector("#autoplay-speed-label");
     this.syncSlider();
+    this.syncSpeedLabel();
+  }
+
+  _autoplayIntervalMs() {
+    if (!this.autoplaySpeed) return 1000;
+    const raw = Number.isFinite(this.autoplaySpeed.valueAsNumber)
+      ? this.autoplaySpeed.valueAsNumber
+      : Number(this.autoplaySpeed.value);
+    return Number.isFinite(raw) && raw > 0 ? raw : 1000;
+  }
+
+  syncSpeedLabel() {
+    if (!this.autoplaySpeed || !this.autoplaySpeedLabel) return;
+    const seconds = this._autoplayIntervalMs() / 1000;
+    this.autoplaySpeedLabel.textContent = `${seconds.toFixed(2)} s / step`;
   }
 
   setTrace(trace, sourceText) {
@@ -265,6 +281,13 @@ export class TracePanel {
     if (this.session !== activeSession) return null;
 
     if (reply?.ok && reply.step) {
+      if (Array.isArray(reply.prefetch)) {
+        for (const prefetched of reply.prefetch) {
+          if (prefetched && Number.isInteger(prefetched.step)) {
+            this._cachePut(prefetched.step, prefetched);
+          }
+        }
+      }
       this._cachePut(target, reply.step);
       if (seq === this.renderSeq) {
         this._renderStepObject(reply.step);
@@ -327,14 +350,28 @@ export class TracePanel {
     this.root.querySelector('[data-step="forward"]')?.addEventListener("click", () => void this.render(this.stepIndex + 1));
     this.root.querySelector('[data-step="last"]')?.addEventListener("click", () => void this.render(this.totalSteps - 1));
     this.slider?.addEventListener("input", () => void this.render(Number(this.slider.value)));
+    this.slider?.addEventListener("change", () => {
+      const target = Number(this.slider.value);
+      if (target !== this.stepIndex) void this.render(target);
+    });
     this.autoplayButton?.addEventListener("click", () => {
       if (!this._autoplayActive) this.startAutoplay();
       else this.stopAutoplay();
     });
-    this.autoplaySpeed?.addEventListener("input", () => {
-      const seconds = Number(this.autoplaySpeed.value) / 1000;
-      this.autoplaySpeedLabel.textContent = `${seconds.toFixed(2)} s / step`;
-    });
+    const handleSpeedChange = () => {
+      this.syncSpeedLabel();
+      if (this._autoplayActive && this.autoplayTimer !== null) {
+        const elapsed = performance.now() - this._lastAutoplayStepAt;
+        const remaining = Math.max(0, this._autoplayIntervalMs() - elapsed);
+        clearTimeout(this.autoplayTimer);
+        this.autoplayTimer = null;
+        this.scheduleAutoplayStep(remaining);
+      }
+    };
+    this.autoplaySpeed?.addEventListener("input", handleSpeedChange);
+    this.autoplaySpeed?.addEventListener("change", handleSpeedChange);
+    this.syncSpeedLabel();
+    window.addEventListener("pageshow", () => this.syncSpeedLabel());
     this.bindPanelResizers();
     this.bindPanelReordering();
   }
@@ -343,6 +380,7 @@ export class TracePanel {
     if (!this.autoplayButton) return;
     if (this.stepIndex >= this.totalSteps - 1) return;
     this._autoplayActive = true;
+    this._lastAutoplayStepAt = performance.now();
     this.autoplayButton.textContent = "⏸";
     this.autoplayButton.setAttribute("aria-label", "Stop autoplay");
     this.autoplayButton.title = "Stop autoplay";
@@ -350,8 +388,8 @@ export class TracePanel {
     this.scheduleAutoplayStep();
   }
 
-  scheduleAutoplayStep() {
-    const interval = Number(this.autoplaySpeed.value);
+  scheduleAutoplayStep(delayOverride = null) {
+    const interval = delayOverride === null ? this._autoplayIntervalMs() : Math.max(0, delayOverride);
     this.autoplayTimer = setTimeout(async () => {
       this.autoplayTimer = null;
       if (!this._autoplayActive) return;
@@ -360,6 +398,7 @@ export class TracePanel {
         return;
       }
       await this.render(this.stepIndex + 1);
+      this._lastAutoplayStepAt = performance.now();
       if (this._autoplayActive && this.stepIndex < this.totalSteps - 1) {
         this.scheduleAutoplayStep();
       } else {

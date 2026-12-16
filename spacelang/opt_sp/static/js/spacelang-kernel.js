@@ -6,8 +6,9 @@
  * environments without WebAssembly assets.
  */
 
-export const DEFAULT_RUN_MAX_STEPS = 31_415_926;
-export const DEFAULT_TRACE_MAX_STEPS = 314_159;
+export const DEFAULT_RUN_MAX_STEPS = 1_618_033_988;
+export const DEFAULT_TRACE_MAX_STEPS = 3_141_592;
+export const DEFAULT_PYODIDE_TRACE_MAX_STEPS = 314_159;
 
 class WorkerChannel {
   constructor(scriptUrl) {
@@ -288,6 +289,7 @@ export const kernel = {
    */
   async openTraceSession(code, mode, { maxSteps = DEFAULT_TRACE_MAX_STEPS, rngSeed = makeRngSeed() } = {}) {
     const started = performance.now();
+    const pyMaxSteps = Math.min(maxSteps, DEFAULT_PYODIDE_TRACE_MAX_STEPS);
     let res;
     if (mode === "python" || mode === "py") {
       const compiled = await compilePyFast(code);
@@ -298,6 +300,7 @@ export const kernel = {
           sessionId: 0,
           totalSteps: 0,
           truncated: false,
+          maxStepsCap: maxSteps,
           firstStep: null,
           output: "",
           terminalError: null,
@@ -311,24 +314,33 @@ export const kernel = {
       res = await runWithFallback(
         "trace_open",
         { source: spasm, mode: "asm", maxSteps, rngSeed },
-        { source: code, mode: "python", maxSteps, rngSeed },
+        { source: code, mode: "python", maxSteps: pyMaxSteps, rngSeed },
       );
     } else {
       const normMode = mode === "sp" ? "sp" : "asm";
-      res = await runWithFallback("trace_open", { source: code, mode: normMode, maxSteps, rngSeed });
+      res = await runWithFallback(
+        "trace_open",
+        { source: code, mode: normMode, maxSteps, rngSeed },
+        { source: code, mode: normMode, maxSteps: pyMaxSteps, rngSeed },
+      );
     }
+    const engine = res.engine ?? activeEngine;
+    const maxStepsCap = Number.isFinite(res.max_steps_cap)
+      ? res.max_steps_cap
+      : (engine === "pyodide" ? pyMaxSteps : maxSteps);
     return {
       ok: Boolean(res.ok),
       aborted: Boolean(res.aborted),
       sessionId: res.session_id ?? 0,
       totalSteps: res.total_steps ?? 0,
       truncated: Boolean(res.truncated),
+      maxStepsCap,
       firstStep: res.first_step ?? null,
       output: res.output ?? "",
       terminalError: res.terminal_error ?? null,
       error: res.error ?? null,
       elapsed_ms: performance.now() - started,
-      engine: res.engine ?? activeEngine,
+      engine,
       fallback_reason: res.fallback_reason ?? null,
     };
   },

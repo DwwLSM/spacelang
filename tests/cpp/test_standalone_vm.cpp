@@ -190,34 +190,44 @@ TEST(StandaloneVMTest, StreamingTraceSessionDeterminismCyclesAndPiLimit) {
     const std::string s5_fwd = sp::vm_trace_step_json(sid, 5);
     const std::string s12_fwd = sp::vm_trace_step_json(sid, 12);
     const std::string s17_fwd = sp::vm_trace_step_json(sid, 17);
-    // Scrub backward and forward repeatedly -> must be 100% byte-identical!
+    // Scrub backward and forward repeatedly -> step payloads must be 100% byte-identical,
+    // and backward replays must populate the 32-step prefetch window!
     const std::string s5_back = sp::vm_trace_step_json(sid, 5);
     const std::string s17_again = sp::vm_trace_step_json(sid, 17);
     const std::string s12_back = sp::vm_trace_step_json(sid, 12);
 
-    EXPECT_EQ(s5_fwd, s5_back);
-    EXPECT_EQ(s12_fwd, s12_back);
-    EXPECT_EQ(s17_fwd, s17_again);
+    auto extract_step = [](const std::string& resp) -> std::string {
+        const auto a = resp.find("\"step\":");
+        const auto b = resp.find(",\"prefetch\":");
+        return (a != std::string::npos && b != std::string::npos && b > a) ? resp.substr(a, b - a) : resp;
+    };
+    EXPECT_EQ(extract_step(s5_fwd), extract_step(s5_back));
+    EXPECT_EQ(extract_step(s12_fwd), extract_step(s12_back));
+    EXPECT_EQ(extract_step(s17_fwd), extract_step(s17_again));
+    // Backward seek to step 5 prefetches steps 0..4 in the same replay pass.
+    EXPECT_NE(s5_back.find("\"prefetch\":[{\"step\":0"), std::string::npos);
+    EXPECT_NE(s5_back.find("\"step\":4"), std::string::npos);
     // Canonical heap ref ID is deterministic ("1") and self-referential ("refs":["1"]).
     EXPECT_NE(s17_fwd.find("\"ref\":\"1\""), std::string::npos);
     EXPECT_NE(s17_fwd.find("\"refs\":[\"1\"]"), std::string::npos);
     EXPECT_EQ(sp::vm_trace_close_json(), "{\"ok\":true}");
 
-    // 2. Pi-scale 314,159-step infinite loop session truncates cleanly at exactly 314,159 steps
-    //    and supports instant forward/backward seeking.
+    // 2. Pi-scale 3,141,592-step infinite loop session truncates cleanly at exactly 3,141,592 steps
+    //    and supports fast forward/backward seeking with 32-step backward prefetch.
     const std::string inf_asm = ".label loop\nJMP loop\nHALT\n";
     const std::string pi_open = sp::vm_trace_open_json(inf_asm, "asm", 0ULL, 1ULL);
     EXPECT_NE(pi_open.find("\"ok\":true"), std::string::npos);
-    EXPECT_NE(pi_open.find("\"total_steps\":314159"), std::string::npos);
+    EXPECT_NE(pi_open.find("\"total_steps\":3141592"), std::string::npos);
     EXPECT_NE(pi_open.find("\"truncated\":true"), std::string::npos);
     const auto sid2_pos = pi_open.find("\"session_id\":");
     EXPECT_NE(sid2_pos, std::string::npos);
     if (sid2_pos == std::string::npos) return;
     const std::uint64_t sid2 = std::stoull(pi_open.substr(sid2_pos + 13));
-    const std::string last_step = sp::vm_trace_step_json(sid2, 314158);
-    EXPECT_NE(last_step.find("\"step\":314158"), std::string::npos);
-    const std::string back_step = sp::vm_trace_step_json(sid2, 7);
-    EXPECT_NE(back_step.find("\"step\":7"), std::string::npos);
+    const std::string last_step = sp::vm_trace_step_json(sid2, 3141591);
+    EXPECT_NE(last_step.find("\"step\":3141591"), std::string::npos);
+    const std::string back_step = sp::vm_trace_step_json(sid2, 50);
+    EXPECT_NE(back_step.find("\"step\":50"), std::string::npos);
+    EXPECT_NE(back_step.find("\"step\":19"), std::string::npos);  // 50 - 31 == 19 prefetched!
     EXPECT_EQ(sp::vm_trace_close_json(), "{\"ok\":true}");
 
     // 3. Uncaught error records the failing step so user can inspect exact crash site.
