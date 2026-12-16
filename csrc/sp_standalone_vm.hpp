@@ -35,6 +35,7 @@
 #include <cctype>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -58,8 +59,12 @@ struct UnsupportedFeatureSignal : std::runtime_error {
         : std::runtime_error(msg), reason(std::move(r)) {}
 };
 
+inline constexpr std::uint64_t DEFAULT_RUN_MAX_STEPS = 31'415'926ULL;
+inline constexpr std::uint64_t DEFAULT_TRACE_MAX_STEPS = 314'159ULL;
+inline constexpr std::uint64_t DEFAULT_SESSION_RNG_SEED = 0x5A17C0DECAFEBABEULL;
+
 struct VmConfig {
-    std::uint64_t max_steps = 10'000'000ULL;
+    std::uint64_t max_steps = DEFAULT_RUN_MAX_STEPS;
     std::size_t max_call_depth = 1000;
     std::size_t max_stack_depth = 16384;
     std::size_t max_int_bits = 1'048'576;
@@ -533,9 +538,18 @@ inline bool is_trace_heap_object(const Value& v) noexcept {
     }
 }
 
-inline std::string trace_ref_id(const Value& v) {
-    return std::to_string(reinterpret_cast<std::uintptr_t>(v.num.obj));
-}
+struct CanonicalRefMap {
+    std::unordered_map<const void*, std::string> ids;
+    std::uint64_t next_id = 1;
+
+    const std::string& id_for(const Value& v) {
+        const void* ptr = v.num.obj;
+        auto it = ids.find(ptr);
+        if (it != ids.end()) return it->second;
+        auto [ins_it, _] = ids.emplace(ptr, std::to_string(next_id++));
+        return ins_it->second;
+    }
+};
 
 inline std::string truncate_trace_str(const std::string& s, std::size_t max_bytes = 200) {
     if (s.size() <= max_bytes) return s;
@@ -704,14 +718,14 @@ inline void trace_children(const Value& v, std::vector<Value>& out) {
     }
 }
 
-inline void write_trace_value_json(JsonWriter& jw, const Value& v) {
+inline void write_trace_value_json(JsonWriter& jw, const Value& v, CanonicalRefMap& refs) {
     jw.raw("{\"type\":");
     jw.str_val(trace_type_name(v));
     jw.raw(",\"repr\":");
     jw.str_val(trace_repr(v));
     jw.raw(",\"ref\":");
     if (is_trace_heap_object(v)) {
-        jw.str_val(trace_ref_id(v));
+        jw.str_val(refs.id_for(v));
     } else {
         jw.null_val();
     }
@@ -766,6 +780,55 @@ public:
         : program(prog), config(cfg), trace_jw(0) {
         stack.reserve(256);
         call_stack.reserve(64);
+    }
+
+    enum class StepStatus : std::uint8_t {
+        Continue = 0,
+        Halted = 1,
+        UncaughtError = 2,
+        EndOfProgram = 3,
+    };
+
+    bool halted_state = false;
+    std::string uncaught_error;
+
+    StepStatus step_one(std::uint64_t step_num, std::string* out_buf, JsonWriter* emit_jw) {
+        output_buf = out_buf;
+        if (halted_state || ip >= program.instrs.size()) {
+            return StepStatus::EndOfProgram;
+        }
+        ++steps;
+        const std::size_t exec_ip = ip;
+        const IrInstr& ins = program.instrs[exec_ip];
+        try {
+            const bool did_halt = execute_one_opcode(exec_ip, ins);
+            if (emit_jw != nullptr) {
+                write_step_json(*emit_jw, step_num, exec_ip, ins, nullptr);
+            }
+            if (did_halt) {
+                halted_state = true;
+                return StepStatus::Halted;
+            }
+            return StepStatus::Continue;
+        } catch (const ExitSignal& sig) {
+            return_value = Value::from_int(sig.code);
+            if (emit_jw != nullptr) {
+                write_step_json(*emit_jw, step_num, exec_ip, ins, nullptr);
+            }
+            halted_state = true;
+            return StepStatus::Halted;
+        } catch (const Error& err) {
+            if (emit_jw != nullptr) {
+                write_step_json(*emit_jw, step_num, exec_ip, ins, &err);
+            }
+            if (try_stack.empty()) {
+                uncaught_error = err.what();
+                halted_state = true;
+                return StepStatus::UncaughtError;
+            }
+            raise_error(err.kind, err.what());
+            return StepStatus::Continue;
+        }
     }
 
     Value run_fast(std::string* out_buf = nullptr) {
@@ -1227,40 +1290,90 @@ private:
         ip = end_ip;
     }
 
-    void record_trace_step(std::size_t exec_ip, const IrInstr& ins, const Error* err) {
-        if (trace_count > 0) trace_jw.ch(',');
-        trace_jw.raw("{\"step\":");
-        trace_jw.uint_val(trace_count);
-        trace_jw.raw(",\"ip\":");
-        trace_jw.uint_val(exec_ip);
-        trace_jw.raw(",\"opcode\":");
-        trace_jw.str_val(kIrOpcodeTable[static_cast<std::uint8_t>(ins.op)].name);
-        trace_jw.raw(",\"arg\":");
-        if (ins.op == IrOp::PUSH_STR) {
-            trace_jw.uint_val(utf8_codepoint_len(ins.str_payload));
-        } else if (ins.has_big_int) {
-            trace_jw.raw(ins.big_int.to_decimal_str());
-        } else if (!ins.args.empty()) {
-            trace_jw.int_val(ins.args[0]);
-        } else {
-            trace_jw.null_val();
-        }
-        trace_jw.raw(",\"source_line\":");
-        if (ins.line > 0) trace_jw.int_val(ins.line);
-        else trace_jw.null_val();
+    void write_step_json(
+        JsonWriter& jw,
+        std::uint64_t step_num,
+        std::size_t exec_ip,
+        const IrInstr& ins,
+        const Error* err
+    ) {
+        // Assign canonical deterministic heap ref IDs ("1", "2", ...) via BFS
+        // starting from globals -> call_stack locals/cells -> operand_stack.
+        // Zero dependence on raw heap addresses guarantees 100% identical ref IDs
+        // across forward/backward deterministic replays without touching aot_runtime_standalone.hpp.
+        constexpr std::size_t kMaxHeap = 256;
+        detail::CanonicalRefMap refs;
+        std::vector<Value> heap_order;
+        if (config.include_heap) {
+            std::unordered_set<const void*> enqueued;
+            std::vector<Value> queue;
+            queue.reserve(globals_list.size() + stack.size() + 32);
+            auto enqueue_val = [&](const Value& v) {
+                if (!detail::is_trace_heap_object(v)) return;
+                if (enqueued.size() >= kMaxHeap) return;
+                if (enqueued.insert(v.num.obj).second) {
+                    (void)refs.id_for(v);
+                    queue.push_back(v);
+                }
+            };
+            for (const auto& kv : globals_list) enqueue_val(kv.second);
+            for (const auto& f : call_stack) {
+                for (std::size_t li = 0; li < f.locals.size(); ++li) {
+                    if (li >= f.initialized.size() || !f.initialized[li]) continue;
+                    const Value& lv = f.locals[li];
+                    if (lv.tag == Tag::Cell) {
+                        const auto& c = as_cell(lv);
+                        if (c.initialized) enqueue_val(c.value);
+                    }
+                    enqueue_val(lv);
+                }
+                for (const auto& cv : f.closure_cells) enqueue_val(cv);
+            }
+            for (const auto& v : stack) enqueue_val(v);
 
-        trace_jw.raw(",\"operand_stack\":[");
-        for (std::size_t i = 0; i < stack.size(); ++i) {
-            if (i > 0) trace_jw.ch(',');
-            detail::write_trace_value_json(trace_jw, stack[i]);
+            std::vector<Value> children;
+            for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+                const Value cur = queue[qi];
+                heap_order.push_back(cur);
+                if (enqueued.size() >= kMaxHeap) continue;
+                children.clear();
+                detail::trace_children(cur, children);
+                for (const auto& ch : children) enqueue_val(ch);
+            }
         }
-        trace_jw.raw("],\"call_stack\":[");
+
+        jw.raw("{\"step\":");
+        jw.uint_val(step_num);
+        jw.raw(",\"ip\":");
+        jw.uint_val(exec_ip);
+        jw.raw(",\"opcode\":");
+        jw.str_val(kIrOpcodeTable[static_cast<std::uint8_t>(ins.op)].name);
+        jw.raw(",\"arg\":");
+        if (ins.op == IrOp::PUSH_STR) {
+            jw.uint_val(utf8_codepoint_len(ins.str_payload));
+        } else if (ins.has_big_int) {
+            jw.raw(ins.big_int.to_decimal_str());
+        } else if (!ins.args.empty()) {
+            jw.int_val(ins.args[0]);
+        } else {
+            jw.null_val();
+        }
+        jw.raw(",\"source_line\":");
+        if (ins.line > 0) jw.int_val(ins.line);
+        else jw.null_val();
+
+        jw.raw(",\"operand_stack\":[");
+        for (std::size_t i = 0; i < stack.size(); ++i) {
+            if (i > 0) jw.ch(',');
+            detail::write_trace_value_json(jw, stack[i], refs);
+        }
+        jw.raw("],\"call_stack\":[");
         for (std::size_t fi = 0; fi < call_stack.size(); ++fi) {
-            if (fi > 0) trace_jw.ch(',');
+            if (fi > 0) jw.ch(',');
             const auto& f = call_stack[fi];
-            trace_jw.raw("{\"func\":");
-            trace_jw.str_val("func_" + std::to_string(f.func_id));
-            trace_jw.raw(",\"locals\":{");
+            jw.raw("{\"func\":");
+            jw.str_val("func_" + std::to_string(f.func_id));
+            jw.raw(",\"locals\":{");
             bool first_loc = true;
             for (std::size_t li = 0; li < f.locals.size(); ++li) {
                 if (li >= f.initialized.size() || !f.initialized[li]) continue;
@@ -1270,96 +1383,68 @@ private:
                     if (!c.initialized) continue;
                     pv = &c.value;
                 }
-                if (!first_loc) trace_jw.ch(',');
+                if (!first_loc) jw.ch(',');
                 first_loc = false;
-                trace_jw.key("local_" + std::to_string(li));
-                detail::write_trace_value_json(trace_jw, *pv);
+                jw.key("local_" + std::to_string(li));
+                detail::write_trace_value_json(jw, *pv, refs);
             }
-            trace_jw.raw("}}");
+            jw.raw("}}");
         }
-        trace_jw.raw("],\"globals\":{");
+        jw.raw("],\"globals\":{");
         for (std::size_t gi = 0; gi < globals_list.size(); ++gi) {
-            if (gi > 0) trace_jw.ch(',');
-            trace_jw.key(globals_list[gi].first);
-            detail::write_trace_value_json(trace_jw, globals_list[gi].second);
+            if (gi > 0) jw.ch(',');
+            jw.key(globals_list[gi].first);
+            detail::write_trace_value_json(jw, globals_list[gi].second, refs);
         }
-        trace_jw.raw("},\"heap\":{");
+        jw.raw("},\"heap\":{");
         if (config.include_heap) {
-            constexpr std::size_t kMaxHeap = 256;
-            std::vector<Value> pending;
-            pending.reserve(stack.size() + globals_list.size() + 32);
-            for (const auto& v : stack) pending.push_back(v);
-            for (const auto& kv : globals_list) pending.push_back(kv.second);
-            for (const auto& f : call_stack) {
-                for (const auto& lv : f.locals) pending.push_back(lv);
-                for (const auto& cv : f.closure_cells) pending.push_back(cv);
-            }
-            std::unordered_set<std::string> visited;
             bool first_heap = true;
             std::vector<Value> children;
-            while (!pending.empty() && visited.size() < kMaxHeap) {
-                Value cur = std::move(pending.back());
-                pending.pop_back();
-                if (!detail::is_trace_heap_object(cur)) continue;
-                std::string ref = detail::trace_ref_id(cur);
-                if (!visited.insert(ref).second) continue;
-
+            for (const Value& cur : heap_order) {
+                const std::string& ref = refs.id_for(cur);
                 children.clear();
                 detail::trace_children(cur, children);
                 std::set<std::string> child_refs;
                 for (const auto& ch : children) {
                     if (detail::is_trace_heap_object(ch)) {
-                        child_refs.insert(detail::trace_ref_id(ch));
+                        child_refs.insert(refs.id_for(ch));
                     }
                 }
-                if (!first_heap) trace_jw.ch(',');
+                if (!first_heap) jw.ch(',');
                 first_heap = false;
-                trace_jw.key(ref);
-                trace_jw.raw("{\"type\":");
-                trace_jw.str_val(detail::trace_type_name(cur));
-                trace_jw.raw(",\"repr\":");
-                trace_jw.str_val(detail::trace_repr(cur));
-                trace_jw.raw(",\"refs\":[");
+                jw.key(ref);
+                jw.raw("{\"type\":");
+                jw.str_val(detail::trace_type_name(cur));
+                jw.raw(",\"repr\":");
+                jw.str_val(detail::trace_repr(cur));
+                jw.raw(",\"refs\":[");
                 bool first_ref = true;
                 for (const auto& r : child_refs) {
-                    if (!first_ref) trace_jw.ch(',');
+                    if (!first_ref) jw.ch(',');
                     first_ref = false;
-                    trace_jw.str_val(r);
+                    jw.str_val(r);
                 }
-                trace_jw.raw("]}");
-                if (visited.size() < kMaxHeap) {
-                    for (auto& ch : children) pending.push_back(std::move(ch));
-                }
+                jw.raw("]}");
             }
         }
-        trace_jw.raw("},\"output\":");
-        trace_jw.str_val(output_buf != nullptr ? *output_buf : std::string_view{});
-        trace_jw.raw(",\"error\":");
-        if (err != nullptr) trace_jw.str_val(err->what());
-        else trace_jw.null_val();
-        trace_jw.ch('}');
+        jw.raw("},\"output\":");
+        jw.str_val(output_buf != nullptr ? *output_buf : std::string_view{});
+        jw.raw(",\"error\":");
+        if (err != nullptr) jw.str_val(err->what());
+        else jw.null_val();
+        jw.ch('}');
+    }
+
+    void record_trace_step(std::size_t exec_ip, const IrInstr& ins, const Error* err) {
+        if (trace_count > 0) trace_jw.ch(',');
+        write_step_json(trace_jw, trace_count, exec_ip, ins, err);
         ++trace_count;
     }
 
-    template <bool Traced>
-    void execute() {
+    bool execute_one_opcode(std::size_t exec_ip, const IrInstr& ins) {
         const std::size_t n_instrs = program.instrs.size();
-        while (ip < n_instrs) {
-            if (config.max_steps > 0 && steps >= config.max_steps) {
-                if constexpr (Traced) {
-                    truncated = true;
-                    return;
-                } else {
-                    throw Error(ErrorKind::RuntimeError, "StepLimitError: execution exceeded max_steps (" + std::to_string(config.max_steps) + ")");
-                }
-            }
-            ++steps;
-            const std::size_t exec_ip = ip;
-            const IrInstr& ins = program.instrs[exec_ip];
-            bool halted = false;
-
-            try {
-                switch (ins.op) {
+        bool halted = false;
+        switch (ins.op) {
                     case IrOp::NOP:
                         ip += 1;
                         break;
@@ -1970,6 +2055,27 @@ private:
                         break;
                     }
                 }
+        return halted;
+    }
+
+    template <bool Traced>
+    void execute() {
+        const std::size_t n_instrs = program.instrs.size();
+        while (ip < n_instrs) {
+            if (config.max_steps > 0 && steps >= config.max_steps) {
+                if constexpr (Traced) {
+                    truncated = true;
+                    return;
+                } else {
+                    throw Error(ErrorKind::RuntimeError, "StepLimitError: execution exceeded max_steps (" + std::to_string(config.max_steps) + ")");
+                }
+            }
+            ++steps;
+            const std::size_t exec_ip = ip;
+            const IrInstr& ins = program.instrs[exec_ip];
+            bool halted = false;
+            try {
+                halted = execute_one_opcode(exec_ip, ins);
             } catch (const Error& err) {
                 if constexpr (Traced) {
                     record_trace_step(exec_ip, ins, &err);
@@ -1980,7 +2086,6 @@ private:
                 raise_error(err.kind, err.what());
                 continue;
             }
-
             if constexpr (Traced) {
                 record_trace_step(exec_ip, ins, nullptr);
             }
@@ -1988,6 +2093,90 @@ private:
         }
     }
 };
+
+// ------------------------------------------------------------------ On-Demand Trace Session
+// Keeps a single live forward cursor + deterministic step-0 replay inside the
+// Worker/VM so main-thread memory stays O(1) up to 314,159+ steps.
+
+namespace detail {
+
+struct TraceSessionState {
+    std::uint64_t session_id = 0;
+    IrProgram program;
+    VmConfig config;
+    std::uint64_t rng_seed = DEFAULT_SESSION_RNG_SEED;
+    std::uint64_t total_steps = 0;
+    bool truncated = false;
+    std::string final_output;
+    std::string terminal_error;
+
+    std::unique_ptr<StandaloneVM> cursor_vm;
+    std::string cursor_output;
+    std::int64_t cursor_step = -1;
+    std::string cached_step_json;
+};
+
+inline std::unique_ptr<TraceSessionState>& active_trace_session() noexcept {
+    static thread_local std::unique_ptr<TraceSessionState> session;
+    return session;
+}
+
+inline std::uint64_t next_trace_session_id() noexcept {
+    static thread_local std::uint64_t counter = 0;
+    return ++counter;
+}
+
+inline void close_active_trace_session() noexcept {
+    auto& slot = active_trace_session();
+    if (slot) {
+        slot->cursor_vm.reset();
+        slot.reset();
+        break_all_cycles();
+    }
+}
+
+inline void reset_session_cursor(TraceSessionState& s) {
+    s.cursor_vm.reset();
+    break_all_cycles();
+    s.cursor_output.clear();
+    s.cursor_step = -1;
+    s.cached_step_json.clear();
+    default_random_rng().reseed(s.rng_seed);
+    s.cursor_vm = std::make_unique<StandaloneVM>(s.program, s.config);
+}
+
+inline void advance_session_to(TraceSessionState& s, std::uint64_t target_step) {
+    if (s.cursor_step == static_cast<std::int64_t>(target_step) && !s.cached_step_json.empty()) {
+        return;
+    }
+    if (!s.cursor_vm || static_cast<std::int64_t>(target_step) < s.cursor_step) {
+        reset_session_cursor(s);
+    }
+    BigIntLimitsGuard bi_guard(s.config.max_int_bits, s.config.max_str_digits);
+    StdoutCaptureGuard io_guard(&s.cursor_output, s.config.max_output_chars);
+
+    while (s.cursor_step < static_cast<std::int64_t>(target_step)) {
+        const std::uint64_t next_idx = static_cast<std::uint64_t>(s.cursor_step + 1);
+        const bool is_target = (next_idx == target_step);
+        JsonWriter step_jw(is_target ? 512 : 0);
+        const auto status = s.cursor_vm->step_one(
+            next_idx, &s.cursor_output, is_target ? &step_jw : nullptr
+        );
+        if (status == StandaloneVM::StepStatus::EndOfProgram) {
+            throw Error(ErrorKind::IndexError, "trace step index out of range");
+        }
+        s.cursor_step = static_cast<std::int64_t>(next_idx);
+        if (is_target) {
+            s.cached_step_json = step_jw.take();
+            break;
+        }
+        if (status == StandaloneVM::StepStatus::Halted || status == StandaloneVM::StepStatus::UncaughtError) {
+            throw Error(ErrorKind::IndexError, "trace step index out of range");
+        }
+    }
+}
+
+}  // namespace detail
 
 // ------------------------------------------------------------------ High-Level JSON APIs
 // Shared identically by native CLI probe (`tests/cpp/spvm_probe.cpp`) and Emscripten Wasm (`wasm/spvm_wasm.cpp`).
@@ -1998,14 +2187,146 @@ inline IrProgram parse_source_for_mode(std::string_view source, std::string_view
     throw UnsupportedFeatureSignal("unsupported_mode:" + std::string(mode), "mode '" + std::string(mode) + "' requires Python compiler");
 }
 
+inline std::string vm_trace_open_json(
+    std::string_view source,
+    std::string_view mode,
+    std::uint64_t max_steps = DEFAULT_TRACE_MAX_STEPS,
+    std::uint64_t rng_seed = 0ULL
+) {
+    detail::close_active_trace_session();
+    const std::uint64_t eff_max_steps = (max_steps == 0ULL) ? DEFAULT_TRACE_MAX_STEPS : max_steps;
+    const std::uint64_t eff_seed = (rng_seed == 0ULL) ? DEFAULT_SESSION_RNG_SEED : rng_seed;
+
+    JsonWriter jw(1024);
+    try {
+        auto session = std::make_unique<detail::TraceSessionState>();
+        session->session_id = detail::next_trace_session_id();
+        session->config.max_steps = eff_max_steps;
+        session->rng_seed = eff_seed;
+        session->program = parse_source_for_mode(source, mode);
+
+        // Pass 1: Fast zero-JSON counting run with deterministic RNG seed.
+        {
+            RuntimeGuard count_guard;
+            BigIntLimitsGuard bi_guard(session->config.max_int_bits, session->config.max_str_digits);
+            StdoutCaptureGuard io_guard(&session->final_output, session->config.max_output_chars);
+            default_random_rng().reseed(session->rng_seed);
+            StandaloneVM counter(session->program, session->config);
+            std::uint64_t count = 0;
+            while (count < eff_max_steps) {
+                const auto st = counter.step_one(count, &session->final_output, nullptr);
+                if (st == StandaloneVM::StepStatus::EndOfProgram) {
+                    break;
+                }
+                ++count;
+                if (st == StandaloneVM::StepStatus::Halted) {
+                    break;
+                }
+                if (st == StandaloneVM::StepStatus::UncaughtError) {
+                    session->terminal_error = counter.uncaught_error;
+                    break;
+                }
+            }
+            if (count == eff_max_steps && !counter.halted_state && counter.ip < session->program.instrs.size()) {
+                session->truncated = true;
+            }
+            session->total_steps = count;
+        }
+
+        // Pass 2: Initialize persistent cursor at step 0 (if program has >= 1 step).
+        std::string first_step_json;
+        if (session->total_steps > 0) {
+            detail::advance_session_to(*session, 0);
+            first_step_json = session->cached_step_json;
+        }
+
+        const std::uint64_t sid = session->session_id;
+        const std::uint64_t total = session->total_steps;
+        const bool trunc = session->truncated;
+        const std::string out_copy = session->final_output;
+        const std::string term_err = session->terminal_error;
+        detail::active_trace_session() = std::move(session);
+
+        jw.raw("{\"ok\":true,\"session_id\":");
+        jw.uint_val(sid);
+        jw.raw(",\"total_steps\":");
+        jw.uint_val(total);
+        jw.raw(",\"truncated\":");
+        jw.bool_val(trunc);
+        jw.raw(",\"first_step\":");
+        if (!first_step_json.empty()) jw.raw(first_step_json);
+        else jw.null_val();
+        jw.raw(",\"output\":");
+        jw.str_val(out_copy);
+        jw.raw(",\"terminal_error\":");
+        if (!term_err.empty()) jw.str_val(term_err);
+        else jw.null_val();
+        jw.raw(",\"error\":null,\"fallback_reason\":null}");
+        return jw.take();
+    } catch (const LegacyV0Signal& sig) {
+        detail::close_active_trace_session();
+        jw.raw("{\"ok\":false,\"session_id\":0,\"total_steps\":0,\"truncated\":false,\"first_step\":null,\"output\":\"\",\"terminal_error\":null,\"error\":");
+        jw.str_val(sig.what());
+        jw.raw(",\"fallback_reason\":\"legacy_v0\"}");
+        return jw.take();
+    } catch (const UnsupportedFeatureSignal& sig) {
+        detail::close_active_trace_session();
+        jw.raw("{\"ok\":false,\"session_id\":0,\"total_steps\":0,\"truncated\":false,\"first_step\":null,\"output\":\"\",\"terminal_error\":null,\"error\":");
+        jw.str_val(sig.what());
+        jw.raw(",\"fallback_reason\":");
+        jw.str_val(sig.reason);
+        jw.ch('}');
+        return jw.take();
+    } catch (const std::exception& exc) {
+        detail::close_active_trace_session();
+        jw.raw("{\"ok\":false,\"session_id\":0,\"total_steps\":0,\"truncated\":false,\"first_step\":null,\"output\":\"\",\"terminal_error\":null,\"error\":");
+        jw.str_val(exc.what());
+        jw.raw(",\"fallback_reason\":null}");
+        return jw.take();
+    }
+}
+
+inline std::string vm_trace_step_json(std::uint64_t session_id, std::uint64_t step_index) {
+    JsonWriter jw(1024);
+    try {
+        auto& slot = detail::active_trace_session();
+        if (!slot || slot->session_id != session_id) {
+            throw Error(ErrorKind::RuntimeError, "trace session expired or invalid");
+        }
+        if (step_index >= slot->total_steps) {
+            throw Error(ErrorKind::IndexError, "trace step index out of range");
+        }
+        detail::advance_session_to(*slot, step_index);
+        jw.raw("{\"ok\":true,\"session_id\":");
+        jw.uint_val(session_id);
+        jw.raw(",\"step\":");
+        jw.raw(slot->cached_step_json);
+        jw.raw(",\"error\":null}");
+        return jw.take();
+    } catch (const std::exception& exc) {
+        jw.raw("{\"ok\":false,\"session_id\":");
+        jw.uint_val(session_id);
+        jw.raw(",\"step\":null,\"error\":");
+        jw.str_val(exc.what());
+        jw.ch('}');
+        return jw.take();
+    }
+}
+
+inline std::string vm_trace_close_json() {
+    detail::close_active_trace_session();
+    return "{\"ok\":true}";
+}
+
 inline std::string vm_run_json(
     std::string_view source,
     std::string_view mode,
-    std::uint64_t max_steps = 10'000'000ULL
+    std::uint64_t max_steps = DEFAULT_RUN_MAX_STEPS
 ) {
+    detail::close_active_trace_session();
     RuntimeGuard rt_guard;
     VmConfig cfg;
-    cfg.max_steps = max_steps;
+    cfg.max_steps = (max_steps == 0ULL) ? DEFAULT_RUN_MAX_STEPS : max_steps;
     BigIntLimitsGuard bi_guard(cfg.max_int_bits, cfg.max_str_digits);
     std::string out_buf;
     StdoutCaptureGuard io_guard(&out_buf, cfg.max_output_chars);
@@ -2059,11 +2380,12 @@ inline std::string vm_run_json(
 inline std::string vm_trace_json(
     std::string_view source,
     std::string_view mode,
-    std::uint64_t max_steps = 10'000ULL
+    std::uint64_t max_steps = DEFAULT_TRACE_MAX_STEPS
 ) {
+    detail::close_active_trace_session();
     RuntimeGuard rt_guard;
     VmConfig cfg;
-    cfg.max_steps = max_steps;
+    cfg.max_steps = (max_steps == 0ULL) ? DEFAULT_TRACE_MAX_STEPS : max_steps;
     BigIntLimitsGuard bi_guard(cfg.max_int_bits, cfg.max_str_digits);
     std::string out_buf;
     StdoutCaptureGuard io_guard(&out_buf, cfg.max_output_chars);
@@ -2115,7 +2437,6 @@ inline std::string vm_trace_json(
 }
 
 inline std::string vm_convert_json(std::string_view source, std::string_view src_kind) {
-    RuntimeGuard rt_guard;
     BigIntLimitsGuard bi_guard(1'048'576, 4300);
     JsonWriter jw(512);
     try {
@@ -2160,7 +2481,6 @@ inline std::string vm_convert_json(std::string_view source, std::string_view src
 }
 
 inline std::string vm_annotate_json(std::string_view spasm_src) {
-    RuntimeGuard rt_guard;
     BigIntLimitsGuard bi_guard(1'048'576, 4300);
     JsonWriter jw(512);
     try {

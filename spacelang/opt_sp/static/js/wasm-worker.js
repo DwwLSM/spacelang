@@ -1,11 +1,15 @@
 /**
  * Off-main-thread WebAssembly worker for SpaceLang's unified 49-opcode C++20 VM.
  *
- * Loads `../wasm/spacelang_vm.mjs` lazily on first request and executes
- * `run`, `trace`, `convert`, and `annotate` without blocking the UI thread.
- * Calling `worker.terminate()` from the main thread aborts infinite loops
- * instantaneously (<50 ms) with zero browser jank.
+ * Supports both one-shot execution (`run`, `trace`, `convert`, `annotate`) and
+ * O(1)-memory on-demand streaming trace sessions (`trace_open`, `trace_step`,
+ * `trace_close`) up to 314,159+ steps with deterministic PRNG and canonical
+ * heap ref IDs. Calling `worker.terminate()` from the main thread aborts any
+ * long-running or infinite loop instantaneously (<50 ms).
  */
+
+const DEFAULT_RUN_MAX_STEPS = 31_415_926;
+const DEFAULT_TRACE_MAX_STEPS = 314_159;
 
 let modulePromise = null;
 
@@ -38,14 +42,14 @@ function allocUtf8(mod, text) {
   return ptr;
 }
 
-function callJsonExport(mod, fnName, strArgs, u32Arg = null) {
+function callJsonExport(mod, fnName, strArgs = [], u32Args = []) {
   const ptrs = [];
   let resPtr = 0;
   try {
     for (const s of strArgs) {
       ptrs.push(allocUtf8(mod, s));
     }
-    const callArgs = u32Arg === null ? ptrs : [...ptrs, u32Arg >>> 0];
+    const callArgs = [...ptrs, ...u32Args.map((n) => n >>> 0)];
     resPtr = mod[fnName](...callArgs);
     if (!resPtr) {
       throw new Error(`Wasm export ${fnName} returned null (out of memory).`);
@@ -79,11 +83,26 @@ self.addEventListener("message", async (event) => {
 
     let result;
     if (cmd === "run") {
-      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0 ? msg.maxSteps : 10_000_000;
-      result = callJsonExport(mod, "_sp_run_json", [msg.source ?? "", msg.mode ?? "asm"], maxSteps);
+      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0 ? msg.maxSteps : DEFAULT_RUN_MAX_STEPS;
+      result = callJsonExport(mod, "_sp_run_json", [msg.source ?? "", msg.mode ?? "asm"], [maxSteps]);
     } else if (cmd === "trace") {
       const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0 ? msg.maxSteps : 10_000;
-      result = callJsonExport(mod, "_sp_trace_json", [msg.source ?? "", msg.mode ?? "asm"], maxSteps);
+      result = callJsonExport(mod, "_sp_trace_json", [msg.source ?? "", msg.mode ?? "asm"], [maxSteps]);
+    } else if (cmd === "trace_open") {
+      const maxSteps = Number.isFinite(msg.maxSteps) && msg.maxSteps > 0 ? msg.maxSteps : DEFAULT_TRACE_MAX_STEPS;
+      const rngSeed = Number.isFinite(msg.rngSeed) ? (msg.rngSeed >>> 0) : 0;
+      result = callJsonExport(
+        mod,
+        "_sp_trace_open_json",
+        [msg.source ?? "", msg.mode ?? "asm"],
+        [maxSteps, rngSeed],
+      );
+    } else if (cmd === "trace_step") {
+      const sessionId = Number(msg.sessionId) >>> 0;
+      const stepIndex = Number(msg.stepIndex) >>> 0;
+      result = callJsonExport(mod, "_sp_trace_step_json", [], [sessionId, stepIndex]);
+    } else if (cmd === "trace_close") {
+      result = callJsonExport(mod, "_sp_trace_close_json", [], []);
     } else if (cmd === "convert") {
       result = callJsonExport(mod, "_sp_convert_json", [msg.source ?? "", msg.src ?? "spasm"]);
     } else if (cmd === "annotate") {

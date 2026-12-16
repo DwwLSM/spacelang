@@ -17,7 +17,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..");
 const mjsPath = resolve(repoRoot, "spacelang/opt_sp/static/wasm/spacelang_vm.mjs");
 
-function callJson(mod, fnName, strArgs, u32Arg = null) {
+function callJson(mod, fnName, strArgs = [], u32Args = []) {
   const ptrs = [];
   let resPtr = 0;
   try {
@@ -28,7 +28,7 @@ function callJson(mod, fnName, strArgs, u32Arg = null) {
       mod.stringToUTF8(s, p, len);
       ptrs.push(p);
     }
-    const args = u32Arg === null ? ptrs : [...ptrs, u32Arg >>> 0];
+    const args = [...ptrs, ...u32Args.map((n) => n >>> 0)];
     resPtr = mod[fnName](...args);
     assert.ok(resPtr !== 0, `${fnName} returned null`);
     return JSON.parse(mod.UTF8ToString(resPtr));
@@ -67,7 +67,7 @@ CALL_BUILTIN 0 1
 STACK 3
 HALT
 `;
-  const bigRes = callJson(mod, "_sp_run_json", [bigAsm, "asm"], 0);
+  const bigRes = callJson(mod, "_sp_run_json", [bigAsm, "asm"], [0]);
   assert.equal(bigRes.ok, true, `bigAsm failed: ${bigRes.error}`);
   const bigLines = bigRes.output.trim().split("\n");
   assert.equal(
@@ -115,7 +115,7 @@ HALT
   const stdConv = callJson(mod, "_sp_convert_json", [stdAsm, "spasm"]);
   assert.equal(stdConv.ok, true, `convert failed: ${stdConv.error}`);
   const spText = stdConv.texts.sp;
-  const stdRun = callJson(mod, "_sp_run_json", [spText, "sp"], 0);
+  const stdRun = callJson(mod, "_sp_run_json", [spText, "sp"], [0]);
   assert.equal(stdRun.ok, true, `std .sp run failed: ${stdRun.error}`);
   assert.equal(stdRun.output, "15\n55\n你好 🚀\n");
 
@@ -149,7 +149,7 @@ CALL_BUILTIN 0 1
 STACK 3
 HALT
 `;
-  const tr = callJson(mod, "_sp_trace_json", [tryAsm, "asm"], 500);
+  const tr = callJson(mod, "_sp_trace_json", [tryAsm, "asm"], [500]);
   assert.equal(tr.ok, true, `trace failed: ${tr.error}`);
   assert.equal(tr.truncated, false);
   assert.ok(tr.trace.length > 5);
@@ -158,24 +158,69 @@ HALT
 
   // 4. Structured fallback signals (legacy v0 + import re + import os)
   const quineSp = readFileSync(resolve(repoRoot, "tests/fixtures/v0/quine.sp"), "utf8");
-  const v0Res = callJson(mod, "_sp_run_json", [quineSp, "sp"], 0);
+  const v0Res = callJson(mod, "_sp_run_json", [quineSp, "sp"], [0]);
   assert.equal(v0Res.ok, false);
   assert.equal(v0Res.fallback_reason, "legacy_v0");
 
-  const reRes = callJson(mod, "_sp_run_json", ["IMPORT 3\nHALT\n", "asm"], 0);
+  const reRes = callJson(mod, "_sp_run_json", ["IMPORT 3\nHALT\n", "asm"], [0]);
   assert.equal(reRes.ok, false);
   assert.equal(reRes.fallback_reason, "unsupported_module:re");
 
   // 5. Resource limit & trace truncation on infinite loop
   const infAsm = ".label loop\nJMP loop\nHALT\n";
-  const infRun = callJson(mod, "_sp_run_json", [infAsm, "asm"], 500);
+  const infRun = callJson(mod, "_sp_run_json", [infAsm, "asm"], [500]);
   assert.equal(infRun.ok, false);
   assert.match(infRun.error, /StepLimitError/);
 
-  const infTrace = callJson(mod, "_sp_trace_json", [infAsm, "asm"], 15);
+  const infTrace = callJson(mod, "_sp_trace_json", [infAsm, "asm"], [15]);
   assert.equal(infTrace.ok, true);
   assert.equal(infTrace.truncated, true);
   assert.equal(infTrace.trace.length, 15);
+
+  // 5b. O(1) Streaming TraceSession: 314,159 pi-limit + deterministic PRNG + canonical heap IDs
+  const sessStart = performance.now();
+  const piOpen = callJson(mod, "_sp_trace_open_json", [infAsm, "asm"], [0, 12345]);
+  const piOpenMs = performance.now() - sessStart;
+  assert.equal(piOpen.ok, true, piOpen.error);
+  assert.equal(piOpen.total_steps, 314159);
+  assert.equal(piOpen.truncated, true);
+  assert.equal(piOpen.first_step.step, 0);
+  const scrubStart = performance.now();
+  const piLast = callJson(mod, "_sp_trace_step_json", [], [piOpen.session_id, 314158]);
+  const piBack = callJson(mod, "_sp_trace_step_json", [], [piOpen.session_id, 42]);
+  const scrubMs = performance.now() - scrubStart;
+  assert.equal(piLast.ok, true);
+  assert.equal(piLast.step.step, 314158);
+  assert.equal(piBack.ok, true);
+  assert.equal(piBack.step.step, 42);
+  callJson(mod, "_sp_trace_close_json", [], []);
+
+  const detAsm = `
+.name xs=0
+.name r=1
+BUILD_LIST 0
+STORE_GLOBAL xs
+LOAD_GLOBAL xs
+LOAD_GLOBAL xs
+CALL_METHOD append 1
+STACK 3
+IMPORT 1
+PUSH_INT 1
+PUSH_INT 1000000
+CALL_METHOD randint 2
+STORE_GLOBAL r
+HALT
+`;
+  const detOpen = callJson(mod, "_sp_trace_open_json", [detAsm, "asm"], [0, 77777]);
+  assert.equal(detOpen.ok, true, detOpen.error);
+  const fwdEnd = callJson(mod, "_sp_trace_step_json", [], [detOpen.session_id, detOpen.total_steps - 1]);
+  const backEarly = callJson(mod, "_sp_trace_step_json", [], [detOpen.session_id, 3]);
+  const fwdEndAgain = callJson(mod, "_sp_trace_step_json", [], [detOpen.session_id, detOpen.total_steps - 1]);
+  assert.deepEqual(fwdEnd.step, fwdEndAgain.step);
+  assert.equal(backEarly.ok, true);
+  assert.equal(fwdEnd.step.globals.xs.ref, "1");
+  assert.deepEqual(fwdEnd.step.heap["1"].refs, ["1"]);
+  callJson(mod, "_sp_trace_close_json", [], []);
 
   // 6. Instant off-main-thread Worker termination (<100 ms)
   const workerCode = `
@@ -203,7 +248,7 @@ HALT
   assert.ok(abortMs < 500, `worker termination too slow: ${abortMs.toFixed(1)} ms`);
 
   console.log(
-    `Wasm smoke passed: version=${ver}, cold_init=${coldMs.toFixed(2)}ms, worker_abort=${abortMs.toFixed(2)}ms`,
+    `Wasm smoke passed: version=${ver}, cold_init=${coldMs.toFixed(2)}ms, pi_open_314k=${piOpenMs.toFixed(2)}ms, pi_scrub=${scrubMs.toFixed(2)}ms, worker_abort=${abortMs.toFixed(2)}ms`,
   );
 }
 

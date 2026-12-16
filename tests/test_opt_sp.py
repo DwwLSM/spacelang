@@ -1309,12 +1309,25 @@ def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
             urlopen(req_csrf, timeout=5)
         assert exc_403.value.code == 403
 
-        # 5. Studio page includes Run, Trace, Stop controls and no innerHTML sinks
+        # 5. Studio page includes Run, Trace, Stop, Execution collapse controls and proportional flex layout
         with urlopen(f"{url}/studio", timeout=5) as resp:
             studio_html = resp.read().decode("utf-8")
         assert 'id="py-run-button"' in studio_html
         assert 'id="py-trace-button"' in studio_html
         assert 'id="run-stop-button"' in studio_html
+        assert 'id="execution-collapse-toggle"' in studio_html
+
+        # 5b. Proportional flex layout & pi-scale streaming trace session wiring
+        opt_css = (STATIC_ROOT / "css" / "opt-sp.css").read_text(encoding="utf-8")
+        assert "flex: var(--panel-weight, 1) 1 0px;" in opt_css
+        assert "height: calc((100% - 1.4rem - 12px) / 4);" not in opt_css
+        trace_panel_js = (STATIC_ROOT / "js" / "trace-panel.js").read_text(encoding="utf-8")
+        assert "setTraceSession(" in trace_panel_js
+        assert "--panel-weight" in trace_panel_js
+        kernel_js = (STATIC_ROOT / "js" / "spacelang-kernel.js").read_text(encoding="utf-8")
+        assert "DEFAULT_RUN_MAX_STEPS = 31_415_926" in kernel_js
+        assert "DEFAULT_TRACE_MAX_STEPS = 314_159" in kernel_js
+        assert "openTraceSession(" in kernel_js
 
         # 6. Worker scripts served with JavaScript MIME type
         for js_name in ("wasm-worker.js", "pyodide-worker.js", "spacelang-kernel.js"):

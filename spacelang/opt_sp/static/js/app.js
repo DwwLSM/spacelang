@@ -1196,14 +1196,17 @@ if (page === "editor") {
     trace: [],
     sourceText: "",
   });
-  let controlsBound = false;
+  // Bind step controls, proportional panel resizers, and drag-reordering right away
+  // so panel resizing works in both Fast Run and Trace modes from initial load.
+  panel.bindControls();
   let tracedPane = "py";
+  let activeTraceSession = null;
 
   window.addEventListener("keydown", (event) => {
     if (event.target instanceof HTMLElement &&
       event.target.closest("input, textarea, select, [contenteditable='true']")) return;
-    if (event.key === "ArrowLeft") panel.render(panel.stepIndex - 1);
-    if (event.key === "ArrowRight") panel.render(panel.stepIndex + 1);
+    if (event.key === "ArrowLeft") void panel.render(panel.stepIndex - 1);
+    if (event.key === "ArrowRight") void panel.render(panel.stepIndex + 1);
   });
 
   const followToggle = document.querySelector("#trace-follow-toggle");
@@ -1252,8 +1255,22 @@ if (page === "editor") {
     engineBadge.hidden = false;
   };
 
+  const closeActiveSession = async () => {
+    const prev = activeTraceSession;
+    activeTraceSession = null;
+    if (!prev) return;
+    try {
+      const { kernel } = await import("./spacelang-kernel.js");
+      await kernel.closeTraceSession(prev);
+    } catch {
+      // Ignore cleanup errors if worker is unavailable.
+    }
+  };
+
   stopButton?.addEventListener("click", async () => {
     activeRunToken += 1;
+    activeTraceSession = null;
+    panel.stopAutoplay();
     setRunning(false);
     try {
       const { kernel } = await import("./spacelang-kernel.js");
@@ -1297,6 +1314,8 @@ if (page === "editor") {
     }
     const token = ++activeRunToken;
     panel.stopAutoplay();
+    void closeActiveSession();
+    panel.setTrace([], "");
     setRunning(true);
     traceCode.textContent = "Running\u2026";
     let result;
@@ -1349,35 +1368,41 @@ if (page === "editor") {
     }
     const token = ++activeRunToken;
     panel.stopAutoplay();
+    void closeActiveSession();
     setRunning(true);
     traceCode.textContent = "Tracing\u2026";
-    let result;
+    let session;
     try {
       const { kernel } = await import("./spacelang-kernel.js");
-      result = await kernel.trace(source, MODES[name]);
+      session = await kernel.openTraceSession(source, MODES[name]);
     } catch (error) {
-      result = { ok: false, trace: [], error: error?.message || String(error) };
+      session = { ok: false, totalSteps: 0, error: error?.message || String(error) };
     }
     if (token !== activeRunToken) return null;
     setRunning(false);
     updateEngineBadge(
-      result,
-      result.trace?.length
-        ? `${result.trace.length.toLocaleString()} steps${result.truncated ? " (truncated)" : ""}`
+      session,
+      session.totalSteps
+        ? `${session.totalSteps.toLocaleString()} steps${session.truncated ? " (truncated)" : ""}`
         : "",
     );
-    if (!result.ok || !result.trace?.length) {
-      traceCode.textContent = result.error || "No execution trace was produced.";
+    if (!session.ok || !session.totalSteps) {
+      traceCode.textContent = session.error || "No execution trace was produced.";
       return null;
     }
+    activeTraceSession = session;
     markTracedPane(name);
-    panel.setTrace(result.trace, source);
-    panel.render(0);
-    if (!controlsBound) {
-      panel.bindControls();
-      controlsBound = true;
-    }
-    return result;
+    const { kernel } = await import("./spacelang-kernel.js");
+    panel.setTraceSession({
+      totalSteps: session.totalSteps,
+      firstStep: session.firstStep,
+      truncated: session.truncated,
+      engine: session.engine,
+      fallbackReason: session.fallback_reason,
+      fetchStep: (idx) => kernel.getTraceStep(session, idx),
+    }, source);
+    await panel.render(0);
+    return session;
   };
 
   document.querySelector("#py-run-button")?.addEventListener("click", () => void runPane("py"));
@@ -1449,7 +1474,7 @@ if (page === "editor") {
     if (syncStatus && !syncStatus.hidden && syncStatus.classList.contains("error")) {
       ctx.sync_error = syncStatus.textContent.trim().slice(0, 500);
     }
-    const step = panel.trace?.[panel.stepIndex];
+    const step = panel.getCurrentStep();
     const summary = summarizeTraceStep(step);
     if (summary) ctx.trace_step = summary;
     return ctx;

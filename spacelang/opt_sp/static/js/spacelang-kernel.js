@@ -1,9 +1,13 @@
 /**
  * SpaceLang browser execution kernel with off-main-thread Wasm VM primary path,
+ * O(1)-memory on-demand streaming trace sessions (`openTraceSession` / `getTraceStep`),
  * instant Worker termination (`abort()`), local `/api/compile-py` fast path,
  * and automatic lazy Pyodide Worker fallback for `import re`, legacy v0, or
  * environments without WebAssembly assets.
  */
+
+export const DEFAULT_RUN_MAX_STEPS = 31_415_926;
+export const DEFAULT_TRACE_MAX_STEPS = 314_159;
 
 class WorkerChannel {
   constructor(scriptUrl) {
@@ -196,6 +200,10 @@ async function runWithFallback(cmd, params, fallbackParams = null) {
   };
 }
 
+function makeRngSeed() {
+  return (((Math.random() * 0xFFFFFFFE) >>> 0) + 1) >>> 0;
+}
+
 export const kernel = {
   get ready() {
     return this.init();
@@ -244,7 +252,7 @@ export const kernel = {
    * Fast execution (no per-step snapshots). Compiles Python via local
    * `/api/compile-py` when available and runs on the Wasm Worker.
    */
-  async run(code, mode, { maxSteps = 10_000_000 } = {}) {
+  async run(code, mode, { maxSteps = DEFAULT_RUN_MAX_STEPS } = {}) {
     const started = performance.now();
     if (mode === "python" || mode === "py") {
       const compiled = await compilePyFast(code);
@@ -274,7 +282,96 @@ export const kernel = {
   },
 
   /**
-   * Step-by-step traced execution returning the `vm_trace.py` schema.
+   * Open an O(1)-memory streaming trace session inside the Wasm (or fallback
+   * Pyodide) Worker. Only step 0 is returned immediately; subsequent steps are
+   * fetched on demand via `getTraceStep(session, index)`.
+   */
+  async openTraceSession(code, mode, { maxSteps = DEFAULT_TRACE_MAX_STEPS, rngSeed = makeRngSeed() } = {}) {
+    const started = performance.now();
+    let res;
+    if (mode === "python" || mode === "py") {
+      const compiled = await compilePyFast(code);
+      if (!compiled.ok) {
+        return {
+          ok: false,
+          aborted: Boolean(compiled.aborted),
+          sessionId: 0,
+          totalSteps: 0,
+          truncated: false,
+          firstStep: null,
+          output: "",
+          terminalError: null,
+          error: compiled.error || "Python compilation failed.",
+          elapsed_ms: performance.now() - started,
+          engine: compiled.engine ?? "server-py",
+          fallback_reason: null,
+        };
+      }
+      const spasm = compiled.texts?.spasm ?? "";
+      res = await runWithFallback(
+        "trace_open",
+        { source: spasm, mode: "asm", maxSteps, rngSeed },
+        { source: code, mode: "python", maxSteps, rngSeed },
+      );
+    } else {
+      const normMode = mode === "sp" ? "sp" : "asm";
+      res = await runWithFallback("trace_open", { source: code, mode: normMode, maxSteps, rngSeed });
+    }
+    return {
+      ok: Boolean(res.ok),
+      aborted: Boolean(res.aborted),
+      sessionId: res.session_id ?? 0,
+      totalSteps: res.total_steps ?? 0,
+      truncated: Boolean(res.truncated),
+      firstStep: res.first_step ?? null,
+      output: res.output ?? "",
+      terminalError: res.terminal_error ?? null,
+      error: res.error ?? null,
+      elapsed_ms: performance.now() - started,
+      engine: res.engine ?? activeEngine,
+      fallback_reason: res.fallback_reason ?? null,
+    };
+  },
+
+  /**
+   * Fetch a single trace step from an open Wasm or Pyodide trace session.
+   */
+  async getTraceStep(session, stepIndex) {
+    if (!session || !session.sessionId) {
+      return { ok: false, step: null, error: "Invalid trace session." };
+    }
+    const channel = session.engine === "pyodide" ? pyodideWorker : wasmWorker;
+    const reply = await channel.request({
+      cmd: "trace_step",
+      sessionId: session.sessionId,
+      stepIndex,
+    });
+    if (reply.aborted) {
+      return { ok: false, aborted: true, step: null, error: reply.error || "Execution stopped." };
+    }
+    if (!reply.ok || !reply.result) {
+      return { ok: false, step: null, error: reply.error || "Failed to load trace step." };
+    }
+    return reply.result;
+  },
+
+  /**
+   * Close an open trace session cleanly inside its worker.
+   */
+  async closeTraceSession(session) {
+    if (!session || !session.sessionId) return;
+    const channel = session.engine === "pyodide" ? pyodideWorker : wasmWorker;
+    if (!channel.worker) return;
+    try {
+      await channel.request({ cmd: "trace_close" });
+    } catch {
+      // Ignore close errors if worker was already terminated.
+    }
+  },
+
+  /**
+   * Legacy full-array trace (used by `/editor`, `/visualize`, and localStorage
+   * handoff where bounded <=10,000 step arrays are expected).
    */
   async trace(code, mode, { maxSteps = 10_000 } = {}) {
     const started = performance.now();

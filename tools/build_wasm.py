@@ -155,6 +155,7 @@ def _build(emsdk_dir: Path | None, *, optional: bool) -> int:
     WASM_OUT_DIR.mkdir(parents=True, exist_ok=True)
     exported_fns = (
         "['_sp_version','_sp_run_json','_sp_trace_json',"
+        "'_sp_trace_open_json','_sp_trace_step_json','_sp_trace_close_json',"
         "'_sp_convert_json','_sp_annotate_json','_sp_free','_malloc','_free']"
     )
     exported_rt = "['UTF8ToString','stringToUTF8','lengthBytesUTF8']"

@@ -309,10 +309,20 @@
 .trace-column {
   display: grid;
   grid-template-rows:
-    minmax(110px, var(--trace-a, 1fr)) var(--splitter, 6px)
+    minmax(64px, var(--trace-a, 1fr)) var(--splitter, 6px)
     minmax(160px, var(--trace-b, 2.2fr));
   gap: 0;
   min-height: 0;
+}
+.trace-column.execution-collapsed {
+  grid-template-rows: auto 0px minmax(0, 1fr);
+}
+.trace-column.execution-collapsed #trace-code,
+.trace-column.execution-collapsed .trace-splitter {
+  display: none;
+}
+.trace-column.execution-collapsed .trace-code-header {
+  border-bottom: 0;
 }
 
 .trace-splitter {

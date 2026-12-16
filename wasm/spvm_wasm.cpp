@@ -53,14 +53,35 @@ void sp_free(void* ptr) noexcept {
 
 EMSCRIPTEN_KEEPALIVE
 char* sp_run_json(const char* source, const char* mode, std::uint32_t max_steps) {
-    const std::uint64_t limit = max_steps == 0U ? 10'000'000ULL : static_cast<std::uint64_t>(max_steps);
+    const std::uint64_t limit = max_steps == 0U ? sp::DEFAULT_RUN_MAX_STEPS : static_cast<std::uint64_t>(max_steps);
     return copy_to_heap(sp::vm_run_json(safe_sv(source), safe_sv(mode), limit));
 }
 
 EMSCRIPTEN_KEEPALIVE
 char* sp_trace_json(const char* source, const char* mode, std::uint32_t max_steps) {
-    const std::uint64_t limit = max_steps == 0U ? 10'000ULL : static_cast<std::uint64_t>(max_steps);
+    const std::uint64_t limit = max_steps == 0U ? sp::DEFAULT_TRACE_MAX_STEPS : static_cast<std::uint64_t>(max_steps);
     return copy_to_heap(sp::vm_trace_json(safe_sv(source), safe_sv(mode), limit));
+}
+
+EMSCRIPTEN_KEEPALIVE
+char* sp_trace_open_json(
+    const char* source,
+    const char* mode,
+    std::uint32_t max_steps,
+    std::uint32_t rng_seed
+) {
+    const std::uint64_t limit = max_steps == 0U ? sp::DEFAULT_TRACE_MAX_STEPS : static_cast<std::uint64_t>(max_steps);
+    return copy_to_heap(sp::vm_trace_open_json(safe_sv(source), safe_sv(mode), limit, static_cast<std::uint64_t>(rng_seed)));
+}
+
+EMSCRIPTEN_KEEPALIVE
+char* sp_trace_step_json(std::uint32_t session_id, std::uint32_t step_index) {
+    return copy_to_heap(sp::vm_trace_step_json(static_cast<std::uint64_t>(session_id), static_cast<std::uint64_t>(step_index)));
+}
+
+EMSCRIPTEN_KEEPALIVE
+char* sp_trace_close_json() {
+    return copy_to_heap(sp::vm_trace_close_json());
 }
 
 EMSCRIPTEN_KEEPALIVE
