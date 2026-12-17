@@ -28,10 +28,11 @@ _GLOBAL_COUNTER = 0
 # ------------------------------------------------------------------ P0 #9: FinallyGuard & Int64OverflowFallback
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_p0_9_try_finally_overflow_no_double_finally_and_no_tls_leak(tmp_path) -> None:
+def test_p0_9_try_finally_overflow_no_double_finally_and_no_tls_leak(tmp_path, jit_cache_dir, aot_builder) -> None:
     """Overflow inside try/finally must NOT run finally twice, must NOT leak tls flag, and must handle post-mutation."""
-    cache = tmp_path / "jit_cache"
+    cache = jit_cache_dir
 
     # Assemble a function try_fin(xs: IntArray, mut_flag: int, a: int, b: int) -> int
     # with TRY 0 fin_lbl:
@@ -132,7 +133,7 @@ _seed_ok = run_ov(0)
 """
     prog = compile_py(src)
     ext_path = tmp_path / ("mod_ov.pyd" if sys.platform == "win32" else "mod_ov.so")
-    build_aot(
+    aot_builder(
         prog,
         AOTOptions(
             target="pyext",
@@ -158,7 +159,7 @@ _seed_ok = run_ov(0)
     # Top-level py_sp_run overflow must also catch Int64OverflowFallback -> OverflowError.
     prog_top = compile_py("a = 1000000000000\nb = a * a\n")
     ext_top = tmp_path / ("mod_top_ov.pyd" if sys.platform == "win32" else "mod_top_ov.so")
-    build_aot(
+    aot_builder(
         prog_top,
         AOTOptions(
             target="pyext",
@@ -177,10 +178,11 @@ _seed_ok = run_ov(0)
 # ------------------------------------------------------------------ P0 #11: Expanded JitMutationGuard
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_p0_11_post_side_effect_overflow_raises_instead_of_double_exec(tmp_path, capsys) -> None:
+def test_p0_11_post_side_effect_overflow_raises_instead_of_double_exec(jit_cache_dir, capsys) -> None:
     """Overflow after print(), list/dict mutation, slice assign, boxed IntArray, or dynamic std.fill raises OverflowError."""
-    cache = tmp_path / "jit_cache"
+    cache = jit_cache_dir
 
     # 1. After print()
     @jit(lazy=False, cache_dir=cache)
@@ -260,10 +262,11 @@ def test_p0_11_post_side_effect_overflow_raises_instead_of_double_exec(tmp_path,
 # ------------------------------------------------------------------ P0 #12 & P1: Recursion Depth Guard & SIGINT
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_p0_12_direct_and_indirect_recursion_raises_recursion_error(tmp_path) -> None:
+def test_p0_12_direct_and_indirect_recursion_raises_recursion_error(jit_cache_dir) -> None:
     """Direct, mutual, and indirect (closure) deep recursion in @jit must raise RecursionError, never SIGSEGV."""
-    cache = tmp_path / "jit_cache"
+    cache = jit_cache_dir
 
     @jit(lazy=False, cache_dir=cache)
     def deep_direct(n: int) -> int:
@@ -308,12 +311,13 @@ def test_p0_12_direct_and_indirect_recursion_raises_recursion_error(tmp_path) ->
         deep_indirect(5000)
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_p1_sigint_interrupts_tight_jit_loop(tmp_path) -> None:
+def test_p1_sigint_interrupts_tight_jit_loop(jit_cache_dir) -> None:
     """Tight unboxed @jit loops poll PyErr_CheckSignals() and abort early with KeyboardInterrupt."""
     import ctypes
 
-    cache = tmp_path / "jit_cache"
+    cache = jit_cache_dir
 
     @jit(int_mode="fast-i64", lazy=False, cache_dir=cache)
     def spin_loop(progress: IntArray, n: int, arm_fn) -> int:
@@ -359,10 +363,11 @@ def test_p1_jit_rejects_global_statements_even_without_native(monkeypatch) -> No
             return x
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_p2_non_finite_const_globals_nested_scope_annotations_and_method_binding(tmp_path) -> None:
+def test_p2_non_finite_const_globals_nested_scope_annotations_and_method_binding(jit_cache_dir) -> None:
     """Non-finite float const_globals, nested function param isolation, dotted string anns, and __get__ work cleanly."""
-    cache = tmp_path / "jit_cache"
+    cache = jit_cache_dir
 
     # 1. Non-finite float const_globals (inf, -inf, nan) compile without syntax errors.
     @jit(lazy=False, cache_dir=cache)
@@ -400,6 +405,7 @@ def test_p2_non_finite_const_globals_nested_scope_annotations_and_method_binding
     assert Acc().add_two(40) == 42
 
 
+@pytest.mark.slow
 @_NEED_CXX
 def test_p1_concurrent_jit_compile_and_cache_security(tmp_path, monkeypatch) -> None:
     """Concurrent threads compiling the same @jit function must not race; symlinked cache entries must be rejected."""

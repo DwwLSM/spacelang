@@ -25,6 +25,16 @@ from spacelang.opt_sp import server
 server_module = import_module("spacelang.opt_sp.server")
 
 
+@pytest.fixture(scope="module")
+def opt_sp_url():
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    try:
+        yield url
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_trace_program_basic():
     result = trace_program("PUSH_INT 2\nPUSH_INT 3\nOP 1\nHALT", is_asm=True)
     assert result["ok"] is True
@@ -59,26 +69,16 @@ def test_trace_program_encoded_sp():
     assert result["trace"][-1]["output"] == "5\n"
 
 
-def test_server_returns_url():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/index.html") as response:
-            assert response.status == 200
-            assert b"OPT_SP" in response.read()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_server_returns_url(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/index.html") as response:
+        assert response.status == 200
+        assert b"OPT_SP" in response.read()
 
 
-def test_health_reports_state():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/__opt_sp/health") as response:
-            assert response.status == 200
-            report = json.loads(response.read())
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_health_reports_state(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/__opt_sp/health") as response:
+        assert response.status == 200
+        report = json.loads(response.read())
     assert set(report["checks"]) == {
         "pyodide_js",
         "python_stdlib",
@@ -110,15 +110,10 @@ def test_health_marks_missing_asset(monkeypatch):
     assert "build_static" in (report["hint"] or "")
 
 
-def test_studio_route_serves_page():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/studio") as response:
-            assert response.status == 200
-            page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_studio_route_serves_page(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/studio") as response:
+        assert response.status == 200
+        page = response.read().decode("utf-8")
     assert "studio-layout" in page
     assert 'id="sp-editor"' in page
     assert "__OPT_SP_CONTROL_TOKEN__" not in page
@@ -136,74 +131,49 @@ def test_studio_route_serves_page():
     ]
 
 
-def test_every_page_shares_the_settings_menu():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
-            with urlopen(f"{url}{path}") as response:
-                page = response.read().decode("utf-8")
-            # Home and the LLM settings dialog are global; the dialog is a
-            # partial, so it must be included exactly once per page.
-            assert 'id="home-menu-link"' in page, path
-            assert 'id="llm-settings-button"' in page, path
-            assert page.count('id="llm-settings"') == 1, path
-            assert page.count('id="llm-base-url"') == 1, path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def test_pages_have_no_unresolved_includes():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
-            with urlopen(f"{url}{path}") as response:
-                page = response.read().decode("utf-8")
-            assert "<!-- #include" not in page, path
-            assert "{{back_link}}" not in page, path
-            assert "{{page_title}}" not in page, path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def test_home_page_links_the_workspace():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/") as response:
+def test_every_page_shares_the_settings_menu(opt_sp_url):
+    for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
             page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+        # Home and the LLM settings dialog are global; the dialog is a
+        # partial, so it must be included exactly once per page.
+        assert 'id="home-menu-link"' in page, path
+        assert 'id="llm-settings-button"' in page, path
+        assert page.count('id="llm-settings"') == 1, path
+        assert page.count('id="llm-base-url"') == 1, path
+
+
+def test_pages_have_no_unresolved_includes(opt_sp_url):
+    for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            page = response.read().decode("utf-8")
+        assert "<!-- #include" not in page, path
+        assert "{{back_link}}" not in page, path
+        assert "{{page_title}}" not in page, path
+
+
+def test_home_page_links_the_workspace(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/") as response:
+        page = response.read().decode("utf-8")
     for target in ("/editor", "/studio", "/visualizer", "/docs", "/tutorial"):
         assert f'href="{target}"' in page, target
     assert "github.com/DwwLSM/spacelang" in page
 
 
-def test_assistant_ships_with_every_page():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
-            with urlopen(f"{url}{path}") as response:
-                page = response.read().decode("utf-8")
-            assert page.count('id="chat-panel"') == 1, path
-            assert 'id="chat-input"' in page, path
-            assert 'data-role="log"' in page, path
-            # The header toggle is shared, so every page can fold the drawer.
-            assert 'id="chat-toggle"' in page, path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def test_home_page_offers_scene_styles():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/") as response:
+def test_assistant_ships_with_every_page(opt_sp_url):
+    for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
             page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+        assert page.count('id="chat-panel"') == 1, path
+        assert 'id="chat-input"' in page, path
+        assert 'data-role="log"' in page, path
+        # The header toggle is shared, so every page can fold the drawer.
+        assert 'id="chat-toggle"' in page, path
+
+
+def test_home_page_offers_scene_styles(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/") as response:
+        page = response.read().decode("utf-8")
     # The static tree remains the no-script fallback; the switcher only works
     # once home.js has started the scene, which draws behind the three columns.
     assert 'id="home-art"' in page
@@ -213,72 +183,47 @@ def test_home_page_offers_scene_styles():
     assert 'data-style="token-rain"' in page
 
 
-def test_scene_modules_are_served():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in (
-            "/js/ascii-scene.js",
-            "/js/scene-christmas-tree.js",
-            "/js/scene-token-rain.js",
-            "/js/home.js",
-        ):
-            with urlopen(f"{url}{path}") as response:
-                assert response.status == 200, path
-                assert response.headers.get("Cache-Control") == "no-cache", path
-                assert response.read(), path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_scene_modules_are_served(opt_sp_url):
+    for path in (
+        "/js/ascii-scene.js",
+        "/js/scene-christmas-tree.js",
+        "/js/scene-token-rain.js",
+        "/js/home.js",
+    ):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            assert response.status == 200, path
+            assert response.headers.get("Cache-Control") == "no-cache", path
+            assert response.read(), path
 
 
-def test_editor_offers_a_new_file_dialog():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/editor") as response:
-            page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_editor_offers_a_new_file_dialog(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/editor") as response:
+        page = response.read().decode("utf-8")
     assert 'id="new-file-dialog"' in page
     for mode in ("python", "asm", "sp"):
         assert f'data-mode="{mode}"' in page, mode
     assert 'id="new-file-open"' in page
 
 
-def test_legacy_index_alias_serves_the_editor():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/index.html") as response:
-            page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_legacy_index_alias_serves_the_editor(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/index.html") as response:
+        page = response.read().decode("utf-8")
     assert 'id="code-editor"' in page
 
 
-def test_back_link_only_on_secondary_pages():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/", "/editor"):
-            with urlopen(f"{url}{path}") as response:
-                assert "back-link" not in response.read().decode("utf-8"), path
-        for path in ("/visualize.html", "/studio", "/docs", "/tutorial"):
-            with urlopen(f"{url}{path}") as response:
-                assert "back-link" in response.read().decode("utf-8"), path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_back_link_only_on_secondary_pages(opt_sp_url):
+    for path in ("/", "/editor"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            assert "back-link" not in response.read().decode("utf-8"), path
+    for path in ("/visualize.html", "/studio", "/docs", "/tutorial"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            assert "back-link" in response.read().decode("utf-8"), path
 
 
-def test_docs_page_renders_the_documentation():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/docs") as response:
-            assert response.status == 200
-            page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_docs_page_renders_the_documentation(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/docs") as response:
+        assert response.status == 200
+        page = response.read().decode("utf-8")
     assert "{{doc_body}}" not in page
     assert "{{doc_toc}}" not in page
     assert '<h1 id="spacelang-project-documentation">' in page
@@ -365,57 +310,47 @@ def test_static_check_passes():
     assert module._check() == 0
 
 
-def test_static_scripts_must_revalidate():
+def test_static_scripts_must_revalidate(opt_sp_url):
     # ES module imports carry no version query, so js/ and css/ must not be
     # served from cache without checking; otherwise a version bump on the page
     # leaves the browser running an older module.
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/js/app.js", "/js/sync-engine.js", "/css/opt-sp.css"):
-            with urlopen(f"{url}{path}") as response:
-                assert response.headers.get("Cache-Control") == "no-cache", path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+    for path in ("/js/app.js", "/js/sync-engine.js", "/css/opt-sp.css"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            assert response.headers.get("Cache-Control") == "no-cache", path
 
 
-def test_server_assets_use_paths_relative_to_app():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/editor") as response:
-            page = response.read().decode("utf-8")
-        assert re.search(r'href="css/opt-sp\.css\?v=\d+"', page), page
-        assert re.search(r'src="js/app\.js\?v=\d+"', page), page
-        assert 'for="open-project-file-browser">File</label>' in page
-        assert 'id="open-project-file-browser"' in page
-        assert 'id="project-file-browser"' in page
-        assert 'id="close-project-file-browser"' in page
-        with urlopen(f"{url}/js/app.js") as response:
-            app = response.read().decode("utf-8")
-        assert 'fetch("api/files")' in app
-        assert 'fetch("__opt_sp/stop"' in app
-        assert 'openProjectFileBrowserButton.addEventListener("click"' in app
-        assert 'closeProjectFileBrowserButton.addEventListener("click"' in app
-        assert 'function updateFileButtonLabel()' in app
-        assert 'function updateFileActions()' in app
-        assert 'fetch("api/file/new"' in app
+def test_server_assets_use_paths_relative_to_app(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/editor") as response:
+        page = response.read().decode("utf-8")
+    assert re.search(r'href="css/opt-sp\.css\?v=\d+"', page), page
+    assert re.search(r'src="js/app\.js\?v=\d+"', page), page
+    assert 'for="open-project-file-browser">File</label>' in page
+    assert 'id="open-project-file-browser"' in page
+    assert 'id="project-file-browser"' in page
+    assert 'id="close-project-file-browser"' in page
+    with urlopen(f"{opt_sp_url}/js/app.js") as response:
+        app = response.read().decode("utf-8")
+    assert 'fetch("api/files")' in app
+    assert 'fetch("__opt_sp/stop"' in app
+    assert 'openProjectFileBrowserButton.addEventListener("click"' in app
+    assert 'closeProjectFileBrowserButton.addEventListener("click"' in app
+    assert 'function updateFileButtonLabel()' in app
+    assert 'function updateFileActions()' in app
+    assert 'fetch("api/file/new"' in app
 
-        with urlopen(f"{url}/js/spacelang-kernel.js") as response:
-            kernel = response.read().decode("utf-8")
-        assert 'fetch("api/compile-py"' in kernel
-        assert 'new URL("./wasm-worker.js", import.meta.url)' in kernel
-        assert 'new URL("./pyodide-worker.js", import.meta.url)' in kernel
+    with urlopen(f"{opt_sp_url}/js/spacelang-kernel.js") as response:
+        kernel = response.read().decode("utf-8")
+    assert 'fetch("api/compile-py"' in kernel
+    assert 'new URL("./wasm-worker.js", import.meta.url)' in kernel
+    assert 'new URL("./pyodide-worker.js", import.meta.url)' in kernel
 
-        with urlopen(f"{url}/js/pyodide-worker.js") as response:
-            py_worker = response.read().decode("utf-8")
-        assert 'new URL("../spacelang_pkg/manifest.json", import.meta.url)' in py_worker
+    with urlopen(f"{opt_sp_url}/js/pyodide-worker.js") as response:
+        py_worker = response.read().decode("utf-8")
+    assert 'new URL("../spacelang_pkg/manifest.json", import.meta.url)' in py_worker
 
-        with urlopen(f"{url}/js/wasm-worker.js") as response:
-            wasm_worker_src = response.read().decode("utf-8")
-        assert 'new URL("../wasm/spacelang_vm.mjs", import.meta.url)' in wasm_worker_src
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+    with urlopen(f"{opt_sp_url}/js/wasm-worker.js") as response:
+        wasm_worker_src = response.read().decode("utf-8")
+    assert 'new URL("../wasm/spacelang_vm.mjs", import.meta.url)' in wasm_worker_src
 
 
 def test_server_does_not_require_reverse_dns(monkeypatch):
@@ -472,6 +407,7 @@ def test_server_page_can_stop_server_with_control_token():
         httpd.server_close()
 
 
+@pytest.mark.slow
 def test_server_background_cli_start_and_stop():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -1521,8 +1457,9 @@ def test_asgi_template_cache_invalidation_token_isolation_and_case_insensitive_p
 
 
 def test_asgi_sse_disconnect_cancels_upstream_and_releases_chat_gate():
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
     import threading
+    from conftest import FastThreadingHTTPServer
 
     first_chunk_sent = threading.Event()
     upstream_unblocked = threading.Event()
@@ -1565,7 +1502,7 @@ def test_asgi_sse_disconnect_cancels_upstream_and_releases_chat_gate():
             self.wfile.write(f"data: {done_chunk}\n\ndata: [DONE]\n\n".encode("utf-8"))
             self.wfile.flush()
 
-    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _SlowSSEUpstream)
+    upstream = FastThreadingHTTPServer(("127.0.0.1", 0), _SlowSSEUpstream)
     up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     up_thread.start()
     up_url = f"http://127.0.0.1:{upstream.server_address[1]}/v1"
@@ -1600,7 +1537,7 @@ def test_asgi_sse_disconnect_cancels_upstream_and_releases_chat_gate():
                     break
                 received += chunk
             assert b"hello-1" in received
-        assert first_chunk_sent.is_set()
+        assert first_chunk_sent.wait(timeout=2.0)
 
         # 2. Immediately send a second chat-stream request; chat_gate must release quickly (<< 10s).
         t0 = time.monotonic()

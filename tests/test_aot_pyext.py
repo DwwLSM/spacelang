@@ -47,9 +47,10 @@ def _build_and_load_pyext(
     mod_name: str,
     int_mode: str = "checked",
     std: str = "c++20",
+    builder=build_aot,
 ):
     out_path = default_output_path(mod_name, "pyext", tmp_path)
-    res = build_aot(
+    res = builder(
         program,
         AOTOptions(
             target="pyext",
@@ -83,8 +84,9 @@ def test_aot_pyext_rejects_unstructured_jump_into_try():
         emit_cpp(bad_try, AOTOptions(target="pyext", optimize_ir=False))
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_pyext_bigints_checked_vs_fast_i64(tmp_path: Path):
+def test_aot_pyext_bigints_checked_vs_fast_i64(tmp_path: Path, aot_builder):
     big_src = (
         "a = 1 << 100\n"
         "b = 2 ** 100\n"
@@ -101,7 +103,9 @@ def test_aot_pyext_bigints_checked_vs_fast_i64(tmp_path: Path):
     py_vm.run()
     expected = py_vm.globals_["result"]
 
-    mod, res = _build_and_load_pyext(program, tmp_path, mod_name="sp_test_bigints", int_mode="checked")
+    mod, res = _build_and_load_pyext(
+        program, tmp_path, mod_name="sp_test_bigints", int_mode="checked", builder=aot_builder
+    )
     # Checked pyext still unboxes bounded range loops!
     assert res.unboxed_range_loops >= 1
     _, aot_globals = mod.run()
@@ -116,15 +120,18 @@ def test_aot_pyext_bigints_checked_vs_fast_i64(tmp_path: Path):
         "result = fib(25)\n"
     )
     fib_prog = compile_py(fib_src)
-    fib_mod, fib_res = _build_and_load_pyext(fib_prog, tmp_path, mod_name="sp_test_fib_fast", int_mode="fast-i64")
+    fib_mod, fib_res = _build_and_load_pyext(
+        fib_prog, tmp_path, mod_name="sp_test_fib_fast", int_mode="fast-i64", builder=aot_builder
+    )
     assert "static std::int64_t sp_fn_0(std::int64_t p_0)" in fib_res.cpp_source
     _, fib_globals = fib_mod.run()
     assert fib_globals["result"] == 75025
     assert fib_mod.call_fn(0, 20) == 6765
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_pyext_modules_decorators_walrus_and_closures(tmp_path: Path):
+def test_aot_pyext_modules_decorators_walrus_and_closures(tmp_path: Path, aot_builder):
     src = (
         "import math\n"
         "import re\n"
@@ -165,7 +172,7 @@ def test_aot_pyext_modules_decorators_walrus_and_closures(tmp_path: Path):
         cpp_vm.run()
         assert cpp_vm.globals_["result"] == expected
 
-    mod, _ = _build_and_load_pyext(program, tmp_path, mod_name="sp_test_full_py")
+    mod, _ = _build_and_load_pyext(program, tmp_path, mod_name="sp_test_full_py", builder=aot_builder)
     _, aot_globals = mod.run()
     assert aot_globals["result"] == expected
     # Returned SpaceLang AOT closure is directly callable from CPython!
@@ -173,8 +180,9 @@ def test_aot_pyext_modules_decorators_walrus_and_closures(tmp_path: Path):
     assert aot_globals["fib"](15) == 610
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_pyext_try_except_finally_and_return_unwinding(tmp_path: Path):
+def test_aot_pyext_try_except_finally_and_return_unwinding(tmp_path: Path, aot_builder):
     # 1. Exact parity on normal END_TRY + caught exception + uncaught try/finally.
     parity_prog = assemble(
         """
@@ -224,7 +232,7 @@ def test_aot_pyext_try_except_finally_and_return_unwinding(tmp_path: Path):
         cpp_vm.run()
         assert cpp_vm.globals_["result"] == expected
 
-    parity_mod, _ = _build_and_load_pyext(parity_prog, tmp_path, mod_name="sp_test_try_parity")
+    parity_mod, _ = _build_and_load_pyext(parity_prog, tmp_path, mod_name="sp_test_try_parity", builder=aot_builder)
     _, parity_globals = parity_mod.run()
     assert parity_globals["result"] == expected == (1, 42, 11)
 
@@ -281,11 +289,12 @@ def test_aot_pyext_try_except_finally_and_return_unwinding(tmp_path: Path):
         .enddef
         """
     )
-    raii_mod, _ = _build_and_load_pyext(raii_prog, tmp_path, mod_name="sp_test_try_raii")
+    raii_mod, _ = _build_and_load_pyext(raii_prog, tmp_path, mod_name="sp_test_try_raii", builder=aot_builder)
     _, raii_globals = raii_mod.run()
     assert raii_globals["result"] == (10, 100, 2)
 
 
+@pytest.mark.slow
 @needs_cxx
 def test_aot_run_engine_aot_cli_and_cache(tmp_path: Path, capsys, monkeypatch):
     monkeypatch.setenv("SPACELANG_AOT_CACHE_DIR", str(tmp_path / "cli_cache"))
@@ -357,8 +366,9 @@ def test_aot_rejects_return_or_outward_jump_inside_finally():
         emit_cpp(jmp_in_fin, AOTOptions(target="pyext"))
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
+def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path, aot_builder):
     import gc
 
     # 1. Inner finally overrides Exception->Exception inside outer try/except (no TLS leak!).
@@ -384,7 +394,7 @@ def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
         HALT
         """
     )
-    mod1, _ = _build_and_load_pyext(prog_exc_over_exc, tmp_path, mod_name="sp_fin_exc_exc")
+    mod1, _ = _build_and_load_pyext(prog_exc_over_exc, tmp_path, mod_name="sp_fin_exc_exc", builder=aot_builder)
     ret1, g1 = mod1.run()
     assert ret1 == 1 and g1["caught"] == 1
     # Second run verifies TLS did not leak across calls.
@@ -414,7 +424,7 @@ def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
         HALT
         """
     )
-    mod2, _ = _build_and_load_pyext(prog_base_over_exc, tmp_path, mod_name="sp_fin_base_exc")
+    mod2, _ = _build_and_load_pyext(prog_base_over_exc, tmp_path, mod_name="sp_fin_base_exc", builder=aot_builder)
     with pytest.raises(SystemExit) as sysexit_exc:
         mod2.run()
     assert sysexit_exc.value.code == 7
@@ -443,7 +453,7 @@ def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
         HALT
         """
     )
-    mod3, _ = _build_and_load_pyext(prog_exc_over_base, tmp_path, mod_name="sp_fin_exc_base")
+    mod3, _ = _build_and_load_pyext(prog_exc_over_base, tmp_path, mod_name="sp_fin_exc_base", builder=aot_builder)
     ret3, g3 = mod3.run()
     assert ret3 == 1 and g3["caught"] == 1
 
@@ -463,7 +473,9 @@ def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
         "for _ in range(50):\n"
         "    make_cycle()\n"
     )
-    mod4, _ = _build_and_load_pyext(compile_py(misc_src), tmp_path, mod_name="sp_misc_hardening", int_mode="checked")
+    mod4, _ = _build_and_load_pyext(
+        compile_py(misc_src), tmp_path, mod_name="sp_misc_hardening", int_mode="checked", builder=aot_builder
+    )
     _, g4 = mod4.run({"x": "arbitrary_str"})
     assert isinstance(g4["c"], complex)
     assert abs(g4["c"] - ((-1.0) ** 0.5)) < 1e-12
@@ -479,13 +491,15 @@ def test_aot_pyext_finally_overrides_gc_complex_and_globals(tmp_path: Path):
         tmp_path,
         mod_name="sp_lshift_ovf",
         int_mode="fast-i64",
+        builder=aot_builder,
     )
     with pytest.raises(OverflowError):
         mod5.run()
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_pyext_nested_finally_override_order(tmp_path: Path):
+def test_aot_pyext_nested_finally_override_order(tmp_path: Path, aot_builder):
     """Verify record_finally_override matches CPython for both nested finally shapes."""
     # Shape B: finally-inside-finally during unwind -> innermost finally (E3) MUST win over E2.
     prog_inner_in_finally = assemble(
@@ -511,6 +525,7 @@ def test_aot_pyext_nested_finally_override_order(tmp_path: Path):
         prog_inner_in_finally,
         tmp_path,
         mod_name="sp_fin_in_fin",
+        builder=aot_builder,
     )
     with pytest.raises(RuntimeError, match="E3"):
         mod_b.run()
@@ -539,6 +554,7 @@ def test_aot_pyext_nested_finally_override_order(tmp_path: Path):
         prog_seq_finally,
         tmp_path,
         mod_name="sp_fin_seq",
+        builder=aot_builder,
     )
     with pytest.raises(RuntimeError, match="E3"):
         mod_a.run()
@@ -568,6 +584,7 @@ def test_aot_pyext_nested_finally_override_order(tmp_path: Path):
         prog_base_in_fin,
         tmp_path,
         mod_name="sp_fin_in_fin_base",
+        builder=aot_builder,
     )
     with pytest.raises(SystemExit) as sysexit_exc:
         mod_c.run()
@@ -678,13 +695,12 @@ def test_aot_driver_and_codegen_pre_merge_hygiene(tmp_path: Path, monkeypatch: p
     assert events == ["lstat", "chmod", "lstat"]
 
 
-def test_pr1a_aot_type_inference_runtime_and_cfg_hardening(tmp_path: Path):
-    """PR 1A regressions: UNINIT->ANY widening, re-entrancy, concat, kwargs, long str, CFG checks."""
+def test_pr1a_aot_type_inference_and_cfg_hardening():
+    """PR 1A pure-Python regressions: UNINIT->ANY widening, long str chunking, RAII codegen, CFG checks."""
     from spacelang.aot.cfg_ir import lower_program_to_mid_ir
     from spacelang.aot.codegen_cpp import _cpp_str_literal, emit_cpp_from_mid
     from spacelang.aot.driver import AOTError
     from spacelang.aot.types import ValType, infer_module_types
-    from spacelang.ir import Instr, OP, Program
 
     # 1. Post-fixpoint UNINIT -> ANY widening must re-propagate to return_type / reg_types.
     prog_uninit = compile_py("def f(x):\n    if 0:\n        x = 1\n    return x\n")
@@ -692,77 +708,6 @@ def test_pr1a_aot_type_inference_runtime_and_cfg_hardening(tmp_path: Path):
     types_uninit = infer_module_types(mid_uninit, target="pyext", int_mode="fast-i64")
     fn_info = next(info for fid, info in types_uninit.func_types.items() if fid >= 0)
     assert fn_info.return_type == ValType.ANY
-
-    if _has_cxx():
-        out_u = default_output_path("sp_pr1a_uninit", "pyext", tmp_path)
-        res_u = build_aot(
-            prog_uninit,
-            AOTOptions(
-                target="pyext",
-                int_mode="fast-i64",
-                optimize_ir=False,
-                output_path=out_u,
-                module_name="sp_pr1a_uninit",
-            ),
-        )
-        assert res_u.warnings == []
-        mod_u = load_pyext_module(out_u, "sp_pr1a_uninit")
-        mod_u.run()
-        assert mod_u.call_fn(0, "hello") == "hello"
-
-        # 2. Re-entrant mod.run() from a Python callback raises RuntimeError instead of corrupting globals.
-        mod_reenter, _ = _build_and_load_pyext(
-            compile_py("x = 1\ncb()\n"),
-            tmp_path,
-            mod_name="sp_pr1a_reenter",
-        )
-        with pytest.raises(RuntimeError, match="re-entrant"):
-            mod_reenter.run({"cb": lambda: mod_reenter.run()})
-        # Subsequent non-reentrant call succeeds cleanly (RAII guard reset).
-        _, g_after = mod_reenter.run({"cb": lambda: None})
-        assert g_after["x"] == 1
-
-        # 3. Duplicate **kwargs raises TypeError; OP.CONCAT preserves bytearray and rejects mixed bytes+bytearray.
-        mod_rt, _ = _build_and_load_pyext(
-            compile_py(
-                "def f(a=0, **kw):\n    return (a, kw)\n"
-                "def call_dup(d):\n    return f(a=1, **d)\n"
-            ),
-            tmp_path,
-            mod_name="sp_pr1a_rt",
-        )
-        mod_rt.run()
-        with pytest.raises(TypeError):
-            mod_rt.call_fn(1, {"a": 2})
-
-        mod_concat, _ = _build_and_load_pyext(
-            assemble(
-                """
-                LOAD_GLOBAL lhs
-                LOAD_GLOBAL rhs
-                CONCAT 2
-                STORE_GLOBAL res
-                HALT
-                """
-            ),
-            tmp_path,
-            mod_name="sp_pr1a_concat",
-        )
-        _, g_ba = mod_concat.run({"lhs": bytearray(b"ab"), "rhs": bytearray(b"cd")})
-        assert type(g_ba["res"]) is bytearray
-        assert g_ba["res"] == bytearray(b"abcd")
-        with pytest.raises(TypeError):
-            mod_concat.run({"lhs": b"ab", "rhs": bytearray(b"cd")})
-
-        # 4. Very long string literal (> 16380 bytes) compiles & round-trips via chunked IIFE.
-        long_str = "A" * 20000
-        mod_long, _ = _build_and_load_pyext(
-            compile_py(f"s = {long_str!r}\n"),
-            tmp_path,
-            mod_name="sp_pr1a_longstr",
-        )
-        _, g_long = mod_long.run()
-        assert g_long["s"] == long_str
 
     # 5. _cpp_str_literal chunks > 8192B strings and rejects lone surrogates cleanly.
     chunked = _cpp_str_literal("x" * 10000)
@@ -819,8 +764,87 @@ def test_pr1a_aot_type_inference_runtime_and_cfg_hardening(tmp_path: Path):
         emit_cpp_from_mid(mid_fin, target="pyext", module_name="sp_bad_fin")
 
 
-def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_path: Path):
-    import gc
+@pytest.mark.slow
+@needs_cxx
+def test_pr1a_aot_pyext_runtime_hardening(tmp_path: Path, aot_builder):
+    """PR 1A compiled pyext regressions: UNINIT->ANY, re-entrancy, concat, kwargs, long str."""
+    prog_uninit = compile_py("def f(x):\n    if 0:\n        x = 1\n    return x\n")
+    out_u = default_output_path("sp_pr1a_uninit", "pyext", tmp_path)
+    res_u = aot_builder(
+        prog_uninit,
+        AOTOptions(
+            target="pyext",
+            int_mode="fast-i64",
+            optimize_ir=False,
+            output_path=out_u,
+            module_name="sp_pr1a_uninit",
+        ),
+    )
+    assert res_u.warnings == []
+    mod_u = load_pyext_module(out_u, "sp_pr1a_uninit")
+    mod_u.run()
+    assert mod_u.call_fn(0, "hello") == "hello"
+
+    # 2. Re-entrant mod.run() from a Python callback raises RuntimeError instead of corrupting globals.
+    mod_reenter, _ = _build_and_load_pyext(
+        compile_py("x = 1\ncb()\n"),
+        tmp_path,
+        mod_name="sp_pr1a_reenter",
+        builder=aot_builder,
+    )
+    with pytest.raises(RuntimeError, match="re-entrant"):
+        mod_reenter.run({"cb": lambda: mod_reenter.run()})
+    # Subsequent non-reentrant call succeeds cleanly (RAII guard reset).
+    _, g_after = mod_reenter.run({"cb": lambda: None})
+    assert g_after["x"] == 1
+
+    # 3. Duplicate **kwargs raises TypeError; OP.CONCAT preserves bytearray and rejects mixed bytes+bytearray.
+    mod_rt, _ = _build_and_load_pyext(
+        compile_py(
+            "def f(a=0, **kw):\n    return (a, kw)\n"
+            "def call_dup(d):\n    return f(a=1, **d)\n"
+        ),
+        tmp_path,
+        mod_name="sp_pr1a_rt",
+        builder=aot_builder,
+    )
+    mod_rt.run()
+    with pytest.raises(TypeError):
+        mod_rt.call_fn(1, {"a": 2})
+
+    mod_concat, _ = _build_and_load_pyext(
+        assemble(
+            """
+            LOAD_GLOBAL lhs
+            LOAD_GLOBAL rhs
+            CONCAT 2
+            STORE_GLOBAL res
+            HALT
+            """
+        ),
+        tmp_path,
+        mod_name="sp_pr1a_concat",
+        builder=aot_builder,
+    )
+    _, g_ba = mod_concat.run({"lhs": bytearray(b"ab"), "rhs": bytearray(b"cd")})
+    assert type(g_ba["res"]) is bytearray
+    assert g_ba["res"] == bytearray(b"abcd")
+    with pytest.raises(TypeError):
+        mod_concat.run({"lhs": b"ab", "rhs": bytearray(b"cd")})
+
+    # 4. Very long string literal (> 16380 bytes) compiles & round-trips via chunked IIFE.
+    long_str = "A" * 20000
+    mod_long, _ = _build_and_load_pyext(
+        compile_py(f"s = {long_str!r}\n"),
+        tmp_path,
+        mod_name="sp_pr1a_longstr",
+        builder=aot_builder,
+    )
+    _, g_long = mod_long.run()
+    assert g_long["s"] == long_str
+
+
+def test_pr1_review_remediation_aot_cfg_validation():
     from spacelang.aot.cfg_ir import lower_program_to_mid_ir
     from spacelang.aot.codegen_cpp import emit_cpp_from_mid
     from spacelang.aot.driver import AOTError
@@ -903,19 +927,23 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
         with pytest.raises(AOTError, match=match):
             lower_program_to_mid_ir(bad_prog)
 
-    if not _has_cxx():
-        pytest.skip("C++20 compiler unavailable for live pyext remediation tests")
 
-    # 2. Live GC-cleared AotClosureObject: real gc.collect() breaks cycles cleanly AND
-    #    invoking tp_clear (aot_closure_clear) causes BOTH tp_call and sp::call_obj to raise
-    #    RuntimeError("cannot call cleared closure") without UB or double-free.
+@pytest.mark.slow
+@needs_cxx
+def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_and_nul(tmp_path: Path, aot_builder):
+    import gc
     import importlib.util
     import os
     import subprocess
     import sysconfig
     import weakref
     from spacelang.aot import driver as aot_driver
+    from spacelang.asm import assemble
+    from spacelang.ir import Instr, OP, Program
 
+    # 2. Live GC-cleared AotClosureObject: real gc.collect() breaks cycles cleanly AND
+    #    invoking tp_clear (aot_closure_clear) causes BOTH tp_call and sp::call_obj to raise
+    #    RuntimeError("cannot call cleared closure") without UB or double-free.
     gc_src = (
         "def make_cycle(box):\n"
         "    def inner(x):\n"
@@ -926,7 +954,9 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
         "f = make_cycle\n"
         "caller = call_via_aot\n"
     )
-    mod_gc, _ = _build_and_load_pyext(compile_py(gc_src), tmp_path, mod_name="sp_pr1r_gc_clear")
+    mod_gc, _ = _build_and_load_pyext(
+        compile_py(gc_src), tmp_path, mod_name="sp_pr1r_gc_clear", builder=aot_builder
+    )
     _, g_gc = mod_gc.run()
     make_cycle = g_gc["f"]
     call_via_aot = g_gc["caller"]
@@ -1006,7 +1036,9 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
         """
     )
     dup_obj_kw.names = {"fn": 0, "a": 1, "res": 2}
-    mod_obj_kw, _ = _build_and_load_pyext(dup_obj_kw, tmp_path, mod_name="sp_pr1r_dup_obj_kw")
+    mod_obj_kw, _ = _build_and_load_pyext(
+        dup_obj_kw, tmp_path, mod_name="sp_pr1r_dup_obj_kw", builder=aot_builder
+    )
     with pytest.raises(TypeError, match="multiple values"):
         mod_obj_kw.run({"fn": lambda **kw: kw})
 
@@ -1023,7 +1055,9 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
         """
     )
     dup_bi_kw.names = {"sep": 0, "res": 1}
-    mod_bi_kw, _ = _build_and_load_pyext(dup_bi_kw, tmp_path, mod_name="sp_pr1r_dup_bi_kw")
+    mod_bi_kw, _ = _build_and_load_pyext(
+        dup_bi_kw, tmp_path, mod_name="sp_pr1r_dup_bi_kw", builder=aot_builder
+    )
     with pytest.raises(TypeError, match="multiple values"):
         mod_bi_kw.run()
 
@@ -1037,7 +1071,9 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
         ],
         names={"obj": 0, "a\x00b": 1, "out": 2},
     )
-    mod_nul, _ = _build_and_load_pyext(nul_attr_prog, tmp_path, mod_name="sp_pr1r_nul_attr")
+    mod_nul, _ = _build_and_load_pyext(
+        nul_attr_prog, tmp_path, mod_name="sp_pr1r_nul_attr", builder=aot_builder
+    )
 
     class _NulAttrBox:
         def __init__(self):
@@ -1048,8 +1084,9 @@ def test_pr1_review_remediation_aot_gc_cleared_closure_kw_dups_nul_and_cfg(tmp_p
     assert g_nul["out"] == "EXACT_NUL_ATTR"
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_pyext_m2_owned_std_containers_helpers_and_list_repeat(tmp_path: Path):
+def test_aot_pyext_m2_owned_std_containers_helpers_and_list_repeat(tmp_path: Path, aot_builder):
     from spacelang.std import ByteBuffer, FloatArray, IntArray
 
     src = (
@@ -1094,6 +1131,7 @@ def test_aot_pyext_m2_owned_std_containers_helpers_and_list_repeat(tmp_path: Pat
         tmp_path,
         mod_name="sp_m2_owned_containers",
         int_mode="fast-i64",
+        builder=aot_builder,
     )
     assert res.warnings == []
     assert res.unboxed_lists >= 1

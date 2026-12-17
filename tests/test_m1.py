@@ -1,14 +1,30 @@
 import pytest
 
-from spacelang import Instr, OP, Program, decode, encode, parse, tokenize
+from spacelang import (
+    Instr,
+    OP,
+    Program,
+    SpaceError,
+    TypeError as SpaceTypeError,
+    compile_py,
+    decode,
+    encode,
+    pack_bytes,
+    parse,
+    quine,
+    tokenize,
+)
 from spacelang.errors import EncodingError, LexError, ParseError
 from spacelang.ir import (
     CLOSURE_FLAG_KWARGS,
     CLOSURE_FLAG_LEGACY,
     CLOSURE_FLAG_VARARGS,
+    NAME_TABLE_MARKER,
+    OPCODE_SPECS,
     SP_FORMAT_VERSION,
     SP_MAGIC_PREFIX,
 )
+from spacelang.names import NameTable
 
 
 def test_tokenize_basic_and_crlf():
@@ -267,3 +283,51 @@ def test_v2_utf8_push_str_emoji_cjk_and_v1_compat():
     v1_prog = parse([SP_MAGIC_PREFIX, 1, OP.PUSH_STR, len(v1_chars), *v1_chars, OP.HALT])
     for vm_cls in vms:
         assert vm_cls(v1_prog).run() == "Hi 中"
+
+
+def test_import_and_ir_basics():
+    assert OP.PUSH_INT == 1
+    assert OP.HALT == 48
+    assert OP.UNARY_INVERT == 34
+    assert NAME_TABLE_MARKER == 49
+    assert SP_MAGIC_PREFIX == 55
+    assert SP_FORMAT_VERSION == 2
+    assert NAME_TABLE_MARKER not in {int(op) for op in OP}
+    assert SP_MAGIC_PREFIX not in {int(op) for op in OP}
+    assert len(OP) == 49
+    assert len(OPCODE_SPECS) == len(OP)
+
+
+def test_error_types_have_line_and_ip():
+    err = SpaceTypeError(line=3, ip=4, msg="bad")
+    assert err.line == 3
+    assert err.ip == 4
+    assert "TypeError" in str(err)
+
+
+def test_program_dataclass_fields():
+    program = Program(
+        instrs=[Instr(OP.PUSH_INT, [42], line=1)],
+        names={"x": 1},
+        labels={"start": 0},
+        funcs={0: (0, 1)},
+        try_table=[(0, 1, 2, 3)],
+    )
+    assert program.funcs[0] == (0, 1)
+    assert program.try_table == [(0, 1, 2, 3)]
+
+
+def test_module_exports():
+    assert SpaceError is not None
+    assert EncodingError is not None
+    assert compile_py is not None
+    assert pack_bytes is not None
+    assert quine is not None
+
+
+def test_name_table_roundtrip_and_interning():
+    names = NameTable({"known": 4})
+    assert names.intern("known") == 4
+    assert names.intern("next") == 5
+    assert names.lookup(5) == "next"
+    assert NameTable.from_dict(names.to_dict()).to_dict() == names.to_dict()

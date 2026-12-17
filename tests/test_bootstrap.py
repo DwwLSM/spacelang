@@ -34,6 +34,8 @@ PYTHON = sys.executable
 needs_compiler = pytest.mark.skipif(not COMPILER.is_file(), reason="native/compiler.exe is not built")
 needs_cxx = pytest.mark.skipif(shutil.which(CXX) is None, reason=f"no C++ compiler ({CXX}) on PATH")
 
+pytestmark = pytest.mark.slow
+
 
 def _env() -> dict[str, str]:
     env = dict(os.environ)

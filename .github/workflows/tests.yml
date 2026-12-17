@@ -2,26 +2,39 @@ name: Tests
 
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    name: Python ${{ matrix.python-version }} / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+  # Tier 1 — PR Fast Gate (runs on every trigger)
+  fast-gate:
+    name: Fast Gate (Python not-slow + JS) / ubuntu-latest
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e . pytest
-      - run: python -m pytest -q
+      - run: python -m pip install -e ".[test]"
+      - name: Run fast Python test suite (zero C++ compiler calls)
+        run: python -m pytest -m "not slow" -q
+      - name: Syntax-check OPT_SP frontend scripts
+        run: for file in spacelang/opt_sp/static/js/*.js; do node --check "$file"; done
+      - name: Run OPT_SP JS unit tests
+        run: node --test tests/js/opt_sp/*.test.mjs
 
   cpp-tests:
     name: C++20 GoogleTest / ${{ matrix.os }}
@@ -69,3 +82,63 @@ jobs:
           python tools/build_wasm.py --check --strict-sources
       - name: Run Node.js Wasm smoke and Worker termination tests
         run: node tests/wasm_smoke.mjs
+
+  # Tier 2 — PR Core E2E Matrix (3 OS x boundary Python versions 3.10 & 3.15 = 6 jobs)
+  test-pr:
+    name: PR E2E / Python ${{ matrix.python-version }} / ${{ matrix.os }}
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.15"]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Cache compiled AOT/JIT test artifacts
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/spacelang_aot_cache
+          key: aot-cache-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('csrc/**', 'native/**', 'spacelang/aot/**', 'spacelang/jit.py', 'spacelang/ir.py', 'spacelang/pyfront*.py', 'spacelang/peephole.py', 'pyproject.toml') }}
+          restore-keys: |
+            aot-cache-${{ runner.os }}-py${{ matrix.python-version }}-
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[test]"
+      - name: Run full test suite in parallel
+        env:
+          SPACELANG_TEST_CACHE_DIR: ${{ runner.temp }}/spacelang_aot_cache
+        run: python -m pytest -n auto --dist loadscope -q
+
+  # Tier 3 — Full Compatibility Matrix (main pushes, tags, nightly, workflow_dispatch = 18 jobs)
+  test-full:
+    name: Full Matrix / Python ${{ matrix.python-version }} / ${{ matrix.os }}
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Cache compiled AOT/JIT test artifacts
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/spacelang_aot_cache
+          key: aot-cache-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('csrc/**', 'native/**', 'spacelang/aot/**', 'spacelang/jit.py', 'spacelang/ir.py', 'spacelang/pyfront*.py', 'spacelang/peephole.py', 'pyproject.toml') }}
+          restore-keys: |
+            aot-cache-${{ runner.os }}-py${{ matrix.python-version }}-
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[test]"
+      - name: Run full test suite in parallel
+        env:
+          SPACELANG_TEST_CACHE_DIR: ${{ runner.temp }}/spacelang_aot_cache
+        run: python -m pytest -n auto --dist loadscope -q

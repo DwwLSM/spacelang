@@ -126,7 +126,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install cibuildwheel
-        run: python -m pip install --upgrade pip cibuildwheel
+        run: python -m pip install --upgrade pip "cibuildwheel>=4.2"
 
       - name: Build OPT_SP static assets
         run: |

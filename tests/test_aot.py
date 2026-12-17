@@ -60,11 +60,12 @@ def _build_and_run_standalone(
     int_mode: str = "checked",
     std: str = "c++20",
     expect_zero_warnings: bool = True,
+    builder=build_aot,
 ) -> tuple[subprocess.CompletedProcess[str], object]:
     program = compile_py(source)
     exe_suffix = ".exe" if os.name == "nt" else ""
     out_exe = tmp_path / f"{name}{exe_suffix}"
-    result = build_aot(
+    result = builder(
         program,
         AOTOptions(
             target="standalone",
@@ -127,6 +128,7 @@ def test_aot_standalone_rejects_pyext_only_features():
     assert f'sp::make_bigint_from_str("{1 << 80}")' in cg_big.cpp_source
 
 
+@pytest.mark.slow
 @needs_cxx
 @pytest.mark.parametrize(
     "name,source",
@@ -201,25 +203,27 @@ def test_aot_standalone_rejects_pyext_only_features():
         ),
     ],
 )
-def test_aot_standalone_differential_matches_vms(name: str, source: str, tmp_path: Path):
+def test_aot_standalone_differential_matches_vms(name: str, source: str, tmp_path: Path, aot_builder):
     expected = _run_py_and_vms(source)
-    proc, _ = _build_and_run_standalone(source, tmp_path, name=name)
+    proc, _ = _build_and_run_standalone(source, tmp_path, name=name, builder=aot_builder)
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert proc.stdout == expected
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_standalone_examples_tour_and_flow(tmp_path: Path):
+def test_aot_standalone_examples_tour_and_flow(tmp_path: Path, aot_builder):
     for example_name in ("tour.py", "flow.py"):
         src = (REPO_ROOT / "native" / "examples" / example_name).read_text(encoding="utf-8")
         expected = _run_py_and_vms(src)
-        proc, _ = _build_and_run_standalone(src, tmp_path, name=example_name.replace(".py", ""))
+        proc, _ = _build_and_run_standalone(src, tmp_path, name=example_name.replace(".py", ""), builder=aot_builder)
         assert proc.returncode == 0, f"{example_name} stderr: {proc.stderr}"
         assert proc.stdout == expected
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_standalone_nan_and_large_int64_comparisons(tmp_path: Path):
+def test_aot_standalone_nan_and_large_int64_comparisons(tmp_path: Path, aot_builder):
     src = (
         "nan = float('nan')\n"
         "print(nan < 1.0, nan <= 1.0, nan > 1.0, nan >= 1.0, nan == nan, nan != nan)\n"
@@ -229,23 +233,28 @@ def test_aot_standalone_nan_and_large_int64_comparisons(tmp_path: Path):
         "print(a > b, a == b, a > f, a == f, b == f)\n"
     )
     expected = _run_py_and_vms(src)
-    proc, _ = _build_and_run_standalone(src, tmp_path, name="nan_cmp")
+    proc, _ = _build_and_run_standalone(src, tmp_path, name="nan_cmp", builder=aot_builder)
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert proc.stdout == expected
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_standalone_checked_overflow_and_fast_i64_and_cpp20(tmp_path: Path):
+def test_aot_standalone_checked_overflow_and_fast_i64_and_cpp20(tmp_path: Path, aot_builder):
     overflow_src = (
         "x = 9223372036854775807\n"
         "y = x + 1\n"
         "print(y)\n"
     )
-    proc_checked_bi, _ = _build_and_run_standalone(overflow_src, tmp_path, name="ovf_checked_bi", int_mode="checked")
+    proc_checked_bi, _ = _build_and_run_standalone(
+        overflow_src, tmp_path, name="ovf_checked_bi", int_mode="checked", builder=aot_builder
+    )
     assert proc_checked_bi.returncode == 0, proc_checked_bi.stderr
     assert proc_checked_bi.stdout.strip() == "9223372036854775808"
 
-    proc_checked_i64, _ = _build_and_run_standalone(overflow_src, tmp_path, name="ovf_checked_i64", int_mode="checked-i64")
+    proc_checked_i64, _ = _build_and_run_standalone(
+        overflow_src, tmp_path, name="ovf_checked_i64", int_mode="checked-i64", builder=aot_builder
+    )
     assert proc_checked_i64.returncode != 0
     assert "overflow" in proc_checked_i64.stderr.lower()
 
@@ -262,12 +271,14 @@ def test_aot_standalone_checked_overflow_and_fast_i64_and_cpp20(tmp_path: Path):
         name="fast_i64",
         int_mode="fast-i64",
         std="c++20",
+        builder=aot_builder,
     )
     assert proc_fast.returncode == 0, f"stderr: {proc_fast.stderr}"
     assert proc_fast.stdout == expected
     assert res_fast.unboxed_range_loops >= 1
 
 
+@pytest.mark.slow
 @needs_cxx
 def test_aot_cli_json_and_executable(tmp_path: Path, capsys):
     src_file = tmp_path / "hello.py"
@@ -312,8 +323,9 @@ def test_aot_codegen_escapes_malicious_global_and_module_names():
     assert cg.module_name == "bad____system__x______"
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_standalone_hardening_edge_cases(tmp_path: Path):
+def test_aot_standalone_hardening_edge_cases(tmp_path: Path, aot_builder):
     src = (
         "a = [1, 2, 3]\n"
         "a.extend(a)\n"
@@ -333,7 +345,7 @@ def test_aot_standalone_hardening_edge_cases(tmp_path: Path):
         "print(a, s1, len(d), u1, sp1, cyc_eq, (-1) << 63, len(e_str), len(e_lst), len(e_tup))\n"
     )
     expected = _run_py_and_vms(src)
-    proc, _ = _build_and_run_standalone(src, tmp_path, name="hardening_ok")
+    proc, _ = _build_and_run_standalone(src, tmp_path, name="hardening_ok", builder=aot_builder)
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert proc.stdout == expected
 
@@ -349,18 +361,23 @@ def test_aot_standalone_hardening_edge_cases(tmp_path: Path):
             "x = float('')\n",
         )
     ):
-        err_proc, _ = _build_and_run_standalone(bad_src, tmp_path, name=f"hardening_err_{idx}")
+        err_proc, _ = _build_and_run_standalone(bad_src, tmp_path, name=f"hardening_err_{idx}", builder=aot_builder)
         assert err_proc.returncode != 0, (idx, bad_src, err_proc.stdout)
 
     # 2 << 62 overflows under checked-i64 and promotes to BigInt under checked.
-    sh_ovf, _ = _build_and_run_standalone("x = 2 << 62\n", tmp_path, name="hardening_sh_i64", int_mode="checked-i64")
+    sh_ovf, _ = _build_and_run_standalone(
+        "x = 2 << 62\n", tmp_path, name="hardening_sh_i64", int_mode="checked-i64", builder=aot_builder
+    )
     assert sh_ovf.returncode != 0
-    sh_bi, _ = _build_and_run_standalone("print(2 << 62)\n", tmp_path, name="hardening_sh_bi", int_mode="checked")
+    sh_bi, _ = _build_and_run_standalone(
+        "print(2 << 62)\n", tmp_path, name="hardening_sh_bi", int_mode="checked", builder=aot_builder
+    )
     assert sh_bi.returncode == 0 and sh_bi.stdout.strip() == str(2 << 62)
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_standalone_m1_intrusive_rc_and_cycles(tmp_path: Path):
+def test_aot_standalone_m1_intrusive_rc_and_cycles(tmp_path: Path, aot_builder):
     src = (
         "def make_fact():\n"
         "    def f(n):\n"
@@ -381,15 +398,16 @@ def test_aot_standalone_m1_intrusive_rc_and_cycles(tmp_path: Path):
         "print(fact(6), v, a is t[0], d['self'] is d)\n"
     )
     expected = _run_py_and_vms(src)
-    proc, res = _build_and_run_standalone(src, tmp_path, name="m1_rc_cycles")
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m1_rc_cycles", builder=aot_builder)
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert proc.stdout == expected
     assert "sp::break_all_cycles();" in res.cpp_source
     assert "sp_reset_globals();" in res.cpp_source
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_standalone_m2_owned_std_containers_and_views(tmp_path: Path):
+def test_aot_standalone_m2_owned_std_containers_and_views(tmp_path: Path, aot_builder):
     src = (
         "import spacelang.std as std\n"
         "from spacelang.std import FloatArray, ByteBuffer\n"
@@ -425,7 +443,7 @@ def test_aot_standalone_m2_owned_std_containers_and_views(tmp_path: Path):
         "print(work(6))\n"
     )
     expected = _run_py_and_vms(src)
-    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_std_containers")
+    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_std_containers", builder=aot_builder)
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert proc.stdout == expected
     assert res.warnings == []
@@ -449,14 +467,17 @@ def test_aot_standalone_m2_owned_std_containers_and_views(tmp_path: Path):
         "    return len(v)\n"
         "print(f())\n"
     )
-    err_proc, err_res = _build_and_run_standalone(view_err_src, tmp_path, name="m2_view_export_guard")
+    err_proc, err_res = _build_and_run_standalone(
+        view_err_src, tmp_path, name="m2_view_export_guard", builder=aot_builder
+    )
     assert err_proc.returncode != 0
     assert "BufferError" in err_proc.stderr
     assert "sp::buf_append" in err_res.cpp_source
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_standalone_m2_local_list_repeat_fast_path_and_demotions(tmp_path: Path):
+def test_aot_standalone_m2_local_list_repeat_fast_path_and_demotions(tmp_path: Path, aot_builder):
     src = (
         "def sieve_count(n):\n"
         "    is_prime = [1] * (n + 1)\n"
@@ -506,7 +527,9 @@ def test_aot_standalone_m2_local_list_repeat_fast_path_and_demotions(tmp_path: P
         "print(sieve_count(50), dp_and_float(8), demotion_checks())\n"
     )
     expected = _run_py_and_vms(src)
-    proc, res = _build_and_run_standalone(src, tmp_path, name="m2_local_lists", int_mode="checked-i64")
+    proc, res = _build_and_run_standalone(
+        src, tmp_path, name="m2_local_lists", int_mode="checked-i64", builder=aot_builder
+    )
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert proc.stdout == expected
     assert res.warnings == []
@@ -519,12 +542,13 @@ def test_aot_standalone_m2_local_list_repeat_fast_path_and_demotions(tmp_path: P
     assert "sp::buf_set_unchecked" in res.cpp_source
 
 
+@pytest.mark.slow
 @needs_cxx
-def test_aot_standalone_m5_argv_file_and_native_spc_selfhost(tmp_path: Path):
+def test_aot_standalone_m5_argv_file_and_native_spc_selfhost(tmp_path: Path, aot_builder):
     # 1. Standalone executables populate `__argv__` and `__file__` from `main(argc, argv)`.
     argv_src = "print(len(__argv__), __argv__[1], __argv__[2], len(__file__) > 0)\n"
     argv_exe = tmp_path / ("argv_check.exe" if sys.platform == "win32" else "argv_check")
-    argv_res = build_aot(
+    argv_res = aot_builder(
         compile_py(argv_src),
         AOTOptions(target="standalone", int_mode="checked", std="c++20", opt_level=2, output_path=argv_exe),
     )
@@ -546,7 +570,7 @@ def test_aot_standalone_m5_argv_file_and_native_spc_selfhost(tmp_path: Path):
     spc_py = Path(__file__).resolve().parents[1] / "native" / "spc.py"
     spc_prog = compile_py(spc_py.read_text(encoding="utf-8"))
     spc_aot_exe = tmp_path / ("spc_aot.exe" if sys.platform == "win32" else "spc_aot")
-    spc_res = build_aot(
+    spc_res = aot_builder(
         spc_prog,
         AOTOptions(target="standalone", int_mode="checked", std="c++20", opt_level=2, output_path=spc_aot_exe),
     )

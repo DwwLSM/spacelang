@@ -227,31 +227,33 @@ def test_std_native_vs_pyfallback_fastrng_bit_identical() -> None:
         assert r_nat.randint(-100, 100) == r_py.randint(-100, 100)
 
 
-def test_std_module_id_5_across_vms_sandbox_and_standalone_aot(tmp_path: Path) -> None:
-    src = (
-        "import spacelang.std as std\n"
-        "from spacelang.std import IntArray, FloatArray, dot, view, powmod, is_prime, clz, ctz, popcount\n"
-        "from spacelang.std.hints import likely, unlikely, unroll\n"
-        "a = IntArray([5, 1, 4, 2, 3])\n"
-        "v = view(a, 1, 4)\n"
-        "std.sort(v)\n"
-        "s = std.sum(a)\n"
-        "b = IntArray([1, 2, 3, 4, 5])\n"
-        "d = dot(a, b)\n"
-        "fa = FloatArray([1.5, 2.5, 3.5])\n"
-        "ps = std.prefix_sum(fa)\n"
-        "acc = 0\n"
-        "for i in unroll(4):\n"
-        "    if likely(i < 3):\n"
-        "        acc = acc + i\n"
-        "    if unlikely(i == 3):\n"
-        "        acc = acc + 10\n"
-        "rng = std.FastRng(42)\n"
-        "r0 = rng.randint(1, 100)\n"
-        "r1 = rng.randint(1, 100)\n"
-        "print(a.to_list(), s, d, ps.to_list(), acc, powmod(2, 10, 1000), is_prime(1000000007), clz(0), ctz(8), popcount(255), r0, r1)\n"
-    )
-    prog = compile_py(src)
+_STD_MODULE_ID_5_DEMO_SRC = (
+    "import spacelang.std as std\n"
+    "from spacelang.std import IntArray, FloatArray, dot, view, powmod, is_prime, clz, ctz, popcount\n"
+    "from spacelang.std.hints import likely, unlikely, unroll\n"
+    "a = IntArray([5, 1, 4, 2, 3])\n"
+    "v = view(a, 1, 4)\n"
+    "std.sort(v)\n"
+    "s = std.sum(a)\n"
+    "b = IntArray([1, 2, 3, 4, 5])\n"
+    "d = dot(a, b)\n"
+    "fa = FloatArray([1.5, 2.5, 3.5])\n"
+    "ps = std.prefix_sum(fa)\n"
+    "acc = 0\n"
+    "for i in unroll(4):\n"
+    "    if likely(i < 3):\n"
+    "        acc = acc + i\n"
+    "    if unlikely(i == 3):\n"
+    "        acc = acc + 10\n"
+    "rng = std.FastRng(42)\n"
+    "r0 = rng.randint(1, 100)\n"
+    "r1 = rng.randint(1, 100)\n"
+    "print(a.to_list(), s, d, ps.to_list(), acc, powmod(2, 10, 1000), is_prime(1000000007), clz(0), ctz(8), popcount(255), r0, r1)\n"
+)
+
+
+def test_std_module_id_5_across_vms_and_sandbox() -> None:
+    prog = compile_py(_STD_MODULE_ID_5_DEMO_SRC)
 
     # 1. PyVM
     buf_py = io.StringIO()
@@ -283,28 +285,11 @@ def test_std_module_id_5_across_vms_sandbox_and_standalone_aot(tmp_path: Path) -
             out_b = backend.run_toplevel(compile_py(bomb), config=SandboxConfig(max_seq_len=500))
             assert out_b.ok is False and out_b.abort_code == "resource_limit", (eng, bomb, out_b)
 
-    # 4. Standalone AOT parity
-    if _has_cxx():
-        out_exe = tmp_path / ("std_demo.exe" if os.name == "nt" else "std_demo")
-        res = build_aot(prog, AOTOptions(target="standalone", output_path=out_exe))
-        assert res.output_path == out_exe
-        proc = subprocess.run(
-            [str(out_exe)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=30,
-        )
-        assert proc.returncode == 0, proc.stderr
-        assert proc.stdout == expected
-
-    # 5. Bare `import spacelang.std` without alias gives helpful ParseError.
+    # 4. Bare `import spacelang.std` without alias gives helpful ParseError.
     with pytest.raises(ParseError, match="import spacelang.std as"):
         compile_py("import spacelang.std\n")
 
-    # 6. verify_behavioral accepts equivalent spacelang.std programs on both backends.
+    # 5. verify_behavioral accepts equivalent spacelang.std programs on both backends.
     cand_src = (
         "def dot_sum(n):\n"
         "    if n < 0:\n"
@@ -325,18 +310,43 @@ def test_std_module_id_5_across_vms_sandbox_and_standalone_aot(tmp_path: Path) -
     verdict = verify_behavioral(compile_py(ref_src), compile_py(cand_src))
     assert verdict["ok"] is True, verdict
 
-    # 7. pyext AOT also runs ModuleID.STD = 5 cleanly.
-    if _has_cxx():
-        from spacelang.aot.driver import default_output_path, load_pyext_module
 
-        pyext_out = default_output_path("std_pyext", "pyext", tmp_path)
-        pyext_res = build_aot(prog, AOTOptions(target="pyext", output_path=pyext_out))
-        assert pyext_res.output_path is not None
-        ext_mod = load_pyext_module(pyext_res.output_path, pyext_res.module_name)
-        buf_ext = io.StringIO()
-        with redirect_stdout(buf_ext):
-            ext_mod.run()
-        assert buf_ext.getvalue() == expected
+@pytest.mark.slow
+@pytest.mark.skipif(not _has_cxx(), reason="C++20 compiler not available")
+def test_std_module_id_5_aot_standalone_and_pyext(tmp_path: Path, aot_builder) -> None:
+    prog = compile_py(_STD_MODULE_ID_5_DEMO_SRC)
+    buf_py = io.StringIO()
+    with redirect_stdout(buf_py):
+        PyVM(prog).run()
+    expected = buf_py.getvalue()
+
+    # 1. Standalone AOT parity
+    out_exe = tmp_path / ("std_demo.exe" if os.name == "nt" else "std_demo")
+    res = aot_builder(prog, AOTOptions(target="standalone", output_path=out_exe))
+    assert res.output_path == out_exe
+    proc = subprocess.run(
+        [str(out_exe)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == expected
+
+    # 2. pyext AOT also runs ModuleID.STD = 5 cleanly.
+    from spacelang.aot.driver import default_output_path, load_pyext_module
+
+    pyext_out = default_output_path("std_pyext", "pyext", tmp_path)
+    pyext_res = aot_builder(prog, AOTOptions(target="pyext", output_path=pyext_out))
+    assert pyext_res.output_path is not None
+    ext_mod = load_pyext_module(pyext_res.output_path, pyext_res.module_name)
+    buf_ext = io.StringIO()
+    with redirect_stdout(buf_ext):
+        ext_mod.run()
+    assert buf_ext.getvalue() == expected
 
 
 def test_std_disable_native_env_switch() -> None:

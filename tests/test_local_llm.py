@@ -339,6 +339,7 @@ def test_resolve_local_ai_config_precedence_and_symlink_rejection(tmp_path: Path
     assert local_llm._load_trusted_local_config(cfg_file) == {}
 
 
+@pytest.mark.slow
 def test_default_server_spawns_no_sidecar(tmp_path: Path, monkeypatch) -> None:
     cfg, log_path = _make_mock_local_config(tmp_path)
     monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
@@ -365,6 +366,7 @@ def test_default_server_spawns_no_sidecar(tmp_path: Path, monkeypatch) -> None:
         httpd.server_close()
 
 
+@pytest.mark.slow
 def test_local_ai_startup_auth_routing_verify_py_and_proxy_bypass(tmp_path: Path, monkeypatch) -> None:
     cfg, log_path = _make_mock_local_config(tmp_path, ctx_size=8192)
     monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
@@ -434,6 +436,7 @@ def test_local_ai_startup_auth_routing_verify_py_and_proxy_bypass(tmp_path: Path
     assert proc.poll() is not None
 
 
+@pytest.mark.slow
 def test_local_ai_concurrent_start_is_idempotent(tmp_path: Path, monkeypatch) -> None:
     cfg, log_path = _make_mock_local_config(tmp_path)
     monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
@@ -484,6 +487,7 @@ def test_local_ai_concurrent_start_is_idempotent(tmp_path: Path, monkeypatch) ->
         httpd.server_close()
 
 
+@pytest.mark.slow
 def test_local_ai_control_auth_and_reverse_proxy_isolation(tmp_path: Path, monkeypatch) -> None:
     cfg, log_path = _make_mock_local_config(tmp_path)
     monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
@@ -553,6 +557,7 @@ def test_local_ai_control_auth_and_reverse_proxy_isolation(tmp_path: Path, monke
         httpd.server_close()
 
 
+@pytest.mark.slow
 def test_explicit_external_provider_takes_precedence_over_local_sidecar(tmp_path: Path, monkeypatch) -> None:
     cfg, log_path = _make_mock_local_config(tmp_path)
     monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
@@ -614,6 +619,7 @@ def test_explicit_external_provider_takes_precedence_over_local_sidecar(tmp_path
         httpd2.server_close()
 
 
+@pytest.mark.slow
 def test_local_ai_crash_fault_isolation_and_retry(tmp_path: Path, monkeypatch) -> None:
     cfg, log_path = _make_mock_local_config(tmp_path)
     monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
@@ -657,6 +663,7 @@ def test_local_ai_crash_fault_isolation_and_retry(tmp_path: Path, monkeypatch) -
         httpd.server_close()
 
 
+@pytest.mark.slow
 def test_local_ai_noisy_stdout_does_not_deadlock(tmp_path: Path, monkeypatch) -> None:
     cfg, log_path = _make_mock_local_config(tmp_path)
     monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
@@ -679,6 +686,7 @@ def test_local_ai_noisy_stdout_does_not_deadlock(tmp_path: Path, monkeypatch) ->
         httpd.server_close()
 
 
+@pytest.mark.slow
 def test_local_ai_idle_timeout_stops_sidecar_and_status_polls_do_not_reset_clock(
     tmp_path: Path,
     monkeypatch,
@@ -711,6 +719,7 @@ def test_local_ai_idle_timeout_stops_sidecar_and_status_polls_do_not_reset_clock
         httpd.server_close()
 
 
+@pytest.mark.slow
 def test_opt_sp_stop_endpoint_terminates_local_ai_sidecar(tmp_path: Path, monkeypatch) -> None:
     cfg, log_path = _make_mock_local_config(tmp_path)
     monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))

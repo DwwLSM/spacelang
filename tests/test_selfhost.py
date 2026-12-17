@@ -13,6 +13,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 VM_SOURCE = ROOT / "bootstrap" / "sp_vm.py"
 
+pytestmark = pytest.mark.slow
+
 HELLO = """
 def greet(name="world"):
     return f"Hello, {name}!"

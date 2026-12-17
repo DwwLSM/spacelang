@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+requires = ["scikit-build-core>=0.10", "pybind11>=3.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -30,6 +30,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Education",
   "Topic :: Software Development :: Assemblers",
   "Topic :: Software Development :: Compilers",
@@ -48,13 +49,16 @@ spacelang = "spacelang.main:main"
 spacelang-opt-sp = "spacelang.opt_sp.server:_cli"
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
-test = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-xdist>=3.5"]
+test = ["pytest>=8", "pytest-xdist>=3.5"]
 animation = ["manim>=0.19,<1.0"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+  "slow: tests that invoke an external C++ compiler, bootstrap harness, or multi-process E2E server",
+]
 
 [tool.scikit-build]
 wheel.packages = ["spacelang"]
@@ -93,7 +97,8 @@ sdist.exclude = [
 ]
 
 [tool.cibuildwheel]
-build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
+# Free-threaded builds (cp315t-*) are intentionally excluded until csrc/ supports Py_MOD_GIL_NOT_USED.
+build = "cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
 
 [tool.ruff]
 target-version = "py310"
