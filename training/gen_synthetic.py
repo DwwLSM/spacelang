@@ -28,6 +28,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from spacelang.opt_sp.llm_proxy import (  # noqa: E402
+    LLMError,
+    MAX_INPUT_CHARS,
     _build_repair_feedback,
     build_messages,
     chat_system_prompt,
@@ -371,6 +373,19 @@ def inject_forbidden_construct(py_src: str, rng: random.Random) -> str:
     return "from collections import Counter\n" + py_src
 
 
+def _safe_build_messages(
+    py_src: str,
+    spasm_src: str,
+    *,
+    verify_mode: str = "behavioral",
+) -> list[dict[str, str]] | None:
+    """Call `llm_proxy.build_messages` safely, returning None on `LLMError` (e.g. >12k chars)."""
+    try:
+        return build_messages(py_src, spasm_src, verify_mode=verify_mode)
+    except LLMError:
+        return None
+
+
 def _build_tasks_for_program(
     *,
     prog_id: str,
@@ -382,6 +397,9 @@ def _build_tasks_for_program(
     studio_sys: str,
     editor_sys: str,
 ) -> list[dict[str, Any]]:
+    if len(py_src) > MAX_INPUT_CHARS or len(spasm_src) > MAX_INPUT_CHARS:
+        return []
+
     records: list[dict[str, Any]] = []
     ast_h = canonical_ast_hash(py_src)
     spasm_h = canonical_spasm_hash(spasm_src)
@@ -391,32 +409,34 @@ def _build_tasks_for_program(
     # 1a. Mirror Diff Sync (exact `llm_proxy.build_messages(stale_py, target_spasm)`).
     stale_py = mutate_program_semantics(py_src, rng)
     if stale_py:
-        diff_msgs = build_messages(stale_py, spasm_src, verify_mode="behavioral")
+        diff_msgs = _safe_build_messages(stale_py, spasm_src, verify_mode="behavioral")
+        if diff_msgs is not None:
+            records.append(
+                {
+                    "id": f"{prog_id}_diff",
+                    "bucket": "mirror_sync",
+                    "task_type": "mirror_diff",
+                    "messages": [*diff_msgs, {"role": "assistant", "content": clean_py}],
+                    "target_spasm": spasm_src,
+                    "ast_hash": ast_h,
+                    "spasm_hash": spasm_h,
+                }
+            )
+
+    # 1b. From-Scratch Decompilation (exact `llm_proxy.build_messages("", target_spasm)`).
+    dec_msgs = _safe_build_messages("", spasm_src, verify_mode="behavioral")
+    if dec_msgs is not None:
         records.append(
             {
-                "id": f"{prog_id}_diff",
+                "id": f"{prog_id}_dec",
                 "bucket": "mirror_sync",
-                "task_type": "mirror_diff",
-                "messages": [*diff_msgs, {"role": "assistant", "content": clean_py}],
+                "task_type": "decompile",
+                "messages": [*dec_msgs, {"role": "assistant", "content": clean_py}],
                 "target_spasm": spasm_src,
                 "ast_hash": ast_h,
                 "spasm_hash": spasm_h,
             }
         )
-
-    # 1b. From-Scratch Decompilation (exact `llm_proxy.build_messages("", target_spasm)`).
-    dec_msgs = build_messages("", spasm_src, verify_mode="behavioral")
-    records.append(
-        {
-            "id": f"{prog_id}_dec",
-            "bucket": "mirror_sync",
-            "task_type": "decompile",
-            "messages": [*dec_msgs, {"role": "assistant", "content": clean_py}],
-            "target_spasm": spasm_src,
-            "ast_hash": ast_h,
-            "spasm_hash": spasm_h,
-        }
-    )
 
     # 2a. SpaceLang Python Codegen (Studio chat persona).
     if prompt_spec:
@@ -486,52 +506,25 @@ def _build_tasks_for_program(
             )
 
     # 3a. Compiler-error repair (exact `_build_repair_feedback` on `python_unparsable`).
-    broken_py = inject_forbidden_construct(py_src, rng)
-    rep_cmp = verify_py(broken_py, spasm_src, mode="behavioral")
-    if not rep_cmp.get("ok") and rep_cmp.get("error") == "python_unparsable":
-        fb = _build_repair_feedback(
-            candidate=broken_py,
-            spasm_src=spasm_src,
-            report=rep_cmp,
-            verify_mode="behavioral",
-        )
-        records.append(
-            {
-                "id": f"{prog_id}_repcmp",
-                "bucket": "error_repair",
-                "task_type": "error_repair",
-                "messages": [
-                    *dec_msgs,
-                    {"role": "assistant", "content": broken_py.strip()},
-                    {"role": "user", "content": fb},
-                    {"role": "assistant", "content": clean_py},
-                ],
-                "target_spasm": spasm_src,
-                "ast_hash": ast_h,
-                "spasm_hash": spasm_h,
-            }
-        )
-
-    # 3b. Counterexample repair (exact `_build_repair_feedback` on `not_equivalent`).
-    if stale_py:
-        rep_cx = verify_py(stale_py, spasm_src, mode="behavioral")
-        if not rep_cx.get("ok") and rep_cx.get("error") == "not_equivalent":
-            fb_cx = _build_repair_feedback(
-                candidate=stale_py,
+    if dec_msgs is not None:
+        broken_py = inject_forbidden_construct(py_src, rng)
+        rep_cmp = verify_py(broken_py, spasm_src, mode="behavioral")
+        if not rep_cmp.get("ok") and rep_cmp.get("error") == "python_unparsable":
+            fb = _build_repair_feedback(
+                candidate=broken_py,
                 spasm_src=spasm_src,
-                report=rep_cx,
+                report=rep_cmp,
                 verify_mode="behavioral",
             )
-            diff_base = build_messages(stale_py, spasm_src, verify_mode="behavioral")
             records.append(
                 {
-                    "id": f"{prog_id}_repcx",
+                    "id": f"{prog_id}_repcmp",
                     "bucket": "error_repair",
                     "task_type": "error_repair",
                     "messages": [
-                        *diff_base,
-                        {"role": "assistant", "content": stale_py.strip()},
-                        {"role": "user", "content": fb_cx},
+                        *dec_msgs,
+                        {"role": "assistant", "content": broken_py.strip()},
+                        {"role": "user", "content": fb},
                         {"role": "assistant", "content": clean_py},
                     ],
                     "target_spasm": spasm_src,
@@ -539,6 +532,35 @@ def _build_tasks_for_program(
                     "spasm_hash": spasm_h,
                 }
             )
+
+    # 3b. Counterexample repair (exact `_build_repair_feedback` on `not_equivalent`).
+    if stale_py:
+        diff_base = _safe_build_messages(stale_py, spasm_src, verify_mode="behavioral")
+        if diff_base is not None:
+            rep_cx = verify_py(stale_py, spasm_src, mode="behavioral")
+            if not rep_cx.get("ok") and rep_cx.get("error") == "not_equivalent":
+                fb_cx = _build_repair_feedback(
+                    candidate=stale_py,
+                    spasm_src=spasm_src,
+                    report=rep_cx,
+                    verify_mode="behavioral",
+                )
+                records.append(
+                    {
+                        "id": f"{prog_id}_repcx",
+                        "bucket": "error_repair",
+                        "task_type": "error_repair",
+                        "messages": [
+                            *diff_base,
+                            {"role": "assistant", "content": stale_py.strip()},
+                            {"role": "user", "content": fb_cx},
+                            {"role": "assistant", "content": clean_py},
+                        ],
+                        "target_spasm": spasm_src,
+                        "ast_hash": ast_h,
+                        "spasm_hash": spasm_h,
+                    }
+                )
 
     return records
 
@@ -563,6 +585,7 @@ def generate_synthetic_tasks(
     seen_ast: set[str] = set()
     counts: dict[str, int] = {
         "programs_used": 0,
+        "programs_skipped": 0,
         "records_written": 0,
         "mirror_sync": 0,
         "spacelang_codegen": 0,
@@ -582,6 +605,9 @@ def generate_synthetic_tasks(
                 studio_sys=studio_sys,
                 editor_sys=editor_sys,
             )
+            if not recs:
+                counts["programs_skipped"] += 1
+                continue
             counts["programs_used"] += 1
             for r in recs:
                 out_records.append(r)
