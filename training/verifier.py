@@ -9,6 +9,7 @@ dataset generation, evaluation, ReST^EM filtering, or online GRPO reward computa
 from __future__ import annotations
 
 import argparse
+import ast
 from concurrent.futures import ProcessPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import asdict, dataclass
 import json
@@ -67,6 +68,34 @@ def _make_sandbox_config(max_steps: int, max_seconds: float) -> Any:
     )
 
 
+def _lower_assert_harness(harness_src: str) -> str:
+    """Rewrite Python `assert cond` statements in test harnesses for SpaceLang `pyfront`."""
+    try:
+        tree = ast.parse(harness_src)
+    except SyntaxError:
+        return harness_src
+
+    class _AssertRewriter(ast.NodeTransformer):
+        def visit_Assert(self, node: ast.Assert) -> ast.AST:
+            fail_stmt = ast.Assign(
+                targets=[ast.Name(id="__sp_assert_fail__", ctx=ast.Store())],
+                value=ast.BinOp(
+                    left=ast.Constant(value=1),
+                    op=ast.FloorDiv(),
+                    right=ast.Constant(value=0),
+                ),
+            )
+            return ast.If(
+                test=ast.UnaryOp(op=ast.Not(), operand=node.test),
+                body=[fail_stmt],
+                orelse=[],
+            )
+
+    rewritten = _AssertRewriter().visit(tree)
+    ast.fix_missing_locations(rewritten)
+    return ast.unparse(rewritten)
+
+
 def verify_python_program(
     py_src: str,
     *,
@@ -82,7 +111,8 @@ def verify_python_program(
     from spacelang.equivalence import select_backend
     from spacelang.pyfront import compile_py
 
-    full_src = f"{py_src.rstrip()}\n\n{test_harness.lstrip()}" if test_harness.strip() else py_src
+    lowered_harness = _lower_assert_harness(test_harness) if test_harness.strip() else ""
+    full_src = f"{py_src.rstrip()}\n\n{lowered_harness.lstrip()}" if lowered_harness else py_src
     try:
         program = compile_py(py_src)
         spasm_text = disassemble(program) if include_spasm else None
