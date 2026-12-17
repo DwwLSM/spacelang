@@ -191,6 +191,8 @@ export function initLLMSettings({ dialog, openers = [] }) {
         localAiDetail.textContent = `Running ${modelLabel} (ctx ${localAi.ctx_size || 8192})${portPart}${idlePart}.`;
       } else if (state === "starting") {
         localAiDetail.textContent = `Loading ${modelLabel} into llama-server\u2026`;
+      } else if (state === "stopping") {
+        localAiDetail.textContent = `Stopping ${modelLabel}\u2026`;
       } else if (state === "error") {
         const tail = Array.isArray(localAi.stderr_tail) && localAi.stderr_tail.length
           ? ` (${localAi.stderr_tail[localAi.stderr_tail.length - 1]})`
@@ -206,13 +208,13 @@ export function initLLMSettings({ dialog, openers = [] }) {
     }
     if (localAiActions) localAiActions.hidden = !canControl;
     if (localAiStart) {
-      localAiStart.hidden = !canControl || state === "ready";
-      localAiStart.disabled = state === "starting";
+      localAiStart.hidden = !canControl || state === "ready" || state === "stopping";
+      localAiStart.disabled = state === "starting" || state === "stopping";
       localAiStart.textContent = state === "starting" ? "Starting\u2026" : "Start local AI";
     }
     if (localAiStop) {
-      localAiStop.hidden = !canControl || (state !== "starting" && state !== "ready");
-      localAiStop.disabled = false;
+      localAiStop.hidden = !canControl || (state !== "starting" && state !== "ready" && state !== "stopping");
+      localAiStop.disabled = state === "stopping";
     }
     if (localAiSetup) localAiSetup.hidden = configured;
   };

@@ -386,6 +386,8 @@ class LocalAIManager:
         self._reader_thread: Thread | None = None
         self._startup_thread: Thread | None = None
         self._ready_event = Event()
+        self._stop_done = Event()
+        self._stop_done.set()
         self._generation = 0
         self._last_activity = 0.0
         self._idle_timer: Timer | None = None
@@ -677,54 +679,59 @@ class LocalAIManager:
             self._ready_event.set()
         self._terminate_process(proc, reader, job)
 
-    def _stop_if_generation(self, expected_gen: int) -> None:
+    def _stop_internal(self, expected_gen: int | None = None) -> None:
         proc = None
         reader = None
         job = None
+        stop_gen = 0
+        stop_done: Event | None = None
+        pending_stop: Event | None = None
         with self._lock:
-            if self._generation != expected_gen:
+            if expected_gen is not None and self._generation != expected_gen:
                 return
-            self._generation += 1
-            self._cancel_idle_timer_locked()
-            proc = self._proc
-            reader = self._reader_thread
-            job = self._job_handle
-            self._proc = None
-            self._reader_thread = None
-            self._job_handle = None
-            self._port = None
-            self._session_key = None
-            self._state = "stopped" if self._configured else "unavailable"
-            self._error = None
-            self._ready_event.set()
+            if self._proc is None and self._state == "stopping" and not self._stop_done.is_set():
+                pending_stop = self._stop_done
+            else:
+                self._generation += 1
+                stop_gen = self._generation
+                self._cancel_idle_timer_locked()
+                proc = self._proc
+                reader = self._reader_thread
+                job = self._job_handle
+                self._proc = None
+                self._reader_thread = None
+                self._job_handle = None
+                self._port = None
+                self._session_key = None
+                self._error = None
+                if proc is not None:
+                    self._state = "stopping"
+                    stop_done = Event()
+                    self._stop_done = stop_done
+                else:
+                    self._state = "stopped" if self._configured else "unavailable"
+                self._ready_event.set()
+        if pending_stop is not None:
+            pending_stop.wait(timeout=8.0)
+            return
         if proc is not None:
-            self._terminate_process(proc, reader, job)
+            try:
+                self._terminate_process(proc, reader, job)
+            finally:
+                with self._lock:
+                    if self._generation == stop_gen:
+                        self._state = "stopped" if self._configured else "unavailable"
+                    if stop_done is not None:
+                        stop_done.set()
         else:
             _close_windows_job_object(job)
 
+    def _stop_if_generation(self, expected_gen: int) -> None:
+        self._stop_internal(expected_gen=expected_gen)
+
     def stop(self) -> dict[str, Any]:
         """Idempotently stop any running or starting ``llama-server`` and reclaim VRAM."""
-        proc = None
-        reader = None
-        job = None
-        with self._lock:
-            self._generation += 1
-            self._cancel_idle_timer_locked()
-            proc = self._proc
-            reader = self._reader_thread
-            job = self._job_handle
-            self._proc = None
-            self._reader_thread = None
-            self._job_handle = None
-            self._port = None
-            self._session_key = None
-            self._state = "stopped" if self._configured else "unavailable"
-            self._error = None
-            self._ready_event.set()
-        if proc is not None:
-            self._terminate_process(proc, reader, job)
-        else:
-            _close_windows_job_object(job)
+        self._stop_internal(expected_gen=None)
         return self.status_dict()
 
     @staticmethod

@@ -252,7 +252,7 @@ export async function waitForLocalAIReady({
         local_ai: localAi,
       };
     }
-    if (state === "stopped" || state === "unavailable") {
+    if (state === "stopping" || state === "stopped" || state === "unavailable") {
       return {
         ok: false,
         error: "local_ai_unavailable",
