@@ -1,0 +1,18 @@
+# Isolated ML dependencies for Google Colab (L4 24 GB / A100 40-80 GB) training.
+# Intentionally kept separate from pyproject.toml so core SpaceLang stays lightweight.
+# Install after building the native C++20 extension:
+#   pip install --no-deps -e .
+#   pip install -r training/requirements.txt
+
+# Qwen3.5 requires transformers >= 5.0 + recent Unsloth / TRL stack.
+transformers>=5.0.0,<6.0.0
+unsloth>=2026.2.0
+trl>=0.16.0
+peft>=0.15.0
+accelerate>=1.2.0
+datasets>=3.2.0
+huggingface_hub>=0.28.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+openai>=1.50.0
+tqdm>=4.66.0

@@ -1,0 +1,26 @@
+# Never commit datasets, checkpoints, weights, logs, or tokens to Git.
+data/
+artifacts/
+outputs/
+checkpoints/
+runs/
+tmp/
+.cache/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.parquet
+*.arrow
+*.jsonl
+*.log
+*.env
+.env*
+
+# Track the small held-out golden evaluation benchmark and pipeline docs/configs.
+!eval_golden.jsonl
+!README.md
+!requirements.txt
+!.gitignore
