@@ -14,10 +14,14 @@ from spacelang.aot import AOTOptions, build_aot, find_cxx_compiler
 _HAS_CXX = find_cxx_compiler() is not None
 _NEED_CXX = pytest.mark.skipif(not _HAS_CXX, reason="no C++20 compiler available")
 
+pytestmark = pytest.mark.slow
 
-def _run_standalone(src: str, tmp_path: Path, name: str, int_mode: str = "checked") -> subprocess.CompletedProcess:
+
+def _run_standalone(
+    src: str, tmp_path: Path, name: str, int_mode: str = "checked", builder=build_aot
+) -> subprocess.CompletedProcess:
     exe = tmp_path / (f"{name}.exe" if sys.platform == "win32" else name)
-    res = build_aot(
+    res = builder(
         compile_py(src),
         AOTOptions(target="standalone", int_mode=int_mode, std="c++20", opt_level=2, output_path=exe),
     )
@@ -47,7 +51,7 @@ def _run_cpython(src: str) -> str:
 
 
 @_NEED_CXX
-def test_standalone_aot_bigint_differential_full_parity(tmp_path: Path) -> None:
+def test_standalone_aot_bigint_differential_full_parity(tmp_path: Path, aot_builder) -> None:
     """Arbitrary-precision BigInt arithmetic, bitwise, comparisons, dicts, math, and std match CPython 1:1."""
     src = """
 import math
@@ -107,13 +111,15 @@ rng = std.FastRng(42)
 print(rng.next_u64(), rng.next_u64(), rng.next_u64())
 """
     expected = _run_cpython(src)
-    proc = _run_standalone(src, tmp_path, "bigint_diff", int_mode="checked")
+    proc = _run_standalone(src, tmp_path, "bigint_diff", int_mode="checked", builder=aot_builder)
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
     assert proc.stdout == expected
 
 
 @_NEED_CXX
-def test_standalone_aot_checked_keeps_buf_and_range_loops_unboxed_and_random_works(tmp_path: Path) -> None:
+def test_standalone_aot_checked_keeps_buf_and_range_loops_unboxed_and_random_works(
+    tmp_path: Path, aot_builder
+) -> None:
     """Under standalone --int-mode=checked, IntArray + range loops still unbox & BCE, and random module works."""
     src = """
 import random
@@ -133,7 +139,7 @@ def sum_arr():
 print(sum_arr(), 1 <= r1 <= 100, 0.0 <= r2 < 1.0)
 """
     exe = tmp_path / ("checked_buf_rng.exe" if sys.platform == "win32" else "checked_buf_rng")
-    res = build_aot(
+    res = aot_builder(
         compile_py(src),
         AOTOptions(target="standalone", int_mode="checked", std="c++20", opt_level=2, output_path=exe),
     )

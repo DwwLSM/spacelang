@@ -47,9 +47,10 @@ def dot(a, b):
 # ------------------------------------------------------------------ 1. Core Parity, Specialization & PEP 3118 Buffers
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_annotated_and_unannotated_parity(tmp_path):
-    cache = tmp_path / "jit_cache"
+def test_jit_annotated_and_unannotated_parity(jit_cache_dir):
+    cache = jit_cache_dir
 
     @jit(lazy=False, cache_dir=cache)
     def sum_floats(xs: FloatArray) -> float:
@@ -125,9 +126,10 @@ def test_jit_annotated_and_unannotated_parity(tmp_path):
     assert len(poly_add.report()["specializations"]) == 3
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_readonly_buffer_write_rejected_and_defaults_and_recursion(tmp_path):
-    cache = tmp_path / "jit_cache"
+def test_jit_readonly_buffer_write_rejected_and_defaults_and_recursion(jit_cache_dir):
+    cache = jit_cache_dir
 
     @jit(cache_dir=cache)
     def write_first_byte(buf: ByteBuffer, val: int) -> int:
@@ -166,9 +168,10 @@ def test_jit_readonly_buffer_write_rejected_and_defaults_and_recursion(tmp_path)
 # ------------------------------------------------------------------ 2. checked-i64 Overflow Fallback vs fast-i64
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_checked_i64_overflow_fallback_entry_and_mid_loop(tmp_path):
-    cache = tmp_path / "jit_cache"
+def test_jit_checked_i64_overflow_fallback_entry_and_mid_loop(jit_cache_dir):
+    cache = jit_cache_dir
 
     @jit(cache_dir=cache)
     def mul(a, b):
@@ -216,9 +219,10 @@ def test_jit_checked_i64_overflow_fallback_entry_and_mid_loop(tmp_path):
 # ------------------------------------------------------------------ 3. Identity-Based Intrinsics & Captured Constants
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_identity_intrinsics_non_hijack_and_const_globals(tmp_path):
-    cache = tmp_path / "jit_cache"
+def test_jit_identity_intrinsics_non_hijack_and_const_globals(jit_cache_dir):
+    cache = jit_cache_dir
 
     @jit(lazy=False, cache_dir=cache)
     def kernel(a: FloatArray, b: FloatArray, x: int) -> float:
@@ -277,9 +281,10 @@ def test_jit_identity_intrinsics_non_hijack_and_const_globals(tmp_path):
 # ------------------------------------------------------------------ 4. Sound Automatic BCE & bounds_check=False
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_sound_bce_and_resizing_safety(tmp_path):
-    cache = tmp_path / "jit_cache"
+def test_jit_sound_bce_and_resizing_safety(jit_cache_dir):
+    cache = jit_cache_dir
 
     # Safe pattern 1: `for i in range(len(arr) - 1):` + `n = len(arr); for i in range(n):`
     @jit(lazy=False, cache_dir=cache)
@@ -362,9 +367,10 @@ def test_jit_sound_bce_and_resizing_safety(tmp_path):
 # ------------------------------------------------------------------ 5. Compiler Hints (`likely`, `unlikely`, `unroll`)
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_compiler_hints_lowering(tmp_path):
-    cache = tmp_path / "jit_cache"
+def test_jit_compiler_hints_lowering(jit_cache_dir):
+    cache = jit_cache_dir
 
     @jit(lazy=False, cache_dir=cache)
     def unroll_straight(xs: IntArray) -> int:
@@ -476,6 +482,7 @@ def test_jit_env_fallback_warn_silent_and_strict(monkeypatch):
             return a + b
 
 
+@pytest.mark.slow
 @_NEED_CXX
 def test_jit_disk_cache_hit_and_invalidation(tmp_path):
     cache = tmp_path / "jit_disk_cache"
@@ -507,9 +514,10 @@ def test_jit_disk_cache_hit_and_invalidation(tmp_path):
 # ------------------------------------------------------------------ 7. Milestone 2: Owned Containers, `[val] * n` & Overflow Safety
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_m2_owned_std_containers_and_returning_buffers(tmp_path):
-    cache = tmp_path / "jit_m2_bufs"
+def test_jit_m2_owned_std_containers_and_returning_buffers(jit_cache_dir):
+    cache = jit_cache_dir
 
     @jit(lazy=False, cache_dir=cache)
     def build_int_array(n: int, fill: int) -> IntArray:
@@ -568,9 +576,10 @@ def test_jit_m2_owned_std_containers_and_returning_buffers(tmp_path):
         bad_byte(300)
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_m2_local_list_repeat_fast_path_and_report_guidance(tmp_path):
-    cache = tmp_path / "jit_m2_lists"
+def test_jit_m2_local_list_repeat_fast_path_and_report_guidance(jit_cache_dir):
+    cache = jit_cache_dir
 
     @jit(lazy=False, cache_dir=cache)
     def sieve_primes(n: int) -> int:
@@ -711,9 +720,10 @@ def test_jit_m2_local_list_repeat_fast_path_and_report_guidance(tmp_path):
     assert any("closure cell" in msg and "IntArray(n, val)" in msg for msg in rep_cl["list_demotions"])
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_jit_m2_checked_i64_post_mutation_overflow_safety(tmp_path):
-    cache = tmp_path / "jit_m2_overflow"
+def test_jit_m2_checked_i64_post_mutation_overflow_safety(jit_cache_dir):
+    cache = jit_cache_dir
 
     # 1. Direct in-place mutation before int64 overflow MUST raise OverflowError (no double mutation!).
     @jit(int_mode="checked-i64", lazy=False, cache_dir=cache)

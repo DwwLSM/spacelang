@@ -40,6 +40,7 @@ def _cli(*args: object) -> str:
     return result.stdout
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not RUNNER.is_file(), reason="native runner is not built")
 @pytest.mark.parametrize("name", ["hello", "fib", "collections", "closure"])
 def test_native_runner_matches_reference_vm(name: str) -> None:
@@ -58,6 +59,7 @@ def test_native_runner_matches_reference_vm(name: str) -> None:
     assert native.stdout == _cli("run", program)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not RUNNER.is_file(), reason="native runner is not built")
 def test_native_runner_reads_sidecar_names(tmp_path: Path) -> None:
     """v1 .sp programs without embedded names load their sidecar .names.json."""
@@ -82,6 +84,7 @@ def test_native_runner_reads_sidecar_names(tmp_path: Path) -> None:
     assert native.stdout == _cli("run", sp_path)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     shutil.which("g++") is None,
     reason="needs g++ to build an embedded executable",
@@ -115,6 +118,7 @@ def test_embed_builds_a_standalone_program(tmp_path: Path) -> None:
     assert result.stdout == _cli("run", program)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not COMPILER.is_file(), reason="compiler.exe is not built")
 @pytest.mark.parametrize("name", ["tour", "flow"])
 def test_compiler_compiles_and_runs_python_source(name: str, tmp_path: Path) -> None:
@@ -144,6 +148,7 @@ def test_compiler_compiles_and_runs_python_source(name: str, tmp_path: Path) -> 
     assert result.stdout == reference.stdout
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not COMPILER.is_file(), reason="compiler.exe is not built")
 def test_compiler_compiles_functions(tmp_path: Path) -> None:
     """The input language includes functions (needed to compile spc.py)."""
@@ -161,6 +166,7 @@ def test_compiler_compiles_functions(tmp_path: Path) -> None:
     assert (tmp_path / "add.sp").is_file()
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not COMPILER.is_file(), reason="compiler.exe is not built")
 def test_compiler_rejects_unsupported_syntax(tmp_path: Path) -> None:
     local = tmp_path / "bad.py"
@@ -195,6 +201,7 @@ def test_embed_escapes_cpp_string_literals() -> None:
     assert mod.format_bytes(b"") == "    0x00,"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     shutil.which(os.environ.get("CXX") or "g++") is None,
     reason="needs a C++ compiler to build an embedded executable",

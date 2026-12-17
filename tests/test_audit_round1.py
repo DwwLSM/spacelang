@@ -202,10 +202,11 @@ def test_std_nan_lower_bound_parity() -> None:
 # ------------------------------------------------------------------ P0 #6, #7, #8, #10: @jit / AOT memory safety
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_p0_6_and_p0_7_slice_resize_bce_and_vk_refresh(tmp_path) -> None:
+def test_p0_6_and_p0_7_slice_resize_bce_and_vk_refresh(jit_cache_dir) -> None:
     """Slice resizing and nested pop/resize in index expressions must refresh l_k/v_k/s_k and skip BCE."""
-    cache = tmp_path / "jit_cache"
+    cache = jit_cache_dir
 
     # 1. Slice reallocation followed by read: must refresh span, never read freed heap memory.
     @jit(lazy=False, cache_dir=cache)
@@ -286,10 +287,11 @@ def test_p0_6_and_p0_7_slice_resize_bce_and_vk_refresh(tmp_path) -> None:
     assert loop_then_append.report()["bce_active"] is True
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_p0_10_misaligned_pep3118_buffer_rejected(tmp_path) -> None:
+def test_p0_10_misaligned_pep3118_buffer_rejected(jit_cache_dir) -> None:
     """Misaligned memoryview(bytearray(17))[1:].cast('q') must raise BufferError, never UB."""
-    cache = tmp_path / "jit_cache"
+    cache = jit_cache_dir
 
     @jit(lazy=False, cache_dir=cache)
     def sum_first(a: IntArray) -> int:
@@ -304,8 +306,9 @@ def test_p0_10_misaligned_pep3118_buffer_rejected(tmp_path) -> None:
         misaligned.release()
 
 
+@pytest.mark.slow
 @_NEED_CXX
-def test_p0_8_closure_self_drop_mid_call_pyext_and_standalone(tmp_path) -> None:
+def test_p0_8_closure_self_drop_mid_call_pyext_and_standalone(tmp_path, aot_builder) -> None:
     """Dropping the last reference to an AOT closure mid-call must not UAF captured cells."""
     src = """
 holder = []
@@ -324,7 +327,7 @@ print(res)
 
     # 1. pyext target
     ext_path = tmp_path / "mod_selfdrop.pyd" if sys.platform == "win32" else tmp_path / "mod_selfdrop.so"
-    build_aot(
+    aot_builder(
         prog,
         AOTOptions(target="pyext", int_mode="checked", std="c++20", output_path=ext_path, module_name="mod_selfdrop"),
     )
@@ -334,7 +337,7 @@ print(res)
 
     # 2. standalone target
     exe_path = tmp_path / ("selfdrop.exe" if sys.platform == "win32" else "selfdrop")
-    build_aot(
+    aot_builder(
         prog,
         AOTOptions(target="standalone", int_mode="checked", std="c++20", output_path=exe_path),
     )

@@ -48,13 +48,16 @@ spacelang = "spacelang.main:main"
 spacelang-opt-sp = "spacelang.opt_sp.server:_cli"
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
-test = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-xdist>=3.5"]
+test = ["pytest>=8", "pytest-xdist>=3.5"]
 animation = ["manim>=0.19,<1.0"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+  "slow: tests that invoke an external C++ compiler, bootstrap harness, or multi-process E2E server",
+]
 
 [tool.scikit-build]
 wheel.packages = ["spacelang"]

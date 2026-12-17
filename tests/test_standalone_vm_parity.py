@@ -20,60 +20,16 @@ from spacelang.pyfront import compile_py
 from spacelang.vm_py import VM
 from spacelang.web_bridge import annotate, convert, trace_program
 
+from conftest import cached_build_spvm_probe
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+pytestmark = pytest.mark.slow
 
 
 @pytest.fixture(scope="module")
-def spvm_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    cxx_argv = _resolve_cxx_argv()
-    if cxx_argv is None:
-        pytest.skip("C++20 compiler not available")
-    out_dir = tmp_path_factory.mktemp("spvm_probe")
-    exe_name = "spvm_probe.exe" if os.name == "nt" else "spvm_probe"
-    out_exe = out_dir / exe_name
-    probe_src = REPO_ROOT / "tests" / "cpp" / "spvm_probe.cpp"
-    csrc_dir = REPO_ROOT / "csrc"
-    native_dir = REPO_ROOT / "native"
-
-    compiler_name = Path(cxx_argv[0]).name.lower()
-    if compiler_name in ("cl", "cl.exe"):
-        cmd = [
-            *cxx_argv,
-            "/nologo",
-            "/O2",
-            "/std:c++20",
-            "/EHsc",
-            "/utf-8",
-            f"/I{csrc_dir}",
-            f"/I{native_dir}",
-            str(probe_src),
-            f"/Fe:{out_exe}",
-        ]
-    else:
-        cmd = [
-            *cxx_argv,
-            "-O2",
-            "-std=c++20",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            f"-I{csrc_dir}",
-            f"-I{native_dir}",
-            str(probe_src),
-            "-o",
-            str(out_exe),
-        ]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(out_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert proc.returncode == 0, f"failed to build spvm_probe:\n{proc.stdout}\n{proc.stderr}"
-    return out_exe
+def spvm_probe(aot_cache_dir: Path) -> Path:
+    return cached_build_spvm_probe(aot_cache_dir)
 
 
 def _probe(exe: Path, cmd: str, mode: str, source: str, max_steps: int = 0) -> dict:
