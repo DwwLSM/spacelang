@@ -250,6 +250,12 @@ def resolve_qwen35_language_target_modules(
     return safe
 
 
+def unwrap_text_tokenizer(tok_or_proc: Any) -> Any:
+    """Unwrap a multimodal ProcessorMixin (e.g. Qwen3.5 VLM processor) to its text tokenizer."""
+    inner = getattr(tok_or_proc, "tokenizer", None)
+    return inner if inner is not None else tok_or_proc
+
+
 def format_messages_qwen35(
     tokenizer: Any,
     messages: Sequence[Mapping[str, str]],
@@ -258,10 +264,11 @@ def format_messages_qwen35(
     enable_thinking: bool = False,
 ) -> str:
     """Apply the Qwen3.5 chat template with explicit `enable_thinking=False` parity."""
+    tok = unwrap_text_tokenizer(tokenizer)
     msg_list = [{"role": str(m["role"]), "content": str(m["content"])} for m in messages]
     try:
         return str(
-            tokenizer.apply_chat_template(
+            tok.apply_chat_template(
                 msg_list,
                 tokenize=False,
                 add_generation_prompt=add_generation_prompt,
@@ -271,7 +278,7 @@ def format_messages_qwen35(
     except TypeError:
         # Fallback for older tokenizers whose Jinja template does not accept enable_thinking kwarg.
         return str(
-            tokenizer.apply_chat_template(
+            tok.apply_chat_template(
                 msg_list,
                 tokenize=False,
                 add_generation_prompt=add_generation_prompt,

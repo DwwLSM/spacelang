@@ -37,6 +37,7 @@ from training.common import (  # noqa: E402
     GOLDEN_EVAL_PATH,
     format_messages_qwen35,
     load_jsonl,
+    unwrap_text_tokenizer,
     write_json_atomic,
 )
 from training.verifier import active_vm_engine, verify_batch  # noqa: E402
@@ -207,8 +208,9 @@ def _generate_hf_or_unsloth(
             model = PeftModel.from_pretrained(model, adapter_path)
         model.eval()
 
+    tokenizer = unwrap_text_tokenizer(tokenizer)
     tokenizer.padding_side = "left"
-    if tokenizer.pad_token_id is None:
+    if tokenizer.pad_token_id is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
     prompts = [

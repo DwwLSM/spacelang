@@ -36,6 +36,7 @@ from training.common import (  # noqa: E402
     has_think_leak,
     iter_jsonl,
     resolve_qwen35_language_target_modules,
+    unwrap_text_tokenizer,
     write_json_atomic,
 )
 
@@ -353,6 +354,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         dtype=dtype,
         load_in_4bit=False,
     )
+    tokenizer = unwrap_text_tokenizer(tokenizer)
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
 
     target_modules = resolve_qwen35_language_target_modules(model)
     plan["resolved_target_modules"] = target_modules

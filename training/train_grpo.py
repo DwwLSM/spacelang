@@ -42,6 +42,7 @@ from training.common import (  # noqa: E402
     iter_jsonl,
     load_jsonl,
     resolve_qwen35_language_target_modules,
+    unwrap_text_tokenizer,
     write_json_atomic,
     write_jsonl_atomic,
 )
@@ -266,7 +267,12 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         dtype=torch.bfloat16 if profile.bf16 else None,
         load_in_4bit=False,
     )
+    tokenizer = unwrap_text_tokenizer(tokenizer)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
     FastLanguageModel.for_inference(model)
+    tokenizer = unwrap_text_tokenizer(tokenizer)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -491,6 +497,10 @@ def _run_online_grpo(args: argparse.Namespace, profile: Any) -> int:
         dtype=torch.bfloat16 if profile.bf16 else None,
         load_in_4bit=False,
     )
+    tokenizer = unwrap_text_tokenizer(tokenizer)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
 
     # Attach fresh language-backbone-only LoRA if starting from base weights rather than existing adapter.
     if not hasattr(model, "peft_config"):
