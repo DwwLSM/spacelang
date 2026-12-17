@@ -8,7 +8,13 @@ import { takeHandout, writeHandout } from "./handout.js";
 import { SyncEngine, stripAnnotations } from "./sync-engine.js";
 import { initStudioLayout } from "./studio-layout.js";
 import { TracePanel } from "./trace-panel.js";
-import { describeError, refinePy } from "./llm-bridge.js";
+import {
+  createLocalAIPromptController,
+  describeError,
+  fetchLlmStatus,
+  refinePy,
+  startLocalAI,
+} from "./llm-bridge.js";
 import { initLLMSettings, llmHeaders } from "./llm-settings.js";
 import { createWorkspaceSaver, loadWorkspace } from "./workspace.js";
 
@@ -975,6 +981,7 @@ if (page === "editor") {
   };
 
   const annotationsToggle = document.querySelector("#spasm-annotations-toggle");
+  let localAiPrompt = null;
   const engine = new SyncEngine({
     panes,
     annotations: annotationsToggle?.getAttribute("aria-pressed") === "true",
@@ -986,6 +993,11 @@ if (page === "editor") {
       }
       if (name === "py") {
         updateSyncButton();
+        if (state === "stale") {
+          void localAiPrompt?.onPyStale();
+        } else {
+          localAiPrompt?.onPyCleared();
+        }
       }
     },
     onWrite: (name) => {
@@ -1058,8 +1070,12 @@ if (page === "editor") {
   const syncButton = document.querySelector("#py-sync-button");
   const syncCancelButton = document.querySelector("#py-sync-cancel");
   const syncStatus = document.querySelector("#py-sync-status");
+  const localAiPromptEl = document.querySelector("#py-local-ai-prompt");
   const rejectedDetails = document.querySelector("#py-rejected-details");
   const rejectedCode = document.querySelector("#py-rejected-code");
+  const studioControlToken = document.querySelector(
+    'meta[name="opt-sp-control-token"]',
+  )?.content || "";
   let syncing = false;
   let syncController = null;
   let syncSeq = 0;
@@ -1104,13 +1120,13 @@ if (page === "editor") {
    * cannot loop forever.
    */
   function invalidateSync() {
+    clearTimeout(autoTimer);
+    autoTimer = null;
     if (!syncing) return;
     syncSeq += 1;
     const controller = syncController;
     syncController = null;
     syncing = false;
-    clearTimeout(autoTimer);
-    autoTimer = null;
     if (syncButton) syncButton.disabled = false;
     setSyncStatus("");
     updateSyncButton();
@@ -1138,6 +1154,7 @@ if (page === "editor") {
       setSyncStatus("Nothing to sync: the assembly pane is empty.", true);
       return;
     }
+    localAiPrompt?.hide();
     const seq = ++syncSeq;
     syncing = true;
     syncController = new AbortController();
@@ -1198,11 +1215,78 @@ if (page === "editor") {
     }
   }
 
+  function renderLocalAiPrompt(view) {
+    if (!localAiPromptEl) return;
+    if (!view || !view.visible) {
+      localAiPromptEl.hidden = true;
+      localAiPromptEl.classList.remove("error");
+      localAiPromptEl.replaceChildren();
+      return;
+    }
+    localAiPromptEl.hidden = false;
+    localAiPromptEl.classList.toggle("error", view.kind === "error");
+
+    const text = document.createElement("span");
+    text.className = "pane-local-ai-prompt-text";
+    const actions = document.createElement("span");
+    actions.className = "pane-local-ai-prompt-actions";
+
+    const addButton = (label, onClick, { primary = false, disabled = false } = {}) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = label;
+      if (primary) btn.className = "pane-local-ai-primary";
+      btn.disabled = disabled;
+      if (onClick) btn.addEventListener("click", onClick);
+      actions.append(btn);
+    };
+
+    if (view.kind === "start_local") {
+      const modelLabel = view.modelName || "local 4B";
+      text.textContent = view.error
+        ? `Local 4B AI stopped with an error (${view.error}). Start ${modelLabel} to sync Python?`
+        : `No AI active \u2014 start local 4B AI (${modelLabel}) to sync Python?`;
+      addButton("Start Local 4B AI & Sync", () => void localAiPrompt?.startAndSync(), { primary: true });
+      addButton("Not now", () => localAiPrompt?.dismiss());
+    } else if (view.kind === "starting") {
+      text.textContent = view.message || "Starting local 4B AI\u2026";
+      addButton("Starting\u2026", null, { disabled: true });
+      addButton("Not now", () => localAiPrompt?.dismiss());
+    } else if (view.kind === "error") {
+      text.textContent = `Local 4B AI error: ${view.error || "failed to start."}`;
+      if (view.canRetry) {
+        addButton("Retry Local 4B AI", () => void localAiPrompt?.startAndSync(), { primary: true });
+      }
+      addButton("Open LLM Settings", () => llmSettings.open());
+      addButton("Not now", () => localAiPrompt?.dismiss());
+    } else {
+      const starter = view.starterModel || "Qwen3.5-4B (Q4_K_M GGUF)";
+      text.textContent = `No AI configured yet. Open LLM Settings to configure a remote endpoint or local ${starter} sidecar.`;
+      addButton("Open LLM Settings", () => llmSettings.open(), { primary: true });
+      addButton("Not now", () => localAiPrompt?.dismiss());
+    }
+
+    localAiPromptEl.replaceChildren(text, actions);
+  }
+
+  localAiPrompt = createLocalAIPromptController({
+    getMode: () => llmSettings.get().mode,
+    getHeaders: () => llmHeaders(llmSettings.get()),
+    hasControlToken: () => Boolean(studioControlToken),
+    isSyncing: () => syncing,
+    fetchStatus: fetchLlmStatus,
+    startSidecar: ({ signal } = {}) => startLocalAI(studioControlToken, { signal }),
+    onRender: renderLocalAiPrompt,
+    onStartSync: () => syncPy(),
+  });
+  window.addEventListener("pagehide", () => localAiPrompt?.dispose());
+
   syncButton?.addEventListener("click", () => void syncPy());
   syncCancelButton?.addEventListener("click", () => {
     syncController?.abort();
   });
   llmDialog?.addEventListener("close", () => {
+    localAiPrompt?.reset();
     updateSyncButton();
     if (llmSettings.get().mode !== "auto") clearTimeout(autoTimer);
     else scheduleAutoSync();

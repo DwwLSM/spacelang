@@ -71,6 +71,15 @@ macOS. These installs do not need a local C++ toolchain:
 python -m pip install spacelanguage
 ```
 
+The default install includes pure-Python `starlette` and `uvicorn` so the
+browser debugger (`spacelang-opt-sp`) works out of the box. If you only want
+the zero-dependency CLI, VM, AOT, `spacelang.std`, and `@spacelang.jit` core,
+install with `--no-deps`:
+
+```bash
+python -m pip install --no-deps spacelanguage
+```
+
 For other Python implementations or platforms, pip builds from the source
 distribution; a C++20 compiler and CMake 3.18+ are then required.
 
@@ -156,6 +165,28 @@ the server in the background and stop it later:
 spacelang-opt-sp --background --port 8000
 spacelang-opt-sp --stop --port 8000
 ```
+
+### Optional Local 4B AI Sidecar (`llama.cpp`)
+
+OPT_SP Studio can optionally manage a local native C++ `llama-server` (`llama.cpp`)
+sidecar on `127.0.0.1` for offline `.spasm` -> `.py` mirror sync and Studio chat.
+By default **no sidecar is started** until you pass `--local-ai` or click
+**Start Local 4B AI** inside Studio / LLM Settings.
+
+Install `llama-server` on `PATH` (or pass `--local-ai-bin`), download a starter
+GGUF such as **`Qwen3.5-4B` (`Q4_K_M` GGUF)**, and launch:
+
+```bash
+spacelang-opt-sp --local-ai --local-ai-model path/to/Qwen3.5-4B-Q4_K_M.gguf
+```
+
+Or configure via environment variables (`SPACELANG_LOCAL_AI_MODEL`,
+`SPACELANG_LOCAL_AI_BIN`, `SPACELANG_LOCAL_AI_IDLE_TIMEOUT`,
+`SPACELANG_LOCAL_AI_CTX_SIZE`). The sidecar is completely model-agnostic—swap in
+a SpaceLang fine-tuned GGUF later simply by pointing `--local-ai-model` (or
+`SPACELANG_LOCAL_AI_MODEL`) at the new file. External API keys / `X-LLM-Base-URL`
+headers always take precedence when configured, and reverse-proxy clients
+(`--allowed-host`) are isolated from the local sidecar.
 
 When running from a source checkout, first prepare the assets from the
 repository root:

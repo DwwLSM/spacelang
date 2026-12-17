@@ -1232,6 +1232,45 @@ button:disabled { opacity: .4; cursor: not-allowed; box-shadow: none; }
 }
 .llm-status-banner[data-state="ok"] { border-color: #2ea04366; color: #9be9a8; }
 .llm-status-banner[data-state="warn"] { border-color: #d2992266; color: #f6d58e; }
+.llm-local-ai {
+  margin: 0 0 .7rem;
+  padding: .45rem .6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #0f1722;
+}
+.llm-local-ai-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  font-size: .74rem;
+}
+.llm-local-ai-title {
+  font-weight: 600;
+  color: var(--text);
+}
+.llm-local-ai-state {
+  padding: .05rem .4rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: .66rem;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--muted);
+}
+.llm-local-ai-state[data-state="ready"] { color: #9be9a8; border-color: #2ea04366; }
+.llm-local-ai-state[data-state="starting"] { color: #79c0ff; border-color: #388bfd66; }
+.llm-local-ai-state[data-state="error"] { color: #ffb3b3; border-color: #f8514966; }
+.llm-local-ai-actions {
+  display: flex;
+  gap: .4rem;
+  margin-top: .45rem;
+}
+.llm-local-ai-actions button {
+  padding: .2rem .55rem;
+  font-size: .72rem;
+}
 .llm-option-row {
   display: flex;
   align-items: center;
