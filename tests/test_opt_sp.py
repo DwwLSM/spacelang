@@ -205,6 +205,26 @@ def test_editor_offers_a_new_file_dialog(opt_sp_url):
     assert 'id="new-file-open"' in page
 
 
+def test_editor_offers_and_serves_encoded_fibonacci_example():
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    try:
+        with urlopen(f"{url}/editor") as response:
+            page = response.read().decode("utf-8")
+        with urlopen(f"{url}/examples/fibonacci.sp") as response:
+            source = response.read().decode("utf-8")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert '<option value="fibonacci">Encoded: Fibonacci</option>' in page
+    result = trace_program(source, is_sp=True)
+    assert result["ok"] is True
+    output = result["trace"][-1]["output"]
+    assert [line for line in output.splitlines() if line.isdigit()] == [
+        "0", "1", "1", "2", "3", "5",
+    ]
+
+
 def test_legacy_index_alias_serves_the_editor(opt_sp_url):
     with urlopen(f"{opt_sp_url}/index.html") as response:
         page = response.read().decode("utf-8")
@@ -726,7 +746,7 @@ def test_batch4_ci_and_pyproject_packaging_config():
     assert "TEST_PYPI_API_TOKEN" in wf
 
     pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.5"' in pyproject
+    assert 'version = "0.3.0"' in pyproject
     assert "sdist.exclude = [" in pyproject
     for pattern in ('"remotion/**"', '"build/**"', '"spacelang/*.pyd"', '"native/*.exe"', '"scene.py"'):
         assert pattern in pyproject
