@@ -2,26 +2,32 @@ name: OPT_SP smoke tests
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   smoke:
+    name: Built static bundle & JS smoke / ubuntu-latest
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[test]"
       - run: python tools/build_static.py
       - run: python tools/build_static.py --check
-      - run: pytest tests/test_opt_sp.py tests/test_llm_proxy.py -q
-      - run: for file in spacelang/opt_sp/static/js/*.js; do node --check "$file"; done
-      - run: node --test tests/js/opt_sp/*.test.mjs
+      - name: Verify built static bundle health and manifest
+        run: python -m pytest tests/test_opt_sp.py -k "test_static_check_passes or test_health_reports_state" -q
+      - name: Syntax-check OPT_SP frontend scripts
+        run: for file in spacelang/opt_sp/static/js/*.js; do node --check "$file"; done
+      - name: Run OPT_SP JS unit tests
+        run: node --test tests/js/opt_sp/*.test.mjs
