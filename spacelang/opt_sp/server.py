@@ -687,6 +687,30 @@ def _create_asgi_app(
             except ValueError:
                 return None, json_resp(bad_size_payload, 400)
         if expected_len < 0 or expected_len > max_bytes:
+            # Drain a bounded slice of any already-in-flight body bytes before
+            # returning 413 + Connection: close so macOS/Windows peers writing
+            # moderately oversized bodies receive a clean FIN instead of TCP RST
+            # (RFC 9112 §9.6), while header-only oversized requests still finish
+            # in ~50 ms (well under 0.5s).
+            if expected_len > max_bytes:
+                drain_limit = 256 * 1024
+                drain_deadline = time.monotonic() + 0.15
+                drained = 0
+                stream_it = request.stream()
+                while drained < drain_limit:
+                    remaining = drain_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        chunk = await asyncio.wait_for(
+                            stream_it.__anext__(),
+                            timeout=min(0.05, remaining),
+                        )
+                    except (asyncio.TimeoutError, StopAsyncIteration, OSError):
+                        break
+                    if not chunk:
+                        break
+                    drained += len(chunk)
             return None, json_resp(too_large_payload, 413, close_connection=True)
         if expected_len == 0 and allow_empty:
             return b"", None
@@ -1447,7 +1471,6 @@ def _bind_listening_socket(bind_host: str, port: int) -> socket.socket:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((bind_host, port))
         sock.listen(128)
-        sock.set_inheritable(True)
     except BaseException:
         sock.close()
         raise
