@@ -1457,8 +1457,9 @@ def test_asgi_template_cache_invalidation_token_isolation_and_case_insensitive_p
 
 
 def test_asgi_sse_disconnect_cancels_upstream_and_releases_chat_gate():
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
     import threading
+    from conftest import FastThreadingHTTPServer
 
     first_chunk_sent = threading.Event()
     upstream_unblocked = threading.Event()
@@ -1501,7 +1502,7 @@ def test_asgi_sse_disconnect_cancels_upstream_and_releases_chat_gate():
             self.wfile.write(f"data: {done_chunk}\n\ndata: [DONE]\n\n".encode("utf-8"))
             self.wfile.flush()
 
-    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _SlowSSEUpstream)
+    upstream = FastThreadingHTTPServer(("127.0.0.1", 0), _SlowSSEUpstream)
     up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     up_thread.start()
     up_url = f"http://127.0.0.1:{upstream.server_address[1]}/v1"
@@ -1536,7 +1537,7 @@ def test_asgi_sse_disconnect_cancels_upstream_and_releases_chat_gate():
                     break
                 received += chunk
             assert b"hello-1" in received
-        assert first_chunk_sent.is_set()
+        assert first_chunk_sent.wait(timeout=2.0)
 
         # 2. Immediately send a second chat-stream request; chat_gate must release quickly (<< 10s).
         t0 = time.monotonic()
