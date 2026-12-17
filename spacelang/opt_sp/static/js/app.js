@@ -1062,6 +1062,7 @@ if (page === "editor") {
   const rejectedCode = document.querySelector("#py-rejected-code");
   let syncing = false;
   let syncController = null;
+  let syncSeq = 0;
   let lastSyncAt = 0;
   let autoTimer = null;
   let lastAttempt = null;
@@ -1102,6 +1103,20 @@ if (page === "editor") {
    * it, and an identical retry after a failure is skipped so a hopeless request
    * cannot loop forever.
    */
+  function invalidateSync() {
+    if (!syncing) return;
+    syncSeq += 1;
+    const controller = syncController;
+    syncController = null;
+    syncing = false;
+    clearTimeout(autoTimer);
+    autoTimer = null;
+    if (syncButton) syncButton.disabled = false;
+    setSyncStatus("");
+    updateSyncButton();
+    controller?.abort();
+  }
+
   function scheduleAutoSync() {
     if (llmSettings.get().mode !== "auto" || syncing) return;
     if (!panes.py.value.trim()) return;
@@ -1117,25 +1132,28 @@ if (page === "editor") {
 
   async function syncPy() {
     if (syncing) return;
+    const py = panes.py.value;
     const spasm = panes.spasm.value;
     if (!spasm.trim()) {
       setSyncStatus("Nothing to sync: the assembly pane is empty.", true);
       return;
     }
+    const seq = ++syncSeq;
     syncing = true;
     syncController = new AbortController();
-    lastAttempt = { py: panes.py.value, spasm };
+    lastAttempt = { py, spasm };
     setRejectedCandidate("");
     if (syncButton) syncButton.disabled = true;
     updateSyncButton();
     setSyncStatus("asking the model\u2026");
     try {
       const result = await refinePy({
-        py: panes.py.value,
+        py,
         spasm,
         headers: llmHeaders(llmSettings.get()),
         signal: syncController.signal,
       });
+      if (seq !== syncSeq) return;
       if (!result.ok) {
         setSyncStatus(describeError(result), result.error !== "cancelled");
         if (result.rejected_py) setRejectedCandidate(result.rejected_py);
@@ -1145,6 +1163,10 @@ if (page === "editor") {
         // The assembly moved while the model was working: this answer describes
         // the previous program, so it must not be written.
         setSyncStatus("the assembly changed while syncing; the answer was discarded", true);
+        return;
+      }
+      if (panes.py.value !== py) {
+        setSyncStatus("the Python pane changed while syncing; the answer was discarded", true);
         return;
       }
       engine.write("py", result.py);
@@ -1161,13 +1183,18 @@ if (page === "editor") {
       } else {
         setSyncStatus(`mirror verified (exact${repairPart})${tokenPart}`);
       }
+    } catch (error) {
+      if (seq !== syncSeq) return;
+      setSyncStatus(error?.message || String(error), true);
     } finally {
-      syncing = false;
-      syncController = null;
-      lastSyncAt = Date.now();
-      if (syncButton) syncButton.disabled = false;
-      updateSyncButton();
-      if (engine.state.py === "stale") scheduleAutoSync();
+      if (seq === syncSeq) {
+        syncing = false;
+        syncController = null;
+        lastSyncAt = Date.now();
+        if (syncButton) syncButton.disabled = false;
+        updateSyncButton();
+        if (engine.state.py === "stale") scheduleAutoSync();
+      }
     }
   }
 
@@ -1498,10 +1525,13 @@ if (page === "editor") {
 
   panes.sp.addEventListener("input", renderPreview);
   panes.spasm.addEventListener("input", () => {
-    if (syncing) syncController?.abort();
+    invalidateSync();
     updateSyncButton();
   });
-  panes.py.addEventListener("input", updateSyncButton);
+  panes.py.addEventListener("input", () => {
+    invalidateSync();
+    updateSyncButton();
+  });
 
   applyChatCode = (mode, code) => {
     const targetPane = mode === "python" ? "py" : "spasm";

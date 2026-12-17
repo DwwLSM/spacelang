@@ -38,10 +38,10 @@ This document is the standing design specification for SpaceLang's Core runtimes
   - **Avoid in Core:** `<format>`, `<ranges>`, `std::jthread`, and `std::to_chars(double)` (older macOS/libstdc++ deployment-target hazards or template-error bloat).
 - Cross-DLL `PyCapsule` ABI headers (`csrc/std_capi.hpp`) stay strictly C-ABI (`T**`, `Py_ssize_t*`)—never pass `std::span` or STL types across extension boundaries.
 
-### 2.4 Escape Hatches & 2× Time-Box
+### 2.4 Escape Hatches & π× Time-Box
 
 - Core abstractions provide clean, explicit escape hatches (`spacelang.std.hints`, `@jit(bounds_check=False)`, `int_mode="fast-i64"`, raw PEP 3118 buffer interop) scoped minimally with a brief inline rationale or benchmark note.
-- **2× Time-Box:** If crafting an elegant abstraction takes more than **2×** the effort of a straightforward solution, ship the clean straightforward version with a targeted `TODO` and revisit only once it becomes a verified hotspot.
+- **π× Time-Box:** If crafting an elegant abstraction takes more than **π×** the effort of a straightforward solution, ship the clean straightforward version with a targeted `TODO` and revisit only once it becomes a verified hotspot.
 
 ---
 

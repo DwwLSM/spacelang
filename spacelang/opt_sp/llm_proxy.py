@@ -88,6 +88,16 @@ def _parse_int_clamped(value: Any, default: int, lo: int, hi: int) -> int:
 
 @dataclass(frozen=True)
 class LLMConfig:
+    """Normalised LLM configuration (the resolved result, not a sparse patch).
+
+    Passing an ``LLMConfig`` as ``cli`` still works, but every non-``None``
+    field is then an explicit override (including default-valued fields such
+    as ``mode="manual"``). ``api_key=None`` stays unset so it can inherit
+    ``LITELLM_API_KEY`` from the environment. For sparse overrides that must
+    keep environment values, pass a ``Mapping`` containing only the fields to
+    change.
+    """
+
     base_url: str = DEFAULT_BASE_URL
     model: str = DEFAULT_MODEL
     api_key: str | None = None
@@ -104,32 +114,20 @@ class LLMConfig:
     custom_base_url: bool = False
 
     def merged(self, overrides: "LLMConfig | Mapping[str, Any] | None") -> "LLMConfig":
-        """Return a copy with every non-None override applied."""
-        if overrides is None:
-            return self
-        if isinstance(overrides, LLMConfig):
-            values = {field.name: getattr(overrides, field.name) for field in fields(self)}
-            # A dataclass always carries values, so treat its defaults as "unset"
-            # only for the fields the caller cannot distinguish anyway.
-            changes = {
-                name: value
-                for name, value in values.items()
-                if value is not None and value != getattr(LLMConfig(), name)
-            }
-            return replace(self, **changes) if changes else self
-        changes = {
-            field.name: overrides[field.name]
-            for field in fields(self)
-            if field.name in overrides and overrides[field.name] is not None
-        }
+        """Return a copy with the explicit overrides applied.
+
+        A ``Mapping`` is sparse (present non-``None`` keys only). An
+        ``LLMConfig`` is treated as an explicit configuration: every
+        non-``None`` field applies, while ``api_key=None`` remains inherited.
+        """
+        changes = _override_values(overrides)
         return replace(self, **changes) if changes else self
 
     def normalised(self) -> "LLMConfig":
         mode = self.mode if self.mode in MODES else "manual"
         verify_mode = self.verify_mode if self.verify_mode in VERIFY_MODES else "behavioral"
-        base_url = (self.base_url or "").strip()
-        if base_url:
-            base_url = _validate_base_url(base_url, allow_private=self.allow_private_ips)
+        base_url = (self.base_url or "").strip() or DEFAULT_BASE_URL
+        base_url = _validate_base_url(base_url, allow_private=self.allow_private_ips)
         return replace(
             self,
             mode=mode,
@@ -261,13 +259,31 @@ def _canonical_endpoint(url: str) -> tuple[str, str, int | None, str]:
     return (scheme, host, port, norm_path)
 
 
-def _cli_has_field(cli: "LLMConfig | Mapping[str, Any] | None", field_name: str) -> bool:
-    if cli is None:
-        return False
-    if isinstance(cli, LLMConfig):
-        val = getattr(cli, field_name)
-        return val is not None and val != getattr(LLMConfig(), field_name)
-    return bool(cli.get(field_name))
+def _override_values(overrides: "LLMConfig | Mapping[str, Any] | None") -> dict[str, Any]:
+    """Turn sparse mappings or explicit LLMConfig instances into field changes.
+
+    - Mapping: only keys present with a non-``None`` value are included.
+    - LLMConfig: every non-``None`` field is included (full explicit config).
+    - A blank ``base_url`` is treated as unset rather than overriding with an
+      unusable empty endpoint.
+    """
+    if overrides is None:
+        return {}
+    if isinstance(overrides, LLMConfig):
+        candidate = {field.name: getattr(overrides, field.name) for field in fields(overrides)}
+    elif isinstance(overrides, Mapping):
+        names = {field.name for field in fields(LLMConfig)}
+        candidate = {name: overrides[name] for name in names if name in overrides}
+    else:
+        return {}
+    changes: dict[str, Any] = {}
+    for name, value in candidate.items():
+        if value is None:
+            continue
+        if name == "base_url" and isinstance(value, str) and not value.strip():
+            continue
+        changes[name] = value
+    return changes
 
 
 def resolve_config(
@@ -281,8 +297,9 @@ def resolve_config(
     """defaults < environment/.env < CLI < per-request headers."""
     env_base = os.environ.get("LITELLM_BASE_URL")
     env_key = os.environ.get("LITELLM_API_KEY")
-    cli_has_base = _cli_has_field(cli, "base_url")
-    cli_has_key = _cli_has_field(cli, "api_key")
+    cli_overrides = _override_values(cli)
+    cli_has_base = bool(cli_overrides.get("base_url"))
+    cli_has_key = bool(cli_overrides.get("api_key"))
 
     # Never allow an untrusted CWD .env/.env.local file to override base_url,
     # model, or mode when a higher-trust API key (os.environ or CLI) is active.
@@ -307,7 +324,7 @@ def resolve_config(
             _env("LITELLM_MAX_REPAIRS", dotenv), 1, 0, MAX_REPAIRS_LIMIT
         ),
     ).normalised()
-    config = config.merged(cli).normalised()
+    config = config.merged(cli_overrides).normalised()
     if not allow_host_key:
         config = replace(config, api_key=None)
     server_endpoint = _canonical_endpoint(config.base_url)

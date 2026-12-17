@@ -32,6 +32,7 @@ from ._locate import static_dir
 from .. import web_bridge
 from ..llm_client import LLMError
 from .llm_proxy import (
+    HEADER_KEY,
     MODES,
     VERIFY_MODES,
     Gate,
@@ -85,14 +86,19 @@ _LLM_STATUS = {
 _PAGES = {
     "/": "home.html",
     "/home": "home.html",
+    "/home.html": "home.html",
     "/editor": "editor.html",
+    "/editor.html": "editor.html",
     "/index.html": "editor.html",
     "/visualizer": "visualize.html",
     "/visualize": "visualize.html",
     "/visualize.html": "visualize.html",
     "/studio": "studio.html",
+    "/studio.html": "studio.html",
     "/docs": "docs.html",
+    "/docs.html": "docs.html",
     "/tutorial": "tutorial.html",
+    "/tutorial.html": "tutorial.html",
 }
 _INCLUDE_RE = re.compile(
     r"[ \t]*<!-- #include (partials/[A-Za-z0-9_\-/]+\.html) -->[ \t]*\r?\n?"
@@ -182,6 +188,9 @@ _CSP_HTML = (
     "font-src 'self' data:; "
     "connect-src 'self' data: blob:; "
     "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
     "frame-ancestors 'none'"
 )
 
@@ -601,7 +610,8 @@ class _QuietHandler(SimpleHTTPRequestHandler):
 
     def _compile_py(self) -> None:
         """Compile Python source to `.spasm` and `.sp` locally without executing user code."""
-        if not self._local_only():
+        if not self._is_direct_local_request():
+            self._send_json(403, {"ok": False, "texts": {}, "error": "local_only"})
             return
         if self.headers.get_content_type() != "application/json":
             self._send_json(415, {"ok": False, "texts": {}, "error": "expected_json"})
@@ -664,7 +674,9 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": error.code, "message": error.message})
             return
         if direct_local:
-            self._send_json(200, llm_status(config, self.llm_config))
+            supplied_key = self.headers.get(HEADER_KEY)
+            override = "header" if supplied_key and config.api_key == supplied_key else None
+            self._send_json(200, llm_status(config, self.llm_config, key_source_override=override))
         else:
             ks = "header" if config.api_key else "none"
             self._send_json(200, llm_status(config, None, key_source_override=ks))
@@ -871,6 +883,15 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 pass
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
+        except Exception as error:
+            try:
+                self._write_sse("error", {
+                    "ok": False,
+                    "error": "upstream_error",
+                    "message": str(error) or type(error).__name__,
+                })
+            except OSError:
+                pass
         finally:
             stream.close()
 
@@ -1204,11 +1225,6 @@ class _OPTSPHTTPServer(ThreadingHTTPServer):
                 + b"Connection: close\r\n\r\n"
             )
             try:
-                request.settimeout(0.2)
-                try:
-                    request.recv(4096)
-                except OSError:
-                    pass
                 request.sendall(header + body)
                 request.shutdown(socket.SHUT_WR)
             except OSError:

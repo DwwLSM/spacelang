@@ -2103,3 +2103,136 @@ def test_pr1_review_remediation_ssrf_nat64_no_proxy_https_pinning_stream_redact_
             httpd.shutdown()
             httpd.server_close()
 
+def test_remediation_config_override_semantics(monkeypatch):
+    from spacelang.opt_sp.llm_proxy import DEFAULT_BASE_URL
+
+    monkeypatch.setenv("LITELLM_BASE_URL", "https://env.example/v1")
+    monkeypatch.setenv("LITELLM_MODEL", "env-model")
+    monkeypatch.setenv("LITELLM_API_KEY", "env-key")
+    monkeypatch.setenv("LITELLM_MODE", "auto")
+    monkeypatch.setenv("LITELLM_VERIFY_MODE", "exact")
+    monkeypatch.setenv("LITELLM_DISABLE_THINKING", "false")
+    monkeypatch.setenv("LITELLM_MAX_REPAIRS", "2")
+
+    # A sparse mapping overrides even values that equal LLMConfig defaults.
+    sparse = resolve_config({
+        "mode": "manual",
+        "verify_mode": "behavioral",
+        "disable_thinking": True,
+        "max_repairs": 1,
+    })
+    assert sparse.mode == "manual"
+    assert sparse.verify_mode == "behavioral"
+    assert sparse.disable_thinking is True
+    assert sparse.max_repairs == 1
+    assert sparse.model == "env-model"
+    assert sparse.api_key == "env-key"
+    assert sparse.base_url == "https://env.example/v1"
+
+    partial = resolve_config({"model": "mapped-model"})
+    assert partial.model == "mapped-model"
+    assert partial.mode == "auto"
+    assert partial.verify_mode == "exact"
+    assert partial.disable_thinking is False
+    assert partial.max_repairs == 2
+    assert partial.api_key == "env-key"
+
+    # An LLMConfig is an explicit configuration: non-None fields override env,
+    # while api_key=None still inherits LITELLM_API_KEY.
+    explicit = resolve_config(LLMConfig(model="config-model"))
+    assert explicit.model == "config-model"
+    assert explicit.api_key == "env-key"
+    assert explicit.base_url == DEFAULT_BASE_URL
+    assert explicit.mode == "manual"
+    assert explicit.verify_mode == "behavioral"
+    assert explicit.disable_thinking is True
+    assert explicit.max_repairs == 1
+
+    blank = resolve_config({"base_url": "   "})
+    assert blank.base_url == "https://env.example/v1"
+    assert LLMConfig(base_url="").normalised().base_url == DEFAULT_BASE_URL
+
+
+def test_remediation_llm_status_reports_header_key_source(stub_llm):
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        llm=_llm(stub_llm, api_key="server-key"),
+    )
+    try:
+        request = Request(
+            f"{url}/api/llm-status",
+            headers={"X-LLM-Key": "browser-key"},
+            method="GET",
+        )
+        with urlopen(request, timeout=10) as response:
+            raw = response.read().decode("utf-8")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    body = json.loads(raw)
+    assert body["key_present"] is True
+    assert body["key_source"] == "header"
+    assert "browser-key" not in raw
+    assert "server-key" not in raw
+
+
+def test_remediation_chat_stream_unexpected_error_emits_sse_error(monkeypatch):
+    from spacelang.opt_sp import llm_proxy as llm_proxy_module
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("postprocess exploded")
+
+    monkeypatch.setattr(llm_proxy_module, "_postprocess_chat_answer", _boom)
+    chunks = ["partial reply ", "continues"]
+
+    class _SSEErrorHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            for piece in chunks:
+                frame = {"model": "Socrates", "choices": [{"delta": {"content": piece}, "finish_reason": None}]}
+                self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            final = {"model": "Socrates", "choices": [{"delta": {}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    sse = ThreadingHTTPServer(("127.0.0.1", 0), _SSEErrorHandler)
+    thread = threading.Thread(target=sse.serve_forever, daemon=True)
+    thread.start()
+    httpd, url = server(open_browser=False, blocking=False, port=0, llm=_llm(sse))
+    try:
+        req = Request(
+            f"{url}/api/chat-stream",
+            data=json.dumps({
+                "page": "editor",
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=20) as resp:
+            assert resp.status == 200
+            events = _parse_sse(resp.read())
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        sse.shutdown()
+        sse.server_close()
+
+    deltas = [data["text"] for name, data in events if name == "delta"]
+    errors = [data for name, data in events if name == "error"]
+    assert "".join(deltas) == "".join(chunks)
+    assert len(errors) == 1
+    assert errors[0]["error"] == "upstream_error"
+    assert "postprocess exploded" in errors[0]["message"]
+

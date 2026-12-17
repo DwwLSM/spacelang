@@ -31,6 +31,7 @@ export class SyncEngine {
     this.onDerived = onDerived ?? (() => {});
     this.annotations = annotations;
     this.revision = { py: 0, spasm: 0, sp: 0 };
+    this.annotationOp = 0;
     this.timer = { py: null, spasm: null, sp: null };
     this.applying = { py: false, spasm: false, sp: false };
     this.state = { py: "synced", spasm: "synced", sp: "synced" };
@@ -105,22 +106,25 @@ export class SyncEngine {
    */
   async setAnnotations(annotations) {
     this.annotations = annotations;
+    const op = ++this.annotationOp;
     const pane = this.panes.spasm;
+    const value = pane.value;
     if (!annotations) {
-      this.annotated = pane.value;
-      this.write("spasm", stripAnnotations(pane.value));
+      this.annotated = value;
+      this.write("spasm", stripAnnotations(value));
       return;
     }
-    if (typeof this.annotated === "string" && stripAnnotations(this.annotated) === pane.value) {
+    if (typeof this.annotated === "string" && stripAnnotations(this.annotated) === value) {
       this.write("spasm", this.annotated);
       return;
     }
     let result;
     try {
-      result = await kernel.annotate(pane.value);
+      result = await kernel.annotate(value);
     } catch {
       return;
     }
+    if (op !== this.annotationOp || pane.value !== value) return;
     if (result?.ok && typeof result.text === "string") {
       this.write("spasm", result.text);
     }

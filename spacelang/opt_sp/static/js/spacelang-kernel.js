@@ -101,7 +101,7 @@ async function compilePyFast(source) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ source }),
       });
-      if (response.status === 404 || response.status === 405) {
+      if (response.status === 403 || response.status === 404 || response.status === 405) {
         serverCompilePyAvailable = false;
       } else {
         const data = await response.json();

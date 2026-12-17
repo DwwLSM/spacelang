@@ -21,6 +21,7 @@ export class TracePanel {
     this.currentStep = null;
     this.stepCache = new Map();
     this.renderSeq = 0;
+    this._fetchGen = 0;
     this.fetching = false;
     this.queuedStepIndex = null;
     this.sourceText = sourceText;
@@ -63,6 +64,7 @@ export class TracePanel {
     this.currentStep = null;
     this.stepCache.clear();
     this.renderSeq += 1;
+    this._fetchGen += 1;
     this.fetching = false;
     this.queuedStepIndex = null;
     if (typeof sourceText === "string") this.sourceText = sourceText;
@@ -84,6 +86,7 @@ export class TracePanel {
     }
     this.currentStep = session?.firstStep ?? null;
     this.renderSeq += 1;
+    this._fetchGen += 1;
     this.fetching = false;
     this.queuedStepIndex = null;
     if (typeof sourceText === "string") this.sourceText = sourceText;
@@ -268,6 +271,7 @@ export class TracePanel {
   async _fetchAndRender(target, seq) {
     const activeSession = this.session;
     if (!activeSession || typeof activeSession.fetchStep !== "function") return null;
+    const gen = this._fetchGen;
     this.fetching = true;
     this.queuedStepIndex = null;
     let reply = null;
@@ -276,9 +280,9 @@ export class TracePanel {
     } catch (error) {
       reply = { ok: false, step: null, error: error?.message || String(error) };
     } finally {
-      this.fetching = false;
+      if (gen === this._fetchGen) this.fetching = false;
     }
-    if (this.session !== activeSession) return null;
+    if (gen !== this._fetchGen || this.session !== activeSession) return null;
 
     if (reply?.ok && reply.step) {
       if (Array.isArray(reply.prefetch)) {

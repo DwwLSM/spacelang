@@ -508,6 +508,7 @@ export function initChatPanel({
       const decoder = new TextDecoder("utf-8");
       let buffer = "";
       let finalPayload = null;
+      let streamDone = false;
       let streamError = null;
 
       const processBlock = (block) => {
@@ -534,6 +535,7 @@ export function initChatPanel({
           scrollToEnd();
         } else if (eventName === "done") {
           finalPayload = parsed;
+          streamDone = true;
         } else if (eventName === "error") {
           streamError = new Error(formatErrorPayload(502, parsed));
         }
@@ -567,17 +569,29 @@ export function initChatPanel({
       if (buffer.trim()) processBlock(buffer);
       if (streamError) throw streamError;
 
-      const finalText = finalPayload?.reply?.content || streamedText;
-      if (finalText.trim()) {
-        renderRich(streamNode, finalText, { onApplyCode });
-        messages = [...messages, { role: "assistant", content: finalText }].slice(-HISTORY_LIMIT);
-        persist();
-        scrollToEnd();
-        if (finalPayload?.truncated) {
-          setStatus("The answer was cut off at the token limit.", "warn");
+      if (streamDone && finalPayload) {
+        const finalText = finalPayload.reply?.content || streamedText;
+        if (finalText.trim()) {
+          renderRich(streamNode, finalText, { onApplyCode });
+          messages = [...messages, { role: "assistant", content: finalText }].slice(-HISTORY_LIMIT);
+          persist();
+          scrollToEnd();
+          if (finalPayload.truncated) {
+            setStatus("The answer was cut off at the token limit.", "warn");
+          } else {
+            setStatus("");
+          }
         } else {
+          streamNode.remove();
           setStatus("");
         }
+      } else if (streamedText.trim()) {
+        renderRich(streamNode, streamedText, { onApplyCode });
+        const warning = document.createElement("p");
+        warning.className = "chat-note";
+        warning.textContent = "Connection interrupted before the answer finished; this reply was not saved.";
+        streamNode.append(warning);
+        setStatus("The answer was interrupted and not saved.", "warn");
       } else {
         streamNode.remove();
         setStatus("");

@@ -1359,6 +1359,118 @@ def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
         httpd.server_close()
 
 
+def test_remediation_compile_py_gate_overload_csp_and_html_routes():
+    import http.client
+
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        allowed_hosts=("proxy.example",),
+    )
+    port = httpd.server_address[1]
+
+    def _raw(method, path, headers=None, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.putrequest(method, path, skip_host=True)
+            hdrs = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+            for k, v in hdrs.items():
+                conn.putheader(k, v)
+            if body is not None:
+                conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, dict(resp.getheaders()), data
+        finally:
+            conn.close()
+
+    try:
+        payload = json.dumps({"source": "print(2 + 3)"}).encode("utf-8")
+        st, _, body = _raw(
+            "POST",
+            "/api/compile-py",
+            {"Content-Type": "application/json"},
+            payload,
+        )
+        assert st == 200
+        compiled = json.loads(body)
+        assert compiled["ok"] is True
+        assert compiled["texts"]["spasm"]
+
+        st_proxy, _, body_proxy = _raw(
+            "POST",
+            "/api/compile-py",
+            {
+                "Host": "proxy.example",
+                "Origin": "https://proxy.example",
+                "Sec-Fetch-Site": "same-origin",
+                "X-Forwarded-For": "203.0.113.9",
+                "Content-Type": "application/json",
+            },
+            payload,
+        )
+        assert st_proxy == 403
+        assert json.loads(body_proxy)["error"] == "local_only"
+
+        # Every page route, including the .html aliases, is a rendered controlled page.
+        for path in server_module._PAGES:
+            st_page, hdrs_page, page_bytes = _raw("GET", path)
+            assert st_page == 200, path
+            page = page_bytes.decode("utf-8")
+            for marker in (
+                "<!-- #include",
+                "{{back_link}}",
+                "{{page_title}}",
+                "{{doc_body}}",
+                "{{doc_toc}}",
+                "__OPT_SP_CONTROL_TOKEN__",
+            ):
+                assert marker not in page, (path, marker)
+            csp = hdrs_page.get("Content-Security-Policy") or ""
+            assert "object-src 'none'" in csp, path
+            assert "base-uri 'none'" in csp, path
+            assert "form-action 'self'" in csp, path
+
+        # Overload rejection must not perform a blocking recv in the accept thread.
+        class _FakeRequest:
+            def __init__(self):
+                self.sent = b""
+                self.recv_calls = 0
+
+            def recv(self, n):
+                self.recv_calls += 1
+                return b""
+
+            def sendall(self, data):
+                self.sent += data
+
+            def shutdown(self, *args):
+                pass
+
+            def close(self):
+                pass
+
+        class _Exhausted:
+            def acquire(self, blocking=False):
+                return False
+
+        original_sem = httpd._req_semaphore
+        httpd._req_semaphore = _Exhausted()
+        try:
+            req = _FakeRequest()
+            httpd.process_request(req, ("127.0.0.1", 1))
+        finally:
+            httpd._req_semaphore = original_sem
+        assert req.recv_calls == 0
+        assert b"503" in req.sent
+        assert b"server_overloaded" in req.sent
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 
 
 
