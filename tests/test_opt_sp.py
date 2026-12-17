@@ -1157,17 +1157,15 @@ def test_pr1_review_remediation_server_framing_static_concurrency_and_markdown()
             conn.close()
 
         # 7. ASGI concurrency guard returns 503 immediately when saturated and recovers cleanly.
-        from spacelang.opt_sp.server import _MAX_CONCURRENT_REQUESTS
-
-        orig_active = httpd._ctx.active_requests
-        httpd._ctx.active_requests = _MAX_CONCURRENT_REQUESTS
+        orig_limit = httpd._ctx.max_concurrent_requests
+        httpd._ctx.max_concurrent_requests = 0
         try:
             raw_503 = _send_raw(
                 f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
             )
             assert b" 503 " in raw_503.splitlines()[0] and b"server_overloaded" in raw_503
         finally:
-            httpd._ctx.active_requests = orig_active
+            httpd._ctx.max_concurrent_requests = orig_limit
         raw_200 = _send_raw(
             f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
         )
