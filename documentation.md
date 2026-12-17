@@ -1284,18 +1284,19 @@ Install development dependencies and run the complete test suite:
 
 ```bash
 python -m pip install -e ".[dev]"
-python -m pytest
+python -m pytest -m "not slow" -q   # fast inner loop (zero C++ compiler calls)
+python -m pytest -n auto -q         # full suite in parallel
 ```
 
 The pytest configuration sets the repository root on the import path and uses
-`tests/` as the test directory. Some example programs and format fixtures are
-also kept in `test_spaclang/`.
+`tests/` as the test directory. Legacy example programs remain in
+`test_spaclang/`.
 
 ### Test organization
 
 | Test file/group | Coverage area |
 | --- | --- |
-| `tests/test_m0.py`, `test_m1.py`, `test_m2.py` | Early IR, VM, assembly, encoding, and control-flow behavior. |
+| `tests/test_m1.py`, `tests/test_m2.py` | Core IR invariants, NameTable, VM, assembly, encoding, and control-flow behavior. |
 | `tests/test_vm_py.py` | Python VM execution, calls, locals, collections, and runtime semantics. |
 | `tests/test_vm_cpp.py` | Native VM behavior. |
 | `tests/test_differential.py` | Selected Python/native parity cases (including bitwise, walrus, decorators, and lambdas). |
@@ -1311,15 +1312,20 @@ also kept in `test_spaclang/`.
 
 ### Continuous integration
 
-- `.github/workflows/tests.yml` runs tests on Linux, macOS, and Windows with
-  Python 3.10 through 3.14.
-- `.github/workflows/opt-sp-smoke.yml` uses Python 3.10 through 3.12 to build
-  static debugger assets, check them, and run debugger smoke tests.
+- `.github/workflows/tests.yml` uses a three-tier layout: a PR fast gate
+  (`pytest -m "not slow"`, JS unit tests, 3-OS C++20 GoogleTest with ASan/UBSan
+  on Linux, and the Wasm VM check), a PR core E2E matrix on boundary Python
+  versions (`3.10` and `3.15` across Linux, macOS, and Windows), and a full
+  compatibility matrix across Python `3.10`–`3.15` on `main` pushes, release
+  tags, nightly schedules, and manual dispatches.
+- `.github/workflows/opt-sp-smoke.yml` builds and verifies the Pyodide/OPT_SP
+  static bundle (`tools/build_static.py --check`), static asset smoke test, and
+  frontend JS checks on Ubuntu.
 - `.github/workflows/publish-testpypi.yml` is manually dispatched. It prepares
   static assets, runs tests, builds distributions, validates them with Twine,
   and publishes to TestPyPI using a repository secret.
 - `.github/workflows/publish-pypi.yml` builds and tests the source distribution
-  and wheels for CPython 3.10–3.14 on Linux x86-64/ARM64, Windows x64, and
+  and wheels for CPython 3.10–3.15 on Linux x86-64/ARM64, Windows x64, and
   universal2 macOS. It validates packaged assets and smoke-tests each wheel;
   publishing is a separate, explicitly enabled workflow step.
 
