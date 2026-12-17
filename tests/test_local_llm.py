@@ -29,9 +29,19 @@ _MOCK_LLAMA_SERVER_SRC = textwrap.dedent(
     import json
     import os
     import signal
+    import socketserver
     import sys
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class FastThreadingHTTPServer(ThreadingHTTPServer):
+        def server_bind(self):
+            # Skip HTTPServer.server_bind()'s socket.getfqdn(), which can stall
+            # for 15-30s on macOS CI runners waiting on mDNSResponder.
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = host
+            self.server_port = port
 
     def log_event(path, event):
         if not path:
@@ -147,7 +157,7 @@ _MOCK_LLAMA_SERVER_SRC = textwrap.dedent(
                     return
                 self._send_json(404, {"error": "not_found"})
 
-        httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+        httpd = FastThreadingHTTPServer((args.host, args.port), Handler)
         httpd.daemon_threads = True
 
         def _handle_term(signum, frame):
@@ -237,6 +247,8 @@ def _wait_local_ai_state(
     target_states: set[str],
     *,
     timeout: float = 15.0,
+    httpd: Any = None,
+    log_path: Path | None = None,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
@@ -247,7 +259,14 @@ def _wait_local_ai_state(
         if payload.get("local_ai", {}).get("state") in target_states:
             return payload
         time.sleep(0.05)
-    raise AssertionError(f"Timed out waiting for {target_states}, last={last}")
+    diag: dict[str, Any] = {"last": last}
+    if httpd is not None and getattr(httpd, "_ctx", None) is not None and httpd._ctx.local_ai is not None:
+        mgr = httpd._ctx.local_ai
+        diag["stderr_tail"] = mgr._stderr_tail(20)
+        diag["proc_poll"] = mgr._proc.poll() if mgr._proc is not None else None
+    if log_path is not None:
+        diag["mock_events"] = _read_log_events(log_path)
+    raise AssertionError(f"Timed out waiting for {target_states}, diag={diag}")
 
 
 def test_resolve_local_ai_config_precedence_and_symlink_rejection(tmp_path: Path, monkeypatch) -> None:
@@ -368,7 +387,7 @@ def test_local_ai_startup_auth_routing_verify_py_and_proxy_bypass(tmp_path: Path
     )
     proc = None
     try:
-        ready_status = _wait_local_ai_state(url, {"ready"})
+        ready_status = _wait_local_ai_state(url, {"ready"}, httpd=httpd, log_path=log_path)
         assert ready_status["key_present"] is True
         assert ready_status["key_source"] == "local_ai"
         assert ready_status["model"] == "Qwen3.5-4B-Q4_K_M"
@@ -447,7 +466,7 @@ def test_local_ai_concurrent_start_is_idempotent(tmp_path: Path, monkeypatch) ->
         assert len(results) == 6
         assert all(code in (200, 202) and body.get("ok") is True for code, body in results)
 
-        _wait_local_ai_state(url, {"ready"})
+        _wait_local_ai_state(url, {"ready"}, httpd=httpd, log_path=log_path)
         proc = httpd._ctx.local_ai._proc
         assert proc is not None
 
@@ -482,7 +501,7 @@ def test_local_ai_control_auth_and_reverse_proxy_isolation(tmp_path: Path, monke
         _local_ai_config=cfg,
     )
     try:
-        _wait_local_ai_state(url, {"ready"})
+        _wait_local_ai_state(url, {"ready"}, httpd=httpd, log_path=log_path)
 
         # Missing or wrong Bearer token on direct local fails with 403.
         code, _ = _http_json(url, "POST", "/api/local-ai/start", body={})
@@ -550,7 +569,7 @@ def test_explicit_external_provider_takes_precedence_over_local_sidecar(tmp_path
         _local_ai_config=cfg,
     )
     try:
-        _wait_local_ai_state(url, {"ready"})
+        _wait_local_ai_state(url, {"ready"}, httpd=httpd, log_path=log_path)
         code, status = _http_json(
             url,
             "GET",
@@ -584,7 +603,7 @@ def test_explicit_external_provider_takes_precedence_over_local_sidecar(tmp_path
         _local_ai_config=cfg,
     )
     try:
-        _wait_local_ai_state(url2, {"ready"})
+        _wait_local_ai_state(url2, {"ready"}, httpd=httpd2, log_path=log_path)
         code, status = _http_json(url2, "GET", "/api/llm-status")
         assert code == 200
         assert status["base_url"] == "https://remote.example/v1"
@@ -613,7 +632,7 @@ def test_local_ai_crash_fault_isolation_and_retry(tmp_path: Path, monkeypatch) -
         code, _ = _http_json(url, "POST", "/api/local-ai/start", body={}, headers=headers)
         assert code in (202, 502)
 
-        err_status = _wait_local_ai_state(url, {"error"})
+        err_status = _wait_local_ai_state(url, {"error"}, httpd=httpd, log_path=log_path)
         assert err_status["key_present"] is False
         assert "CUDA out of memory" in (err_status["local_ai"].get("error") or "")
         assert any("CUDA out of memory" in line for line in err_status["local_ai"].get("stderr_tail", []))
@@ -630,7 +649,7 @@ def test_local_ai_crash_fault_isolation_and_retry(tmp_path: Path, monkeypatch) -
         assert code in (200, 202)
         assert retry_resp["ok"] is True
 
-        ready_status = _wait_local_ai_state(url, {"ready"})
+        ready_status = _wait_local_ai_state(url, {"ready"}, httpd=httpd, log_path=log_path)
         assert ready_status["key_present"] is True
         assert ready_status["local_ai"]["state"] == "ready"
     finally:
@@ -653,7 +672,7 @@ def test_local_ai_noisy_stdout_does_not_deadlock(tmp_path: Path, monkeypatch) ->
         _local_ai_config=cfg,
     )
     try:
-        ready_status = _wait_local_ai_state(url, {"ready"}, timeout=15.0)
+        ready_status = _wait_local_ai_state(url, {"ready"}, timeout=15.0, httpd=httpd, log_path=log_path)
         assert ready_status["local_ai"]["state"] == "ready"
     finally:
         httpd.shutdown()
@@ -678,12 +697,12 @@ def test_local_ai_idle_timeout_stops_sidecar_and_status_polls_do_not_reset_clock
         _local_ai_config=cfg,
     )
     try:
-        _wait_local_ai_state(url, {"ready"})
+        _wait_local_ai_state(url, {"ready"}, httpd=httpd, log_path=log_path)
         proc = httpd._ctx.local_ai._proc
         assert proc is not None
 
         # Continuous /api/llm-status polling (touch_sidecar=False) must NOT keep it alive forever.
-        stopped = _wait_local_ai_state(url, {"stopped"}, timeout=5.0)
+        stopped = _wait_local_ai_state(url, {"stopped"}, timeout=5.0, httpd=httpd, log_path=log_path)
         assert stopped["local_ai"]["state"] == "stopped"
         assert stopped["key_present"] is False
         assert proc.poll() is not None
@@ -708,7 +727,7 @@ def test_opt_sp_stop_endpoint_terminates_local_ai_sidecar(tmp_path: Path, monkey
         _local_ai_config=cfg,
     )
     try:
-        _wait_local_ai_state(url, {"ready"})
+        _wait_local_ai_state(url, {"ready"}, httpd=httpd, log_path=log_path)
         proc = httpd._ctx.local_ai._proc
         assert proc is not None
 

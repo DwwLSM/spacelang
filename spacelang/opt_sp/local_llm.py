@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections import deque
 import ctypes
 from dataclasses import dataclass
+import http.client
 import json
 import os
 from pathlib import Path
@@ -40,8 +41,6 @@ import sys
 from threading import Event, Lock, RLock, Thread, Timer
 import time
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, Request, build_opener
 
 ENV_MODEL = "SPACELANG_LOCAL_AI_MODEL"
 ENV_BIN = "SPACELANG_LOCAL_AI_BIN"
@@ -341,30 +340,32 @@ def _linux_pdeathsig_preexec() -> Any:
 
 
 def _probe_health(port: int, timeout: float = 1.5) -> str:
-    """Return ``'ok'``, ``'loading'``, or ``'down'`` from ``GET /health`` bypassing OS proxies."""
-    url = f"http://127.0.0.1:{port}/health"
-    req = Request(url, method="GET")
-    opener = build_opener(ProxyHandler({}))
+    """Return ``'ok'``, ``'loading'``, or ``'down'`` from direct loopback ``GET /health``."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", 200)
-            body = resp.read(4096)
-            if status == 200:
-                if body:
-                    try:
-                        parsed = json.loads(body.decode("utf-8", errors="replace"))
-                        if isinstance(parsed, dict) and parsed.get("status") == "loading model":
-                            return "loading"
-                    except ValueError:
-                        pass
-                return "ok"
-            if status == 503:
-                return "loading"
-            return "down"
-    except HTTPError as err:
-        return "loading" if err.code == 503 else "down"
-    except (URLError, TimeoutError, OSError):
+        conn.request("GET", "/health", headers={"Connection": "close"})
+        resp = conn.getresponse()
+        status = resp.status
+        body = resp.read(4096)
+        if status == 200:
+            if body:
+                try:
+                    parsed = json.loads(body.decode("utf-8", errors="replace"))
+                    if isinstance(parsed, dict) and parsed.get("status") == "loading model":
+                        return "loading"
+                except ValueError:
+                    pass
+            return "ok"
+        if status == 503:
+            return "loading"
         return "down"
+    except (http.client.HTTPException, OSError, TimeoutError):
+        return "down"
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 class LocalAIManager:
@@ -619,39 +620,42 @@ class LocalAIManager:
 
     def _poll_until_ready(self, gen: int, proc: subprocess.Popen[bytes], port: int) -> None:
         deadline = time.monotonic() + self.config.startup_timeout
-        while time.monotonic() < deadline:
-            with self._lock:
-                if self._generation != gen:
-                    self._ready_event.set()
-                    return
-            rc = proc.poll()
-            if rc is not None:
-                reader = self._reader_thread
-                if reader is not None and reader.is_alive():
-                    reader.join(timeout=0.5)
-                tail = self._stderr_tail(3)
-                detail = f": {tail[-1]}" if tail else ""
-                self._fail_generation(gen, proc, f"llama-server exited with code {rc}{detail}")
-                return
-            probe = _probe_health(port)
-            if probe == "ok":
+        try:
+            while time.monotonic() < deadline:
                 with self._lock:
                     if self._generation != gen:
                         self._ready_event.set()
                         return
-                    self._state = "ready"
-                    self._error = None
-                    self._last_activity = time.monotonic()
-                    self._arm_idle_watchdog_locked(gen)
-                    self._ready_event.set()
-                return
-            time.sleep(_HEALTH_POLL_INTERVAL)
+                rc = proc.poll()
+                if rc is not None:
+                    reader = self._reader_thread
+                    if reader is not None and reader.is_alive():
+                        reader.join(timeout=0.5)
+                    tail = self._stderr_tail(3)
+                    detail = f": {tail[-1]}" if tail else ""
+                    self._fail_generation(gen, proc, f"llama-server exited with code {rc}{detail}")
+                    return
+                probe = _probe_health(port)
+                if probe == "ok":
+                    with self._lock:
+                        if self._generation != gen:
+                            self._ready_event.set()
+                            return
+                        self._state = "ready"
+                        self._error = None
+                        self._last_activity = time.monotonic()
+                        self._arm_idle_watchdog_locked(gen)
+                        self._ready_event.set()
+                    return
+                time.sleep(_HEALTH_POLL_INTERVAL)
 
-        self._fail_generation(
-            gen,
-            proc,
-            f"llama-server did not become ready within {int(self.config.startup_timeout)}s",
-        )
+            self._fail_generation(
+                gen,
+                proc,
+                f"llama-server did not become ready within {int(self.config.startup_timeout)}s",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._fail_generation(gen, proc, f"llama-server health poller failed: {exc}")
 
     def _fail_generation(self, gen: int, proc: subprocess.Popen[bytes], message: str) -> None:
         job = None
