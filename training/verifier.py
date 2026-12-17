@@ -10,13 +10,26 @@ from __future__ import annotations
 
 import argparse
 import ast
-from concurrent.futures import ProcessPoolExecutor, TimeoutError as FutureTimeoutError
+import atexit
+from collections import deque
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ProcessPoolExecutor,
+    TimeoutError as FutureTimeoutError,
+    wait as futures_wait,
+)
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass
+import inspect
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 from typing import Any, Mapping, Sequence
 
 # Ensure repo root is importable in both main and spawned worker processes.
@@ -29,6 +42,11 @@ from training.common import extract_code_block, has_think_leak  # noqa: E402
 DEFAULT_MAX_STEPS = 50_000
 DEFAULT_MAX_SECONDS = 1.5
 DEFAULT_HARD_TIMEOUT = 5.0
+DEFAULT_MAX_TASKS_PER_CHILD = 512
+
+_HAS_MAX_TASKS_PER_CHILD = (
+    "max_tasks_per_child" in inspect.signature(ProcessPoolExecutor.__init__).parameters
+)
 
 
 @dataclass(frozen=True)
@@ -484,7 +502,275 @@ def _worker_dispatch(item: dict[str, Any]) -> dict[str, Any]:
             max_steps=int(item.get("max_steps", DEFAULT_MAX_STEPS)),
             max_seconds=float(item.get("max_seconds", DEFAULT_MAX_SECONDS)),
         )
+    if op == "_sleep":
+        # Internal test op for verifying hard-timeout kill & pool recovery in `--smoke`.
+        time.sleep(float(item.get("seconds", 1.0)))
+        return {"ok": True, "kind": "_sleep", "reward": 1.0}
     raise ValueError(f"unknown verifier op: {op!r}")
+
+
+def _terminate_executor(executor: ProcessPoolExecutor) -> None:
+    """Force-terminate worker processes cleanly so hung tasks never block shutdown or leak zombies."""
+    procs_map = getattr(executor, "_processes", None)
+    procs = list(procs_map.values()) if isinstance(procs_map, dict) else []
+    for proc in procs:
+        try:
+            if proc.is_alive():
+                proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    deadline = time.monotonic() + 0.5
+    for proc in procs:
+        try:
+            rem = max(0.0, deadline - time.monotonic())
+            proc.join(timeout=rem)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=0.5)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class BatchVerifierPool:
+    """Persistent process pool for high-throughput isolated verification.
+
+    Reuses spawned worker processes across `verify_batch` calls with periodic child
+    recycling (`max_tasks_per_child=512`), active PID termination on hard timeout or
+    broken workers, and clean `atexit` / context-manager teardown.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_workers: int,
+        max_tasks_per_child: int = DEFAULT_MAX_TASKS_PER_CHILD,
+    ) -> None:
+        self.max_workers = max(1, int(max_workers))
+        self.max_tasks_per_child = max(1, int(max_tasks_per_child))
+        self._lock = threading.Lock()
+        self._executor: ProcessPoolExecutor | None = None
+        self._tasks_since_spawn = 0
+        self.spawn_count = 0
+        self.recycle_count = 0
+
+    def _create_executor(self) -> ProcessPoolExecutor:
+        ctx = multiprocessing.get_context("spawn")
+        kwargs: dict[str, Any] = {
+            "max_workers": self.max_workers,
+            "mp_context": ctx,
+        }
+        if _HAS_MAX_TASKS_PER_CHILD:
+            kwargs["max_tasks_per_child"] = self.max_tasks_per_child
+        self._tasks_since_spawn = 0
+        self.spawn_count += 1
+        return ProcessPoolExecutor(**kwargs)
+
+    def _ensure_executor(self) -> ProcessPoolExecutor:
+        # On Python 3.10 (no native max_tasks_per_child), recycle cleanly between batches.
+        if (
+            self._executor is not None
+            and not _HAS_MAX_TASKS_PER_CHILD
+            and self._tasks_since_spawn >= self.max_tasks_per_child * self.max_workers
+        ):
+            self._close_executor(force=False)
+            self.recycle_count += 1
+        if self._executor is None:
+            self._executor = self._create_executor()
+        return self._executor
+
+    def _close_executor(self, *, force: bool) -> None:
+        ex = self._executor
+        self._executor = None
+        self._tasks_since_spawn = 0
+        if ex is None:
+            return
+        if force:
+            _terminate_executor(ex)
+        else:
+            try:
+                ex.shutdown(wait=True, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                _terminate_executor(ex)
+
+    def close(self, *, force: bool = False) -> None:
+        with self._lock:
+            self._close_executor(force=force)
+
+    def __enter__(self) -> BatchVerifierPool:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close(force=False)
+
+    def run(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        hard_timeout: float = DEFAULT_HARD_TIMEOUT,
+    ) -> list[dict[str, Any]]:
+        n = len(items)
+        if n == 0:
+            return []
+        if self.max_workers == 1:
+            return [_worker_dispatch(item) for item in items]
+
+        timeout_s = max(0.1, float(hard_timeout))
+        results: list[dict[str, Any] | None] = [None] * n
+        attempts = [0] * n
+        queue: deque[int] = deque(range(n))
+
+        with self._lock:
+            in_flight: dict[Future[dict[str, Any]], tuple[int, float]] = {}
+            poll_interval = min(0.25, max(0.05, timeout_s / 5.0))
+
+            while queue or in_flight:
+                executor = self._ensure_executor()
+
+                # Keep at most `max_workers` tasks in flight so every active future maps 1:1
+                # to a worker and a hung task never falsely blames queued healthy tasks.
+                while queue and len(in_flight) < self.max_workers:
+                    idx = queue.popleft()
+                    try:
+                        fut = executor.submit(_worker_dispatch, items[idx])
+                        in_flight[fut] = (idx, time.monotonic())
+                        self._tasks_since_spawn += 1
+                    except BrokenProcessPool:
+                        self._close_executor(force=True)
+                        self.recycle_count += 1
+                        queue.appendleft(idx)
+                        executor = self._ensure_executor()
+
+                if not in_flight:
+                    continue
+
+                done, _ = futures_wait(
+                    list(in_flight.keys()),
+                    timeout=poll_interval,
+                    return_when=FIRST_COMPLETED,
+                )
+
+                pool_broken = False
+                for fut in done:
+                    idx, _ = in_flight.pop(fut)
+                    try:
+                        results[idx] = fut.result()
+                    except BrokenProcessPool as exc:
+                        pool_broken = True
+                        if attempts[idx] == 0:
+                            attempts[idx] += 1
+                            queue.appendleft(idx)
+                        else:
+                            results[idx] = {
+                                "ok": False,
+                                "error": "worker_crashed",
+                                "detail": f"{type(exc).__name__}: {exc}",
+                                "reward": 0.0,
+                            }
+                    except Exception as exc:  # noqa: BLE001
+                        results[idx] = {
+                            "ok": False,
+                            "error": "worker_error",
+                            "detail": f"{type(exc).__name__}: {exc}",
+                            "reward": 0.0,
+                        }
+
+                if pool_broken:
+                    # Re-queue surviving in-flight tasks on a fresh pool (up to 1 retry).
+                    for rem_fut, (rem_idx, _) in list(in_flight.items()):
+                        if attempts[rem_idx] == 0:
+                            attempts[rem_idx] += 1
+                            queue.appendleft(rem_idx)
+                        else:
+                            results[rem_idx] = {
+                                "ok": False,
+                                "error": "worker_crashed",
+                                "detail": "worker pool terminated while running task",
+                                "reward": 0.0,
+                            }
+                    in_flight.clear()
+                    self._close_executor(force=True)
+                    self.recycle_count += 1
+                    continue
+
+                # Check for any task that exceeded `hard_timeout`.
+                now = time.monotonic()
+                expired = [
+                    (fut, idx)
+                    for fut, (idx, started_at) in in_flight.items()
+                    if (now - started_at) >= timeout_s
+                ]
+                if expired:
+                    expired_futs = {fut for fut, _ in expired}
+                    for fut, idx in expired:
+                        in_flight.pop(fut, None)
+                        results[idx] = {
+                            "ok": False,
+                            "error": "hard_timeout",
+                            "detail": f"worker exceeded {timeout_s:.1f}s",
+                            "reward": 0.0,
+                        }
+                    # Re-queue innocent concurrent tasks that were interrupted by pool kill.
+                    for rem_fut, (rem_idx, _) in list(in_flight.items()):
+                        if rem_fut in expired_futs:
+                            continue
+                        if rem_fut.done():
+                            try:
+                                results[rem_idx] = rem_fut.result()
+                                continue
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if attempts[rem_idx] == 0:
+                            attempts[rem_idx] += 1
+                            queue.appendleft(rem_idx)
+                        else:
+                            results[rem_idx] = {
+                                "ok": False,
+                                "error": "hard_timeout",
+                                "detail": f"worker exceeded {timeout_s:.1f}s",
+                                "reward": 0.0,
+                            }
+                    in_flight.clear()
+                    self._close_executor(force=True)
+                    self.recycle_count += 1
+
+        return [r if r is not None else {"ok": False, "error": "missing", "reward": 0.0} for r in results]
+
+
+_POOL_CACHE_LOCK = threading.Lock()
+_POOL_CACHE: dict[tuple[int, int], BatchVerifierPool] = {}
+
+
+def get_shared_verifier_pool(
+    *,
+    workers: int | None = None,
+    max_tasks_per_child: int = DEFAULT_MAX_TASKS_PER_CHILD,
+) -> BatchVerifierPool:
+    """Return a cached persistent `BatchVerifierPool` cleaned up automatically at process exit."""
+    cpu_count = os.cpu_count() or 2
+    max_workers = max(1, workers if workers is not None else min(cpu_count, 8))
+    key = (max_workers, max(1, int(max_tasks_per_child)))
+    with _POOL_CACHE_LOCK:
+        pool = _POOL_CACHE.get(key)
+        if pool is None:
+            pool = BatchVerifierPool(max_workers=key[0], max_tasks_per_child=key[1])
+            _POOL_CACHE[key] = pool
+        return pool
+
+
+def shutdown_verifier_pools(*, force: bool = False) -> None:
+    """Shut down all cached persistent verifier pools cleanly."""
+    with _POOL_CACHE_LOCK:
+        pools = list(_POOL_CACHE.values())
+        _POOL_CACHE.clear()
+    for pool in pools:
+        pool.close(force=force)
+
+
+atexit.register(shutdown_verifier_pools)
 
 
 def verify_batch(
@@ -492,47 +778,31 @@ def verify_batch(
     *,
     workers: int | None = None,
     hard_timeout: float = DEFAULT_HARD_TIMEOUT,
+    max_tasks_per_child: int = DEFAULT_MAX_TASKS_PER_CHILD,
+    pool: BatchVerifierPool | None = None,
 ) -> list[dict[str, Any]]:
-    """Verify a batch of tasks safely across isolated worker processes.
+    """Verify a batch of tasks safely across persistent isolated worker processes.
 
-    Falls back to in-process execution when `workers == 1` or `len(items) <= 4`.
-    Any task exceeding `hard_timeout` returns a structured timeout error without
-    crashing the batch.
+    Falls back to in-process execution when `workers == 1` or `len(items) <= 4`
+    (unless an explicit `pool` is supplied). Reuses a persistent worker pool across
+    calls with `max_tasks_per_child` recycling and kills/recovers hung workers cleanly.
     """
     n = len(items)
     if n == 0:
         return []
+    if pool is not None:
+        return pool.run(items, hard_timeout=hard_timeout)
+
     cpu_count = os.cpu_count() or 2
     max_workers = max(1, workers if workers is not None else min(cpu_count, 8))
     if max_workers == 1 or n <= 4:
         return [_worker_dispatch(item) for item in items]
 
-    results: list[dict[str, Any] | None] = [None] * n
-    # Process in bounded waves so a stuck worker only impacts a tiny slice.
-    wave_size = max(max_workers * 8, 32)
-    for start in range(0, n, wave_size):
-        end = min(n, start + wave_size)
-        with ProcessPoolExecutor(max_workers=max_workers) as pool:
-            futures = [(idx, pool.submit(_worker_dispatch, items[idx])) for idx in range(start, end)]
-            for idx, fut in futures:
-                try:
-                    results[idx] = fut.result(timeout=hard_timeout)
-                except FutureTimeoutError:
-                    fut.cancel()
-                    results[idx] = {
-                        "ok": False,
-                        "error": "hard_timeout",
-                        "detail": f"worker exceeded {hard_timeout:.1f}s",
-                        "reward": 0.0,
-                    }
-                except Exception as exc:  # noqa: BLE001
-                    results[idx] = {
-                        "ok": False,
-                        "error": "worker_error",
-                        "detail": f"{type(exc).__name__}: {exc}",
-                        "reward": 0.0,
-                    }
-    return [r if r is not None else {"ok": False, "error": "missing", "reward": 0.0} for r in results]
+    shared = get_shared_verifier_pool(
+        workers=max_workers,
+        max_tasks_per_child=max_tasks_per_child,
+    )
+    return shared.run(items, hard_timeout=hard_timeout)
 
 
 def _run_smoke() -> int:
@@ -558,14 +828,33 @@ def _run_smoke() -> int:
     )
     assert canary_ok.ok, canary_ok
 
-    batch_out = verify_batch(
-        [
+    # Verify persistent pool reuse across batches + active kill & recovery on hard_timeout.
+    with BatchVerifierPool(max_workers=2, max_tasks_per_child=DEFAULT_MAX_TASKS_PER_CHILD) as pool:
+        batch_items = [
             {"op": "python", "py_src": f"print({i} * 2)\n", "expected_stdout": str(i * 2)}
             for i in range(6)
-        ],
-        workers=2,
-    )
-    assert all(r["ok"] for r in batch_out), batch_out
+        ]
+        batch_out = verify_batch(batch_items, pool=pool)
+        assert all(r["ok"] for r in batch_out), batch_out
+        batch_out2 = verify_batch(batch_items, pool=pool)
+        assert all(r["ok"] for r in batch_out2), batch_out2
+        assert pool.spawn_count == 1, f"expected pool reuse (spawn_count=1), got {pool.spawn_count}"
+
+        # Trigger a real hard timeout on one item alongside healthy items and verify recovery.
+        timeout_batch = [
+            {"op": "python", "py_src": "print(10)\n", "expected_stdout": "10"},
+            {"op": "_sleep", "seconds": 5.0},
+            {"op": "python", "py_src": "print(20)\n", "expected_stdout": "20"},
+            {"op": "python", "py_src": "print(30)\n", "expected_stdout": "30"},
+            {"op": "python", "py_src": "print(40)\n", "expected_stdout": "40"},
+        ]
+        rec_out = verify_batch(timeout_batch, hard_timeout=0.4, pool=pool)
+        assert rec_out[1]["error"] == "hard_timeout", rec_out
+        assert all(rec_out[i]["ok"] for i in (0, 2, 3, 4)), rec_out
+        assert pool.recycle_count >= 1
+        # Confirm recovered pool still serves subsequent batches cleanly.
+        after_out = verify_batch(batch_items, pool=pool)
+        assert all(r["ok"] for r in after_out), after_out
 
     print(
         json.dumps(
@@ -575,6 +864,9 @@ def _run_smoke() -> int:
                 "mirror_verification": mirror_ok.verification,
                 "loop_abort": inf_loop.error,
                 "batch_passed": sum(1 for r in batch_out if r["ok"]),
+                "pool_reused": True,
+                "timeout_recovery": "ok",
+                "max_tasks_per_child": DEFAULT_MAX_TASKS_PER_CHILD,
             }
         )
     )

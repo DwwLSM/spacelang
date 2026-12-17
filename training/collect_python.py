@@ -12,8 +12,11 @@ import argparse
 import ast
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import sys
+import time
 from typing import Any, Iterator, Mapping, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -26,10 +29,39 @@ from training.common import (  # noqa: E402
     canonical_spasm_hash,
     iter_jsonl,
 )
-from training.verifier import verify_batch  # noqa: E402
+from training.verifier import (  # noqa: E402
+    BatchVerifierPool,
+    DEFAULT_MAX_TASKS_PER_CHILD,
+    verify_batch,
+)
 
 ALLOWED_IMPORT_ROOTS: frozenset[str] = frozenset({"math", "random", "re", "spacelang"})
 STRIPPED_IMPORT_ROOTS: frozenset[str] = frozenset({"typing", "__future__"})
+
+DEFAULT_COLLECT_MAX_SECONDS = 0.7
+DEFAULT_COLLECT_HARD_TIMEOUT = 2.5
+MAX_RAW_CHARS = 8_000
+MAX_RAW_LINES = 180
+
+# Fast line-anchored pre-AST rejection patterns (avoid false rejects inside prose/docstrings).
+_PRE_AST_UNSUPPORTED_STMT_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"class\s+[A-Za-z_]\w*\s*[:(]|"
+    r"async\s+(?:def|for|with)\b|"
+    r"try\s*:|"
+    r"with\s+[^:\n]+:|"
+    r"(?:yield|raise)\b"
+    r")",
+    re.MULTILINE,
+)
+_PRE_AST_UNSUPPORTED_IMPORT_RE = re.compile(
+    r"^[ \t]*(?:import|from)\s+(?!(?:math|random|re|spacelang|typing|__future__)\b)[A-Za-z_]",
+    re.MULTILINE,
+)
+_INCOMPATIBLE_HARNESS_RE = re.compile(
+    r"\b(?:pytest|unittest)\b|^[ \t]*(?:from\s+solution\s+import|import\s+solution\b)",
+    re.MULTILINE,
+)
 
 _UNSUPPORTED_AST_NODES: tuple[type[ast.AST], ...] = (
     ast.ClassDef,
@@ -145,10 +177,35 @@ class _SpaceLangNormalizer(ast.NodeTransformer):
         return self.visit(ast.Assign(targets=[node.target], value=node.value))
 
 
+def _fast_pre_ast_reject(text: str) -> str | None:
+    """Cheap string/regex filter before `ast.parse` to drop incompatible open-source files."""
+    if not text or len(text) > MAX_RAW_CHARS:
+        return "size"
+    if text.count("\n") > MAX_RAW_LINES:
+        return "lines"
+    if _PRE_AST_UNSUPPORTED_IMPORT_RE.search(text):
+        return "import"
+    if _PRE_AST_UNSUPPORTED_STMT_RE.search(text):
+        return "stmt"
+    return None
+
+
+def _sanitize_test_harness(harness: str) -> str:
+    """Keep SpaceLang-compatible assert harnesses (e.g. MBPP); drop pytest suites (e.g. KodCode)."""
+    raw = (harness or "").strip()
+    if not raw or len(raw) > 4_000:
+        return ""
+    if _INCOMPATIBLE_HARNESS_RE.search(raw):
+        return ""
+    if _PRE_AST_UNSUPPORTED_IMPORT_RE.search(raw) or _PRE_AST_UNSUPPORTED_STMT_RE.search(raw):
+        return ""
+    return raw
+
+
 def normalize_for_spacelang(py_src: str) -> str | None:
     """Return normalized SpaceLang-compatible Python source, or None if unsupported."""
     text = (py_src or "").strip()
-    if not text or len(text) > 8_000:
+    if _fast_pre_ast_reject(text) is not None:
         return None
     try:
         tree = ast.parse(text)
@@ -283,15 +340,18 @@ def _iter_local_dir(local_dir: Path) -> Iterator[dict[str, str]]:
         }
 
 
-def _load_existing_hashes(out_path: Path) -> set[str]:
+def _load_existing_state(out_path: Path) -> tuple[set[str], int]:
     if not out_path.is_file():
-        return set()
+        return set(), 0
     seen: set[str] = set()
+    count = 0
     for rec in iter_jsonl(out_path):
-        h = rec.get("ast_hash") or rec.get("id")
-        if h:
-            seen.add(str(h))
-    return seen
+        count += 1
+        if rec.get("ast_hash"):
+            seen.add(str(rec["ast_hash"]))
+        if rec.get("id"):
+            seen.add(str(rec["id"]))
+    return seen, count
 
 
 def collect_spacelang_corpus(
@@ -304,10 +364,56 @@ def collect_spacelang_corpus(
     batch_size: int,
     resume: bool,
     dry_run: bool,
-) -> dict[str, int]:
-    seen_hashes = _load_existing_hashes(out_path) if resume else set()
+    max_seconds: float = DEFAULT_COLLECT_MAX_SECONDS,
+    hard_timeout: float = DEFAULT_COLLECT_HARD_TIMEOUT,
+    max_tasks_per_child: int = DEFAULT_MAX_TASKS_PER_CHILD,
+    progress_interval: float = 10.0,
+) -> dict[str, Any]:
+    seen_hashes, resumed_existing = _load_existing_state(out_path) if resume else (set(), 0)
     if not resume and out_path.exists():
         out_path.unlink()
+
+    t_start = time.monotonic()
+    last_progress_ts = t_start
+    current_source = "dry_run" if dry_run else (f"local:{local_dir.name}" if local_dir else (sources[0] if sources else "none"))
+
+    scanned = 0
+    prefilter_skipped = 0
+    normalized_ok = 0
+    verified_ok = resumed_existing
+    newly_verified = 0
+    pending: list[tuple[dict[str, str], str, str, str]] = []
+
+    def _emit_progress(*, force: bool = False) -> None:
+        nonlocal last_progress_ts
+        if dry_run or progress_interval <= 0:
+            return
+        now = time.monotonic()
+        if not force and (now - last_progress_ts) < progress_interval:
+            return
+        last_progress_ts = now
+        elapsed = max(0.001, now - t_start)
+        rate = newly_verified / elapsed
+        lim_str = str(limit) if limit > 0 else "inf"
+        print(
+            f"[collect] source={current_source} scanned={scanned} "
+            f"prefilter_skip={prefilter_skipped} norm={normalized_ok} "
+            f"verified={verified_ok}/{lim_str} (+{newly_verified}, {rate:.1f}/s, elapsed={elapsed:.1f}s)",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if limit > 0 and verified_ok >= limit:
+        _emit_progress(force=True)
+        return {
+            "scanned": 0,
+            "prefilter_skipped": 0,
+            "normalized_ok": 0,
+            "resumed_existing": resumed_existing,
+            "newly_verified": 0,
+            "verified_ok": verified_ok,
+            "elapsed_seconds": 0.0,
+        }
 
     def _raw_stream() -> Iterator[dict[str, str]]:
         if dry_run:
@@ -318,27 +424,37 @@ def collect_spacelang_corpus(
         for src in sources:
             yield from _iter_hf_source(src, mode="spacelang")
 
-    scanned = 0
-    normalized_ok = 0
-    verified_ok = 0
-    pending: list[tuple[dict[str, str], str, str]] = []
+    cpu_count = os.cpu_count() or 2
+    eff_workers = max(1, workers if workers is not None else min(cpu_count, 8))
+    pool_ctx: BatchVerifierPool | None = (
+        BatchVerifierPool(max_workers=eff_workers, max_tasks_per_child=max_tasks_per_child)
+        if eff_workers > 1
+        else None
+    )
 
     def _flush_pending() -> None:
-        nonlocal verified_ok
+        nonlocal verified_ok, newly_verified
         if not pending:
             return
         verify_items = [
             {
                 "op": "python",
                 "py_src": norm_py,
-                "test_harness": row.get("test_harness", ""),
+                "test_harness": safe_harness,
+                "max_seconds": max_seconds,
                 "include_spasm": True,
             }
-            for row, norm_py, _ in pending
+            for _row, norm_py, _ast_h, safe_harness in pending
         ]
-        results = verify_batch(verify_items, workers=workers)
+        results = verify_batch(
+            verify_items,
+            workers=eff_workers,
+            hard_timeout=hard_timeout,
+            max_tasks_per_child=max_tasks_per_child,
+            pool=pool_ctx,
+        )
         accepted: list[dict[str, Any]] = []
-        for (row, norm_py, ast_h), res in zip(pending, results):
+        for (row, norm_py, ast_h, safe_harness), res in zip(pending, results):
             if not res.get("ok") or not res.get("spasm"):
                 continue
             spasm_text = str(res["spasm"])
@@ -350,39 +466,64 @@ def collect_spacelang_corpus(
                     "python": norm_py,
                     "spasm": spasm_text,
                     "stdout": res.get("stdout") or "",
-                    "test_harness": row.get("test_harness", ""),
+                    "test_harness": safe_harness,
                     "ast_hash": ast_h,
                     "spasm_hash": canonical_spasm_hash(spasm_text),
                 }
             )
             verified_ok += 1
+            newly_verified += 1
             if limit > 0 and verified_ok >= limit:
                 break
         if accepted:
             append_jsonl(out_path, accepted)
         pending.clear()
+        _emit_progress(force=False)
 
-    for row in _raw_stream():
-        if limit > 0 and verified_ok >= limit:
-            break
-        scanned += 1
-        norm_py = normalize_for_spacelang(row.get("python", ""))
-        if norm_py is None:
-            continue
-        ast_h = canonical_ast_hash(norm_py)
-        if ast_h in seen_hashes:
-            continue
-        seen_hashes.add(ast_h)
-        normalized_ok += 1
-        pending.append((row, norm_py, ast_h))
-        if len(pending) >= batch_size:
-            _flush_pending()
+    try:
+        for row in _raw_stream():
+            if limit > 0 and verified_ok >= limit:
+                break
+            row_src = str(row.get("source") or current_source)
+            if row_src != current_source:
+                _flush_pending()
+                current_source = row_src
+                _emit_progress(force=True)
+            scanned += 1
+            raw_py = (row.get("python") or "").strip()
+            if _fast_pre_ast_reject(raw_py) is not None:
+                prefilter_skipped += 1
+                _emit_progress(force=False)
+                continue
+            norm_py = normalize_for_spacelang(raw_py)
+            if norm_py is None:
+                _emit_progress(force=False)
+                continue
+            ast_h = canonical_ast_hash(norm_py)
+            if ast_h in seen_hashes:
+                continue
+            seen_hashes.add(ast_h)
+            normalized_ok += 1
+            safe_harness = _sanitize_test_harness(row.get("test_harness", ""))
+            pending.append((row, norm_py, ast_h, safe_harness))
+            if len(pending) >= batch_size:
+                _flush_pending()
 
-    _flush_pending()
+        _flush_pending()
+    finally:
+        if pool_ctx is not None:
+            pool_ctx.close(force=False)
+
+    _emit_progress(force=True)
+    elapsed = round(time.monotonic() - t_start, 2)
     return {
         "scanned": scanned,
+        "prefilter_skipped": prefilter_skipped,
         "normalized_ok": normalized_ok,
+        "resumed_existing": resumed_existing,
+        "newly_verified": newly_verified,
         "verified_ok": verified_ok,
+        "elapsed_seconds": elapsed,
     }
 
 
@@ -393,10 +534,24 @@ def collect_general_replay(
     limit: int,
     resume: bool,
     dry_run: bool,
-) -> dict[str, int]:
-    seen_ids = _load_existing_hashes(out_path) if resume else set()
+    progress_interval: float = 10.0,
+) -> dict[str, Any]:
+    seen_ids, resumed_existing = _load_existing_state(out_path) if resume else (set(), 0)
     if not resume and out_path.exists():
         out_path.unlink()
+
+    t_start = time.monotonic()
+    last_progress_ts = t_start
+    written = resumed_existing
+    newly_written = 0
+
+    if limit > 0 and written >= limit:
+        return {
+            "resumed_existing": resumed_existing,
+            "newly_written": 0,
+            "written": written,
+            "elapsed_seconds": 0.0,
+        }
 
     def _raw_stream() -> Iterator[dict[str, str]]:
         if dry_run:
@@ -406,7 +561,6 @@ def collect_general_replay(
             yield from _iter_hf_source(src, mode="replay")
 
     py_sys = "You are a helpful Python assistant. Reply with clean, working Python code."
-    written = 0
     buf: list[dict[str, Any]] = []
     for row in _raw_stream():
         if limit > 0 and written >= limit:
@@ -417,14 +571,18 @@ def collect_general_replay(
         if not prompt or not answer or len(prompt) + len(answer) > 12_000:
             continue
         rid = hashlib.sha256(f"{prompt}\n{answer}".encode("utf-8")).hexdigest()[:16]
-        if rid in seen_ids:
+        full_rid = f"replay_{rid}"
+        ast_h = canonical_ast_hash(answer)
+        if rid in seen_ids or full_rid in seen_ids or ast_h in seen_ids:
             continue
         seen_ids.add(rid)
+        seen_ids.add(full_rid)
+        seen_ids.add(ast_h)
         if "```" not in answer:
             answer = f"```python\n{answer}\n```"
         buf.append(
             {
-                "id": f"replay_{rid}",
+                "id": full_rid,
                 "bucket": "general_python_replay",
                 "task_type": "general_python_replay",
                 "source": row["source"],
@@ -433,16 +591,33 @@ def collect_general_replay(
                     {"role": "user", "content": prompt},
                     {"role": "assistant", "content": answer},
                 ],
-                "ast_hash": canonical_ast_hash(answer),
+                "ast_hash": ast_h,
             }
         )
         written += 1
+        newly_written += 1
         if len(buf) >= 256:
             append_jsonl(out_path, buf)
             buf.clear()
+            if not dry_run and progress_interval > 0:
+                now = time.monotonic()
+                if (now - last_progress_ts) >= progress_interval:
+                    last_progress_ts = now
+                    lim_str = str(limit) if limit > 0 else "inf"
+                    print(
+                        f"[collect:replay] source={row['source']} written={written}/{lim_str} "
+                        f"(+{newly_written}, elapsed={now - t_start:.1f}s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
     if buf:
         append_jsonl(out_path, buf)
-    return {"written": written}
+    return {
+        "resumed_existing": resumed_existing,
+        "newly_written": newly_written,
+        "written": written,
+        "elapsed_seconds": round(time.monotonic() - t_start, 2),
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -459,6 +634,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=20_000, help="Maximum verified samples to collect (0 = unlimited)")
     parser.add_argument("--workers", type=int, default=None, help="C++20 verifier worker processes")
     parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=DEFAULT_COLLECT_MAX_SECONDS,
+        help="Per-sample SafeCppVM execution timeout in seconds (default: 0.7)",
+    )
+    parser.add_argument(
+        "--hard-timeout",
+        type=float,
+        default=DEFAULT_COLLECT_HARD_TIMEOUT,
+        help="Per-task worker hard-kill timeout in seconds (default: 2.5)",
+    )
+    parser.add_argument(
+        "--max-tasks-per-child",
+        type=int,
+        default=DEFAULT_MAX_TASKS_PER_CHILD,
+        help="Recycle worker processes after N tasks to bound memory (default: 512)",
+    )
+    parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=10.0,
+        help="Periodic stderr progress reporting interval in seconds (0 = quiet)",
+    )
     parser.add_argument("--resume", action="store_true", help="Resume appending to --out skipping seen AST hashes")
     parser.add_argument("--dry-run", action="store_true", help="Run offline CPU smoke collection on built-in seeds")
     args = parser.parse_args(argv)
@@ -470,6 +669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
             resume=args.resume,
             dry_run=args.dry_run,
+            progress_interval=args.progress_interval,
         )
     else:
         stats = collect_spacelang_corpus(
@@ -481,6 +681,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch_size=args.batch_size,
             resume=args.resume,
             dry_run=args.dry_run,
+            max_seconds=args.max_seconds,
+            hard_timeout=args.hard_timeout,
+            max_tasks_per_child=args.max_tasks_per_child,
+            progress_interval=args.progress_interval,
         )
     print(json.dumps({"mode": args.mode, "out": str(args.out), **stats}, indent=2))
     return 0

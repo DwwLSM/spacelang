@@ -85,8 +85,9 @@ python training/distill.py --input training/data/collected_python.jsonl \
 
 Open `training/colab_train.ipynb` in Google Colab, store `HF_TOKEN` in **Colab Secrets**, and mount Google Drive (`/content/drive/MyDrive/spacelang-training/`):
 
-| Stage | Recommended GPU | Typical Wall Time | Est. Compute Units | Notes |
+| Stage | Recommended Runtime | Typical Wall Time | Est. Compute Units | Notes |
 |---|---|---|---|---|
+| Steps 1–4 Corpus collection & dataset build | **Free CPU (2 vCPU)** | ~10–30 min | **0 CU** | Persists under `Drive/data_cache/` (`--resume`), skips GPU pip installs |
 | Stock `Qwen3.5-4B` baseline eval | **L4 (24 GB)** | ~10–15 min | ~0.5–1 CU | Always run **first** (`--capture-baseline`) before SFT |
 | Smoke / rapid SFT (10k–30k, 1–2 epochs) | **L4 (24 GB)** | ~1–2 hours | ~2–4 CU | `max_seq_length=4096`, `batch=2 x accum=8`, Drive checkpoints |
 | Offline ReST^EM (`K=8` + re-SFT) | **L4 (24 GB)** | ~1.5–2 hours | ~3–4 CU | Best stability-per-CU on 24 GB VRAM |
@@ -102,6 +103,7 @@ Open `training/colab_train.ipynb` in Google Colab, store `HF_TOKEN` in **Colab S
 
 - **Git (`training/`)**: Code, `requirements.txt`, `.gitignore`, `eval_golden.jsonl`, `colab_train.ipynb`, and `README.md` only. Never commit datasets, checkpoints, `.gguf` weights, or API tokens.
 - **Google Drive (`/content/drive/MyDrive/spacelang-training/`)**:
+  - `data_cache/` — resumable raw collection JSONL & built `dataset_v1/` (survives free-CPU Colab disconnects)
   - `blessed_baseline.json` — current champion benchmark report
   - `runs/<run_name>/sft/` — resumable LoRA checkpoints + `best_adapter/`
   - `runs/<run_name>/rl/` — ReST^EM datasets or GRPO adapter
