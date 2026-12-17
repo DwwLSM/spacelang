@@ -25,6 +25,16 @@ from spacelang.opt_sp import server
 server_module = import_module("spacelang.opt_sp.server")
 
 
+@pytest.fixture(scope="module")
+def opt_sp_url():
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    try:
+        yield url
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_trace_program_basic():
     result = trace_program("PUSH_INT 2\nPUSH_INT 3\nOP 1\nHALT", is_asm=True)
     assert result["ok"] is True
@@ -59,26 +69,16 @@ def test_trace_program_encoded_sp():
     assert result["trace"][-1]["output"] == "5\n"
 
 
-def test_server_returns_url():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/index.html") as response:
-            assert response.status == 200
-            assert b"OPT_SP" in response.read()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_server_returns_url(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/index.html") as response:
+        assert response.status == 200
+        assert b"OPT_SP" in response.read()
 
 
-def test_health_reports_state():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/__opt_sp/health") as response:
-            assert response.status == 200
-            report = json.loads(response.read())
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_health_reports_state(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/__opt_sp/health") as response:
+        assert response.status == 200
+        report = json.loads(response.read())
     assert set(report["checks"]) == {
         "pyodide_js",
         "python_stdlib",
@@ -110,15 +110,10 @@ def test_health_marks_missing_asset(monkeypatch):
     assert "build_static" in (report["hint"] or "")
 
 
-def test_studio_route_serves_page():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/studio") as response:
-            assert response.status == 200
-            page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_studio_route_serves_page(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/studio") as response:
+        assert response.status == 200
+        page = response.read().decode("utf-8")
     assert "studio-layout" in page
     assert 'id="sp-editor"' in page
     assert "__OPT_SP_CONTROL_TOKEN__" not in page
@@ -136,74 +131,49 @@ def test_studio_route_serves_page():
     ]
 
 
-def test_every_page_shares_the_settings_menu():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
-            with urlopen(f"{url}{path}") as response:
-                page = response.read().decode("utf-8")
-            # Home and the LLM settings dialog are global; the dialog is a
-            # partial, so it must be included exactly once per page.
-            assert 'id="home-menu-link"' in page, path
-            assert 'id="llm-settings-button"' in page, path
-            assert page.count('id="llm-settings"') == 1, path
-            assert page.count('id="llm-base-url"') == 1, path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def test_pages_have_no_unresolved_includes():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
-            with urlopen(f"{url}{path}") as response:
-                page = response.read().decode("utf-8")
-            assert "<!-- #include" not in page, path
-            assert "{{back_link}}" not in page, path
-            assert "{{page_title}}" not in page, path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def test_home_page_links_the_workspace():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/") as response:
+def test_every_page_shares_the_settings_menu(opt_sp_url):
+    for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
             page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+        # Home and the LLM settings dialog are global; the dialog is a
+        # partial, so it must be included exactly once per page.
+        assert 'id="home-menu-link"' in page, path
+        assert 'id="llm-settings-button"' in page, path
+        assert page.count('id="llm-settings"') == 1, path
+        assert page.count('id="llm-base-url"') == 1, path
+
+
+def test_pages_have_no_unresolved_includes(opt_sp_url):
+    for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            page = response.read().decode("utf-8")
+        assert "<!-- #include" not in page, path
+        assert "{{back_link}}" not in page, path
+        assert "{{page_title}}" not in page, path
+
+
+def test_home_page_links_the_workspace(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/") as response:
+        page = response.read().decode("utf-8")
     for target in ("/editor", "/studio", "/visualizer", "/docs", "/tutorial"):
         assert f'href="{target}"' in page, target
     assert "github.com/DwwLSM/spacelang" in page
 
 
-def test_assistant_ships_with_every_page():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
-            with urlopen(f"{url}{path}") as response:
-                page = response.read().decode("utf-8")
-            assert page.count('id="chat-panel"') == 1, path
-            assert 'id="chat-input"' in page, path
-            assert 'data-role="log"' in page, path
-            # The header toggle is shared, so every page can fold the drawer.
-            assert 'id="chat-toggle"' in page, path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def test_home_page_offers_scene_styles():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/") as response:
+def test_assistant_ships_with_every_page(opt_sp_url):
+    for path in ("/", "/editor", "/visualize.html", "/studio", "/docs", "/tutorial"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
             page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+        assert page.count('id="chat-panel"') == 1, path
+        assert 'id="chat-input"' in page, path
+        assert 'data-role="log"' in page, path
+        # The header toggle is shared, so every page can fold the drawer.
+        assert 'id="chat-toggle"' in page, path
+
+
+def test_home_page_offers_scene_styles(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/") as response:
+        page = response.read().decode("utf-8")
     # The static tree remains the no-script fallback; the switcher only works
     # once home.js has started the scene, which draws behind the three columns.
     assert 'id="home-art"' in page
@@ -213,32 +183,22 @@ def test_home_page_offers_scene_styles():
     assert 'data-style="token-rain"' in page
 
 
-def test_scene_modules_are_served():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in (
-            "/js/ascii-scene.js",
-            "/js/scene-christmas-tree.js",
-            "/js/scene-token-rain.js",
-            "/js/home.js",
-        ):
-            with urlopen(f"{url}{path}") as response:
-                assert response.status == 200, path
-                assert response.headers.get("Cache-Control") == "no-cache", path
-                assert response.read(), path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_scene_modules_are_served(opt_sp_url):
+    for path in (
+        "/js/ascii-scene.js",
+        "/js/scene-christmas-tree.js",
+        "/js/scene-token-rain.js",
+        "/js/home.js",
+    ):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            assert response.status == 200, path
+            assert response.headers.get("Cache-Control") == "no-cache", path
+            assert response.read(), path
 
 
-def test_editor_offers_a_new_file_dialog():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/editor") as response:
-            page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_editor_offers_a_new_file_dialog(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/editor") as response:
+        page = response.read().decode("utf-8")
     assert 'id="new-file-dialog"' in page
     for mode in ("python", "asm", "sp"):
         assert f'data-mode="{mode}"' in page, mode
@@ -265,40 +225,25 @@ def test_editor_offers_and_serves_encoded_fibonacci_example():
     ]
 
 
-def test_legacy_index_alias_serves_the_editor():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/index.html") as response:
-            page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_legacy_index_alias_serves_the_editor(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/index.html") as response:
+        page = response.read().decode("utf-8")
     assert 'id="code-editor"' in page
 
 
-def test_back_link_only_on_secondary_pages():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/", "/editor"):
-            with urlopen(f"{url}{path}") as response:
-                assert "back-link" not in response.read().decode("utf-8"), path
-        for path in ("/visualize.html", "/studio", "/docs", "/tutorial"):
-            with urlopen(f"{url}{path}") as response:
-                assert "back-link" in response.read().decode("utf-8"), path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_back_link_only_on_secondary_pages(opt_sp_url):
+    for path in ("/", "/editor"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            assert "back-link" not in response.read().decode("utf-8"), path
+    for path in ("/visualize.html", "/studio", "/docs", "/tutorial"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            assert "back-link" in response.read().decode("utf-8"), path
 
 
-def test_docs_page_renders_the_documentation():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/docs") as response:
-            assert response.status == 200
-            page = response.read().decode("utf-8")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_docs_page_renders_the_documentation(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/docs") as response:
+        assert response.status == 200
+        page = response.read().decode("utf-8")
     assert "{{doc_body}}" not in page
     assert "{{doc_toc}}" not in page
     assert '<h1 id="spacelang-project-documentation">' in page
@@ -385,47 +330,47 @@ def test_static_check_passes():
     assert module._check() == 0
 
 
-def test_static_scripts_must_revalidate():
+def test_static_scripts_must_revalidate(opt_sp_url):
     # ES module imports carry no version query, so js/ and css/ must not be
     # served from cache without checking; otherwise a version bump on the page
     # leaves the browser running an older module.
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        for path in ("/js/app.js", "/js/sync-engine.js", "/css/opt-sp.css"):
-            with urlopen(f"{url}{path}") as response:
-                assert response.headers.get("Cache-Control") == "no-cache", path
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+    for path in ("/js/app.js", "/js/sync-engine.js", "/css/opt-sp.css"):
+        with urlopen(f"{opt_sp_url}{path}") as response:
+            assert response.headers.get("Cache-Control") == "no-cache", path
 
 
-def test_server_assets_use_paths_relative_to_app():
-    httpd, url = server(open_browser=False, blocking=False, port=0)
-    try:
-        with urlopen(f"{url}/editor") as response:
-            page = response.read().decode("utf-8")
-        assert re.search(r'href="css/opt-sp\.css\?v=\d+"', page), page
-        assert re.search(r'src="js/app\.js\?v=\d+"', page), page
-        assert 'for="open-project-file-browser">File</label>' in page
-        assert 'id="open-project-file-browser"' in page
-        assert 'id="project-file-browser"' in page
-        assert 'id="close-project-file-browser"' in page
-        with urlopen(f"{url}/js/app.js") as response:
-            app = response.read().decode("utf-8")
-        assert 'fetch("api/files")' in app
-        assert 'fetch("__opt_sp/stop"' in app
-        assert 'openProjectFileBrowserButton.addEventListener("click"' in app
-        assert 'closeProjectFileBrowserButton.addEventListener("click"' in app
-        assert 'function updateFileButtonLabel()' in app
-        assert 'function updateFileActions()' in app
-        assert 'fetch("api/file/new"' in app
+def test_server_assets_use_paths_relative_to_app(opt_sp_url):
+    with urlopen(f"{opt_sp_url}/editor") as response:
+        page = response.read().decode("utf-8")
+    assert re.search(r'href="css/opt-sp\.css\?v=\d+"', page), page
+    assert re.search(r'src="js/app\.js\?v=\d+"', page), page
+    assert 'for="open-project-file-browser">File</label>' in page
+    assert 'id="open-project-file-browser"' in page
+    assert 'id="project-file-browser"' in page
+    assert 'id="close-project-file-browser"' in page
+    with urlopen(f"{opt_sp_url}/js/app.js") as response:
+        app = response.read().decode("utf-8")
+    assert 'fetch("api/files")' in app
+    assert 'fetch("__opt_sp/stop"' in app
+    assert 'openProjectFileBrowserButton.addEventListener("click"' in app
+    assert 'closeProjectFileBrowserButton.addEventListener("click"' in app
+    assert 'function updateFileButtonLabel()' in app
+    assert 'function updateFileActions()' in app
+    assert 'fetch("api/file/new"' in app
 
-        with urlopen(f"{url}/js/spacelang-kernel.js") as response:
-            kernel = response.read().decode("utf-8")
-        assert 'fetch("spacelang_pkg/manifest.json")' in kernel
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+    with urlopen(f"{opt_sp_url}/js/spacelang-kernel.js") as response:
+        kernel = response.read().decode("utf-8")
+    assert 'fetch("api/compile-py"' in kernel
+    assert 'new URL("./wasm-worker.js", import.meta.url)' in kernel
+    assert 'new URL("./pyodide-worker.js", import.meta.url)' in kernel
+
+    with urlopen(f"{opt_sp_url}/js/pyodide-worker.js") as response:
+        py_worker = response.read().decode("utf-8")
+    assert 'new URL("../spacelang_pkg/manifest.json", import.meta.url)' in py_worker
+
+    with urlopen(f"{opt_sp_url}/js/wasm-worker.js") as response:
+        wasm_worker_src = response.read().decode("utf-8")
+    assert 'new URL("../wasm/spacelang_vm.mjs", import.meta.url)' in wasm_worker_src
 
 
 def test_server_does_not_require_reverse_dns(monkeypatch):
@@ -482,6 +427,7 @@ def test_server_page_can_stop_server_with_control_token():
         httpd.server_close()
 
 
+@pytest.mark.slow
 def test_server_background_cli_start_and_stop():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -892,7 +838,11 @@ def test_batch4_opt_sp_html_and_js_bug_fixes():
     assert "runButton.disabled = false;" in app_js
 
     kernel_js = (STATIC_ROOT / "js" / "spacelang-kernel.js").read_text(encoding="utf-8")
-    assert "initialization = null;" in kernel_js
+    assert "initPromise = null;" in kernel_js
+    wasm_worker_js = (STATIC_ROOT / "js" / "wasm-worker.js").read_text(encoding="utf-8")
+    assert "modulePromise = null;" in wasm_worker_js
+    py_worker_js = (STATIC_ROOT / "js" / "pyodide-worker.js").read_text(encoding="utf-8")
+    assert "pyPromise = null;" in py_worker_js
 
     editor_js = (STATIC_ROOT / "js" / "editor.js").read_text(encoding="utf-8")
     assert "destination === null" in editor_js
@@ -930,5 +880,753 @@ def test_batch4_opt_sp_html_and_js_bug_fixes():
         )
         res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
         assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_check_distribution_verifies_license_and_classifiers(tmp_path: Path):
+    import io
+    import tarfile
+    import zipfile
+
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    spec = importlib.util.spec_from_file_location(
+        "_check_distribution", tools / "check_distribution.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    classifiers = mod._expected_classifiers()
+    assert "License :: OSI Approved :: MIT License" in classifiers
+    assert len(classifiers) >= 15
+    license_bytes = (Path(__file__).resolve().parents[1] / "LICENSE").read_bytes()
+    meta_text = (
+        "Metadata-Version: 2.3\nName: spacelanguage\nVersion: 0.2.5\n"
+        + "".join(f"Classifier: {c}\n" for c in classifiers)
+    )
+
+    # 1. Valid wheel passes; wheel missing LICENSE or a classifier fails.
+    good_whl = tmp_path / "spacelanguage-0.2.5-py3-none-any.whl"
+    with zipfile.ZipFile(good_whl, "w") as zf:
+        zf.writestr("spacelang/opt_sp/static/dummy.txt", b"ok")
+        zf.writestr("spacelanguage-0.2.5.dist-info/METADATA", meta_text.encode("utf-8"))
+        zf.writestr("spacelanguage-0.2.5.dist-info/licenses/LICENSE", license_bytes)
+    assert mod.check_archive(good_whl, required_static={"dummy.txt"}, expected_classifiers=classifiers) == []
+
+    bad_whl = tmp_path / "bad-0.2.5-py3-none-any.whl"
+    with zipfile.ZipFile(bad_whl, "w") as zf:
+        zf.writestr("spacelang/opt_sp/static/dummy.txt", b"ok")
+        zf.writestr("spacelanguage-0.2.5.dist-info/METADATA", b"Metadata-Version: 2.3\nName: spacelanguage\n")
+    errs = mod.check_archive(bad_whl, required_static={"dummy.txt"}, expected_classifiers=classifiers)
+    assert any("MIT LICENSE" in e for e in errs)
+    assert any("missing Classifier:" in e for e in errs)
+
+    # 2. Valid sdist passes; sdist bundling excluded tests/cpp/ fails.
+    good_sdist = tmp_path / "spacelanguage-0.2.5.tar.gz"
+    with tarfile.open(good_sdist, "w:gz") as tf:
+        for arcname, payload in (
+            ("spacelanguage-0.2.5/PKG-INFO", meta_text.encode("utf-8")),
+            ("spacelanguage-0.2.5/LICENSE", license_bytes),
+            ("spacelanguage-0.2.5/spacelang/opt_sp/static/dummy.txt", b"ok"),
+        ):
+            info = tarfile.TarInfo(arcname)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    assert mod.check_archive(good_sdist, required_static={"dummy.txt"}, expected_classifiers=classifiers) == []
+
+    bad_sdist = tmp_path / "bad-0.2.5.tar.gz"
+    with tarfile.open(bad_sdist, "w:gz") as tf:
+        for arcname, payload in (
+            ("spacelanguage-0.2.5/PKG-INFO", meta_text.encode("utf-8")),
+            ("spacelanguage-0.2.5/LICENSE", license_bytes),
+            ("spacelanguage-0.2.5/spacelang/opt_sp/static/dummy.txt", b"ok"),
+            ("spacelanguage-0.2.5/tests/cpp/test_exec_ir.cpp", b"// excluded"),
+        ):
+            info = tarfile.TarInfo(arcname)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    sdist_errs = mod.check_archive(bad_sdist, required_static={"dummy.txt"}, expected_classifiers=classifiers)
+    assert any("tests/cpp/" in e for e in sdist_errs)
+
+
+def test_pr1c_static_hardening_head_partials_csp_markdown_and_web_bridge(tmp_path, monkeypatch):
+    import http.client
+    from spacelang.web_bridge import annotate, convert, trace_program, verify_py
+
+    # 1. markdown_doc rejects backslash protocol-relative URLs (/\evil.com, \\evil.com).
+    body, _ = markdown_doc.render_document("[a](/\\evil.example/p) [b](\\\\evil.example/p)")
+    assert "href=" not in body
+
+    # 2. web_bridge errors are concise and never leak Python tracebacks or local file paths.
+    for report in (
+        trace_program("def (bad", is_asm=False),
+        convert("def (bad", "py"),
+        annotate("INVALID_OPCODE 999"),
+        verify_py("def (bad", "HALT"),
+    ):
+        assert report["ok"] is False
+        err_text = report.get("error") or ""
+        detail_text = report.get("detail") or ""
+        combined = f"{err_text}\n{detail_text}"
+        assert "Traceback (most recent call last)" not in combined
+        assert 'File "' not in combined
+
+    # 3. Server static hardening: HEAD Host/Origin checks, /partials/ 404, directory listing 403, direct .html CSP.
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    port = httpd.server_address[1]
+    try:
+        def _req(method: str, path: str, headers: dict[str, str] | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.putrequest(method, path, skip_host=True)
+                hdrs = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+                for k, v in hdrs.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                resp = conn.getresponse()
+                data = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
+            finally:
+                conn.close()
+
+        # do_HEAD enforces Host header and blocks /partials/.
+        assert _req("HEAD", "/editor", {"Host": "evil.example"})[0] == 403
+        assert _req("HEAD", "/partials/app-header.html")[0] == 404
+        st_head, hdrs_head, data_head = _req("HEAD", "/editor")
+        assert st_head == 200 and data_head == b""
+        assert "default-src 'self'" in (hdrs_head.get("content-security-policy") or "")
+
+        # Direct GET /partials/* returns 404; directory listing returns 403.
+        assert _req("GET", "/partials/app-header.html")[0] == 404
+        assert _req("GET", "/js/")[0] == 403
+
+        # Direct static .html file gets CSP header too.
+        st_html, hdrs_html, _ = _req("GET", "/home.html")
+        assert st_html == 200
+        assert "default-src 'self'" in (hdrs_html.get("content-security-policy") or "")
+
+        # Single-pass {{doc_body}}/{{doc_toc}} replacement doesn't expand literal {{doc_toc}} inside body.
+        import importlib
+        srv_mod = importlib.import_module("spacelang.opt_sp.server")
+        with monkeypatch.context() as mp:
+            mp.setattr(srv_mod, "_render_documentation", lambda: ("<p>literal {{doc_toc}}</p>", "<li>TOC_ITEM</li>"))
+            st_doc, _, body_doc = _req("GET", "/docs")
+            assert st_doc == 200
+            doc_text = body_doc.decode("utf-8")
+            assert "<p>literal {{doc_toc}}</p>" in doc_text
+            assert doc_text.count("TOC_ITEM") == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 4. _management_file rejects a non-directory / file at the management directory path.
+    import importlib
+    srv_mod = importlib.import_module("spacelang.opt_sp.server")
+    fake_tmp = tmp_path / "tmp_root"
+    fake_tmp.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(srv_mod.tempfile, "gettempdir", lambda: str(fake_tmp))
+        # Pre-create the management path as a regular file -> mkdir/lstat must reject it.
+        expected_dir = _management_file(12345).parent
+        expected_dir.rmdir()
+        expected_dir.write_text("not a dir", encoding="utf-8")
+        with pytest.raises((OSError, RuntimeError)):
+            _management_file(12345)
+
+
+def test_pr1_review_remediation_server_framing_static_concurrency_and_markdown():
+    import http.client
+    import socket
+
+    # 1. markdown_doc rejects C0 control characters in link targets ([x](\x01//evil.com)).
+    body_ctrl, _ = markdown_doc.render_document("[x](\x01//evil.com) [y](\x7f//evil.com)")
+    assert "href=" not in body_ctrl
+
+    httpd, url = server(open_browser=False, blocking=False, port=0, allow_project_files=True)
+    port = httpd.server_address[1]
+    try:
+        def _send_raw(raw_req: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(raw_req)
+                chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                return b"".join(chunks)
+
+        # 2. Case-insensitive /Partials/* -> 404; NUL byte /%00 -> 400 (no 500 traceback).
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", "/Partials/app-header.html")
+            resp_p = conn.getresponse()
+            resp_p.read()
+            assert resp_p.status == 404
+        finally:
+            conn.close()
+
+        raw_nul = _send_raw(f"GET /%00 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        assert raw_nul.startswith(b"HTTP/1.0 400") or raw_nul.startswith(b"HTTP/1.1 400"), raw_nul[:80]
+
+        # 3. Duplicate Host, duplicate Content-Length, and Transfer-Encoding rejected with 400.
+        raw_dup_host = _send_raw(
+            f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_dup_host.splitlines()[0], raw_dup_host[:80]
+
+        raw_dup_cl = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii")
+        )
+        assert b" 400 " in raw_dup_cl.splitlines()[0], raw_dup_cl[:80]
+
+        raw_te = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_te.splitlines()[0], raw_te[:80]
+
+        # 4. /api/llm-test invalid non-integer Content-Length -> 400 (rejected by h11 parser or route).
+        raw_bad_cl = _send_raw(
+            f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 400 " in raw_bad_cl.splitlines()[0], raw_bad_cl[:120]
+
+        # 5. Huge Content-Length on /api/chat returns 413 immediately without draining > 64 KiB.
+        raw_huge = _send_raw(
+            f"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 500000\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 413 " in raw_huge.splitlines()[0] and b"input_too_large" in raw_huge
+
+        # 6. Windows drive-relative path ("C:foo.py") rejected cleanly with 400 on /api/file/new.
+        drive_body = json.dumps({"path": "C:foo.py", "code": "x = 1\n"}).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                "/api/file/new",
+                body=drive_body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(drive_body))},
+            )
+            resp_drv = conn.getresponse()
+            resp_drv.read()
+            assert resp_drv.status == 400
+        finally:
+            conn.close()
+
+        # 7. ASGI concurrency guard returns 503 immediately when saturated and recovers cleanly.
+        orig_limit = httpd._ctx.max_concurrent_requests
+        httpd._ctx.max_concurrent_requests = 0
+        try:
+            raw_503 = _send_raw(
+                f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            assert b" 503 " in raw_503.splitlines()[0] and b"server_overloaded" in raw_503
+        finally:
+            httpd._ctx.max_concurrent_requests = orig_limit
+        raw_200 = _send_raw(
+            f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 200 " in raw_200.splitlines()[0]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_pr1_round2_server_ipv6_and_fast_413():
+    import socket
+    import time as _time
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    # 2.4 Header-only huge Content-Length returns 413 immediately (no drain timeout stall).
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    port = httpd.server_address[1]
+    try:
+        t0 = _time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(
+                f"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: 500000\r\n"
+                f"Connection: close\r\n\r\n".encode("ascii")
+            )
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        elapsed = _time.monotonic() - t0
+        raw_resp = b"".join(chunks)
+        assert elapsed < 0.5, f"413 response stalled for {elapsed:.2f}s"
+        assert b" 413 " in raw_resp.splitlines()[0] and b"input_too_large" in raw_resp
+
+        # Real oversized body (> 64 KiB) via urlopen also receives clean 413.
+        big_body = json.dumps({"messages": [{"role": "user", "content": "a" * 70_000}]}).encode("utf-8")
+        req = Request(f"{url}/api/chat", data=big_body, headers={"Content-Type": "application/json"}, method="POST")
+        with pytest.raises(HTTPError) as exc_413:
+            urlopen(req, timeout=5)
+        assert exc_413.value.code == 413
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 2.5 server(host="::1") and server(host="[::1]") bind AF_INET6 and serve pages.
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported in this Python build")
+    for ipv6_host in ("::1", "[::1]"):
+        try:
+            httpd6, url6 = server(host=ipv6_host, port=0, blocking=False, open_browser=False)
+        except OSError as exc:
+            pytest.skip(f"IPv6 loopback unavailable: {exc}")
+        try:
+            assert httpd6.address_family == socket.AF_INET6
+            assert url6.startswith("http://[::1]:")
+            with urlopen(f"{url6}/editor", timeout=5) as resp:
+                assert resp.status == 200
+        finally:
+            httpd6.shutdown()
+            httpd6.server_close()
+
+
+def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    httpd, url = server(open_browser=False, blocking=False, port=0)
+    try:
+        # 1. /__opt_sp/health exposes boolean `wasm_vm` without breaking `ok`
+        with urlopen(f"{url}/__opt_sp/health", timeout=5) as resp:
+            assert resp.status == 200
+            health = json.loads(resp.read().decode("utf-8"))
+        assert isinstance(health.get("wasm_vm"), bool)
+
+        # 2. POST /api/compile-py compiles Python -> spasm + sp without executing code
+        body = json.dumps({"source": "x = 2 ** 80\nprint(x)\n"}).encode("utf-8")
+        req = Request(
+            f"{url}/api/compile-py",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["ok"] is True
+        assert "PUSH_INT" in data["texts"]["spasm"]
+        assert data["texts"]["sp"].startswith(" " * 55 + "\n")
+
+        # 3. Compile syntax error returns ok=False cleanly
+        bad_body = json.dumps({"source": "def broken(:\n"}).encode("utf-8")
+        req_bad = Request(
+            f"{url}/api/compile-py",
+            data=bad_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req_bad, timeout=5) as resp:
+            assert resp.status == 200
+            bad_data = json.loads(resp.read().decode("utf-8"))
+        assert bad_data["ok"] is False
+        assert bad_data["error"]
+
+        # 4. Security guards: non-JSON -> 415, unknown field -> 400, cross-origin -> 403
+        req_ct = Request(
+            f"{url}/api/compile-py",
+            data=body,
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc_415:
+            urlopen(req_ct, timeout=5)
+        assert exc_415.value.code == 415
+
+        req_extra = Request(
+            f"{url}/api/compile-py",
+            data=json.dumps({"source": "x = 1", "extra": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc_400:
+            urlopen(req_extra, timeout=5)
+        assert exc_400.value.code == 400
+
+        req_csrf = Request(
+            f"{url}/api/compile-py",
+            data=body,
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc_403:
+            urlopen(req_csrf, timeout=5)
+        assert exc_403.value.code == 403
+
+        # 5. Studio page includes Run, Trace, Stop, Execution collapse controls and proportional flex layout
+        with urlopen(f"{url}/studio", timeout=5) as resp:
+            studio_html = resp.read().decode("utf-8")
+        assert 'id="py-run-button"' in studio_html
+        assert 'id="py-trace-button"' in studio_html
+        assert 'id="run-stop-button"' in studio_html
+        assert 'id="execution-collapse-toggle"' in studio_html
+        assert 'id="spasm-annotations-toggle" type="button" aria-pressed="false"' in studio_html
+
+        # 5b. Proportional flex layout, streaming trace limits, prefetch LRU, speed fix, & live timer
+        opt_css = (STATIC_ROOT / "css" / "opt-sp.css").read_text(encoding="utf-8")
+        assert "flex: var(--panel-weight, 1) 1 0px;" in opt_css
+        assert "height: calc((100% - 1.4rem - 12px) / 4);" not in opt_css
+        assert "font-variant-numeric: tabular-nums;" in opt_css
+        trace_panel_js = (STATIC_ROOT / "js" / "trace-panel.js").read_text(encoding="utf-8")
+        assert "STEP_CACHE_LIMIT = 512" in trace_panel_js
+        assert "reply.prefetch" in trace_panel_js
+        assert "setTraceSession(" in trace_panel_js
+        assert "syncSpeedLabel(" in trace_panel_js
+        assert "--panel-weight" in trace_panel_js
+        step_controls_html = (STATIC_ROOT / "partials" / "step-controls.html").read_text(encoding="utf-8")
+        assert 'min="10" max="1500" step="10" value="1000"' in step_controls_html
+        assert "1.00 s / step" in step_controls_html
+        sync_engine_js = (STATIC_ROOT / "js" / "sync-engine.js").read_text(encoding="utf-8")
+        assert "annotations = false" in sync_engine_js
+        assert "this.annotated = text;" in sync_engine_js
+        app_js = (STATIC_ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        assert "startElapsedTimer(" in app_js
+        assert "maxStepsCap" in app_js
+        assert 'name === "spasm" ? stripAnnotations(source) : source' in app_js
+        kernel_js = (STATIC_ROOT / "js" / "spacelang-kernel.js").read_text(encoding="utf-8")
+        assert "DEFAULT_RUN_MAX_STEPS = 1_618_033_988" in kernel_js
+        assert "DEFAULT_TRACE_MAX_STEPS = 3_141_592" in kernel_js
+        assert "DEFAULT_PYODIDE_TRACE_MAX_STEPS = 314_159" in kernel_js
+        assert "openTraceSession(" in kernel_js
+        py_worker_js = (STATIC_ROOT / "js" / "pyodide-worker.js").read_text(encoding="utf-8")
+        assert '"steps": steps,' in py_worker_js
+        assert '"steps": 0,' not in py_worker_js
+
+        # 6. Worker scripts served with JavaScript MIME type
+        for js_name in ("wasm-worker.js", "pyodide-worker.js", "spacelang-kernel.js"):
+            with urlopen(f"{url}/js/{js_name}", timeout=5) as resp:
+                assert resp.status == 200
+                ctype = resp.headers.get("Content-Type", "")
+                assert "javascript" in ctype.lower(), (js_name, ctype)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_remediation_compile_py_gate_overload_csp_and_html_routes():
+    import http.client
+
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        allowed_hosts=("proxy.example",),
+    )
+    port = httpd.server_address[1]
+
+    def _raw(method, path, headers=None, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.putrequest(method, path, skip_host=True)
+            hdrs = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+            for k, v in hdrs.items():
+                conn.putheader(k, v)
+            if body is not None:
+                conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
+        finally:
+            conn.close()
+
+    try:
+        payload = json.dumps({"source": "print(2 + 3)"}).encode("utf-8")
+        st, _, body = _raw(
+            "POST",
+            "/api/compile-py",
+            {"Content-Type": "application/json"},
+            payload,
+        )
+        assert st == 200
+        compiled = json.loads(body)
+        assert compiled["ok"] is True
+        assert compiled["texts"]["spasm"]
+
+        st_proxy, _, body_proxy = _raw(
+            "POST",
+            "/api/compile-py",
+            {
+                "Host": "proxy.example",
+                "Origin": "https://proxy.example",
+                "Sec-Fetch-Site": "same-origin",
+                "X-Forwarded-For": "203.0.113.9",
+                "Content-Type": "application/json",
+            },
+            payload,
+        )
+        assert st_proxy == 403
+        assert json.loads(body_proxy)["error"] == "local_only"
+
+        # Every page route, including the .html aliases, is a rendered controlled page.
+        for path in server_module._PAGES:
+            st_page, hdrs_page, page_bytes = _raw("GET", path)
+            assert st_page == 200, path
+            page = page_bytes.decode("utf-8")
+            for marker in (
+                "<!-- #include",
+                "{{back_link}}",
+                "{{page_title}}",
+                "{{doc_body}}",
+                "{{doc_toc}}",
+                "__OPT_SP_CONTROL_TOKEN__",
+            ):
+                assert marker not in page, (path, marker)
+            csp = hdrs_page.get("content-security-policy") or ""
+            assert "object-src 'none'" in csp, path
+            assert "base-uri 'none'" in csp, path
+            assert "form-action 'self'" in csp, path
+
+        # Overload rejection must not block on idle connections: hold an idle
+        # socket open while saturated and verify a concurrent request still
+        # gets 503 server_overloaded immediately (< 0.5s).
+        orig_limit = httpd._ctx.max_concurrent_requests
+        httpd._ctx.max_concurrent_requests = 0
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as idle_sock:
+                t0 = time.monotonic()
+                st_503, _, body_503 = _raw("GET", "/editor")
+                elapsed_503 = time.monotonic() - t0
+                assert st_503 == 503
+                assert json.loads(body_503)["error"] == "server_overloaded"
+                assert elapsed_503 < 0.5, f"503 response stalled: {elapsed_503:.2f}s"
+                del idle_sock
+        finally:
+            httpd._ctx.max_concurrent_requests = orig_limit
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_asgi_template_cache_invalidation_token_isolation_and_case_insensitive_pages(tmp_path, monkeypatch):
+    import http.client
+
+    partials = tmp_path / "partials"
+    partials.mkdir()
+    partial_file = partials / "app-header.html"
+    partial_file.write_text("<header>V1 {{back_link}}</header>\n", encoding="utf-8")
+    studio_file = tmp_path / "studio.html"
+    studio_file.write_text(
+        '<!doctype html><meta name="opt-sp-control-token" content="__OPT_SP_CONTROL_TOKEN__">\n'
+        "<!-- #include partials/app-header.html -->\n<main>STUDIO_BODY</main>\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(server_module, "static_dir", lambda: tmp_path)
+    server_module._PAGE_CACHE.clear()
+
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        allowed_hosts=("proxy.example",),
+    )
+    port = httpd.server_address[1]
+    try:
+        def _get(path: str, extra_headers: dict[str, str] | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("GET", path, skip_host=True)
+                hdrs = {"Host": f"127.0.0.1:{port}", **(extra_headers or {})}
+                for k, v in hdrs.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+            finally:
+                conn.close()
+
+        # 1. Direct local request populates template cache and gets real control token.
+        st1, hdrs1, body1 = _get("/studio")
+        assert st1 == 200
+        assert "V1" in body1
+        assert "<!-- #include" not in body1
+        assert "__OPT_SP_CONTROL_TOKEN__" not in body1
+        token = body1.split('content="', 1)[1].split('"', 1)[0]
+        assert len(token) >= 32
+        assert "default-src 'self'" in (hdrs1.get("content-security-policy") or "")
+
+        # 2. Reverse-proxy request hits cached template but MUST NOT receive control_token.
+        st2, _, body2 = _get("/studio", {"Host": "proxy.example", "X-Forwarded-For": "203.0.113.5"})
+        assert st2 == 200
+        assert token not in body2
+        assert 'content=""' in body2
+
+        # 3. Mixed-case .html path still resolves through controlled renderer (no raw template leak).
+        st3, hdrs3, body3 = _get("/STUDIO.HTML")
+        assert st3 == 200
+        assert "<!-- #include" not in body3
+        assert "__OPT_SP_CONTROL_TOKEN__" not in body3
+        assert "default-src 'self'" in (hdrs3.get("content-security-policy") or "")
+
+        # 4. Modifying included partial invalidates template cache immediately.
+        partial_file.write_text("<header>V2_UPDATED_PARTIAL {{back_link}}</header>\n", encoding="utf-8")
+        st4, _, body4 = _get("/studio")
+        assert st4 == 200
+        assert "V2_UPDATED_PARTIAL" in body4
+        assert token in body4
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_asgi_sse_disconnect_cancels_upstream_and_releases_chat_gate():
+    from http.server import BaseHTTPRequestHandler
+    import threading
+    from conftest import FastThreadingHTTPServer
+
+    first_chunk_sent = threading.Event()
+    upstream_unblocked = threading.Event()
+    request_counter = {"n": 0}
+
+    class _SlowSSEUpstream(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            request_counter["n"] += 1
+            req_num = request_counter["n"]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            chunk1 = json.dumps({
+                "model": "stub",
+                "choices": [{"delta": {"content": f"hello-{req_num}"}, "finish_reason": None}],
+            })
+            self.wfile.write(f"data: {chunk1}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            if req_num == 1:
+                first_chunk_sent.set()
+                # Keep writing small keep-alives / sleep briefly until peer drops connection.
+                deadline = time.monotonic() + 10.0
+                try:
+                    while time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                except OSError:
+                    upstream_unblocked.set()
+                return
+            done_chunk = json.dumps({
+                "model": "stub",
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+            })
+            self.wfile.write(f"data: {done_chunk}\n\ndata: [DONE]\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+    upstream = FastThreadingHTTPServer(("127.0.0.1", 0), _SlowSSEUpstream)
+    up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    up_thread.start()
+    up_url = f"http://127.0.0.1:{upstream.server_address[1]}/v1"
+
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        llm={"base_url": up_url, "api_key": "test-key", "model": "stub"},
+    )
+    port = httpd.server_address[1]
+    try:
+        # 1. Start streaming request, receive first delta, then abruptly drop client socket.
+        body = json.dumps({
+            "page": "studio",
+            "messages": [{"role": "user", "content": "hi"}],
+        }).encode("utf-8")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(
+                f"POST /api/chat-stream HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n".encode("ascii")
+                + body
+            )
+            received = b""
+            deadline = time.monotonic() + 5.0
+            while b"hello-1" not in received and time.monotonic() < deadline:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                received += chunk
+            assert b"hello-1" in received
+        assert first_chunk_sent.wait(timeout=2.0)
+
+        # 2. Immediately send a second chat-stream request; chat_gate must release quickly (<< 10s).
+        t0 = time.monotonic()
+        req2 = Request(
+            f"{url}/api/chat-stream",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        last_status = None
+        for _ in range(30):
+            try:
+                with urlopen(req2, timeout=5) as resp2:
+                    last_status = resp2.status
+                    sse_body = resp2.read().decode("utf-8")
+                    assert "hello-2" in sse_body
+                    break
+            except HTTPError as err:
+                last_status = err.code
+                if err.code == 429:
+                    time.sleep(0.05)
+                    continue
+                raise
+        elapsed = time.monotonic() - t0
+        assert last_status == 200
+        assert elapsed < 3.0, f"chat_gate took too long to release after disconnect ({elapsed:.2f}s)"
+        assert upstream_unblocked.wait(timeout=2.0)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_asgi_lazy_import_allows_core_without_starlette_uvicorn():
+    script = (
+        "import sys\n"
+        "class _Blocker:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        top = fullname.split('.', 1)[0]\n"
+        "        if top in ('starlette', 'uvicorn', 'anyio'):\n"
+        "            raise ModuleNotFoundError(f'blocked {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Blocker())\n"
+        "import spacelang\n"
+        "import spacelang.std\n"
+        "import spacelang.opt_sp\n"
+        "from spacelang.opt_sp._locate import static_dir\n"
+        "assert static_dir().is_dir()\n"
+        "prog = spacelang.compile_py('x = 2 + 3\\n')\n"
+        "assert len(prog.instrs) > 0\n"
+        "try:\n"
+        "    spacelang.opt_sp.server(open_browser=False, blocking=False, port=0)\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'pip install starlette uvicorn' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('expected RuntimeError when starlette/uvicorn are missing')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+
+
 
 

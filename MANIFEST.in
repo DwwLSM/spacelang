@@ -1,2 +1,4 @@
 include LICENSE
+include native/aot_runtime_standalone.hpp
+recursive-include csrc *.hpp *.cpp
 recursive-include spacelang/opt_sp/static *

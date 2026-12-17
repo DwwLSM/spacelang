@@ -1,4 +1,5 @@
 import { bindAutoCompletion, bindDragMove, bindUndoRedo } from "./editor.js";
+import { stripAnnotations } from "./sync-engine.js";
 import { TracePanel } from "./trace-panel.js";
 
 /**
@@ -143,7 +144,8 @@ export class Visualizer {
       const { kernel } = await this.kernelPromise;
       if (!this.liveMode || revision !== this.liveRevision) return;
       const source = this.liveEditor.value;
-      const result = await kernel.trace(source, this.mode);
+      const traceSource = this.mode === "asm" ? stripAnnotations(source) : source;
+      const result = await kernel.trace(traceSource, this.mode);
       if (!this.liveMode || revision !== this.liveRevision) return;
       if (!result.ok || !result.trace.length) {
         this.liveStatus.classList.add("error");

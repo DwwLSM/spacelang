@@ -10,7 +10,7 @@ const KEY = "opt-sp-studio-layout";
 const MIN_PANE_PX = 80;
 const MIN_LHS_PX = 300;
 const MIN_RHS_PX = 320;
-const MIN_TRACE_PX = 90;
+const MIN_TRACE_PX = 64;
 const MIN_PANELS_PX = 160;
 const VARS = ["--pane-a", "--pane-b", "--pane-c"];
 const DEFAULTS = {
@@ -18,6 +18,7 @@ const DEFAULTS = {
   sizes: [1, 1, 1],
   columns: [0.58, 0.42],
   trace: [1, 2.2],
+  executionCollapsed: false,
 };
 
 function normalise(values, fallback) {
@@ -36,6 +37,7 @@ function load() {
         sizes: [...DEFAULTS.sizes],
         columns: [...DEFAULTS.columns],
         trace: [...DEFAULTS.trace],
+        executionCollapsed: DEFAULTS.executionCollapsed,
       };
     }
     const value = JSON.parse(raw);
@@ -44,6 +46,7 @@ function load() {
       sizes: normalise(value?.sizes, DEFAULTS.sizes),
       columns: normalise(value?.columns, DEFAULTS.columns),
       trace: normalise(value?.trace, DEFAULTS.trace),
+      executionCollapsed: Boolean(value?.executionCollapsed),
     };
   } catch {
     return {
@@ -51,6 +54,7 @@ function load() {
       sizes: [...DEFAULTS.sizes],
       columns: [...DEFAULTS.columns],
       trace: [...DEFAULTS.trace],
+      executionCollapsed: DEFAULTS.executionCollapsed,
     };
   }
 }
@@ -63,8 +67,9 @@ export function initStudioLayout({ layout, container, toggleButton }) {
   const editorsColumn = layout?.querySelector(".studio-editors");
   const traceColumn = layout?.querySelector(".trace-column");
   const traceSplitter = layout?.querySelector(".trace-splitter");
-  const traceCode = layout?.querySelector("#trace-code");
+  const traceCodePanel = layout?.querySelector(".trace-code-panel");
   const tracePanels = layout?.querySelector(".state-panels");
+  const execCollapseButton = layout?.querySelector("#execution-collapse-toggle");
   const state = load();
 
   const apply = () => {
@@ -77,6 +82,13 @@ export function initStudioLayout({ layout, container, toggleButton }) {
       layout.style.setProperty("--rhs", `${state.columns[1].toFixed(4)}fr`);
       layout.style.setProperty("--trace-a", `${state.trace[0].toFixed(4)}fr`);
       layout.style.setProperty("--trace-b", `${state.trace[1].toFixed(4)}fr`);
+    }
+    if (traceColumn) {
+      traceColumn.classList.toggle("execution-collapsed", state.executionCollapsed);
+    }
+    if (execCollapseButton) {
+      execCollapseButton.setAttribute("aria-expanded", String(!state.executionCollapsed));
+      execCollapseButton.textContent = state.executionCollapsed ? "Show" : "Hide";
     }
     for (const splitter of splitters) {
       splitter.setAttribute(
@@ -180,11 +192,17 @@ export function initStudioLayout({ layout, container, toggleButton }) {
     columnSplitter.addEventListener("pointercancel", onEnd);
   });
 
+  execCollapseButton?.addEventListener("click", () => {
+    state.executionCollapsed = !state.executionCollapsed;
+    apply();
+    persist();
+  });
+
   traceSplitter?.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
-    if (!traceCode || !tracePanels) return;
+    if (event.button !== 0 || state.executionCollapsed) return;
+    if (!traceCodePanel || !tracePanels) return;
     event.preventDefault();
-    const top = traceCode.getBoundingClientRect().height;
+    const top = traceCodePanel.getBoundingClientRect().height;
     const bottom = tracePanels.getBoundingClientRect().height;
     const pair = top + bottom;
     if (pair <= MIN_TRACE_PX + MIN_PANELS_PX) return;

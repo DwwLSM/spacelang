@@ -22,7 +22,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install build and test dependencies
-        run: python -m pip install --upgrade pip build cibuildwheel pytest twine
+        run: python -m pip install --upgrade pip build "cibuildwheel>=4.2" pytest twine
 
       - name: Build OPT_SP static assets
         run: |

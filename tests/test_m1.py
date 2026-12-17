@@ -1,14 +1,30 @@
 import pytest
 
-from spacelang import Instr, OP, Program, decode, encode, parse, tokenize
+from spacelang import (
+    Instr,
+    OP,
+    Program,
+    SpaceError,
+    TypeError as SpaceTypeError,
+    compile_py,
+    decode,
+    encode,
+    pack_bytes,
+    parse,
+    quine,
+    tokenize,
+)
 from spacelang.errors import EncodingError, LexError, ParseError
 from spacelang.ir import (
     CLOSURE_FLAG_KWARGS,
     CLOSURE_FLAG_LEGACY,
     CLOSURE_FLAG_VARARGS,
+    NAME_TABLE_MARKER,
+    OPCODE_SPECS,
     SP_FORMAT_VERSION,
     SP_MAGIC_PREFIX,
 )
+from spacelang.names import NameTable
 
 
 def test_tokenize_basic_and_crlf():
@@ -188,7 +204,7 @@ def test_unknown_opcode_and_missing_arg():
     with pytest.raises(ParseError, match="truncated"):
         parse([SP_MAGIC_PREFIX])
     with pytest.raises(ParseError, match="unsupported SpaceLang format version"):
-        parse([SP_MAGIC_PREFIX, 2])
+        parse([SP_MAGIC_PREFIX, 3])
 
 
 def test_encoder_appends_halt_and_enforces_token_limits():
@@ -198,9 +214,120 @@ def test_encoder_appends_halt_and_enforces_token_limits():
     with pytest.raises(EncodingError):
         encode(Program(instrs=[Instr(OP.PUSH_INT, [32768])]))
     with pytest.raises(EncodingError):
-        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 65536])]))
+        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 0x110000])]))
+    with pytest.raises(EncodingError, match="surrogate"):
+        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 0xD800])]))
+    with pytest.raises(EncodingError, match="surrogate"):
+        encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 0xDFFF])]))
     with pytest.raises(EncodingError):
         encode(Program(instrs=[Instr(OP.OP, [1.5])]))
 
     with pytest.raises(EncodingError, match="TRY handler target"):
         encode(Program(instrs=[Instr(OP.NOP), Instr(OP.TRY, [1, 0]), Instr(OP.HALT)]))
+
+
+def test_v2_utf8_push_str_emoji_cjk_and_v1_compat():
+    from spacelang import assemble, compile_py
+    from spacelang.vm_py import VM as PythonVM
+
+    try:
+        from spacelang.vm_cpp import VM as CppVM
+    except ImportError:
+        CppVM = None  # type: ignore[assignment]
+
+    # 1. Astral emoji, CJK, and U+10FFFF round-trip cleanly through encode -> decode -> VMs.
+    sample = "Hello 🚀😀 你好" + chr(0x10FFFF)
+    prog = compile_py(f"s = {sample!r}\n")
+    encoded = encode(prog, include_names=True)
+    assert encoded.startswith(" " * SP_MAGIC_PREFIX + "\n" + " " * 2 + "\n")
+    # CJK/emoji wire tokens are UTF-8 bytes (<= 255 spaces), dramatically smaller than raw code points.
+    max_token = max(val for val, _ in tokenize(encoded))
+    assert max_token <= 255
+    assert len(encode(compile_py('s = "你好世界"\n'))) < 4000
+
+    reparsed = decode(encoded)
+    vms = (PythonVM, CppVM) if CppVM is not None else (PythonVM,)
+    for vm_cls in vms:
+        vm = vm_cls(reparsed)
+        vm.run()
+        assert vm.globals_["s"] == sample
+
+    # 2. .spasm \UHHHHHHHH escape round-trips astral code points cleanly.
+    asm_prog = assemble('PUSH_STR "Hi \\U0001F680\\U0010FFFF"\nHALT\n')
+    asm_roundtrip = decode(encode(asm_prog))
+    for vm_cls in vms:
+        assert vm_cls(asm_roundtrip).run() == "Hi \U0001F680\U0010FFFF"
+
+    # 3. C++ VM rejects code points > 0x10FFFF directly in Core IR (matching Python chr()).
+    if CppVM is not None:
+        with pytest.raises(ValueError):
+            CppVM(Program(instrs=[Instr(OP.PUSH_STR, [1, 0x110000]), Instr(OP.HALT)]))
+
+    # 4. v2 parser strictly rejects bytes > 255 and malformed UTF-8 sequences.
+    bad_v2_payloads = (
+        [256],  # byte > 255
+        [0x80],  # orphan continuation byte
+        [0xC3],  # truncated 2-byte sequence
+        [0xE4, 0xB8],  # truncated 3-byte sequence
+        [0xF0, 0x9F, 0x9A],  # truncated 4-byte sequence
+        [0xC0, 0xAF],  # overlong '/'
+        [0xED, 0xA0, 0x80],  # UTF-8 encoded surrogate U+D800
+        [0xF4, 0x90, 0x80, 0x80],  # > U+10FFFF
+    )
+    for bad in bad_v2_payloads:
+        with pytest.raises(ParseError):
+            parse([SP_MAGIC_PREFIX, 2, OP.PUSH_STR, len(bad), *bad, OP.HALT])
+
+    # 5. v1 [55, 1] raw code-point streams remain backward compatible.
+    v1_chars = [ord(ch) for ch in "Hi 中"]
+    v1_prog = parse([SP_MAGIC_PREFIX, 1, OP.PUSH_STR, len(v1_chars), *v1_chars, OP.HALT])
+    for vm_cls in vms:
+        assert vm_cls(v1_prog).run() == "Hi 中"
+
+
+def test_import_and_ir_basics():
+    assert OP.PUSH_INT == 1
+    assert OP.HALT == 48
+    assert OP.UNARY_INVERT == 34
+    assert NAME_TABLE_MARKER == 49
+    assert SP_MAGIC_PREFIX == 55
+    assert SP_FORMAT_VERSION == 2
+    assert NAME_TABLE_MARKER not in {int(op) for op in OP}
+    assert SP_MAGIC_PREFIX not in {int(op) for op in OP}
+    assert len(OP) == 49
+    assert len(OPCODE_SPECS) == len(OP)
+
+
+def test_error_types_have_line_and_ip():
+    err = SpaceTypeError(line=3, ip=4, msg="bad")
+    assert err.line == 3
+    assert err.ip == 4
+    assert "TypeError" in str(err)
+
+
+def test_program_dataclass_fields():
+    program = Program(
+        instrs=[Instr(OP.PUSH_INT, [42], line=1)],
+        names={"x": 1},
+        labels={"start": 0},
+        funcs={0: (0, 1)},
+        try_table=[(0, 1, 2, 3)],
+    )
+    assert program.funcs[0] == (0, 1)
+    assert program.try_table == [(0, 1, 2, 3)]
+
+
+def test_module_exports():
+    assert SpaceError is not None
+    assert EncodingError is not None
+    assert compile_py is not None
+    assert pack_bytes is not None
+    assert quine is not None
+
+
+def test_name_table_roundtrip_and_interning():
+    names = NameTable({"known": 4})
+    assert names.intern("known") == 4
+    assert names.intern("next") == 5
+    assert names.lookup(5) == "next"
+    assert NameTable.from_dict(names.to_dict()).to_dict() == names.to_dict()

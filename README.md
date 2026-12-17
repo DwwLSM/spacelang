@@ -27,13 +27,16 @@ Experimental and actively developed. This project does not claim completion beyo
 - **The `.sp` source path:** native `.sp` source, assembly tooling, and `.sp` artifacts.
 - **Optional `.py` lowering:** a convenience frontend that lowers supported `.py` syntax to `.sp`.
 - **Compiler and VM roles:** `compiler.exe` / `spc` compiles `.sp`; `spvm.exe` / `sp_vm` executes `.sp`.
-- **Tools:** a Python reference VM, an experimental C++ engine, optimizer, CLI, tests, and browser visualizer.
+- **Tools:** a Python reference VM, a native C++20 engine, optimizer, CLI, tests, and browser visualizer.
+- **Native acceleration & AOT:** [`@spacelang.jit`, `spacelang.std`, and C++20 AOT](docs/JIT_AND_STD.md) — drop-in LLVM-free Python function acceleration, contiguous typed buffers/views and kernels, native `.sp` lexing, and standalone zero-Python or `pyext` AOT compilation (see [docs/PERF.md](docs/PERF.md) for benchmark passes).
 - **Native tools:** [native/](native/README.md) for native execution and compiler work.
 - **Self-hosting:** the runtime and compiler guide in [SELFHOSTING.md](SELFHOSTING.md).
-- **The `.sp` format:** canonical v1 (`[55, 1]` magic header, 0-based IDs, and
-  zig-zag relative jumps) encodes integer tokens as runs of spaces terminated by
-  newlines; `.spz` is the gzip-compressed form. Legacy v0 `.sp` files are
-  automatically lifted by `spacelang/compat_v0.py` (see [LEGACY_V0.md](LEGACY_V0.md)).
+- **The `.sp` format:** canonical v2 (`[55, 2]` magic header, 0-based IDs,
+  zig-zag relative jumps, and UTF-8 byte-encoded `PUSH_STR` supporting full
+  Unicode including emoji) encodes integer tokens as runs of spaces terminated
+  by newlines; `.spz` is the gzip-compressed form. Earlier v1 (`[55, 1]`) and
+  legacy v0 `.sp` files are automatically supported (see
+  [LEGACY_V0.md](LEGACY_V0.md)).
 - **Language features:** functions, `lambda` expressions, `@decorator` syntax,
   closures, walrus `:=` expressions, bitwise operators (`<<`, `>>`, `&`, `|`,
   `^`, `~`), loops, collections, comprehensions, argument binding, and imports
@@ -50,6 +53,14 @@ For legacy `.sp` v0 format compatibility and the v0 → v1 lifting rules, see
 For self-hosting, the Python-free runner, and the SpaceLang compiler, see the
 complete guide: [SELFHOSTING.md](SELFHOSTING.md).
 
+For Core runtime, compiler, and C++20 design standards (complexity sinking,
+Core vs. Shell boundaries, and 3-tier Invariant Contracts), see
+[docs/ENGINEERING_PRINCIPLES.md](docs/ENGINEERING_PRINCIPLES.md).
+
+For `@spacelang.jit`, `spacelang.std`, `spacelang.std.hints`, and standalone /
+`pyext` C++20 AOT usage and APIs, see [docs/JIT_AND_STD.md](docs/JIT_AND_STD.md)
+(and [docs/PERF.md](docs/PERF.md) for benchmark measurements).
+
 ## Try it
 
 Python 3.10 or later is required. PyPI provides prebuilt wheels for CPython
@@ -60,8 +71,17 @@ macOS. These installs do not need a local C++ toolchain:
 python -m pip install spacelanguage
 ```
 
+The default install includes pure-Python `starlette` and `uvicorn` so the
+browser debugger (`spacelang-opt-sp`) works out of the box. If you only want
+the zero-dependency CLI, VM, AOT, `spacelang.std`, and `@spacelang.jit` core,
+install with `--no-deps`:
+
+```bash
+python -m pip install --no-deps spacelanguage
+```
+
 For other Python implementations or platforms, pip builds from the source
-distribution; a C++17 compiler and CMake 3.18+ are then required.
+distribution; a C++20 compiler and CMake 3.18+ are then required.
 
 ```bash
 git clone https://github.com/DwwLSM/spacelang.git
@@ -146,6 +166,28 @@ spacelang-opt-sp --background --port 8000
 spacelang-opt-sp --stop --port 8000
 ```
 
+### Optional Local 4B AI Sidecar (`llama.cpp`)
+
+OPT_SP Studio can optionally manage a local native C++ `llama-server` (`llama.cpp`)
+sidecar on `127.0.0.1` for offline `.spasm` -> `.py` mirror sync and Studio chat.
+By default **no sidecar is started** until you pass `--local-ai` or click
+**Start Local 4B AI** inside Studio / LLM Settings.
+
+Install `llama-server` on `PATH` (or pass `--local-ai-bin`), download a starter
+GGUF such as **`Qwen3.5-4B` (`Q4_K_M` GGUF)**, and launch:
+
+```bash
+spacelang-opt-sp --local-ai --local-ai-model path/to/Qwen3.5-4B-Q4_K_M.gguf
+```
+
+Or configure via environment variables (`SPACELANG_LOCAL_AI_MODEL`,
+`SPACELANG_LOCAL_AI_BIN`, `SPACELANG_LOCAL_AI_IDLE_TIMEOUT`,
+`SPACELANG_LOCAL_AI_CTX_SIZE`). The sidecar is completely model-agnostic—swap in
+a SpaceLang fine-tuned GGUF later simply by pointing `--local-ai-model` (or
+`SPACELANG_LOCAL_AI_MODEL`) at the new file. External API keys / `X-LLM-Base-URL`
+headers always take precedence when configured, and reverse-proxy clients
+(`--allowed-host`) are isolated from the local sidecar.
+
 When running from a source checkout, first prepare the assets from the
 repository root:
 
@@ -193,14 +235,16 @@ The suite covers the assembler and file formats, compiler, Python and C++
 virtual machines, optimizer, CLI, quines, debugger trace API, and differential
 engine behavior. CI exercises Python 3.10–3.14 on Linux, macOS, and Windows.
 
-To compare VM performance on the same recursive workload:
+To compare VM performance on the same recursive workload, or benchmark
+`spacelang.std`, `@spacelang.jit`, and the native `.sp` lexer:
 
 ```bash
 python -m benchmarks.benchmark_vm --n 25 --repeat 3
+python benchmarks/profile_std_jit.py --rounds 3
 ```
 
-The benchmark checks that both engines agree on the result; reported timings
-are observations, not performance guarantees.
+The benchmarks check result parity across backends; reported timings are
+observations, not performance guarantees (see [docs/PERF.md](docs/PERF.md)).
 
 ## A short presentation walkthrough
 
@@ -246,7 +290,7 @@ Encoding programs or data using whitespace characters is an established idea; Sp
 - **Whitespace (Edwin Brady & Chris Morris, 2003):** An esoteric stack-based programming language whose only meaningful characters are `space`, `tab`, and `linefeed` (non-whitespace characters are ignored as comments), using prefix-coded instructions and binary space/tab numbers.
 - **SNOW (Matthew Kwan, 1996):** A whitespace steganography tool (*Steganographic Nature Of Whitespace*) that conceals data in trailing spaces and tabs appended to lines of plain text.
 
-SpaceLang differs in both encoding and engineering focus: `.sp` uses only spaces and newlines (no tabs), encodes integer tokens in unary (`N` spaces followed by a newline, rejecting non-whitespace characters), and focuses on building a full compiler/runtime toolchain around the format—including a Python-subset frontend, bidirectional assembly tools (`.spasm`), differentially tested Python and C++17 VMs, a standalone Python-free C++ VM, runtime and three-stage fixed-point compiler self-hosting, and the Pyodide-based `OPT_SP` browser debugger and Studio. For a detailed comparison, see [Related work in `documentation.md`](documentation.md#related-work).
+SpaceLang differs in both encoding and engineering focus: `.sp` uses only spaces and newlines (no tabs), encodes integer tokens in unary (`N` spaces followed by a newline, rejecting non-whitespace characters), and focuses on building a full compiler/runtime toolchain around the format—including a Python-subset frontend, bidirectional assembly tools (`.spasm`), differentially tested Python and C++20 VMs, a C++20 AOT compiler and `@spacelang.jit` accelerator, a standalone Python-free C++17 VM (`native/spvm.cpp`), runtime and three-stage fixed-point compiler self-hosting, and the Pyodide-based `OPT_SP` browser debugger and Studio. For a detailed comparison, see [Related work in `documentation.md`](documentation.md#related-work).
 
 ## Scope and safety
 
@@ -265,13 +309,17 @@ The VMs expose capabilities such as file access and selected operating-system fu
 | `spacelang/encoder.py`, `lexer.py`, `parser.py` | SpaceLang artifact parsing and encoding |
 | `spacelang/equivalence.py` | Sandboxed differential behavioral equivalence verifier (`SafeVM` / C++ kernel) |
 | `spacelang/vm_py.py` | Reference VM |
-| `csrc/`, `spacelang/vm_cpp.py` | C++17 VM and Python wrapper |
+| `csrc/`, `spacelang/vm_cpp.py` | C++20 VM, C++20 AOT runtime, `spacelang.std` native kernels, and Python wrappers |
+| `spacelang/jit.py`, `spacelang/std/`, `spacelang/aot/` | `@spacelang.jit` accelerator, typed buffers/kernels/hints, and C++20 AOT compiler |
 | `bootstrap/` | Runtime self-hosting experiments |
-| `native/` | Native runner and compiler tools |
-| `tests/` | Automated tests, frozen v0 corpus, and language examples |
+| `native/` | Standalone C++17 runner (`spvm.cpp`), C++20 AOT standalone runtime, and self-hosting compiler tools |
+| `tests/` | Automated tests, C++20 GoogleTest suites (`tests/cpp/`), frozen v0 corpus, and language examples |
 | [`documentation.md`](documentation.md) | Detailed project and technical reference |
+| [`docs/JIT_AND_STD.md`](docs/JIT_AND_STD.md) | `@spacelang.jit`, `spacelang.std`, `spacelang.std.hints`, and C++20 AOT guide |
+| [`docs/PERF.md`](docs/PERF.md) | VM, `.sp` lexer, `@spacelang.jit`, and `spc_aot` benchmark passes |
+| [`docs/ENGINEERING_PRINCIPLES.md`](docs/ENGINEERING_PRINCIPLES.md) | Core vs. Shell architecture, portable C++20 baseline, and Invariant Contracts |
 | [`LEGACY_V0.md`](LEGACY_V0.md) | Legacy `.sp` v0 format specification and v0 → v1 migration reference |
-| [`SELFHOSTING.md`](SELFHOSTING.md) | Runtime and 3-stage compiler self-hosting guide |
+| [`SELFHOSTING.md`](SELFHOSTING.md) | Runtime, 3-stage compiler fixed point, and native `spc_aot` self-hosting guide |
 
 ## Pipeline
 

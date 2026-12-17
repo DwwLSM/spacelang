@@ -93,7 +93,7 @@ performance one.
 cannot express (classes, exceptions, generators):
 
 * **Loading** — `read_text` → `tokenize` (space runs become integer tokens) →
-  `decode` (validates the `[55, 1]` v1 header, opcode shapes from `ARITY`,
+  `decode` (validates the `[55, 1]`/`[55, 2]` header, UTF-8 `PUSH_STR` in v2, opcode shapes from `ARITY`,
   zig-zag `PUSH_INT` and relative jump offsets, `PUSH_STR` payloads, marker 49
   name-table JSON, or the `*.names.json` sidecar the CLI loader also accepts) →
   `build_funcs` (same DEF-range rule as `spacelang/parser.py`). Legacy v0 `.sp`
@@ -149,8 +149,8 @@ each VM consumes one path and forwards the remainder.
 | `bootstrap/bootstrap.py` | `build` / `check` / `run` / `selfhost` / `all` driver |
 | `tests/test_selfhost.py` | Pytest coverage: level-1 parity, depth-2 chain, argv plumbing, sidecar names |
 
-Beyond the demo programs, the repository's own quine
-(`tests/test_quine/quine.sp`, which keeps its names in `quine.names.json`) also
+Beyond the demo programs, the repository's own frozen v0 quine fixture
+(`tests/fixtures/v0/quine.sp`, which keeps its names in `quine.names.json`) also
 produces identical output under the self-hosted VM and the reference VM.
 
 Why is `sp_vm.sp` 2.7 MB for 1,315 lines of source? Each user-function call

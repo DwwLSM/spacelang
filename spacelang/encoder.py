@@ -19,6 +19,9 @@ from .names import NameTable
 
 MAX_LINE = 65535
 MAX_STRING_CHUNK = 1000
+MAX_UNICODE_SCALAR = 0x10FFFF
+SURROGATE_MIN = 0xD800
+SURROGATE_MAX = 0xDFFF
 
 
 def _encode_zigzag(value: int) -> int:
@@ -30,7 +33,11 @@ def decode(value: int) -> int:
 
 
 def encode_v1_instruction(instr: Instr, ip: int) -> list[int]:
-    """Encode a single v1 Core IR instruction at ``ip`` into integer token values."""
+    """Encode a single Core IR instruction at ``ip`` into canonical v2 wire tokens.
+
+    Kept under the historical name ``encode_v1_instruction`` (aliased as
+    ``encode_instruction``) for compatibility with existing callers.
+    """
     try:
         op = OP(instr.op)
     except ValueError as exc:
@@ -54,9 +61,21 @@ def encode_v1_instruction(instr: Instr, ip: int) -> list[int]:
             raise EncodingError(line=instr.line, ip=ip, msg="PUSH_STR payload length mismatch")
         if count > MAX_STRING_CHUNK:
             raise EncodingError(line=instr.line, ip=ip, msg=f"PUSH_STR length exceeds {MAX_STRING_CHUNK}")
-        if any(type(char) is not int or char < 0 or char > MAX_LINE for char in chars):
-            raise EncodingError(line=instr.line, ip=ip, msg=f"PUSH_STR code points must be between 0 and {MAX_LINE}")
-        return [op_value, count, *(int(c) for c in chars)]
+        for char in chars:
+            if type(char) is not int or char < 0 or char > MAX_UNICODE_SCALAR:
+                raise EncodingError(
+                    line=instr.line,
+                    ip=ip,
+                    msg=f"PUSH_STR code points must be between 0 and {MAX_UNICODE_SCALAR}",
+                )
+            if SURROGATE_MIN <= char <= SURROGATE_MAX:
+                raise EncodingError(
+                    line=instr.line,
+                    ip=ip,
+                    msg=f"PUSH_STR code point U+{char:04X} is a lone surrogate",
+                )
+        utf8_bytes = "".join(chr(c) for c in chars).encode("utf-8")
+        return [op_value, len(utf8_bytes), *utf8_bytes]
 
     token_values = [op_value]
     for kind, arg in zip(spec.arg_kinds, instr.args):
@@ -90,8 +109,11 @@ def encode_v1_instruction(instr: Instr, ip: int) -> list[int]:
     return token_values
 
 
+encode_instruction = encode_v1_instruction
+
+
 def encode(program: Program, *, include_names: bool = False) -> str:
-    """Encode a Core IR Program into canonical SpaceLang v1 wire format."""
+    """Encode a Core IR Program into canonical SpaceLang v2 wire format."""
     instrs = list(program.instrs)
     if not instrs or instrs[-1].op != OP.HALT:
         instrs.append(Instr(OP.HALT))
@@ -126,4 +148,4 @@ def encode(program: Program, *, include_names: bool = False) -> str:
     return "".join(lines)
 
 
-__all__ = ["MAX_LINE", "MAX_STRING_CHUNK", "decode", "encode", "encode_v1_instruction"]
+__all__ = ["MAX_LINE", "MAX_STRING_CHUNK", "decode", "encode", "encode_instruction", "encode_v1_instruction"]

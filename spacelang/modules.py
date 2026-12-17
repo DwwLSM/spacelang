@@ -14,6 +14,7 @@ MODULES = {
     2: "os",
     3: "re",
     4: "sys",
+    5: "spacelang.std",
 }
 
 
@@ -23,7 +24,8 @@ def do_import(mid: int, globals_: dict) -> object:
         raise UndefinedModule(line=0, ip=mid, msg=f"undefined module id {mid}")
     if name not in sys.modules:
         sys.modules[name] = importlib.import_module(name)
-    globals_.setdefault(name, sys.modules[name])
+    if "." not in name:
+        globals_.setdefault(name, sys.modules[name])
     return sys.modules[name]
 
 

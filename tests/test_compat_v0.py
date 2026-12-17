@@ -74,7 +74,7 @@ def test_frozen_v0_demo_fixtures_lift_and_match_v1_on_both_vms(name: str) -> Non
 
 
 def test_frozen_v0_quine_with_sidecar_runs_on_cli_and_both_vms() -> None:
-    quine_path = ROOT / "tests" / "test_quine" / "quine.sp"
+    quine_path = V0_FIXTURES / "quine.sp"
     sidecar = json.loads(quine_path.with_suffix(".names.json").read_text(encoding="utf-8"))
     lifted = decode(quine_path.read_text(encoding="ascii"))
     lifted.names = sidecar
@@ -194,7 +194,7 @@ def test_v0_compacted_functions_align_with_verify_behavioral() -> None:
 def test_malformed_and_future_magic_headers_fail_strictly() -> None:
     with pytest.raises(ParseError, match="truncated"):
         parse([SP_MAGIC_PREFIX])
-    for bad_version in (0, 2, 99):
+    for bad_version in (0, 3, 99):
         with pytest.raises(ParseError, match="unsupported SpaceLang format version"):
             parse([SP_MAGIC_PREFIX, bad_version, OP.HALT])
 

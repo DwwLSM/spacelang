@@ -78,9 +78,9 @@ BUILTINS = {
 }
 TWO_CHAR_OPS = ["==", "!=", "<=", ">=", "//", "**", "<<", ">>"]
 
-# Format header and v1 Core IR opcode constants.
+# Format header and Core IR opcode constants (v2: UTF-8 byte-encoded PUSH_STR).
 SP_MAGIC_PREFIX = 55
-SP_FORMAT_VERSION = 1
+SP_FORMAT_VERSION = 2
 
 OP_PUSH_INT = 1
 OP_LOAD_LOCAL = 2

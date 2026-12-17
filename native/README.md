@@ -103,7 +103,7 @@ compiler from the artifacts the first one produces.
 Identical stdout to the Python reference VM (`spacelang run`) for:
 
 - `bootstrap/demos/{hello,fib,collections,closure}.sp`
-- `tests/test_quine/quine.sp` (exercises the `*.names.json` sidecar path)
+- `tests/fixtures/v0/quine.sp` (exercises the `*.names.json` sidecar path)
 
 Rough speed on a 20,000-iteration arithmetic loop (same `.sp`, same machine):
 
@@ -118,7 +118,7 @@ Python and calls back into it for globals, cells, closures and builtins.
 
 ## Supported
 
-- Canonical **`.sp` v1** (`[55, 1]` header, zig-zag relative jumps, marker `49`
+- Canonical **`.sp` v2** (`[55, 2]` header, UTF-8 byte-encoded `PUSH_STR`, zig-zag relative jumps, marker `49`; v1 `[55, 1]` also accepted by `spvm.cpp`)
   name table). Legacy v0 files are lifted by `spacelang/compat_v0.py` in the
   Python toolchain; see [../LEGACY_V0.md](../LEGACY_V0.md).
 - The whole v1 Core IR instruction set `pyfront.py` can emit: `PUSH_INT`/`PUSH_STR`,

@@ -34,6 +34,8 @@ PYTHON = sys.executable
 needs_compiler = pytest.mark.skipif(not COMPILER.is_file(), reason="native/compiler.exe is not built")
 needs_cxx = pytest.mark.skipif(shutil.which(CXX) is None, reason=f"no C++ compiler ({CXX}) on PATH")
 
+pytestmark = pytest.mark.slow
+
 
 def _env() -> dict[str, str]:
     env = dict(os.environ)
@@ -353,7 +355,9 @@ def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
     ok_src = (
         's = "中"\n'
         't = "你好a"\n'
+        'e = "Hello 🚀😀 你好"\n'
         'print(len(s), len(t), s[0], s[-1], t[1], t[-1], t[::-1])\n'
+        'print(len(e), e[6], e[7], e[-1])\n'
         'print("中a".find("a"), "你好世界".find("世界"), "你好世界".find("好", 2))\n'
         'n = float("nan")\n'
         'd = {n: 1}\n'
@@ -374,12 +378,28 @@ def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
     assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
     assert ok_res.stdout.splitlines() == [
         "1 3 中 中 好 a a好你",
+        "11 🚀 😀 好",
         "1 2 -1",
         "2 4",
         "[10] [30] [10, 20, 30]",
         "4 0 2 False",
         "False True True",
     ]
+
+    # Backward compatibility: v1 [55, 1] raw codepoint PUSH_STR still executes on spvm.cpp,
+    # while malformed v2 UTF-8 payloads are rejected cleanly.
+    v1_tokens = [55, 1, 15, 2, ord("H"), ord("中"), 8, 0, 1, 13, 3, 48]
+    v1_sp = tmp_path / "compat_v1.sp"
+    v1_sp.write_text("".join(" " * t + "\n" for t in v1_tokens), encoding="ascii")
+    v1_res = _run([str(spvm_exe), str(v1_sp)])
+    assert v1_res.returncode == 0, v1_res.stdout + v1_res.stderr
+    assert v1_res.stdout.strip() == "H中"
+
+    bad_utf8_tokens = [55, 2, 15, 3, 0xED, 0xA0, 0x80, 48]
+    bad_utf8_sp = tmp_path / "bad_utf8_v2.sp"
+    bad_utf8_sp.write_text("".join(" " * t + "\n" for t in bad_utf8_tokens), encoding="ascii")
+    bad_utf8_res = _run([str(spvm_exe), str(bad_utf8_sp)])
+    assert bad_utf8_res.returncode != 0
 
     # Frame::stack_depth unwinds leaked values left on stack before RET.
     leak_prog = Program(

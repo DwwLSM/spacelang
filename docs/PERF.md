@@ -217,3 +217,87 @@ Measured 2026-12-11 on Windows x64, CPython 3.13, MinGW-w64 UCRT64 GCC (`-O2 -st
 - **PEP 590 Vectorcall** (`PyObject_Vectorcall` and `PyObject_VectorcallMethod` with a reserved `buf[0]` scratch slot for `PY_VECTORCALL_ARGUMENTS_OFFSET`) on `CALL_BUILTIN`, `CALL_METHOD`, and positional `CALL_OBJ` — directly addressing the `lists` and `modules` bottlenecks noted above.
 - **Direct `PyList_CheckExact`/`PyTuple_CheckExact` indexing**, zero-refcount `FOR_ITER`, and a zero-dict/zero-box positional `CALL_OBJ` closure fast path paired with `__slots__` on `Cell` and `Closure` (`spacelang/vm_py.py`).
 
+---
+
+## Fourth pass (`97b0003` — C++20 Core, `spacelang.std`, `@spacelang.jit`, `.sp` Lexer & `spc_aot`)
+
+Measured 2026-12-16 on Windows x64, CPython 3.13.2, MinGW-w64 UCRT64 GCC 14.2.0 (`-O2 -std=c++20 -Wall -Wextra`, 0 warnings), covering Milestones 1–5 (`sp::Rc<T>` 16-byte `sp::Value`, `spacelang.std`, `@spacelang.jit`, unboxed containers & local `[val] * n` fast path, native `.sp` lexer, and native C++20 AOT self-hosting).
+
+### 1. Native C++20 `.sp` whitespace lexer (`_spacelang_std.tokenize_sp`)
+
+Input: compiled `native/spc.sp` (`497,652` bytes, `16,549` tokens; 100% token- and `LexError`-identical between Stage 0 pure Python and native C++20):
+
+| Backend | Median time | Throughput | Speedup |
+| --- | ---: | ---: | ---: |
+| Stage 0 pure Python (`SPACELANG_DISABLE_NATIVE=1`) | 12.47 ms | 38.1 MB/s | `1.0x` |
+| Native C++20 `_spacelang_std.tokenize_sp` (`sp::std_k::lex_sp_ascii`) | **0.79 ms** | **599.4 MB/s** | **`15.8x`** |
+
+### 2. `@spacelang.jit` kernels vs. CPython 3.13 (`benchmarks/profile_std_jit.py --rounds 3`)
+
+Median of 3 timed rounds after warmup (`int_mode="checked-i64"`, `bounds_check=True`, sound automatic BCE active, exact result parity verified against CPython):
+
+| Benchmark | Unboxing / BCE diagnostics | CPython 3.13 (ms) | `@spacelang.jit` (ms) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| `dot_loop_100k` | `FloatArray` (2 unboxed bufs, `bce_active=True`) | 3.170 | **0.114** | **`27.9x`** |
+| `owned_int_array_100k` | Local `IntArray(n, 1)` + `std.sum` (1 unboxed buf, `bce_active=True`) | 4.095 | **0.431** | **`9.5x`** |
+| `sieve_primes_200k` | Local `[1] * (n + 1)` (`LIST_I64` + direct pointer loop, `bce_active=True`) | 10.755 | **1.070** | **`10.1x`** |
+| `float_dp_smooth_100k` | Local `[0.5] * n` (`LIST_F64`, `bce_active=True`) | 4.986 | **0.612** | **`8.1x`** |
+
+### 3. Native C++20 AOT self-hosting (`spc_aot.exe` vs. interpreted `compiler2.exe`)
+
+Compiling `native/spc.py` to `.sp` v2 (`512,939` bytes, SHA-256 `0cf4a3ccb283abb5755ba56a8c0d1255bfeb36011d4f9c769d7a0f8af5ca01db`, `spc2.sp == spc3.sp == spc_aot.sp`, zero Python at runtime). Warm median of 5 consecutive runs (avoiding Windows Defender's one-time first-launch AV scan on a newly linked executable):
+
+| Compiler binary | Runtime | Warm median (5 runs) | Output parity | Speedup |
+| --- | --- | ---: | --- | ---: |
+| `compiler2.exe` (`native/spvm.cpp`, C++17 interpreter) | Interpreted `.sp` VM | 347.1 ms | `512,939` B (`spc3.sp`) | `1.0x` |
+| `spc_aot.exe` (`spacelang aot --target=standalone --std=c++20`) | Compiled native C++20 (`sp::Rc<T>`) | **170.1 ms** *(81.2 ms unloaded)* | `512,939` B (`spc_aot.sp`, byte-identical) | **`2.04x`** |
+
+### What changed in M1–M5 (`4b8b42d`..`97b0003`)
+
+- **Core C++20 modernization** (`CMakeLists.txt`, `csrc/`, `native/aot_runtime_standalone.hpp`, `spacelang/aot/`): upgraded Core runtime, extensions, AOT backends, and 4 GoogleTest suites (`tests/cpp/`) to portable C++20 (`std::span`, `<bit>`, `[[likely]]`/`[[unlikely]]`), while keeping `native/spvm.cpp` on C++17.
+- **Intrusive `sp::Rc<T>` & 16-byte `sp::Value`** (`native/aot_runtime_standalone.hpp`): halved standalone `Value` size from 32 B to 16 B, eliminated atomic refcount bus locks, and replaced the `weak_ptr` registry with an $O(1)$ intrusive doubly-linked teardown cycle-breaker.
+- **First-class `spacelang.std` & `@spacelang.jit`** (`csrc/std_kernels.hpp`, `csrc/std_binding.cpp`, `spacelang/std/`, `spacelang/jit.py`): contiguous `IntArray`/`FloatArray`/`ByteBuffer` with ~2 ns `PyCapsule` unboxing, PEP 3118 fallback, `export_count` view safety, sound automatic BCE, first-class unboxed owned containers across functions, zero-cost local `[val] * n` (`LIST_I64`/`LIST_F64`) promotion, and `checked-i64` overflow fallback with `JitMutationGuard`.
+- **Dogfooding & native self-hosting** (`spacelang/lexer.py`, `tools/bootstrap_check.py --aot`): native C++20 `.sp` lexer (`_spacelang_std.tokenize_sp`) and standalone AOT `__argv__`/`__file__`/binary `open()` enabling byte-identical `spc_aot` self-hosting.
+
+### Reproduce pass 4
+
+```bash
+python benchmarks/profile_std_jit.py --rounds 3
+python tools/bootstrap_check.py --skip-determinism --aot
+```
+
+For API details, unboxing rules, and Stage 0 fallback flags (`SPACELANG_DISABLE_NATIVE=1`), see [JIT_AND_STD.md](JIT_AND_STD.md).
+
+---
+
+## Fifth pass (`feat/wasm-studio-and-bigint` — WebAssembly `/studio` VM & Standalone BigInt)
+
+Measured 2026-12-16 on Windows x64, Node.js v22, Emscripten 7.0.5 (`-O3 -std=c++20 -fwasm-exceptions`), comparing SpaceLang's unified C++20 WebAssembly VM (`csrc/sp_standalone_vm.hpp` + `csrc/sp_bigint.hpp` + `native/aot_runtime_standalone.hpp`) against Pyodide 0.26.2 (`vm_py.py`) via `node benchmarks/profile_wasm_vs_pyodide.mjs`.
+
+### 1. Payload size, cold start, and Worker abort latency
+
+| Metric | Pyodide 0.26.2 (`vm_py.py`) | SpaceLang Wasm VM | Improvement |
+| --- | ---: | ---: | ---: |
+| Browser payload footprint | 13,457 KB raw | **650.2 KB raw (231.2 KB gzip)** | **`20.7x` smaller raw (`~58x` gzip)** |
+| Cold initialization (`load` -> ready) | 1,103.2 ms | **8.63 ms** | **`127.8x` faster** |
+| Infinite-loop abort (`worker.terminate()`) | Blocked main thread | **2.64 ms** (off-main-thread Worker) | Instant UI responsiveness |
+
+### 2. Execution speed (`Wasm VM` vs. `Pyodide`, 100% identical stdout)
+
+| Workload | Steps | Pyodide (ms) | Wasm VM (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `loop_arith_50k` (50k-iteration `.sp` loop) | 1,650,028 | 2,011.61 | **15.40** | **`130.7x`** |
+| `bigint_fib_500` (`fib(500)` + `math.factorial(200)`) | 5,525 | 8.81 | **0.75** | **`11.7x`** |
+| `std_intarray_dot_sort_5k` (`IntArray(5000)` + `sort` + `dot` + `sum`) | 105,034 | 188.29 | **2.38** | **`79.1x`** |
+
+### Reproduce pass 5
+
+```bash
+python tools/build_wasm.py
+python tools/build_wasm.py --check --strict-sources
+node tests/wasm_smoke.mjs
+node benchmarks/profile_wasm_vs_pyodide.mjs
+```
+
+
+

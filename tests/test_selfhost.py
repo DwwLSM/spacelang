@@ -13,6 +13,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 VM_SOURCE = ROOT / "bootstrap" / "sp_vm.py"
 
+pytestmark = pytest.mark.slow
+
 HELLO = """
 def greet(name="world"):
     return f"Hello, {name}!"
@@ -229,3 +231,31 @@ def test_bootstrap_driver_rejects_nonzero_or_stderr_on_selfhost(
 
     monkeypatch.setattr(driver, "cli", fake_cli_bad_stderr)
     assert driver.selfhost(2, dummy_prog) is False
+
+
+def test_self_hosted_vm_handles_v2_emoji_utf8_and_v1_compat(vm_program: Path, tmp_path: Path) -> None:
+    """bootstrap/sp_vm.py executes v2 UTF-8 emoji/CJK, v1 raw codepoints, and rejects bad UTF-8."""
+    emoji_prog = compile_source(tmp_path, "emoji_v2", 'print("Hello 🚀😀 你好" + "!")\n')
+    assert cli("run", vm_program, emoji_prog).stdout == "Hello 🚀😀 你好!\n"
+
+    # v1 [55, 1] raw codepoint stream still works on sp_vm.sp.
+    v1_tokens = [55, 1, 15, 2, ord("A"), ord("中"), 8, 0, 1, 13, 3, 48]
+    v1_sp = tmp_path / "v1_compat.sp"
+    v1_sp.write_text("".join(" " * t + "\n" for t in v1_tokens), encoding="ascii")
+    assert cli("run", vm_program, v1_sp).stdout == "A中\n"
+
+    # Malformed UTF-8 payload in v2 fails cleanly via sp_vm diagnostic.
+    bad_tokens = [55, 2, 15, 2, 0xC0, 0xAF, 48]
+    bad_sp = tmp_path / "bad_v2.sp"
+    bad_sp.write_text("".join(" " * t + "\n" for t in bad_tokens), encoding="ascii")
+    res = subprocess.run(
+        [sys.executable, "-S", "-m", "spacelang.main", "run", str(vm_program), str(bad_sp)],
+        cwd=ROOT,
+        env=_env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert res.returncode != 0
+    assert "sp_vm:" in res.stderr

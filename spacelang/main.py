@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 from .asm import assemble
+from .cli_tools import dispatch_subcommand, register_subcommands
 from .compress import pack_file, unpack_bytes, unpack_file
 from .disasm import disassemble
 from .encoder import encode
@@ -100,9 +101,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_command.add_argument(
         "--engine",
-        choices=("auto", "py", "cpp"),
+        choices=("auto", "py", "cpp", "aot"),
         default="auto",
-        help="auto uses the native engine when it is built (default)",
+        help="auto uses the native engine when it is built (default); aot compiles to a cached native extension",
     )
 
     pack_command = commands.add_parser("pack", help="compress a .sp file into .spz")
@@ -112,6 +113,8 @@ def _build_parser() -> argparse.ArgumentParser:
     unpack_command = commands.add_parser("unpack", help="decompress a .spz file into .sp")
     unpack_command.add_argument("src", type=Path)
     unpack_command.add_argument("dst", nargs="?", type=Path)
+
+    register_subcommands(commands)
     return parser
 
 
@@ -140,7 +143,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
-        vm = _select_vm(args.engine)(_load_program(args.src))
+        program = _load_program(args.src)
+        if args.engine == "aot":
+            from .aot import AOTError, run_aot_cached
+
+            try:
+                run_aot_cached(
+                    program,
+                    init_globals={
+                        "__file__": str(args.src),
+                        "__argv__": [str(args.src), *args.args],
+                    },
+                )
+            except AOTError as exc:
+                print(f"aot error: {exc}", file=sys.stderr)
+                return 1
+            return 0
+        vm = _select_vm(args.engine)(program)
         vm.globals_["__file__"] = str(args.src)
         vm.globals_["__argv__"] = [str(args.src), *args.args]
         vm.run()
@@ -155,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
         destination = args.dst or args.src.with_suffix(".sp")
         unpack_file(args.src, destination)
         return 0
+
+    handled = dispatch_subcommand(args)
+    if handled is not None:
+        return handled
 
     parser.error(f"unknown command {args.command}")
     return 2
