@@ -1028,7 +1028,7 @@ def test_pr1c_static_hardening_head_partials_csp_markdown_and_web_bridge(tmp_pat
                 conn.endheaders()
                 resp = conn.getresponse()
                 data = resp.read()
-                return resp.status, dict(resp.getheaders()), data
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
             finally:
                 conn.close()
 
@@ -1037,7 +1037,7 @@ def test_pr1c_static_hardening_head_partials_csp_markdown_and_web_bridge(tmp_pat
         assert _req("HEAD", "/partials/app-header.html")[0] == 404
         st_head, hdrs_head, data_head = _req("HEAD", "/editor")
         assert st_head == 200 and data_head == b""
-        assert "default-src 'self'" in (hdrs_head.get("Content-Security-Policy") or "")
+        assert "default-src 'self'" in (hdrs_head.get("content-security-policy") or "")
 
         # Direct GET /partials/* returns 404; directory listing returns 403.
         assert _req("GET", "/partials/app-header.html")[0] == 404
@@ -1046,7 +1046,7 @@ def test_pr1c_static_hardening_head_partials_csp_markdown_and_web_bridge(tmp_pat
         # Direct static .html file gets CSP header too.
         st_html, hdrs_html, _ = _req("GET", "/home.html")
         assert st_html == 200
-        assert "default-src 'self'" in (hdrs_html.get("Content-Security-Policy") or "")
+        assert "default-src 'self'" in (hdrs_html.get("content-security-policy") or "")
 
         # Single-pass {{doc_body}}/{{doc_toc}} replacement doesn't expand literal {{doc_toc}} inside body.
         import importlib
@@ -1128,11 +1128,11 @@ def test_pr1_review_remediation_server_framing_static_concurrency_and_markdown()
         )
         assert b" 400 " in raw_te.splitlines()[0], raw_te[:80]
 
-        # 4. /api/llm-test invalid non-integer Content-Length -> 400 bad_request_size.
+        # 4. /api/llm-test invalid non-integer Content-Length -> 400 (rejected by h11 parser or route).
         raw_bad_cl = _send_raw(
             f"POST /api/llm-test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n".encode("ascii")
         )
-        assert b" 400 " in raw_bad_cl.splitlines()[0] and b"bad_request_size" in raw_bad_cl
+        assert b" 400 " in raw_bad_cl.splitlines()[0], raw_bad_cl[:120]
 
         # 5. Huge Content-Length on /api/chat returns 413 immediately without draining > 64 KiB.
         raw_huge = _send_raw(
@@ -1156,26 +1156,22 @@ def test_pr1_review_remediation_server_framing_static_concurrency_and_markdown()
         finally:
             conn.close()
 
-        # 7. _OPTSPHTTPServer returns 503 when concurrency semaphore is saturated.
-        import time as _time
+        # 7. ASGI concurrency guard returns 503 immediately when saturated and recovers cleanly.
         from spacelang.opt_sp.server import _MAX_CONCURRENT_REQUESTS
 
-        deadline = _time.monotonic() + 2.0
-        acquired = 0
-        while acquired < _MAX_CONCURRENT_REQUESTS and _time.monotonic() < deadline:
-            if httpd._req_semaphore.acquire(blocking=False):
-                acquired += 1
-            else:
-                _time.sleep(0.01)
-        assert acquired == _MAX_CONCURRENT_REQUESTS
+        orig_active = httpd._ctx.active_requests
+        httpd._ctx.active_requests = _MAX_CONCURRENT_REQUESTS
         try:
             raw_503 = _send_raw(
                 f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
             )
             assert b" 503 " in raw_503.splitlines()[0] and b"server_overloaded" in raw_503
         finally:
-            for _ in range(acquired):
-                httpd._req_semaphore.release()
+            httpd._ctx.active_requests = orig_active
+        raw_200 = _send_raw(
+            f"GET /editor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        assert b" 200 " in raw_200.splitlines()[0]
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -1382,7 +1378,7 @@ def test_remediation_compile_py_gate_overload_csp_and_html_routes():
             conn.endheaders(body)
             resp = conn.getresponse()
             data = resp.read()
-            return resp.status, dict(resp.getheaders()), data
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
         finally:
             conn.close()
 
@@ -1428,65 +1424,251 @@ def test_remediation_compile_py_gate_overload_csp_and_html_routes():
                 "__OPT_SP_CONTROL_TOKEN__",
             ):
                 assert marker not in page, (path, marker)
-            csp = hdrs_page.get("Content-Security-Policy") or ""
+            csp = hdrs_page.get("content-security-policy") or ""
             assert "object-src 'none'" in csp, path
             assert "base-uri 'none'" in csp, path
             assert "form-action 'self'" in csp, path
 
-        # Overload rejection must drain only in non-blocking mode: tolerate
-        # BlockingIOError on idle clients and still write the 503 response.
-        class _FakeRequest:
-            def __init__(self, chunks=()):
-                self.sent = b""
-                self.recv_calls = 0
-                self.blocking_errors = 0
-                self._chunks = list(chunks)
-                self._blocking = True
-                self._events = []
-
-            def setblocking(self, flag):
-                self._blocking = bool(flag)
-                self._events.append(("setblocking", bool(flag)))
-
-            def recv(self, n):
-                self.recv_calls += 1
-                self._events.append(("recv", None))
-                assert self._blocking is False, "drain must run in non-blocking mode"
-                if self._chunks:
-                    return self._chunks.pop(0)
-                self.blocking_errors += 1
-                raise BlockingIOError("no more buffered request bytes")
-
-            def sendall(self, data):
-                self.sent += data
-
-            def shutdown(self, *args):
-                pass
-
-            def close(self):
-                pass
-
-        class _Exhausted:
-            def acquire(self, blocking=False):
-                return False
-
-        original_sem = httpd._req_semaphore
-        httpd._req_semaphore = _Exhausted()
+        # Overload rejection must not block on idle connections: hold an idle
+        # socket open while saturated and verify a concurrent request still
+        # gets 503 server_overloaded immediately (< 0.5s).
+        orig_limit = httpd._ctx.max_concurrent_requests
+        httpd._ctx.max_concurrent_requests = 0
         try:
-            for chunks in ([b"GET /editor HTTP/1.1\r\nHost: x\r\n\r\n"], []):
-                req = _FakeRequest(chunks)
-                httpd.process_request(req, ("127.0.0.1", 1))
-                assert req.recv_calls >= 1
-                assert req.blocking_errors >= 1
-                first_recv = next(i for i, (name, _) in enumerate(req._events) if name == "recv")
-                assert req._events[first_recv - 1] == ("setblocking", False)
-                assert b"503" in req.sent
-                assert b"server_overloaded" in req.sent
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as idle_sock:
+                t0 = time.monotonic()
+                st_503, _, body_503 = _raw("GET", "/editor")
+                elapsed_503 = time.monotonic() - t0
+                assert st_503 == 503
+                assert json.loads(body_503)["error"] == "server_overloaded"
+                assert elapsed_503 < 0.5, f"503 response stalled: {elapsed_503:.2f}s"
+                del idle_sock
         finally:
-            httpd._req_semaphore = original_sem
+            httpd._ctx.max_concurrent_requests = orig_limit
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_asgi_template_cache_invalidation_token_isolation_and_case_insensitive_pages(tmp_path, monkeypatch):
+    import http.client
+
+    partials = tmp_path / "partials"
+    partials.mkdir()
+    partial_file = partials / "app-header.html"
+    partial_file.write_text("<header>V1 {{back_link}}</header>\n", encoding="utf-8")
+    studio_file = tmp_path / "studio.html"
+    studio_file.write_text(
+        '<!doctype html><meta name="opt-sp-control-token" content="__OPT_SP_CONTROL_TOKEN__">\n'
+        "<!-- #include partials/app-header.html -->\n<main>STUDIO_BODY</main>\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(server_module, "static_dir", lambda: tmp_path)
+    server_module._PAGE_CACHE.clear()
+
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        allowed_hosts=("proxy.example",),
+    )
+    port = httpd.server_address[1]
+    try:
+        def _get(path: str, extra_headers: dict[str, str] | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("GET", path, skip_host=True)
+                hdrs = {"Host": f"127.0.0.1:{port}", **(extra_headers or {})}
+                for k, v in hdrs.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+            finally:
+                conn.close()
+
+        # 1. Direct local request populates template cache and gets real control token.
+        st1, hdrs1, body1 = _get("/studio")
+        assert st1 == 200
+        assert "V1" in body1
+        assert "<!-- #include" not in body1
+        assert "__OPT_SP_CONTROL_TOKEN__" not in body1
+        token = body1.split('content="', 1)[1].split('"', 1)[0]
+        assert len(token) >= 32
+        assert "default-src 'self'" in (hdrs1.get("content-security-policy") or "")
+
+        # 2. Reverse-proxy request hits cached template but MUST NOT receive control_token.
+        st2, _, body2 = _get("/studio", {"Host": "proxy.example", "X-Forwarded-For": "203.0.113.5"})
+        assert st2 == 200
+        assert token not in body2
+        assert 'content=""' in body2
+
+        # 3. Mixed-case .html path still resolves through controlled renderer (no raw template leak).
+        st3, hdrs3, body3 = _get("/STUDIO.HTML")
+        assert st3 == 200
+        assert "<!-- #include" not in body3
+        assert "__OPT_SP_CONTROL_TOKEN__" not in body3
+        assert "default-src 'self'" in (hdrs3.get("content-security-policy") or "")
+
+        # 4. Modifying included partial invalidates template cache immediately.
+        partial_file.write_text("<header>V2_UPDATED_PARTIAL {{back_link}}</header>\n", encoding="utf-8")
+        st4, _, body4 = _get("/studio")
+        assert st4 == 200
+        assert "V2_UPDATED_PARTIAL" in body4
+        assert token in body4
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_asgi_sse_disconnect_cancels_upstream_and_releases_chat_gate():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    first_chunk_sent = threading.Event()
+    upstream_unblocked = threading.Event()
+    request_counter = {"n": 0}
+
+    class _SlowSSEUpstream(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            request_counter["n"] += 1
+            req_num = request_counter["n"]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            chunk1 = json.dumps({
+                "model": "stub",
+                "choices": [{"delta": {"content": f"hello-{req_num}"}, "finish_reason": None}],
+            })
+            self.wfile.write(f"data: {chunk1}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            if req_num == 1:
+                first_chunk_sent.set()
+                # Keep writing small keep-alives / sleep briefly until peer drops connection.
+                deadline = time.monotonic() + 10.0
+                try:
+                    while time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                except OSError:
+                    upstream_unblocked.set()
+                return
+            done_chunk = json.dumps({
+                "model": "stub",
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+            })
+            self.wfile.write(f"data: {done_chunk}\n\ndata: [DONE]\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _SlowSSEUpstream)
+    up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    up_thread.start()
+    up_url = f"http://127.0.0.1:{upstream.server_address[1]}/v1"
+
+    httpd, url = server(
+        open_browser=False,
+        blocking=False,
+        port=0,
+        llm={"base_url": up_url, "api_key": "test-key", "model": "stub"},
+    )
+    port = httpd.server_address[1]
+    try:
+        # 1. Start streaming request, receive first delta, then abruptly drop client socket.
+        body = json.dumps({
+            "page": "studio",
+            "messages": [{"role": "user", "content": "hi"}],
+        }).encode("utf-8")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(
+                f"POST /api/chat-stream HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n".encode("ascii")
+                + body
+            )
+            received = b""
+            deadline = time.monotonic() + 5.0
+            while b"hello-1" not in received and time.monotonic() < deadline:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                received += chunk
+            assert b"hello-1" in received
+        assert first_chunk_sent.is_set()
+
+        # 2. Immediately send a second chat-stream request; chat_gate must release quickly (<< 10s).
+        t0 = time.monotonic()
+        req2 = Request(
+            f"{url}/api/chat-stream",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        last_status = None
+        for _ in range(30):
+            try:
+                with urlopen(req2, timeout=5) as resp2:
+                    last_status = resp2.status
+                    sse_body = resp2.read().decode("utf-8")
+                    assert "hello-2" in sse_body
+                    break
+            except HTTPError as err:
+                last_status = err.code
+                if err.code == 429:
+                    time.sleep(0.05)
+                    continue
+                raise
+        elapsed = time.monotonic() - t0
+        assert last_status == 200
+        assert elapsed < 3.0, f"chat_gate took too long to release after disconnect ({elapsed:.2f}s)"
+        assert upstream_unblocked.wait(timeout=2.0)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_asgi_lazy_import_allows_core_without_starlette_uvicorn():
+    script = (
+        "import sys\n"
+        "class _Blocker:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        top = fullname.split('.', 1)[0]\n"
+        "        if top in ('starlette', 'uvicorn', 'anyio'):\n"
+        "            raise ModuleNotFoundError(f'blocked {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Blocker())\n"
+        "import spacelang\n"
+        "import spacelang.std\n"
+        "import spacelang.opt_sp\n"
+        "from spacelang.opt_sp._locate import static_dir\n"
+        "assert static_dir().is_dir()\n"
+        "prog = spacelang.compile_py('x = 2 + 3\\n')\n"
+        "assert len(prog.instrs) > 0\n"
+        "try:\n"
+        "    spacelang.opt_sp.server(open_browser=False, blocking=False, port=0)\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'pip install starlette uvicorn' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('expected RuntimeError when starlette/uvicorn are missing')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 

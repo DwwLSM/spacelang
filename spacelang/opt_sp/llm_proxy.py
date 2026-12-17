@@ -38,6 +38,7 @@ from ..ir import (
 )
 from ..llm_client import (
     LLMError,
+    StreamCancelHandle,
     _BLOCKED_METADATA_HOSTS,
     _is_disallowed_ip,
     chat,
@@ -1804,6 +1805,7 @@ def chat_reply_stream(
     bucket: TokenBucket,
     gate: Gate,
     context: Any = None,
+    cancel_handle: StreamCancelHandle | None = None,
 ) -> Iterator[tuple[str, Any]]:
     """Streaming assistant turn yielding ``("ready", None)``, ``("delta", text)``, and ``("done", payload)``.
 
@@ -1831,22 +1833,31 @@ def chat_reply_stream(
 
     def _stream() -> Iterator[tuple[str, Any]]:
         with gate:
+            stream_kwargs: dict[str, Any] = {
+                "max_tokens": config.max_output_tokens,
+                "temperature": config.temperature,
+                "timeout": config.timeout,
+                "disable_thinking": config.disable_thinking,
+                "allow_truncation": True,
+                "allow_private_ips": config.allow_private_ips,
+                "bypass_proxy": config.custom_base_url,
+            }
+            if cancel_handle is not None:
+                stream_kwargs["cancel_handle"] = cancel_handle
             upstream = chat_stream(
                 config.base_url,
                 config.api_key or "",
                 config.model,
                 model_messages,
-                max_tokens=config.max_output_tokens,
-                temperature=config.temperature,
-                timeout=config.timeout,
-                disable_thinking=config.disable_thinking,
-                allow_truncation=True,
-                allow_private_ips=config.allow_private_ips,
-                bypass_proxy=config.custom_base_url,
+                **stream_kwargs,
             )
             try:
+                if cancel_handle is not None and cancel_handle.cancelled:
+                    return
                 yield ("ready", None)
                 for kind, value in upstream:
+                    if cancel_handle is not None and cancel_handle.cancelled:
+                        return
                     if kind == "delta":
                         yield ("delta", value)
                     elif kind == "done":

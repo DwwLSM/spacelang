@@ -71,6 +71,15 @@ macOS. These installs do not need a local C++ toolchain:
 python -m pip install spacelanguage
 ```
 
+The default install includes pure-Python `starlette` and `uvicorn` so the
+browser debugger (`spacelang-opt-sp`) works out of the box. If you only want
+the zero-dependency CLI, VM, AOT, `spacelang.std`, and `@spacelang.jit` core,
+install with `--no-deps`:
+
+```bash
+python -m pip install --no-deps spacelanguage
+```
+
 For other Python implementations or platforms, pip builds from the source
 distribution; a C++20 compiler and CMake 3.18+ are then required.
 

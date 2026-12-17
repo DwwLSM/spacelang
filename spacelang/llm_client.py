@@ -543,6 +543,72 @@ def _open_response_with_fallback(
         raise LLMError("upstream_error", _redact_secrets(str(error), api_key=api_key)) from error
 
 
+def _extract_raw_socket(response: Any) -> Any:
+    """Best-effort extraction of the underlying socket from a urllib/http.client response."""
+    for candidate in (
+        getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None),
+        getattr(getattr(response, "fp", None), "_sock", None),
+        getattr(getattr(response, "raw", None), "_sock", None),
+        getattr(response, "_sock", None),
+    ):
+        if candidate is not None and hasattr(candidate, "shutdown"):
+            return candidate
+    return None
+
+
+class StreamCancelHandle:
+    """Thread-safe cancellation handle that unblocks a streaming upstream read.
+
+    Shuts down the raw socket (``SHUT_RDWR``) before closing the HTTP response
+    so a worker thread blocked in ``readline()`` / ``recv()`` wakes up
+    immediately on Windows as well as POSIX.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._response: Any = None
+        self._raw_sock: Any = None
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def attach(self, response: Any) -> None:
+        raw_sock = _extract_raw_socket(response)
+        with self._lock:
+            self._response = response
+            self._raw_sock = raw_sock
+            should_close = self._cancelled
+        if should_close:
+            self._close_targets(response, raw_sock)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            response = self._response
+            raw_sock = self._raw_sock
+        self._close_targets(response, raw_sock)
+
+    @staticmethod
+    def _close_targets(response: Any, raw_sock: Any) -> None:
+        if raw_sock is not None:
+            try:
+                raw_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+        if response is not None:
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def chat_stream(
     base_url: str,
     api_key: str,
@@ -556,12 +622,15 @@ def chat_stream(
     allow_truncation: bool = True,
     allow_private_ips: bool = True,
     bypass_proxy: bool = False,
+    cancel_handle: StreamCancelHandle | None = None,
 ) -> Iterator[tuple[str, Any]]:
     """Stream ``/chat/completions`` yielding ``("delta", text)`` and final ``("done", info)``.
 
     Opens the upstream HTTP response eagerly before returning the iterator so
     connection, auth, and HTTP 4xx/5xx errors surface before SSE headers are sent.
     """
+    if cancel_handle is not None and cancel_handle.cancelled:
+        return iter(())
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -578,6 +647,10 @@ def chat_stream(
         allow_private_ips=allow_private_ips,
         bypass_proxy=bypass_proxy,
     )
+    if cancel_handle is not None:
+        cancel_handle.attach(response)
+        if cancel_handle.cancelled:
+            return iter(())
 
     def _iterate() -> Iterator[tuple[str, Any]]:
         chunks: list[str] = []
@@ -608,9 +681,13 @@ def chat_stream(
                     yield ("delta", content)
             else:
                 while True:
+                    if cancel_handle is not None and cancel_handle.cancelled:
+                        return
                     if time.monotonic() > stream_deadline:
                         raise LLMError("upstream_error", "upstream stream exceeded wall-clock timeout")
                     raw_line = response.readline(_MAX_SSE_LINE_BYTES + 1)
+                    if cancel_handle is not None and cancel_handle.cancelled:
+                        return
                     if not raw_line:
                         break
                     if len(raw_line) > _MAX_SSE_LINE_BYTES:
@@ -647,13 +724,20 @@ def chat_stream(
                     if isinstance(text, str) and text:
                         chunks.append(text)
                         yield ("delta", text)
-        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as error:
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError) as error:
+            if cancel_handle is not None and cancel_handle.cancelled:
+                return
+            if isinstance(error, ValueError):
+                raise
             raise LLMError("upstream_error", _redact_secrets(str(error), api_key=api_key)) from error
         finally:
             try:
                 response.close()
             except Exception:  # noqa: BLE001
                 pass
+
+        if cancel_handle is not None and cancel_handle.cancelled:
+            return
 
         full_content = "".join(chunks)
         truncated = finish_reason == "length"
@@ -714,4 +798,11 @@ def test_connection(
     }
 
 
-__all__ = ["LLMError", "chat", "chat_stream", "test_connection", "DEFAULT_TIMEOUT"]
+__all__ = [
+    "LLMError",
+    "StreamCancelHandle",
+    "chat",
+    "chat_stream",
+    "test_connection",
+    "DEFAULT_TIMEOUT",
+]

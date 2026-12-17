@@ -1,36 +1,38 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import getpass
 import hashlib
-import html
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import hmac
+import html
 import ipaddress
 import json
+import mimetypes
 import os
 from pathlib import Path
 import posixpath
 import re
 import secrets
 import socket
-from socketserver import TCPServer
 import stat
 import subprocess
 import sys
 import tempfile
+from threading import Event, Lock, Thread, Timer
 import time
-from threading import BoundedSemaphore, Thread, Timer
+from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.parse import unquote, urlsplit
+from urllib.request import ProxyHandler, Request as UrllibRequest, build_opener
 import webbrowser
 
 from . import markdown_doc
 from ._locate import static_dir
 from .. import web_bridge
-from ..llm_client import LLMError
+from ..llm_client import LLMError, StreamCancelHandle
 from .llm_proxy import (
     HEADER_KEY,
     MODES,
@@ -58,12 +60,18 @@ _IGNORED_DIRECTORIES = {
     "spacelang_pkg",
     "venv",
 }
+_STATIC_MIME_OVERRIDES = {
+    ".js": "application/javascript",
+    ".mjs": "application/javascript",
+    ".wasm": "application/wasm",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+}
 _MAX_SOURCE_FILE_SIZE = 1024 * 1024
 _MAX_LLM_REQUEST = 64 * 1024
 _MAX_CHAT_REQUEST = 64 * 1024
 _MAX_CONCURRENT_REQUESTS = 64
-_MAX_DEFERRED_REJECTIONS = 256
-_REJECTION_LINGER_SECONDS = 0.05
 _LLM_STATUS = {
     "bad_config": 400,
     "bad_context": 400,
@@ -117,7 +125,6 @@ _FORWARDED_HEADERS = (
     "True-Client-IP",
     "Via",
 )
-_CONNECTION_TIMEOUT_SECONDS = 30.0
 _MAX_INCLUDE_PASSES = 2
 _BACK_LINK = '<a class="back-link" href="/editor">\u2190 Back to editor</a>'
 _NO_BACK_LINK = frozenset({"editor.html", "home.html"})
@@ -136,6 +143,58 @@ _DOCUMENT_MISSING = (
     "to bake a copy into the served static files.</p>"
 )
 _DOCUMENT_CACHE: tuple[tuple[str, int, int], tuple[str, str]] | None = None
+_PAGE_CACHE_LOCK = Lock()
+_PAGE_CACHE: dict[tuple[str, str], tuple[tuple[tuple[str, int, int], ...], str]] = {}
+
+_CSP_HTML = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' data: blob:; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+def _require_asgi_deps() -> dict[str, Any]:
+    """Lazily import ASGI runtime dependencies so core `--no-deps` installs stay zero-dep."""
+    try:
+        import anyio
+        from starlette.applications import Starlette
+        from starlette.background import BackgroundTask
+        from starlette.requests import Request
+        from starlette.responses import (
+            FileResponse,
+            JSONResponse,
+            PlainTextResponse,
+            Response,
+            StreamingResponse,
+        )
+        from starlette.routing import Route
+        import uvicorn
+    except ImportError as exc:
+        raise RuntimeError(
+            "OPT_SP server requires 'starlette' and 'uvicorn'. "
+            "Install them with: pip install starlette uvicorn"
+        ) from exc
+    return {
+        "anyio": anyio,
+        "Starlette": Starlette,
+        "BackgroundTask": BackgroundTask,
+        "Request": Request,
+        "FileResponse": FileResponse,
+        "JSONResponse": JSONResponse,
+        "PlainTextResponse": PlainTextResponse,
+        "Response": Response,
+        "StreamingResponse": StreamingResponse,
+        "Route": Route,
+        "uvicorn": uvicorn,
+    }
 
 
 def _document_path() -> Path | None:
@@ -168,8 +227,8 @@ def _render_documentation() -> tuple[str, str]:
     if path is None:
         return _DOCUMENT_MISSING, ""
     try:
-        stat = path.stat()
-        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
         if _DOCUMENT_CACHE is not None and _DOCUMENT_CACHE[0] == key:
             return _DOCUMENT_CACHE[1]
         source = path.read_text(encoding="utf-8")
@@ -182,19 +241,91 @@ def _render_documentation() -> tuple[str, str]:
     return rendered
 
 
-_CSP_HTML = (
-    "default-src 'self'; "
-    "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob:; "
-    "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; "
-    "font-src 'self' data:; "
-    "connect-src 'self' data: blob:; "
-    "worker-src 'self' blob:; "
-    "object-src 'none'; "
-    "base-uri 'none'; "
-    "form-action 'self'; "
-    "frame-ancestors 'none'"
-)
+def _read_partial_with_stat(
+    root: Path,
+    relative: str,
+    deps: list[tuple[str, int, int]],
+) -> str:
+    if not _PARTIAL_RE.fullmatch(relative):
+        return ""
+    resolved_root = root.resolve()
+    path = (root / relative).resolve()
+    if not path.is_relative_to(resolved_root) or not path.is_file():
+        return ""
+    try:
+        st = path.stat()
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    deps.append((str(path), st.st_mtime_ns, st.st_size))
+    return content
+
+
+def _load_page_template(root: Path, filename: str) -> str:
+    """Expand static HTML includes with mtime-based invalidation.
+
+    Leaves ``__OPT_SP_CONTROL_TOKEN__`` and ``{{doc_*}}`` placeholders intact
+    so per-request authorization tokens and dynamic docs never leak across
+    cached responses.
+    """
+    cache_key = (str(root), filename)
+    with _PAGE_CACHE_LOCK:
+        cached = _PAGE_CACHE.get(cache_key)
+    if cached is not None:
+        dep_stats, cached_text = cached
+        fresh = True
+        for dep_path, old_mtime_ns, old_size in dep_stats:
+            try:
+                st = os.stat(dep_path)
+            except OSError:
+                fresh = False
+                break
+            if st.st_mtime_ns != old_mtime_ns or st.st_size != old_size:
+                fresh = False
+                break
+        if fresh:
+            return cached_text
+
+    page_path = root / filename
+    st = page_path.stat()
+    deps: list[tuple[str, int, int]] = [(str(page_path), st.st_mtime_ns, st.st_size)]
+    text = page_path.read_text(encoding="utf-8")
+    # Includes first: {{back_link}} lives inside partials/app-header.html.
+    for _ in range(_MAX_INCLUDE_PASSES):
+        text, replaced = _INCLUDE_RE.subn(
+            lambda match: _read_partial_with_stat(root, match.group(1), deps),
+            text,
+        )
+        if not replaced:
+            break
+    back_link = "" if filename in _NO_BACK_LINK else _BACK_LINK
+    text = text.replace("{{back_link}}", back_link)
+    text = text.replace(
+        "{{page_title}}",
+        html.escape(_PAGE_TITLES.get(filename, _DEFAULT_PAGE_TITLE)),
+    )
+    dep_tuple = tuple(dict.fromkeys(deps))
+    with _PAGE_CACHE_LOCK:
+        _PAGE_CACHE[cache_key] = (dep_tuple, text)
+    return text
+
+
+def _render_page(
+    filename: str,
+    *,
+    stop_token: str | None,
+    direct_local: bool,
+) -> bytes:
+    """Render a controlled HTML page with per-request token injection."""
+    root = Path(static_dir())
+    text = _load_page_template(root, filename)
+    control_token = (stop_token or "") if direct_local else ""
+    text = text.replace("__OPT_SP_CONTROL_TOKEN__", control_token)
+    if filename in _DOCUMENTED_PAGES:
+        body, toc = _render_documentation()
+        doc_slots = {"{{doc_body}}": body, "{{doc_toc}}": toc}
+        text = _DOC_PLACEHOLDER_RE.sub(lambda match: doc_slots[match.group(0)], text)
+    return text.encode("utf-8")
 
 
 def _normalize_host_header(raw_host: str) -> tuple[str, int | None] | None:
@@ -219,741 +350,361 @@ def _path_has_disallowed_component(path: Path, root: Path) -> bool:
     return any(part.startswith(".") or part in _IGNORED_DIRECTORIES for part in rel.parts)
 
 
-class _QuietHandler(SimpleHTTPRequestHandler):
-    extensions_map = {
-        **SimpleHTTPRequestHandler.extensions_map,
-        ".js": "application/javascript",
-        ".mjs": "application/javascript",
-        ".wasm": "application/wasm",
-    }
+def _content_type_mime(headers: Any) -> str:
+    raw = headers.get("content-type") or ""
+    return raw.split(";", 1)[0].strip().lower()
 
-    def __init__(
-        self,
-        *args,
-        project_root: Path,
-        project_files_enabled: bool,
-        stop_token: str | None,
-        allowed_hosts: frozenset[str] = frozenset(),
-        proxy_hosts: frozenset[str] = frozenset(),
-        llm_config: "LLMConfig | dict | None" = None,
-        llm_bucket: TokenBucket | None = None,
-        llm_gate: Gate | None = None,
-        sync_gate: Gate | None = None,
-        chat_gate: Gate | None = None,
-        **kwargs,
-    ):
-        self.project_root = project_root
-        self.project_files_enabled = project_files_enabled
-        self.stop_token = stop_token
-        self.allowed_hosts = allowed_hosts
-        self.proxy_hosts = proxy_hosts
-        self.llm_config = llm_config
-        self.llm_bucket = llm_bucket or TokenBucket()
-        self.sync_gate = sync_gate or llm_gate or Gate()
-        self.chat_gate = chat_gate or Gate()
-        self.llm_gate = self.sync_gate
-        self._csp_sent = False
-        super().__init__(*args, **kwargs)
 
-    def setup(self) -> None:
-        self.timeout = _CONNECTION_TIMEOUT_SECONDS
-        super().setup()
+def _guess_static_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in _STATIC_MIME_OVERRIDES:
+        return _STATIC_MIME_OVERRIDES[ext]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
 
-    def log_message(self, format: str, *args) -> None:
-        if os.environ.get("SPACELANG_OPT_SP_VERBOSE") == "1":
-            super().log_message(format, *args)
 
-    def end_headers(self) -> None:
-        # ES module imports carry no cache-busting query, so a stale js/ or css/
-        # file would survive a version bump on the page itself. Revalidate them
-        # on every load instead (Last-Modified makes it a cheap 304).
-        req_path = urlsplit(self.path).path
-        if req_path.startswith(("/js/", "/css/", "/wasm/")):
-            self.send_header("Cache-Control", "no-cache")
-        if not self._csp_sent and req_path.lower().endswith((".html", ".htm")):
-            self.send_header("Content-Security-Policy", _CSP_HTML)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "same-origin")
-        self._csp_sent = False
-        super().end_headers()
+def _header_values(scope: dict[str, Any], name_lower: bytes) -> list[str]:
+    return [
+        value.decode("latin-1")
+        for key, value in (scope.get("headers") or ())
+        if key == name_lower
+    ]
 
-    def _is_direct_local_request(self) -> bool:
-        """True only for direct loopback clients (not reverse-proxied requests)."""
-        if not is_loopback(self.client_address[0]):
+
+def _first_header(scope: dict[str, Any], name_lower: bytes) -> str:
+    for key, value in scope.get("headers") or ():
+        if key == name_lower:
+            return value.decode("latin-1")
+    return ""
+
+
+def _client_host_from_scope(scope: dict[str, Any]) -> str:
+    client = scope.get("client")
+    if not client:
+        return ""
+    return str(client[0])
+
+
+def _is_direct_local_scope(scope: dict[str, Any], ctx: _RuntimeContext) -> bool:
+    """True only for direct loopback clients (not reverse-proxied requests)."""
+    if not is_loopback(_client_host_from_scope(scope)):
+        return False
+    for header in _FORWARDED_HEADERS:
+        if _first_header(scope, header.lower().encode("ascii")):
             return False
-        for header in _FORWARDED_HEADERS:
-            if self.headers.get(header):
-                return False
-        host_info = _normalize_host_header(self.headers.get("Host", ""))
-        if host_info is None:
-            return False
-        hostname, _port = host_info
-        return (hostname == "localhost" or is_loopback(hostname)) and hostname not in self.proxy_hosts
+    host_info = _normalize_host_header(_first_header(scope, b"host"))
+    if host_info is None:
+        return False
+    hostname, _port = host_info
+    return (hostname == "localhost" or is_loopback(hostname)) and hostname not in ctx.proxy_hosts
 
-    def _resolve_request_llm_config(self, *, redact_private_base_url: bool = False) -> LLMConfig:
-        direct_local = self._is_direct_local_request()
+
+def _same_origin_error(scope: dict[str, Any], ctx: _RuntimeContext) -> str | None:
+    sec_fetch_site = _first_header(scope, b"sec-fetch-site").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        return "Cross-site requests are disallowed."
+    origin = _first_header(scope, b"origin").strip()
+    if origin:
+        try:
+            parsed_origin = urlsplit(origin)
+            origin_port = parsed_origin.port
+        except ValueError:
+            return "Invalid Origin header."
+        origin_host = (parsed_origin.hostname or "").lower()
+        host_info = _normalize_host_header(_first_header(scope, b"host"))
+        if (
+            parsed_origin.scheme.lower() not in ("http", "https")
+            or not origin_host
+            or host_info is None
+        ):
+            return "Cross-origin requests are disallowed."
+        req_host, req_port = host_info
+        origin_scheme = parsed_origin.scheme.lower()
+        default_origin_port = 443 if origin_scheme == "https" else 80
+        eff_origin_port = origin_port or default_origin_port
+        if req_host == "localhost" or is_loopback(req_host) or req_host not in ctx.proxy_hosts:
+            eff_req_port = req_port or ctx.server_port
+        else:
+            eff_req_port = req_port or default_origin_port
+        if origin_host != req_host or eff_origin_port != eff_req_port:
+            return "Cross-origin requests are disallowed."
+    return None
+
+
+@dataclass
+class _RuntimeContext:
+    project_root: Path
+    project_files_enabled: bool
+    stop_token: str | None
+    allowed_hosts: frozenset[str]
+    proxy_hosts: frozenset[str]
+    llm_config: LLMConfig | dict[str, Any] | None
+    llm_bucket: TokenBucket
+    sync_gate: Gate
+    chat_gate: Gate
+    server_port: int
+    max_concurrent_requests: int = _MAX_CONCURRENT_REQUESTS
+    active_requests: int = 0
+    uvicorn_server: Any = None
+
+
+async def _send_raw_json(
+    send: Any,
+    status: int,
+    payload: dict[str, Any],
+    *,
+    close_connection: bool = False,
+) -> None:
+    body = json.dumps(payload).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        (b"cache-control", b"no-store"),
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"referrer-policy", b"same-origin"),
+    ]
+    if close_connection:
+        headers.append((b"connection", b"close"))
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _ConcurrencyLimitMiddleware:
+    """Pure ASGI concurrency guard returning 503 immediately when saturated."""
+
+    def __init__(self, app: Any, ctx: _RuntimeContext) -> None:
+        self.app = app
+        self.ctx = ctx
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        if self.ctx.active_requests >= self.ctx.max_concurrent_requests:
+            await _send_raw_json(
+                send,
+                503,
+                {"ok": False, "error": "server_overloaded"},
+                close_connection=True,
+            )
+            return
+        self.ctx.active_requests += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.ctx.active_requests = max(0, self.ctx.active_requests - 1)
+
+
+class _SecurityMiddleware:
+    """Pure ASGI host, framing, Same-Origin, and security-header middleware."""
+
+    def __init__(self, app: Any, ctx: _RuntimeContext) -> None:
+        self.app = app
+        self.ctx = ctx
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if _header_values(scope, b"transfer-encoding"):
+            await _send_raw_json(
+                send,
+                400,
+                {"error": "Transfer-Encoding is not supported."},
+                close_connection=True,
+            )
+            return
+        if len(_header_values(scope, b"content-length")) > 1:
+            await _send_raw_json(
+                send,
+                400,
+                {"error": "Duplicate Content-Length header."},
+                close_connection=True,
+            )
+            return
+        host_values = _header_values(scope, b"host")
+        if len(host_values) > 1:
+            await _send_raw_json(
+                send,
+                400,
+                {"error": "Duplicate Host header."},
+                close_connection=True,
+            )
+            return
+        raw_host = host_values[0] if host_values else ""
+        parsed_host = _normalize_host_header(raw_host)
+        if parsed_host is None:
+            await _send_raw_json(send, 403, {"error": "Invalid or missing Host header."})
+            return
+        hostname, _port = parsed_host
+        if not (
+            hostname == "localhost"
+            or is_loopback(hostname)
+            or hostname in self.ctx.allowed_hosts
+        ):
+            await _send_raw_json(send, 403, {"error": f"Host {hostname!r} is not allowed."})
+            return
+
+        method = (scope.get("method") or "GET").upper()
+        req_path = scope.get("path") or "/"
+        needs_same_origin = method == "POST" or req_path.startswith(("/api/", "/__opt_sp/"))
+        if needs_same_origin:
+            origin_err = _same_origin_error(scope, self.ctx)
+            if origin_err is not None:
+                await _send_raw_json(send, 403, {"error": origin_err})
+                return
+
+        # Match prior handler behavior: HEAD on /api/* or /__opt_sp/* returns 405.
+        if method == "HEAD" and req_path.startswith(("/api/", "/__opt_sp/")):
+            await send({
+                "type": "http.response.start",
+                "status": 405,
+                "headers": [
+                    (b"content-length", b"0"),
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"same-origin"),
+                ],
+            })
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def send_with_security_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or ())
+                existing = {k.lower() for k, _ in headers}
+                if req_path.startswith(("/js/", "/css/", "/wasm/")) and b"cache-control" not in existing:
+                    headers.append((b"cache-control", b"no-cache"))
+                    existing.add(b"cache-control")
+                content_type = ""
+                for k, v in headers:
+                    if k.lower() == b"content-type":
+                        content_type = v.decode("latin-1").lower()
+                        break
+                if (
+                    b"content-security-policy" not in existing
+                    and (
+                        content_type.startswith("text/html")
+                        or req_path.lower().endswith((".html", ".htm"))
+                    )
+                ):
+                    headers.append((b"content-security-policy", _CSP_HTML.encode("ascii")))
+                if b"x-content-type-options" not in existing:
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                if b"x-frame-options" not in existing:
+                    headers.append((b"x-frame-options", b"DENY"))
+                if b"referrer-policy" not in existing:
+                    headers.append((b"referrer-policy", b"same-origin"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
+def _create_asgi_app(
+    ctx: _RuntimeContext,
+    *,
+    ready_file: Path | None = None,
+    started_event: Event | None = None,
+) -> Any:
+    deps = _require_asgi_deps()
+    anyio = deps["anyio"]
+    Starlette = deps["Starlette"]
+    BackgroundTask = deps["BackgroundTask"]
+    Request = deps["Request"]
+    FileResponse = deps["FileResponse"]
+    JSONResponse = deps["JSONResponse"]
+    PlainTextResponse = deps["PlainTextResponse"]
+    Response = deps["Response"]
+    StreamingResponse = deps["StreamingResponse"]
+    Route = deps["Route"]
+
+    def json_resp(
+        payload: dict[str, Any],
+        status_code: int = 200,
+        *,
+        close_connection: bool = False,
+    ) -> Any:
+        headers = {"Cache-Control": "no-store"}
+        if close_connection:
+            headers["Connection"] = "close"
+        return JSONResponse(payload, status_code=status_code, headers=headers)
+
+    def local_only_error(request: Any) -> Any | None:
+        if is_loopback(_client_host_from_scope(request.scope)):
+            return None
+        return json_resp({"error": "This endpoint is only available locally."}, 403)
+
+    def authorized_control(request: Any) -> bool:
+        if not _is_direct_local_scope(request.scope, ctx):
+            return False
+        auth = request.headers.get("authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        provided_token = auth[len("Bearer "):]
+        return ctx.stop_token is not None and hmac.compare_digest(provided_token, ctx.stop_token)
+
+    def project_files_allowed(request: Any) -> bool:
+        return ctx.project_files_enabled and _is_direct_local_scope(request.scope, ctx)
+
+    def resolve_request_llm(request: Any, *, redact_private_base_url: bool = False) -> LLMConfig:
+        direct_local = _is_direct_local_scope(request.scope, ctx)
         return resolve_config(
-            self.llm_config,
-            self.headers,
+            ctx.llm_config,
+            request.headers,
             allow_host_key=direct_local,
             allow_private_custom_urls=direct_local,
             redact_private_base_url=redact_private_base_url and not direct_local,
         )
 
-    def _reject_too_large(self, payload: dict) -> None:
-        self.close_connection = True
-        self._send_json(413, payload)
-        try:
-            self.wfile.flush()
-        except OSError:
-            pass
-        sock = getattr(self, "connection", None)
-        if sock is not None:
-            prev_timeout = None
-            try:
-                sock.shutdown(socket.SHUT_WR)
-                prev_timeout = sock.gettimeout()
-                sock.settimeout(0.05)
-                drained = 0
-                deadline = time.monotonic() + 0.15
-                while drained < 262_144 and time.monotonic() < deadline:
-                    chunk = sock.recv(8192)
-                    if not chunk:
-                        break
-                    drained += len(chunk)
-            except OSError:
-                pass
-            finally:
-                try:
-                    sock.settimeout(prev_timeout)
-                except OSError:
-                    pass
-
-    def list_directory(self, path: str | os.PathLike[str]):
-        del path
-        self.send_error(403, "Directory listing is disabled.")
-        return None
-
-    def _check_static_request(self, raw_path: str) -> bool:
-        decoded = unquote(raw_path)
-        if "\0" in decoded:
-            self.send_error(400)
-            return False
-        norm = posixpath.normpath(decoded.replace("\\", "/"))
-        parts = [part for part in norm.split("/") if part and part != "."]
-        if any(part.casefold() == "partials" for part in parts):
-            self.send_error(404)
-            return False
-        try:
-            static_root = Path(self.directory).resolve()
-            candidate = Path(self.translate_path(self.path))
-            rel = candidate.relative_to(Path(self.directory))
-        except (OSError, ValueError):
-            self.send_error(403)
-            return False
-        walk = static_root
-        try:
-            for part in rel.parts:
-                walk = walk / part
-                if walk.is_symlink():
-                    self.send_error(403)
-                    return False
-            resolved = candidate.resolve(strict=False)
-        except (OSError, ValueError):
-            self.send_error(403)
-            return False
-        if not resolved.is_relative_to(static_root):
-            self.send_error(403)
-            return False
-        return True
-
-    def _check_host(self) -> bool:
-        if self.headers.get_all("Transfer-Encoding"):
-            self.close_connection = True
-            self._send_json(400, {"error": "Transfer-Encoding is not supported."})
-            return False
-        cl_headers = self.headers.get_all("Content-Length") or []
-        if len(cl_headers) > 1:
-            self.close_connection = True
-            self._send_json(400, {"error": "Duplicate Content-Length header."})
-            return False
-        host_headers = self.headers.get_all("Host") or []
-        if len(host_headers) > 1:
-            self.close_connection = True
-            self._send_json(400, {"error": "Duplicate Host header."})
-            return False
-        raw_host = host_headers[0] if host_headers else ""
-        parsed = _normalize_host_header(raw_host)
-        if parsed is None:
-            self._send_json(403, {"error": "Invalid or missing Host header."})
-            return False
-        hostname, _port = parsed
-        if hostname == "localhost" or is_loopback(hostname) or hostname in self.allowed_hosts:
-            return True
-        self._send_json(403, {"error": f"Host {hostname!r} is not allowed."})
-        return False
-
-    def _check_same_origin(self) -> bool:
-        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
-            self._send_json(403, {"error": "Cross-site requests are disallowed."})
-            return False
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin:
-            try:
-                parsed_origin = urlsplit(origin)
-                origin_port = parsed_origin.port
-            except ValueError:
-                self._send_json(403, {"error": "Invalid Origin header."})
-                return False
-            origin_host = (parsed_origin.hostname or "").lower()
-            host_info = _normalize_host_header(self.headers.get("Host", ""))
-            if (
-                parsed_origin.scheme.lower() not in ("http", "https")
-                or not origin_host
-                or host_info is None
-            ):
-                self._send_json(403, {"error": "Cross-origin requests are disallowed."})
-                return False
-            req_host, req_port = host_info
-            origin_scheme = parsed_origin.scheme.lower()
-            default_origin_port = 443 if origin_scheme == "https" else 80
-            eff_origin_port = origin_port or default_origin_port
-            if req_host == "localhost" or is_loopback(req_host) or req_host not in self.proxy_hosts:
-                eff_req_port = req_port or self.server.server_address[1]
-            else:
-                eff_req_port = req_port or default_origin_port
-            if origin_host != req_host or eff_origin_port != eff_req_port:
-                self._send_json(403, {"error": "Cross-origin requests are disallowed."})
-                return False
-        return True
-
-    def do_HEAD(self) -> None:
-        if not self._check_host():
-            return
-        request = urlsplit(self.path)
-        if request.path.startswith(("/api/", "/__opt_sp/")):
-            if not self._check_same_origin():
-                return
-            self.send_error(405)
-            return
-        if request.path in _PAGES:
-            self._send_controlled_page(_PAGES[request.path], head_only=True)
-            return
-        if not self._check_static_request(request.path):
-            return
-        super().do_HEAD()
-
-    def do_GET(self) -> None:
-        if not self._check_host():
-            return
-        request = urlsplit(self.path)
-        if request.path.startswith(("/api/", "/__opt_sp/")) and not self._check_same_origin():
-            return
-        if request.path == "/__opt_sp/status":
-            self._send_status()
-        elif request.path == "/__opt_sp/health":
-            self._send_health()
-        elif request.path in _PAGES:
-            self._send_controlled_page(_PAGES[request.path])
-        elif request.path == "/api/files":
-            self._send_project_files()
-        elif request.path == "/api/file":
-            self._send_project_file(parse_qs(request.query).get("path", [""])[0])
-        elif request.path == "/api/llm-status":
-            self._send_llm_status()
-        else:
-            if not self._check_static_request(request.path):
-                return
-            super().do_GET()
-
-    def _send_controlled_page(self, filename: str, *, head_only: bool = False) -> None:
-        try:
-            body = self._render_page(filename)
-        except OSError:
-            self.send_error(404)
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", _CSP_HTML)
-        self._csp_sent = True
-        self.end_headers()
-        if not head_only:
-            self.wfile.write(body)
-
-    def _render_page(self, filename: str) -> bytes:
-        """Expand partial includes, then substitute per-page placeholders."""
-        root = Path(static_dir())
-        text = (root / filename).read_text(encoding="utf-8")
-        # Includes first: {{back_link}} lives inside partials/app-header.html.
-        for _ in range(_MAX_INCLUDE_PASSES):
-            text, replaced = _INCLUDE_RE.subn(
-                lambda match: self._read_partial(root, match.group(1)),
-                text,
-            )
-            if not replaced:
-                break
-        back_link = "" if filename in _NO_BACK_LINK else _BACK_LINK
-        text = text.replace("{{back_link}}", back_link)
-        text = text.replace(
-            "{{page_title}}",
-            html.escape(_PAGE_TITLES.get(filename, _DEFAULT_PAGE_TITLE)),
-        )
-        control_token = (
-            (self.stop_token or "") if self._is_direct_local_request() else ""
-        )
-        text = text.replace("__OPT_SP_CONTROL_TOKEN__", control_token)
-        if filename in _DOCUMENTED_PAGES:
-            body, toc = _render_documentation()
-            doc_slots = {"{{doc_body}}": body, "{{doc_toc}}": toc}
-            text = _DOC_PLACEHOLDER_RE.sub(lambda match: doc_slots[match.group(0)], text)
-        return text.encode("utf-8")
-
-    @staticmethod
-    def _read_partial(root: Path, relative: str) -> str:
-        if not _PARTIAL_RE.fullmatch(relative):
-            return ""
-        path = (root / relative).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
-            return ""
-        try:
-            return path.read_text(encoding="utf-8")
-        except OSError:
-            return ""
-
-    def do_POST(self) -> None:
-        if not self._check_host():
-            return
-        if not self._check_same_origin():
-            return
-        request_path = urlsplit(self.path).path
-        if request_path == "/api/file":
-            self._overwrite_project_file()
-            return
-        if request_path == "/api/file/new":
-            self._create_project_file()
-            return
-        if request_path == "/api/chat":
-            self._chat()
-            return
-        if request_path == "/api/chat-stream":
-            self._chat_stream()
-            return
-        if request_path == "/api/llm-test":
-            self._llm_test()
-            return
-        if request_path == "/api/refine-py":
-            self._refine_py()
-            return
-        if request_path == "/api/compile-py":
-            self._compile_py()
-            return
-        if request_path != "/__opt_sp/stop":
-            self.send_error(404)
-            return
-        if not self._authorized_control_request():
-            self._send_json(403, {"error": "Server control is not authorized."})
-            return
-
-        self._send_json(202, {"message": "OPT_SP server is stopping."})
-        Thread(target=self._stop_server, daemon=True).start()
-
-    def _stop_server(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-
-    def _authorized_control_request(self) -> bool:
-        if not self._is_direct_local_request():
-            return False
-        auth = self.headers.get("Authorization", "")
-        if not auth.startswith("Bearer "):
-            return False
-        provided_token = auth[len("Bearer "):]
-        return (
-            self.stop_token is not None
-            and hmac.compare_digest(provided_token, self.stop_token)
-        )
-
-    def _send_status(self) -> None:
-        if not self._authorized_control_request():
-            self._send_json(403, {"error": "Server control is not authorized."})
-            return
-        self._send_json(200, {
-            "pid": os.getpid(),
-            "port": self.server.server_address[1],
-        })
-
-    def _send_health(self) -> None:
-        if not self._is_direct_local_request():
-            self._send_json(403, {"error": "Health information is only available locally."})
-            return
-
-        root = Path(static_dir())
-        checks = {
-            "pyodide_js": (root / "pyodide" / "pyodide.js").is_file(),
-            "python_stdlib": (root / "pyodide" / "python_stdlib.zip").is_file(),
-            "spacelang_pkg": (root / "spacelang_pkg" / "manifest.json").is_file(),
-            "studio_page": (root / "studio.html").is_file(),
-        }
-        wasm_vm = (
-            (root / "wasm" / "spacelang_vm.mjs").is_file()
-            and (root / "wasm" / "spacelang_vm.wasm").is_file()
-        )
-        ok = all(checks.values())
-        self._send_json(200, {
-            "ok": ok,
-            "checks": checks,
-            "wasm_vm": wasm_vm,
-            "hint": None if ok else "Run: python tools/build_static.py",
-        })
-
-    def _compile_py(self) -> None:
-        """Compile Python source to `.spasm` and `.sp` locally without executing user code."""
-        if not self._is_direct_local_request():
-            self._send_json(403, {"ok": False, "texts": {}, "error": "local_only"})
-            return
-        if self.headers.get_content_type() != "application/json":
-            self._send_json(415, {"ok": False, "texts": {}, "error": "expected_json"})
-            return
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            self._send_json(400, {"ok": False, "texts": {}, "error": "bad_request_size"})
-            return
-        if length < 0 or length > _MAX_SOURCE_FILE_SIZE + 8192:
-            self._reject_too_large({"ok": False, "texts": {}, "error": "input_too_large"})
-            return
-        try:
-            body = self.rfile.read(length)
-        except OSError:
-            return
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except (UnicodeError, json.JSONDecodeError):
-            self._send_json(400, {"ok": False, "texts": {}, "error": "invalid_json"})
-            return
-        if not isinstance(payload, dict):
-            self._send_json(400, {"ok": False, "texts": {}, "error": "invalid_json"})
-            return
-        extra = set(payload) - {"source"}
-        if extra:
-            self._send_json(400, {
-                "ok": False,
-                "texts": {},
-                "error": f"unsupported fields: {', '.join(sorted(extra))}",
-            })
-            return
-        source = payload.get("source")
-        if not isinstance(source, str):
-            self._send_json(400, {"ok": False, "texts": {}, "error": "source must be a string"})
-            return
-        try:
-            encoded = source.encode("utf-8")
-        except UnicodeError:
-            self._send_json(400, {"ok": False, "texts": {}, "error": "source must be valid UTF-8"})
-            return
-        if len(encoded) > _MAX_SOURCE_FILE_SIZE:
-            self._send_json(413, {"ok": False, "texts": {}, "error": "input_too_large"})
-            return
-        self._send_json(200, web_bridge.convert(source, "py"))
-
-    def _local_only(self) -> bool:
-        if is_loopback(self.client_address[0]):
-            return True
-        self._send_json(403, {"error": "This endpoint is only available locally."})
-        return False
-
-    def _send_llm_status(self) -> None:
-        if not self._local_only():
-            return
-        direct_local = self._is_direct_local_request()
-        try:
-            config = self._resolve_request_llm_config(redact_private_base_url=not direct_local)
-        except LLMError as error:
-            self._send_json(400, {"ok": False, "error": error.code, "message": error.message})
-            return
-        if direct_local:
-            supplied_key = self.headers.get(HEADER_KEY)
-            override = "header" if supplied_key and config.api_key == supplied_key else None
-            self._send_json(200, llm_status(config, self.llm_config, key_source_override=override))
-        else:
-            ks = "header" if config.api_key else "none"
-            self._send_json(200, llm_status(config, None, key_source_override=ks))
-
-    def _refine_py(self) -> None:
-        """Ask the model for a new Python mirror, then verify it locally."""
-        if not self._local_only():
-            return
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            self._send_json(400, {"ok": False, "error": "bad_request_size"})
-            return
-        if length < 0 or length > _MAX_LLM_REQUEST:
-            self._reject_too_large({"ok": False, "error": "input_too_large"})
-            return
-        try:
-            body = self.rfile.read(length)
-        except OSError:
-            return
-        if self.headers.get_content_type() != "application/json":
-            self._send_json(415, {"ok": False, "error": "expected_json"})
-            return
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except (UnicodeError, json.JSONDecodeError):
-            self._send_json(400, {"ok": False, "error": "invalid_json"})
-            return
-        if not isinstance(payload, dict):
-            self._send_json(400, {"ok": False, "error": "invalid_json"})
-            return
-        if "sp" in payload:
-            self._send_json(400, {
-                "ok": False,
-                "error": "sp_not_allowed",
-                "message": "The encoded program is never sent to the model.",
-            })
-            return
-        extra = set(payload) - {"py", "spasm", "src_kind", "verify_mode"}
-        if extra:
-            self._send_json(400, {
-                "ok": False,
-                "error": "unknown_field",
-                "message": f"unsupported fields: {', '.join(sorted(extra))}",
-            })
-            return
-        py_src = payload.get("py")
-        spasm_src = payload.get("spasm")
-        verify_mode = payload.get("verify_mode")
-        if verify_mode is not None and verify_mode not in VERIFY_MODES:
-            self._send_json(400, {
-                "ok": False,
-                "error": "bad_config",
-                "message": f"verify_mode must be one of: {', '.join(VERIFY_MODES)}",
-            })
-            return
-        if not isinstance(py_src, str) or not isinstance(spasm_src, str):
-            self._send_json(400, {"ok": False, "error": "py_and_spasm_required"})
-            return
-
-        try:
-            config = self._resolve_request_llm_config()
-            result = refine_py(
-                config,
-                py_src,
-                spasm_src,
-                bucket=self.llm_bucket,
-                gate=self.sync_gate,
-                verify_mode=verify_mode,
-            )
-        except LLMError as error:
-            body = {"ok": False, "error": error.code}
-            if error.message:
-                body["message"] = error.message
-            if error.retry_after is not None:
-                body["retry_after"] = error.retry_after
-            body.update(error.details)
-            self._send_json(_LLM_STATUS.get(error.code, 502), body)
-            return
-        self._send_json(200, result)
-
-    def _send_llm_error(self, error: LLMError) -> None:
-        detail: dict = {"ok": False, "error": error.code}
+    def llm_error_resp(error: LLMError) -> Any:
+        detail: dict[str, Any] = {"ok": False, "error": error.code}
         if error.message:
             detail["message"] = error.message
         if error.retry_after is not None:
             detail["retry_after"] = error.retry_after
         detail.update(error.details)
-        self._send_json(_LLM_STATUS.get(error.code, 502), detail)
+        return json_resp(detail, _LLM_STATUS.get(error.code, 502))
 
-    def _read_chat_payload(self) -> dict | None:
-        if not self._local_only():
-            return None
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            self._send_json(400, {"ok": False, "error": "bad_request_size"})
-            return None
-        if length < 0 or length > _MAX_CHAT_REQUEST:
-            self._reject_too_large({"ok": False, "error": "input_too_large"})
-            return None
-        try:
-            body = self.rfile.read(length)
-        except OSError:
-            return None
-        if self.headers.get_content_type() != "application/json":
-            self._send_json(415, {"ok": False, "error": "expected_json"})
-            return None
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except (UnicodeError, json.JSONDecodeError):
-            self._send_json(400, {"ok": False, "error": "invalid_json"})
-            return None
-        if not isinstance(payload, dict):
-            self._send_json(400, {"ok": False, "error": "invalid_json"})
-            return None
-        extra = set(payload) - {"messages", "page", "context"}
-        if extra:
-            self._send_json(400, {
-                "ok": False,
-                "error": "unknown_field",
-                "message": f"unsupported fields: {', '.join(sorted(extra))}",
-            })
-            return None
-        return payload
-
-    def _write_sse(self, event: str, data: object) -> None:
-        payload = json.dumps(data, ensure_ascii=False)
-        frame = f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
-        self.wfile.write(frame)
-        self.wfile.flush()
-
-    def _chat(self) -> None:
-        """One assistant turn; the system prompt is chosen from ``page``."""
-        payload = self._read_chat_payload()
-        if payload is None:
-            return
-        try:
-            config = self._resolve_request_llm_config()
-            result = chat_reply(
-                config,
-                payload.get("page"),
-                payload.get("messages"),
-                context=payload.get("context"),
-                bucket=self.llm_bucket,
-                gate=self.chat_gate,
-            )
-        except LLMError as error:
-            self._send_llm_error(error)
-            return
-        self._send_json(200, result)
-
-    def _chat_stream(self) -> None:
-        """Streaming SSE variant of ``/api/chat`` with clean abort handling."""
-        payload = self._read_chat_payload()
-        if payload is None:
-            return
-        stream = None
-        try:
-            config = self._resolve_request_llm_config()
-            stream = chat_reply_stream(
-                config,
-                payload.get("page"),
-                payload.get("messages"),
-                context=payload.get("context"),
-                bucket=self.llm_bucket,
-                gate=self.chat_gate,
-            )
-            first = next(stream)
-        except LLMError as error:
-            if stream is not None:
-                stream.close()
-            self._send_llm_error(error)
-            return
-        except StopIteration:
-            if stream is not None:
-                stream.close()
-            self._send_json(502, {"ok": False, "error": "empty_completion"})
-            return
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        try:
-            if first[0] == "delta":
-                self._write_sse("delta", {"text": first[1]})
-            elif first[0] == "done":
-                self._write_sse("done", first[1])
-            for event_name, event_data in stream:
-                if event_name == "delta":
-                    self._write_sse("delta", {"text": event_data})
-                elif event_name == "done":
-                    self._write_sse("done", event_data)
-        except LLMError as error:
-            try:
-                self._write_sse("error", {
-                    "ok": False,
-                    "error": error.code,
-                    "message": error.message,
-                })
-            except OSError:
-                pass
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-            pass
-        except Exception as error:
-            try:
-                self._write_sse("error", {
-                    "ok": False,
-                    "error": "upstream_error",
-                    "message": str(error) or type(error).__name__,
-                })
-            except OSError:
-                pass
-        finally:
-            stream.close()
-
-    def _llm_test(self) -> None:
-        """Test configured endpoint, API key, and model connectivity."""
-        if not self._local_only():
-            return
-        if self.headers.get_content_type() != "application/json":
-            self._send_json(415, {"ok": False, "error": "expected_json"})
-            return
-        raw_cl = self.headers.get("Content-Length")
+    async def read_body_bounded(
+        request: Any,
+        *,
+        max_bytes: int,
+        allow_empty: bool = False,
+        bad_size_payload: dict[str, Any],
+        too_large_payload: dict[str, Any],
+    ) -> tuple[bytes | None, Any | None]:
+        raw_cl = request.headers.get("content-length")
         if raw_cl is None:
-            length = 0
+            if not allow_empty:
+                return None, json_resp(bad_size_payload, 400)
+            expected_len = 0
         else:
             try:
-                length = int(raw_cl)
+                expected_len = int(raw_cl)
             except ValueError:
-                self._send_json(400, {"ok": False, "error": "bad_request_size"})
-                return
-        if length < 0 or length > _MAX_LLM_REQUEST:
-            self._reject_too_large({"ok": False, "error": "input_too_large"})
-            return
-        if length > 0:
-            try:
-                self.rfile.read(length)
-            except OSError:
-                return
-        try:
-            config = self._resolve_request_llm_config()
-            result = test_llm_connection(
-                config,
-                bucket=self.llm_bucket,
-                gate=self.chat_gate,
-            )
-        except LLMError as error:
-            self._send_llm_error(error)
-            return
-        self._send_json(200, result)
+                return None, json_resp(bad_size_payload, 400)
+        if expected_len < 0 or expected_len > max_bytes:
+            return None, json_resp(too_large_payload, 413, close_connection=True)
+        if expected_len == 0 and allow_empty:
+            return b"", None
 
-    def _send_json(self, status: int, payload: dict) -> None:
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                return None, json_resp(too_large_payload, 413, close_connection=True)
+            chunks.append(chunk)
+        return b"".join(chunks), None
 
-    def _project_files_allowed(self) -> bool:
-        if self.project_files_enabled and self._is_direct_local_request():
-            return True
-        self._send_json(403, {"error": "Project file browsing is disabled."})
-        return False
-
-    def _send_project_files(self) -> None:
-        if not self._project_files_allowed():
-            return
-
+    def _list_project_files_sync() -> dict[str, Any]:
         files = []
-        for directory, subdirectories, filenames in os.walk(self.project_root):
+        for directory, subdirectories, filenames in os.walk(ctx.project_root):
             subdirectories[:] = sorted(
                 name
                 for name in subdirectories
@@ -969,103 +720,76 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                     continue
                 try:
                     resolved = path.resolve(strict=True)
-                    if not resolved.is_relative_to(self.project_root):
+                    if not resolved.is_relative_to(ctx.project_root):
                         continue
                     if resolved.stat().st_size > _MAX_SOURCE_FILE_SIZE:
                         continue
                 except OSError:
                     continue
                 files.append({
-                    "path": path.relative_to(self.project_root).as_posix(),
+                    "path": path.relative_to(ctx.project_root).as_posix(),
                     "mode": mode,
                 })
-
         files.sort(key=lambda item: (item["path"].casefold(), item["path"]))
-        self._send_json(200, {
-            "root": self.project_root.name or str(self.project_root),
+        return {
+            "root": ctx.project_root.name or str(ctx.project_root),
             "files": files,
-        })
+        }
 
-    def _send_project_file(self, relative_path: str) -> None:
-        if not self._project_files_allowed():
-            return
+    def _read_project_file_sync(relative_path: str) -> tuple[int, dict[str, Any]]:
         if not relative_path or "\\" in relative_path or "\0" in relative_path:
-            self._send_json(400, {"error": "Invalid project file path."})
-            return
-
-        candidate = self.project_root / relative_path
+            return 400, {"error": "Invalid project file path."}
+        candidate = ctx.project_root / relative_path
         try:
             path = candidate.resolve(strict=True)
-            if not path.is_relative_to(self.project_root) or not path.is_file():
-                self._send_json(404, {"error": "Project file not found."})
-                return
-            if _path_has_disallowed_component(path, self.project_root):
-                self._send_json(403, {"error": "Access to hidden or ignored directories is disallowed."})
-                return
+            if not path.is_relative_to(ctx.project_root) or not path.is_file():
+                return 404, {"error": "Project file not found."}
+            if _path_has_disallowed_component(path, ctx.project_root):
+                return 403, {"error": "Access to hidden or ignored directories is disallowed."}
             mode = _SOURCE_MODES.get(path.suffix.lower())
             if mode is None:
-                self._send_json(415, {"error": "Unsupported project file type."})
-                return
+                return 415, {"error": "Unsupported project file type."}
             if path.stat().st_size > _MAX_SOURCE_FILE_SIZE:
-                self._send_json(413, {"error": "Project file is larger than 1 MiB."})
-                return
+                return 413, {"error": "Project file is larger than 1 MiB."}
             code = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            self._send_json(404, {"error": "Project file not found."})
-            return
+            return 404, {"error": "Project file not found."}
         except (OSError, UnicodeError, ValueError):
-            self._send_json(400, {"error": "Could not read the project file as UTF-8 text."})
-            return
-
-        self._send_json(200, {
-            "path": path.relative_to(self.project_root).as_posix(),
+            return 400, {"error": "Could not read the project file as UTF-8 text."}
+        return 200, {
+            "path": path.relative_to(ctx.project_root).as_posix(),
             "mode": mode,
             "code": code,
-        })
+        }
 
-    def _read_source_payload(self) -> tuple[str, bytes] | None:
-        """Parse and validate a ``{path, code}`` body for the file endpoints.
-
-        Sends the error response itself and returns ``None`` when the request is
-        unusable, so overwriting and creating share one validation path.
-        """
-        if self.headers.get_content_type() != "application/json":
-            self._send_json(415, {"error": "Expected a JSON request."})
-            return None
-        try:
-            content_length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            self._send_json(400, {"error": "Invalid request size."})
-            return None
-        if content_length < 0 or content_length > _MAX_SOURCE_FILE_SIZE + 8192:
-            self._reject_too_large({"error": "Request is too large."})
-            return None
-        try:
-            raw = self.rfile.read(content_length)
-        except OSError:
-            return None
+    async def parse_source_payload(request: Any) -> tuple[tuple[str, bytes] | None, Any | None]:
+        if _content_type_mime(request.headers) != "application/json":
+            return None, json_resp({"error": "Expected a JSON request."}, 415)
+        raw, err = await read_body_bounded(
+            request,
+            max_bytes=_MAX_SOURCE_FILE_SIZE + 8192,
+            bad_size_payload={"error": "Invalid request size."},
+            too_large_payload={"error": "Request is too large."},
+        )
+        if err is not None:
+            return None, err
+        assert raw is not None
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError):
-            self._send_json(400, {"error": "Invalid JSON request."})
-            return None
+            return None, json_resp({"error": "Invalid JSON request."}, 400)
         if not isinstance(payload, dict):
-            self._send_json(400, {"error": "Invalid project file request."})
-            return None
+            return None, json_resp({"error": "Invalid project file request."}, 400)
         relative_path = payload.get("path")
         code = payload.get("code")
         if not isinstance(relative_path, str) or not isinstance(code, str):
-            self._send_json(400, {"error": "A project path and source text are required."})
-            return None
-
+            return None, json_resp({"error": "A project path and source text are required."}, 400)
         try:
             encoded = code.encode("utf-8")
         except UnicodeError:
-            self._send_json(400, {"error": "Source text must be valid UTF-8."})
-            return None
+            return None, json_resp({"error": "Source text must be valid UTF-8."}, 400)
         if len(encoded) > _MAX_SOURCE_FILE_SIZE:
-            self._send_json(413, {"error": "Edited source is larger than 1 MiB."})
-            return None
+            return None, json_resp({"error": "Edited source is larger than 1 MiB."}, 413)
         relative = Path(relative_path)
         if (
             not relative_path
@@ -1077,39 +801,26 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             or "\\" in relative_path
             or "\0" in relative_path
         ):
-            self._send_json(400, {"error": "Invalid project file path."})
-            return None
-        return relative_path, encoded
+            return None, json_resp({"error": "Invalid project file path."}, 400)
+        return (relative_path, encoded), None
 
-    def _overwrite_project_file(self) -> None:
-        if not self._project_files_allowed():
-            return
-        if not self._is_direct_local_request():
-            self._send_json(403, {"error": "Project files can only be overwritten locally."})
-            return
-        payload = self._read_source_payload()
-        if payload is None:
-            return
-        relative_path, encoded = payload
-
-        candidate = self.project_root / relative_path
+    def _overwrite_project_file_sync(
+        relative_path: str,
+        encoded: bytes,
+    ) -> tuple[int, dict[str, Any]]:
+        candidate = ctx.project_root / relative_path
         try:
             if candidate.is_symlink():
-                self._send_json(404, {"error": "Project file not found."})
-                return
+                return 404, {"error": "Project file not found."}
             path = candidate.resolve(strict=True)
-            if not path.is_relative_to(self.project_root) or not path.is_file():
-                self._send_json(404, {"error": "Project file not found."})
-                return
-            if _path_has_disallowed_component(path, self.project_root):
-                self._send_json(403, {"error": "Overwriting files in hidden or ignored directories is disallowed."})
-                return
+            if not path.is_relative_to(ctx.project_root) or not path.is_file():
+                return 404, {"error": "Project file not found."}
+            if _path_has_disallowed_component(path, ctx.project_root):
+                return 403, {"error": "Overwriting files in hidden or ignored directories is disallowed."}
             if path.suffix.lower() not in _SOURCE_MODES:
-                self._send_json(415, {"error": "Unsupported project file type."})
-                return
+                return 415, {"error": "Unsupported project file type."}
             if path.stat().st_size > _MAX_SOURCE_FILE_SIZE:
-                self._send_json(413, {"error": "Project file is larger than 1 MiB."})
-                return
+                return 413, {"error": "Project file is larger than 1 MiB."}
 
             descriptor, temporary_name = tempfile.mkstemp(
                 prefix=f".{path.name}.",
@@ -1126,181 +837,621 @@ class _QuietHandler(SimpleHTTPRequestHandler):
                 Path(temporary_name).unlink(missing_ok=True)
                 raise
         except FileNotFoundError:
-            self._send_json(404, {"error": "Project file not found."})
-            return
+            return 404, {"error": "Project file not found."}
         except (OSError, ValueError):
-            self._send_json(500, {"error": "Could not overwrite the project file."})
-            return
-
-        self._send_json(200, {
-            "path": path.relative_to(self.project_root).as_posix(),
+            return 500, {"error": "Could not overwrite the project file."}
+        return 200, {
+            "path": path.relative_to(ctx.project_root).as_posix(),
             "message": "Project file overwritten.",
-        })
+        }
 
-    def _create_project_file(self) -> None:
-        """Create a new source file; never replace an existing path.
-
-        Creating and overwriting are separate endpoints on purpose: a mistyped
-        name has to fail instead of destroying a file.
-        """
-        if not self._project_files_allowed():
-            return
-        if not self._is_direct_local_request():
-            self._send_json(403, {"error": "Project files can only be created locally."})
-            return
-        payload = self._read_source_payload()
-        if payload is None:
-            return
-        relative_path, encoded = payload
-
+    def _create_project_file_sync(
+        relative_path: str,
+        encoded: bytes,
+    ) -> tuple[int, dict[str, Any]]:
         relative = Path(relative_path)
         if relative.suffix.lower() not in _SOURCE_MODES:
-            self._send_json(415, {"error": "Unsupported project file type."})
-            return
-        candidate = self.project_root / relative_path
+            return 415, {"error": "Unsupported project file type."}
+        candidate = ctx.project_root / relative_path
         try:
             parent = candidate.parent.resolve(strict=True)
         except (OSError, ValueError):
-            self._send_json(404, {"error": "Project folder not found."})
-            return
-        if not parent.is_relative_to(self.project_root) or not parent.is_dir():
-            self._send_json(404, {"error": "Project folder not found."})
-            return
+            return 404, {"error": "Project folder not found."}
+        if not parent.is_relative_to(ctx.project_root) or not parent.is_dir():
+            return 404, {"error": "Project folder not found."}
 
         target = parent / candidate.name
-        if _path_has_disallowed_component(target, self.project_root):
-            self._send_json(403, {"error": "Creating files in hidden or ignored directories is disallowed."})
-            return
+        if _path_has_disallowed_component(target, ctx.project_root):
+            return 403, {"error": "Creating files in hidden or ignored directories is disallowed."}
         exists = {"error": "exists", "message": f"{relative_path} already exists."}
         if target.exists() or target.is_symlink():
-            self._send_json(409, exists)
-            return
+            return 409, exists
         try:
-            # "x" makes the existence check atomic with the creation itself.
             with open(target, "xb") as output:
                 output.write(encoded)
                 output.flush()
                 os.fsync(output.fileno())
         except FileExistsError:
-            self._send_json(409, exists)
-            return
+            return 409, exists
         except OSError:
-            self._send_json(500, {"error": "Could not create the project file."})
-            return
-
-        self._send_json(201, {
-            "path": target.relative_to(self.project_root).as_posix(),
+            return 500, {"error": "Could not create the project file."}
+        return 201, {
+            "path": target.relative_to(ctx.project_root).as_posix(),
             "mode": _SOURCE_MODES[target.suffix.lower()],
             "message": "Project file created.",
+        }
+
+    async def read_chat_payload(request: Any) -> tuple[dict[str, Any] | None, Any | None]:
+        err_local = local_only_error(request)
+        if err_local is not None:
+            return None, err_local
+        raw, err = await read_body_bounded(
+            request,
+            max_bytes=_MAX_CHAT_REQUEST,
+            bad_size_payload={"ok": False, "error": "bad_request_size"},
+            too_large_payload={"ok": False, "error": "input_too_large"},
+        )
+        if err is not None:
+            return None, err
+        if _content_type_mime(request.headers) != "application/json":
+            return None, json_resp({"ok": False, "error": "expected_json"}, 415)
+        assert raw is not None
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            return None, json_resp({"ok": False, "error": "invalid_json"}, 400)
+        if not isinstance(payload, dict):
+            return None, json_resp({"ok": False, "error": "invalid_json"}, 400)
+        extra = set(payload) - {"messages", "page", "context"}
+        if extra:
+            return None, json_resp(
+                {
+                    "ok": False,
+                    "error": "unknown_field",
+                    "message": f"unsupported fields: {', '.join(sorted(extra))}",
+                },
+                400,
+            )
+        return payload, None
+
+    # ---- Route handlers ----------------------------------------------------
+
+    async def ep_status(request: Any) -> Any:
+        if not authorized_control(request):
+            return json_resp({"error": "Server control is not authorized."}, 403)
+        return json_resp({"pid": os.getpid(), "port": ctx.server_port})
+
+    async def ep_health(request: Any) -> Any:
+        if not _is_direct_local_scope(request.scope, ctx):
+            return json_resp({"error": "Health information is only available locally."}, 403)
+        root = Path(static_dir())
+        checks = {
+            "pyodide_js": (root / "pyodide" / "pyodide.js").is_file(),
+            "python_stdlib": (root / "pyodide" / "python_stdlib.zip").is_file(),
+            "spacelang_pkg": (root / "spacelang_pkg" / "manifest.json").is_file(),
+            "studio_page": (root / "studio.html").is_file(),
+        }
+        wasm_vm = (
+            (root / "wasm" / "spacelang_vm.mjs").is_file()
+            and (root / "wasm" / "spacelang_vm.wasm").is_file()
+        )
+        ok = all(checks.values())
+        return json_resp({
+            "ok": ok,
+            "checks": checks,
+            "wasm_vm": wasm_vm,
+            "hint": None if ok else "Run: python tools/build_static.py",
         })
 
+    async def ep_stop(request: Any) -> Any:
+        if not authorized_control(request):
+            return json_resp({"error": "Server control is not authorized."}, 403)
 
-class _OPTSPHTTPServer(ThreadingHTTPServer):
-    def __init__(
-        self,
-        server_address,
-        *args,
-        max_concurrent_requests: int = _MAX_CONCURRENT_REQUESTS,
-        **kwargs,
-    ) -> None:
-        bind_host = str(server_address[0]).strip().strip("[]")
+        def _trigger_exit() -> None:
+            if ctx.uvicorn_server is not None:
+                ctx.uvicorn_server.should_exit = True
+
+        return JSONResponse(
+            {"message": "OPT_SP server is stopping."},
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
+            background=BackgroundTask(_trigger_exit),
+        )
+
+    async def ep_project_files(request: Any) -> Any:
+        if not project_files_allowed(request):
+            return json_resp({"error": "Project file browsing is disabled."}, 403)
+        result = await anyio.to_thread.run_sync(_list_project_files_sync)
+        return json_resp(result)
+
+    async def ep_project_file_get(request: Any) -> Any:
+        if not project_files_allowed(request):
+            return json_resp({"error": "Project file browsing is disabled."}, 403)
+        rel_path = request.query_params.get("path", "")
+        status_code, payload = await anyio.to_thread.run_sync(_read_project_file_sync, rel_path)
+        return json_resp(payload, status_code)
+
+    async def ep_project_file_overwrite(request: Any) -> Any:
+        if not project_files_allowed(request):
+            return json_resp({"error": "Project file browsing is disabled."}, 403)
+        if not _is_direct_local_scope(request.scope, ctx):
+            return json_resp({"error": "Project files can only be overwritten locally."}, 403)
+        parsed, err = await parse_source_payload(request)
+        if err is not None:
+            return err
+        assert parsed is not None
+        status_code, payload = await anyio.to_thread.run_sync(
+            _overwrite_project_file_sync,
+            parsed[0],
+            parsed[1],
+        )
+        return json_resp(payload, status_code)
+
+    async def ep_project_file_create(request: Any) -> Any:
+        if not project_files_allowed(request):
+            return json_resp({"error": "Project file browsing is disabled."}, 403)
+        if not _is_direct_local_scope(request.scope, ctx):
+            return json_resp({"error": "Project files can only be created locally."}, 403)
+        parsed, err = await parse_source_payload(request)
+        if err is not None:
+            return err
+        assert parsed is not None
+        status_code, payload = await anyio.to_thread.run_sync(
+            _create_project_file_sync,
+            parsed[0],
+            parsed[1],
+        )
+        return json_resp(payload, status_code)
+
+    async def ep_compile_py(request: Any) -> Any:
+        if not _is_direct_local_scope(request.scope, ctx):
+            return json_resp({"ok": False, "texts": {}, "error": "local_only"}, 403)
+        if _content_type_mime(request.headers) != "application/json":
+            return json_resp({"ok": False, "texts": {}, "error": "expected_json"}, 415)
+        raw, err = await read_body_bounded(
+            request,
+            max_bytes=_MAX_SOURCE_FILE_SIZE + 8192,
+            bad_size_payload={"ok": False, "texts": {}, "error": "bad_request_size"},
+            too_large_payload={"ok": False, "texts": {}, "error": "input_too_large"},
+        )
+        if err is not None:
+            return err
+        assert raw is not None
         try:
-            if ipaddress.ip_address(bind_host).version == 6:
-                self.address_family = socket.AF_INET6
-        except ValueError:
-            pass
-        self._req_semaphore = BoundedSemaphore(max_concurrent_requests)
-        self._deferred_rejections: list[tuple[float, object]] = []
-        super().__init__((bind_host, server_address[1]), *args, **kwargs)
-
-    def server_bind(self) -> None:
-        TCPServer.server_bind(self)
-        self.server_name = self.server_address[0]
-        self.server_port = self.server_address[1]
-
-    @staticmethod
-    def _drain_incoming(request) -> None:
-        """Drain only bytes already buffered, never blocking the caller."""
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            return json_resp({"ok": False, "texts": {}, "error": "invalid_json"}, 400)
+        if not isinstance(payload, dict):
+            return json_resp({"ok": False, "texts": {}, "error": "invalid_json"}, 400)
+        extra = set(payload) - {"source"}
+        if extra:
+            return json_resp(
+                {
+                    "ok": False,
+                    "texts": {},
+                    "error": f"unsupported fields: {', '.join(sorted(extra))}",
+                },
+                400,
+            )
+        source = payload.get("source")
+        if not isinstance(source, str):
+            return json_resp({"ok": False, "texts": {}, "error": "source must be a string"}, 400)
         try:
-            request.setblocking(False)
-            drained = 0
-            while drained < 262_144:
-                try:
-                    chunk = request.recv(4096)
-                except (BlockingIOError, InterruptedError):
-                    break
-                if not chunk:
-                    break
-                drained += len(chunk)
-        except OSError:
-            pass
+            encoded = source.encode("utf-8")
+        except UnicodeError:
+            return json_resp(
+                {"ok": False, "texts": {}, "error": "source must be valid UTF-8"},
+                400,
+            )
+        if len(encoded) > _MAX_SOURCE_FILE_SIZE:
+            return json_resp({"ok": False, "texts": {}, "error": "input_too_large"}, 413)
+        result = await anyio.to_thread.run_sync(web_bridge.convert, source, "py")
+        return json_resp(result)
 
-    def _reap_deferred_rejections(self, *, force: bool = False) -> None:
-        if not self._deferred_rejections:
-            return
-        now = time.monotonic()
-        pending: list[tuple[float, object]] = []
-        for created, rejected in self._deferred_rejections:
-            if force or now - created >= _REJECTION_LINGER_SECONDS:
-                self._drain_incoming(rejected)
-                try:
-                    self.shutdown_request(rejected)
-                except OSError:
-                    pass
-            else:
-                pending.append((created, rejected))
-        self._deferred_rejections = pending
+    async def ep_llm_status(request: Any) -> Any:
+        err_local = local_only_error(request)
+        if err_local is not None:
+            return err_local
+        direct_local = _is_direct_local_scope(request.scope, ctx)
+        try:
+            config = resolve_request_llm(request, redact_private_base_url=not direct_local)
+        except LLMError as error:
+            return json_resp({"ok": False, "error": error.code, "message": error.message}, 400)
+        if direct_local:
+            supplied_key = request.headers.get(HEADER_KEY)
+            override = "header" if supplied_key and config.api_key == supplied_key else None
+            return json_resp(llm_status(config, ctx.llm_config, key_source_override=override))
+        ks = "header" if config.api_key else "none"
+        return json_resp(llm_status(config, None, key_source_override=ks))
 
-    def service_actions(self) -> None:
-        super().service_actions()
-        self._reap_deferred_rejections()
+    async def ep_llm_test(request: Any) -> Any:
+        err_local = local_only_error(request)
+        if err_local is not None:
+            return err_local
+        if _content_type_mime(request.headers) != "application/json":
+            return json_resp({"ok": False, "error": "expected_json"}, 415)
+        _raw, err = await read_body_bounded(
+            request,
+            max_bytes=_MAX_LLM_REQUEST,
+            allow_empty=True,
+            bad_size_payload={"ok": False, "error": "bad_request_size"},
+            too_large_payload={"ok": False, "error": "input_too_large"},
+        )
+        if err is not None:
+            return err
+        try:
+            config = resolve_request_llm(request)
+            result = await anyio.to_thread.run_sync(
+                lambda: test_llm_connection(
+                    config,
+                    bucket=ctx.llm_bucket,
+                    gate=ctx.chat_gate,
+                )
+            )
+        except LLMError as error:
+            return llm_error_resp(error)
+        return json_resp(result)
 
-    def server_close(self) -> None:
-        self._reap_deferred_rejections(force=True)
-        super().server_close()
+    async def ep_refine_py(request: Any) -> Any:
+        err_local = local_only_error(request)
+        if err_local is not None:
+            return err_local
+        raw, err = await read_body_bounded(
+            request,
+            max_bytes=_MAX_LLM_REQUEST,
+            bad_size_payload={"ok": False, "error": "bad_request_size"},
+            too_large_payload={"ok": False, "error": "input_too_large"},
+        )
+        if err is not None:
+            return err
+        if _content_type_mime(request.headers) != "application/json":
+            return json_resp({"ok": False, "error": "expected_json"}, 415)
+        assert raw is not None
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            return json_resp({"ok": False, "error": "invalid_json"}, 400)
+        if not isinstance(payload, dict):
+            return json_resp({"ok": False, "error": "invalid_json"}, 400)
+        if "sp" in payload:
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": "sp_not_allowed",
+                    "message": "The encoded program is never sent to the model.",
+                },
+                400,
+            )
+        extra = set(payload) - {"py", "spasm", "src_kind", "verify_mode"}
+        if extra:
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": "unknown_field",
+                    "message": f"unsupported fields: {', '.join(sorted(extra))}",
+                },
+                400,
+            )
+        py_src = payload.get("py")
+        spasm_src = payload.get("spasm")
+        verify_mode = payload.get("verify_mode")
+        if verify_mode is not None and verify_mode not in VERIFY_MODES:
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": "bad_config",
+                    "message": f"verify_mode must be one of: {', '.join(VERIFY_MODES)}",
+                },
+                400,
+            )
+        if not isinstance(py_src, str) or not isinstance(spasm_src, str):
+            return json_resp({"ok": False, "error": "py_and_spasm_required"}, 400)
 
-    def process_request(self, request, client_address) -> None:
-        if not self._req_semaphore.acquire(blocking=False):
-            body = b'{"ok": false, "error": "server_overloaded"}'
-            header = (
-                b"HTTP/1.1 503 Service Unavailable\r\n"
-                b"Content-Type: application/json; charset=utf-8\r\n"
-                + f"Content-Length: {len(body)}\r\n".encode("ascii")
-                + b"Connection: close\r\n\r\n"
+        try:
+            config = resolve_request_llm(request)
+            result = await anyio.to_thread.run_sync(
+                lambda: refine_py(
+                    config,
+                    py_src,
+                    spasm_src,
+                    bucket=ctx.llm_bucket,
+                    gate=ctx.sync_gate,
+                    verify_mode=verify_mode,
+                )
+            )
+        except LLMError as error:
+            return llm_error_resp(error)
+        return json_resp(result)
+
+    async def ep_chat(request: Any) -> Any:
+        payload, err = await read_chat_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        try:
+            config = resolve_request_llm(request)
+            result = await anyio.to_thread.run_sync(
+                lambda: chat_reply(
+                    config,
+                    payload.get("page"),
+                    payload.get("messages"),
+                    context=payload.get("context"),
+                    bucket=ctx.llm_bucket,
+                    gate=ctx.chat_gate,
+                )
+            )
+        except LLMError as error:
+            return llm_error_resp(error)
+        return json_resp(result)
+
+    def _sse_frame(event: str, data: object) -> bytes:
+        encoded = json.dumps(data, ensure_ascii=False)
+        return f"event: {event}\ndata: {encoded}\n\n".encode("utf-8")
+
+    async def ep_chat_stream(request: Any) -> Any:
+        payload, err = await read_chat_payload(request)
+        if err is not None:
+            return err
+        assert payload is not None
+
+        cancel_handle = StreamCancelHandle()
+        stream: Any = None
+
+        def _open_first_event() -> tuple[Any, tuple[str, Any]]:
+            config = resolve_request_llm(request)
+            it = chat_reply_stream(
+                config,
+                payload.get("page"),
+                payload.get("messages"),
+                context=payload.get("context"),
+                bucket=ctx.llm_bucket,
+                gate=ctx.chat_gate,
+                cancel_handle=cancel_handle,
             )
             try:
-                request.sendall(header + body)
-                request.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-            # Why Not: closing immediately while request bytes are still unread
-            # or in flight sends a TCP RST on macOS/Windows (RFC 1122 §4.2.2.13),
-            # discarding this 503 before the client can read it. A blocking recv
-            # or timeout here would stall the accept thread on idle clients, so
-            # drain only buffered bytes non-blockingly and defer the final close
-            # briefly so the peer can read the response and FIN first.
-            self._drain_incoming(request)
-            self._reap_deferred_rejections()
-            if len(self._deferred_rejections) >= _MAX_DEFERRED_REJECTIONS:
-                _, oldest = self._deferred_rejections.pop(0)
-                try:
-                    self.shutdown_request(oldest)
-                except OSError:
-                    pass
-            self._deferred_rejections.append((time.monotonic(), request))
-            return
-        self._reap_deferred_rejections()
+                first_item = next(it)
+            except BaseException:
+                close_fn = getattr(it, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            return it, first_item
+
         try:
-            super().process_request(request, client_address)
+            stream, first = await anyio.to_thread.run_sync(
+                _open_first_event,
+                abandon_on_cancel=True,
+            )
+        except LLMError as error:
+            cancel_handle.cancel()
+            return llm_error_resp(error)
+        except StopIteration:
+            cancel_handle.cancel()
+            return json_resp({"ok": False, "error": "empty_completion"}, 502)
         except BaseException:
-            self._req_semaphore.release()
+            cancel_handle.cancel()
             raise
 
-    def process_request_thread(self, request, client_address) -> None:
+        _END = object()
+
+        def _next_item(it: Any) -> Any:
+            try:
+                return next(it)
+            except StopIteration:
+                return _END
+
+        def _try_close_stream(it: Any) -> None:
+            close_fn = getattr(it, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001 - worker thread may already be unwinding on cancel
+                    pass
+
+        async def _sse_generator() -> Any:
+            try:
+                if first[0] == "delta":
+                    yield _sse_frame("delta", {"text": first[1]})
+                elif first[0] == "done":
+                    yield _sse_frame("done", first[1])
+                while True:
+                    if await request.is_disconnected():
+                        cancel_handle.cancel()
+                        break
+                    item = await anyio.to_thread.run_sync(
+                        _next_item,
+                        stream,
+                        abandon_on_cancel=True,
+                    )
+                    if item is _END:
+                        break
+                    event_name, event_data = item
+                    if event_name == "delta":
+                        yield _sse_frame("delta", {"text": event_data})
+                    elif event_name == "done":
+                        yield _sse_frame("done", event_data)
+            except LLMError as error:
+                if not cancel_handle.cancelled:
+                    yield _sse_frame(
+                        "error",
+                        {"ok": False, "error": error.code, "message": error.message},
+                    )
+            except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                cancel_handle.cancel()
+                raise
+            except Exception as error:
+                if not cancel_handle.cancelled:
+                    yield _sse_frame(
+                        "error",
+                        {
+                            "ok": False,
+                            "error": "upstream_error",
+                            "message": str(error) or type(error).__name__,
+                        },
+                    )
+            finally:
+                cancel_handle.cancel()
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(_try_close_stream, stream)
+
+        return StreamingResponse(
+            _sse_generator(),
+            status_code=200,
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def ep_page_or_static(request: Any) -> Any:
+        req_path = request.url.path
+        page_filename = _PAGES.get(req_path.lower())
+        if page_filename is not None:
+            direct_local = _is_direct_local_scope(request.scope, ctx)
+            try:
+                body = await anyio.to_thread.run_sync(
+                    lambda: _render_page(
+                        page_filename,
+                        stop_token=ctx.stop_token,
+                        direct_local=direct_local,
+                    )
+                )
+            except OSError:
+                return PlainTextResponse("Not Found", status_code=404)
+            return Response(
+                content=body,
+                status_code=200,
+                media_type="text/html; charset=utf-8",
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Security-Policy": _CSP_HTML,
+                },
+            )
+
+        raw_path_bytes = request.scope.get("raw_path")
+        raw_path = (
+            raw_path_bytes.decode("latin-1")
+            if isinstance(raw_path_bytes, (bytes, bytearray)) and raw_path_bytes
+            else req_path
+        )
+        decoded = unquote(raw_path)
+        if "\0" in decoded:
+            return PlainTextResponse("Bad Request", status_code=400)
+        norm = posixpath.normpath(decoded.replace("\\", "/"))
+        parts = [part for part in norm.split("/") if part and part != "."]
+        if any(part == ".." for part in parts):
+            return PlainTextResponse("Forbidden", status_code=403)
+        if any(part.casefold() == "partials" for part in parts):
+            return PlainTextResponse("Not Found", status_code=404)
+
+        static_root = Path(static_dir()).resolve()
+        walk = static_root
         try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._req_semaphore.release()
+            for part in parts:
+                walk = walk / part
+                if walk.is_symlink():
+                    return PlainTextResponse("Forbidden", status_code=403)
+            resolved = walk.resolve(strict=False)
+        except (OSError, ValueError):
+            return PlainTextResponse("Forbidden", status_code=403)
+        if not resolved.is_relative_to(static_root):
+            return PlainTextResponse("Forbidden", status_code=403)
+        if resolved.is_dir():
+            return PlainTextResponse("Directory listing is disabled.", status_code=403)
+        if not resolved.is_file():
+            return PlainTextResponse("Not Found", status_code=404)
+        return FileResponse(resolved, media_type=_guess_static_mime(resolved))
+
+    @asynccontextmanager
+    async def lifespan(app: Any) -> Any:
+        del app
+        if ready_file is not None:
+            fd = os.open(ready_file, _open_nofollow_flags(os.O_CREAT | os.O_WRONLY), 0o600)
+            os.close(fd)
+        if started_event is not None:
+            started_event.set()
+        yield
+
+    routes = [
+        Route("/__opt_sp/status", ep_status, methods=["GET"]),
+        Route("/__opt_sp/health", ep_health, methods=["GET"]),
+        Route("/__opt_sp/stop", ep_stop, methods=["POST"]),
+        Route("/api/files", ep_project_files, methods=["GET"]),
+        Route("/api/file", ep_project_file_get, methods=["GET"]),
+        Route("/api/file", ep_project_file_overwrite, methods=["POST"]),
+        Route("/api/file/new", ep_project_file_create, methods=["POST"]),
+        Route("/api/compile-py", ep_compile_py, methods=["POST"]),
+        Route("/api/llm-status", ep_llm_status, methods=["GET"]),
+        Route("/api/llm-test", ep_llm_test, methods=["POST"]),
+        Route("/api/refine-py", ep_refine_py, methods=["POST"]),
+        Route("/api/chat", ep_chat, methods=["POST"]),
+        Route("/api/chat-stream", ep_chat_stream, methods=["POST"]),
+        Route("/", ep_page_or_static, methods=["GET", "HEAD"]),
+        Route("/{path:path}", ep_page_or_static, methods=["GET", "HEAD"]),
+    ]
+
+    starlette_app = Starlette(routes=routes, lifespan=lifespan)
+    # Outermost -> innermost: concurrency guard -> security/framing/headers -> Starlette router.
+    asgi_app: Any = _SecurityMiddleware(starlette_app, ctx)
+    asgi_app = _ConcurrencyLimitMiddleware(asgi_app, ctx)
+    return asgi_app
+
+
+class _ASGIHandle:
+    """Embedded server handle compatible with existing `httpd.shutdown()` / `server_close()` callers."""
+
+    def __init__(
+        self,
+        *,
+        sock: socket.socket,
+        uvicorn_server: Any,
+        thread: Thread,
+        ctx: _RuntimeContext,
+    ) -> None:
+        self._sock = sock
+        self._uvicorn_server = uvicorn_server
+        self._thread = thread
+        self._ctx = ctx
+        self._closed = False
+        self.server_address = sock.getsockname()
+        self.address_family = sock.family
+
+    def shutdown(self) -> None:
+        self._uvicorn_server.should_exit = True
+        if self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+
+    def server_close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+
+def _bind_listening_socket(bind_host: str, port: int) -> socket.socket:
+    family = socket.AF_INET
+    try:
+        if ipaddress.ip_address(bind_host).version == 6:
+            family = socket.AF_INET6
+    except ValueError:
+        pass
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_host, port))
+        sock.listen(128)
+        sock.set_inheritable(True)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
 
 
 def open_browser(port: int = 8000) -> None:
@@ -1317,7 +1468,10 @@ def server(
     _ready_file: Path | None = None,
     llm: "LLMConfig | dict | None" = None,
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
-) -> tuple[ThreadingHTTPServer, str] | None:
+) -> tuple[_ASGIHandle, str] | None:
+    deps = _require_asgi_deps()
+    uvicorn = deps["uvicorn"]
+
     if _stop_token is None:
         _stop_token = secrets.token_urlsafe(32)
     bind_host = host.strip().strip("[]")
@@ -1341,11 +1495,13 @@ def server(
             normalized_allowed.add(cleaned)
             if cleaned != "localhost" and not is_loopback(cleaned):
                 explicit_proxy_hosts.add(cleaned)
+
+    sock = _bind_listening_socket(bind_host, port)
+    bound_port = int(sock.getsockname()[1])
+
     sync_gate = Gate()
     chat_gate = Gate()
-    handler = partial(
-        _QuietHandler,
-        directory=str(static_dir()),
+    ctx = _RuntimeContext(
         project_root=Path.cwd().resolve(),
         project_files_enabled=allow_project_files,
         stop_token=_stop_token,
@@ -1353,35 +1509,81 @@ def server(
         proxy_hosts=frozenset(explicit_proxy_hosts),
         llm_config=llm,
         llm_bucket=TokenBucket(effective_llm.rate_limit_rpm, effective_llm.rate_limit_burst),
-        llm_gate=sync_gate,
         sync_gate=sync_gate,
         chat_gate=chat_gate,
+        server_port=bound_port,
     )
-    httpd = _OPTSPHTTPServer((bind_host, port), handler)
-    if _ready_file is not None:
-        try:
-            fd = os.open(_ready_file, _open_nofollow_flags(os.O_CREAT | os.O_WRONLY), 0o600)
-            os.close(fd)
-        except OSError:
-            httpd.server_close()
-            raise
+
+    started_event = Event()
+    app = _create_asgi_app(ctx, ready_file=_ready_file, started_event=started_event)
+    verbose = os.environ.get("SPACELANG_OPT_SP_VERBOSE") == "1"
+    config = uvicorn.Config(
+        app=app,
+        host=bind_host,
+        port=bound_port,
+        log_level="info" if verbose else "warning",
+        access_log=verbose,
+        http="h11",
+        loop="asyncio",
+        ws="none",
+        lifespan="on",
+        timeout_keep_alive=2 if not blocking else 5,
+        timeout_graceful_shutdown=2 if not blocking else 5,
+    )
+
+    class _EmbeddedUvicornServer(uvicorn.Server):
+        def install_signal_handlers(self) -> None:
+            return None
+
+    server_cls = uvicorn.Server if blocking else _EmbeddedUvicornServer
+    uvicorn_server = server_cls(config)
+    ctx.uvicorn_server = uvicorn_server
+
     try:
         host_ip = ipaddress.ip_address(bind_host)
         url_host = f"[{host_ip}]" if host_ip.version == 6 else str(host_ip)
     except ValueError:
         url_host = bind_host
-    url = f"http://{url_host}:{httpd.server_address[1]}"
+    url = f"http://{url_host}:{bound_port}"
     if open_browser:
         Timer(0.8, webbrowser.open, args=(url + "/",)).start()
+
     if not blocking:
-        Thread(target=httpd.serve_forever, daemon=True).start()
-        return httpd, url
+        startup_error: list[BaseException] = []
+
+        def _run_embedded() -> None:
+            try:
+                asyncio.run(uvicorn_server.serve(sockets=[sock]))
+            except BaseException as exc:  # noqa: BLE001
+                startup_error.append(exc)
+            finally:
+                started_event.set()
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        thread = Thread(target=_run_embedded, daemon=True)
+        thread.start()
+        if not started_event.wait(timeout=10.0):
+            uvicorn_server.should_exit = True
+            thread.join(timeout=2.0)
+            sock.close()
+            raise RuntimeError("OPT_SP ASGI server failed to start within 10 seconds.")
+        if startup_error:
+            sock.close()
+            raise startup_error[0]
+        return _ASGIHandle(sock=sock, uvicorn_server=uvicorn_server, thread=thread, ctx=ctx), url
+
     try:
-        httpd.serve_forever()
+        asyncio.run(uvicorn_server.serve(sockets=[sock]))
     except KeyboardInterrupt:
         pass
     finally:
-        httpd.server_close()
+        try:
+            sock.close()
+        except OSError:
+            pass
     return None
 
 
@@ -1436,8 +1638,8 @@ def _control_request(
     token: str,
     method: str,
     timeout: float = 1,
-) -> dict:
-    request = Request(
+) -> dict[str, Any]:
+    request = UrllibRequest(
         _control_url(host, port, endpoint),
         headers={"Authorization": f"Bearer {token}"},
         method=method,
@@ -1541,7 +1743,7 @@ def _start_background(host: str, port: int, open_browser: bool, llm_flags: list[
     ]
     try:
         if os.name == "nt":
-            process_options = {
+            process_options: dict[str, Any] = {
                 "creationflags": (
                     subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
                 )
