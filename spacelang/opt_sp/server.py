@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import getpass
 import hashlib
 import hmac
@@ -34,7 +34,9 @@ from ._locate import static_dir
 from .. import web_bridge
 from ..llm_client import LLMError, StreamCancelHandle
 from .llm_proxy import (
+    HEADER_BASE_URL,
     HEADER_KEY,
+    HEADER_MODEL,
     MODES,
     VERIFY_MODES,
     Gate,
@@ -47,6 +49,12 @@ from .llm_proxy import (
     resolve_config,
     status as llm_status,
     test_llm_connection,
+)
+from .local_llm import (
+    DEFAULT_STARTER_MODEL,
+    LocalAIConfig,
+    LocalAIManager,
+    resolve_local_ai_config,
 )
 
 _SOURCE_MODES = {".py": "python", ".sp": "sp", ".spasm": "asm"}
@@ -443,6 +451,7 @@ class _RuntimeContext:
     sync_gate: Gate
     chat_gate: Gate
     server_port: int
+    local_ai: LocalAIManager | None = None
     max_concurrent_requests: int = _MAX_CONCURRENT_REQUESTS
     active_requests: int = 0
     uvicorn_server: Any = None
@@ -496,6 +505,49 @@ class _ConcurrencyLimitMiddleware:
             self.ctx.active_requests = max(0, self.ctx.active_requests - 1)
 
 
+def _request_may_have_body(scope: dict[str, Any]) -> bool:
+    method = (scope.get("method") or "GET").upper()
+    if method in ("GET", "HEAD", "OPTIONS", "TRACE"):
+        return False
+    if _header_values(scope, b"transfer-encoding"):
+        return True
+    cl_vals = _header_values(scope, b"content-length")
+    if not cl_vals:
+        return False
+    try:
+        return int(cl_vals[0].strip()) > 0
+    except ValueError:
+        return False
+
+
+async def _drain_receive_bounded(
+    receive: Any,
+    *,
+    max_bytes: int = 262_144,
+    total_timeout: float = 0.15,
+    chunk_timeout: float = 0.05,
+) -> None:
+    """Best-effort bounded body drain before early responses/closes (RFC 9112 §9.6)."""
+    drained = 0
+    deadline = time.monotonic() + total_timeout
+    while drained < max_bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            msg = await asyncio.wait_for(
+                receive(),
+                timeout=min(chunk_timeout, remaining),
+            )
+        except (asyncio.TimeoutError, OSError):
+            break
+        if msg.get("type") != "http.request":
+            break
+        drained += len(msg.get("body") or b"")
+        if not msg.get("more_body", False):
+            break
+
+
 class _SecurityMiddleware:
     """Pure ASGI host, framing, Same-Origin, and security-header middleware."""
 
@@ -536,6 +588,8 @@ class _SecurityMiddleware:
         raw_host = host_values[0] if host_values else ""
         parsed_host = _normalize_host_header(raw_host)
         if parsed_host is None:
+            if _request_may_have_body(scope):
+                await _drain_receive_bounded(receive)
             await _send_raw_json(send, 403, {"error": "Invalid or missing Host header."})
             return
         hostname, _port = parsed_host
@@ -544,6 +598,8 @@ class _SecurityMiddleware:
             or is_loopback(hostname)
             or hostname in self.ctx.allowed_hosts
         ):
+            if _request_may_have_body(scope):
+                await _drain_receive_bounded(receive)
             await _send_raw_json(send, 403, {"error": f"Host {hostname!r} is not allowed."})
             return
 
@@ -553,6 +609,8 @@ class _SecurityMiddleware:
         if needs_same_origin:
             origin_err = _same_origin_error(scope, self.ctx)
             if origin_err is not None:
+                if _request_may_have_body(scope):
+                    await _drain_receive_bounded(receive)
                 await _send_raw_json(send, 403, {"error": origin_err})
                 return
 
@@ -571,8 +629,24 @@ class _SecurityMiddleware:
             await send({"type": "http.response.body", "body": b""})
             return
 
+        body_drained = not _request_may_have_body(scope)
+
+        async def wrapped_receive() -> dict[str, Any]:
+            nonlocal body_drained
+            msg = await receive()
+            msg_type = msg.get("type")
+            if msg_type == "http.request" and not msg.get("more_body", False):
+                body_drained = True
+            elif msg_type == "http.disconnect":
+                body_drained = True
+            return msg
+
         async def send_with_security_headers(message: dict[str, Any]) -> None:
+            nonlocal body_drained
             if message.get("type") == "http.response.start":
+                if not body_drained and not scope.get("_opt_sp_body_drained"):
+                    body_drained = True
+                    await _drain_receive_bounded(wrapped_receive)
                 headers = list(message.get("headers") or ())
                 existing = {k.lower() for k, _ in headers}
                 if req_path.startswith(("/js/", "/css/", "/wasm/")) and b"cache-control" not in existing:
@@ -600,7 +674,7 @@ class _SecurityMiddleware:
                 message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, send_with_security_headers)
+        await self.app(scope, wrapped_receive, send_with_security_headers)
 
 
 def _create_asgi_app(
@@ -649,15 +723,69 @@ def _create_asgi_app(
     def project_files_allowed(request: Any) -> bool:
         return ctx.project_files_enabled and _is_direct_local_scope(request.scope, ctx)
 
-    def resolve_request_llm(request: Any, *, redact_private_base_url: bool = False) -> LLMConfig:
+    def resolve_request_llm_with_source(
+        request: Any,
+        *,
+        redact_private_base_url: bool = False,
+        touch_sidecar: bool = True,
+    ) -> tuple[LLMConfig, bool]:
         direct_local = _is_direct_local_scope(request.scope, ctx)
-        return resolve_config(
+        config = resolve_config(
             ctx.llm_config,
             request.headers,
             allow_host_key=direct_local,
             allow_private_custom_urls=direct_local,
             redact_private_base_url=redact_private_base_url and not direct_local,
         )
+        # Explicit external endpoint or configured API key always wins over the
+        # managed local 4B sidecar, and remote/proxied callers never touch host VRAM.
+        has_header_base = bool((request.headers.get(HEADER_BASE_URL) or "").strip())
+        has_header_key = bool((request.headers.get(HEADER_KEY) or "").strip())
+        if (
+            direct_local
+            and not has_header_base
+            and not has_header_key
+            and not config.api_key
+            and ctx.local_ai is not None
+        ):
+            sidecar = ctx.local_ai.active_endpoint(touch=touch_sidecar)
+            if sidecar is not None:
+                sidecar_url, sidecar_key, sidecar_model = sidecar
+                header_model = (request.headers.get(HEADER_MODEL) or "").strip()
+                config = replace(
+                    config,
+                    base_url=sidecar_url,
+                    api_key=sidecar_key,
+                    model=header_model or sidecar_model,
+                    allow_private_ips=True,
+                    custom_base_url=True,
+                )
+                return config, True
+        return config, False
+
+    def resolve_request_llm(request: Any, *, redact_private_base_url: bool = False) -> LLMConfig:
+        config, _ = resolve_request_llm_with_source(
+            request,
+            redact_private_base_url=redact_private_base_url,
+            touch_sidecar=True,
+        )
+        return config
+
+    def local_ai_public_status(direct_local: bool) -> dict[str, Any]:
+        if direct_local and ctx.local_ai is not None:
+            return ctx.local_ai.status_dict()
+        return {
+            "state": "unavailable",
+            "configured": False,
+            "reason": "local_only" if not direct_local else "not_configured",
+            "model_name": None,
+            "ctx_size": None,
+            "idle_timeout": None,
+            "port": None,
+            "error": None,
+            "stderr_tail": [],
+            "starter_model": DEFAULT_STARTER_MODEL,
+        }
 
     def llm_error_resp(error: LLMError) -> Any:
         detail: dict[str, Any] = {"ok": False, "error": error.code}
@@ -711,6 +839,7 @@ def _create_asgi_app(
                     if not chunk:
                         break
                     drained += len(chunk)
+            request.scope["_opt_sp_body_drained"] = True
             return None, json_resp(too_large_payload, 413, close_connection=True)
         if expected_len == 0 and allow_empty:
             return b"", None
@@ -722,6 +851,7 @@ def _create_asgi_app(
                 continue
             total += len(chunk)
             if total > max_bytes:
+                request.scope["_opt_sp_body_drained"] = True
                 return None, json_resp(too_large_payload, 413, close_connection=True)
             chunks.append(chunk)
         return b"".join(chunks), None
@@ -1078,15 +1208,64 @@ def _create_asgi_app(
             return err_local
         direct_local = _is_direct_local_scope(request.scope, ctx)
         try:
-            config = resolve_request_llm(request, redact_private_base_url=not direct_local)
+            config, using_local_ai = resolve_request_llm_with_source(
+                request,
+                redact_private_base_url=not direct_local,
+                touch_sidecar=False,
+            )
         except LLMError as error:
             return json_resp({"ok": False, "error": error.code, "message": error.message}, 400)
         if direct_local:
-            supplied_key = request.headers.get(HEADER_KEY)
-            override = "header" if supplied_key and config.api_key == supplied_key else None
-            return json_resp(llm_status(config, ctx.llm_config, key_source_override=override))
-        ks = "header" if config.api_key else "none"
-        return json_resp(llm_status(config, None, key_source_override=ks))
+            if using_local_ai:
+                payload = llm_status(config, ctx.llm_config, key_source_override="local_ai")
+            else:
+                supplied_key = request.headers.get(HEADER_KEY)
+                override = "header" if supplied_key and config.api_key == supplied_key else None
+                payload = llm_status(config, ctx.llm_config, key_source_override=override)
+        else:
+            ks = "header" if config.api_key else "none"
+            payload = llm_status(config, None, key_source_override=ks)
+        payload["local_ai"] = local_ai_public_status(direct_local)
+        return json_resp(payload)
+
+    async def ep_local_ai_start(request: Any) -> Any:
+        if not authorized_control(request):
+            return json_resp({"ok": False, "error": "Server control is not authorized."}, 403)
+        if ctx.local_ai is None or not ctx.local_ai.configured:
+            status_obj = local_ai_public_status(True)
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": "local_ai_unavailable",
+                    "message": (
+                        "Local 4B AI is not configured. Provide --local-ai-model "
+                        "(e.g. Qwen3.5-4B Q4_K_M GGUF) and ensure llama-server is available."
+                    ),
+                    "local_ai": status_obj,
+                },
+                400,
+            )
+        status_obj = await anyio.to_thread.run_sync(ctx.local_ai.start_async)
+        if status_obj["state"] == "error":
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": "local_ai_failed",
+                    "message": status_obj.get("error") or "Local 4B AI failed to start.",
+                    "local_ai": status_obj,
+                },
+                502,
+            )
+        code = 200 if status_obj["state"] == "ready" else 202
+        return json_resp({"ok": True, "local_ai": status_obj}, code)
+
+    async def ep_local_ai_stop(request: Any) -> Any:
+        if not authorized_control(request):
+            return json_resp({"ok": False, "error": "Server control is not authorized."}, 403)
+        if ctx.local_ai is None:
+            return json_resp({"ok": True, "local_ai": local_ai_public_status(True)})
+        status_obj = await anyio.to_thread.run_sync(ctx.local_ai.stop)
+        return json_resp({"ok": True, "local_ai": status_obj})
 
     async def ep_llm_test(request: Any) -> Any:
         err_local = local_only_error(request)
@@ -1393,12 +1572,18 @@ def _create_asgi_app(
     @asynccontextmanager
     async def lifespan(app: Any) -> Any:
         del app
+        if ctx.local_ai is not None and ctx.local_ai.config.enabled and ctx.local_ai.configured:
+            ctx.local_ai.start_async()
         if ready_file is not None:
             fd = os.open(ready_file, _open_nofollow_flags(os.O_CREAT | os.O_WRONLY), 0o600)
             os.close(fd)
         if started_event is not None:
             started_event.set()
-        yield
+        try:
+            yield
+        finally:
+            if ctx.local_ai is not None:
+                await anyio.to_thread.run_sync(ctx.local_ai.stop)
 
     routes = [
         Route("/__opt_sp/status", ep_status, methods=["GET"]),
@@ -1411,6 +1596,8 @@ def _create_asgi_app(
         Route("/api/compile-py", ep_compile_py, methods=["POST"]),
         Route("/api/llm-status", ep_llm_status, methods=["GET"]),
         Route("/api/llm-test", ep_llm_test, methods=["POST"]),
+        Route("/api/local-ai/start", ep_local_ai_start, methods=["POST"]),
+        Route("/api/local-ai/stop", ep_local_ai_stop, methods=["POST"]),
         Route("/api/refine-py", ep_refine_py, methods=["POST"]),
         Route("/api/chat", ep_chat, methods=["POST"]),
         Route("/api/chat-stream", ep_chat_stream, methods=["POST"]),
@@ -1448,6 +1635,8 @@ class _ASGIHandle:
         self._uvicorn_server.should_exit = True
         if self._thread.is_alive():
             self._thread.join(timeout=5.0)
+        if self._ctx.local_ai is not None:
+            self._ctx.local_ai.stop()
 
     def server_close(self) -> None:
         if not self._closed:
@@ -1491,6 +1680,12 @@ def server(
     _ready_file: Path | None = None,
     llm: "LLMConfig | dict | None" = None,
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
+    local_ai: bool = False,
+    local_ai_model: str | Path | None = None,
+    local_ai_bin: str | Path | None = None,
+    local_ai_idle_timeout: float | None = None,
+    local_ai_ctx_size: int | None = None,
+    _local_ai_config: LocalAIConfig | None = None,
 ) -> tuple[_ASGIHandle, str] | None:
     deps = _require_asgi_deps()
     uvicorn = deps["uvicorn"]
@@ -1519,6 +1714,26 @@ def server(
             if cleaned != "localhost" and not is_loopback(cleaned):
                 explicit_proxy_hosts.add(cleaned)
 
+    if _local_ai_config is not None:
+        local_ai_cfg = LocalAIConfig(
+            enabled=bool(local_ai or _local_ai_config.enabled),
+            model_path=_local_ai_config.model_path,
+            binary_path=_local_ai_config.binary_path,
+            ctx_size=_local_ai_config.ctx_size,
+            idle_timeout=_local_ai_config.idle_timeout,
+            startup_timeout=_local_ai_config.startup_timeout,
+            _launcher_prefix=_local_ai_config._launcher_prefix,
+        )
+    else:
+        local_ai_cfg = resolve_local_ai_config(
+            enabled=local_ai,
+            model_path=local_ai_model,
+            binary_path=local_ai_bin,
+            ctx_size=local_ai_ctx_size,
+            idle_timeout=local_ai_idle_timeout,
+        )
+    local_ai_manager = LocalAIManager(local_ai_cfg)
+
     sock = _bind_listening_socket(bind_host, port)
     bound_port = int(sock.getsockname()[1])
 
@@ -1535,6 +1750,7 @@ def server(
         sync_gate=sync_gate,
         chat_gate=chat_gate,
         server_port=bound_port,
+        local_ai=local_ai_manager,
     )
 
     started_event = Event()
@@ -1692,6 +1908,11 @@ def _serve_background(
     *,
     llm: "LLMConfig | dict | None" = None,
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
+    local_ai: bool = False,
+    local_ai_model: str | Path | None = None,
+    local_ai_bin: str | Path | None = None,
+    local_ai_idle_timeout: float | None = None,
+    local_ai_ctx_size: int | None = None,
 ) -> None:
     token = _load_management_file(state_file)
     try:
@@ -1704,6 +1925,11 @@ def _serve_background(
             _ready_file=ready_file,
             llm=llm,
             allowed_hosts=allowed_hosts,
+            local_ai=local_ai,
+            local_ai_model=local_ai_model,
+            local_ai_bin=local_ai_bin,
+            local_ai_idle_timeout=local_ai_idle_timeout,
+            local_ai_ctx_size=local_ai_ctx_size,
         )
     finally:
         ready_file.unlink(missing_ok=True)
@@ -1890,6 +2116,29 @@ def _cli() -> None:
         choices=VERIFY_MODES,
         help="behavioral (exact first, then differential tests) or exact.",
     )
+    parser.add_argument(
+        "--local-ai",
+        action="store_true",
+        help="Start the managed local 4B llama-server sidecar automatically on startup.",
+    )
+    parser.add_argument(
+        "--local-ai-model",
+        help="Path to a local GGUF model file (e.g. Qwen3.5-4B-Q4_K_M.gguf).",
+    )
+    parser.add_argument(
+        "--local-ai-bin",
+        help="Path to the llama-server executable (defaults to PATH lookup).",
+    )
+    parser.add_argument(
+        "--local-ai-idle-timeout",
+        type=float,
+        help="Automatically stop the local llama-server after this many idle seconds to free VRAM.",
+    )
+    parser.add_argument(
+        "--local-ai-ctx-size",
+        type=int,
+        help="Context window size passed to llama-server --ctx-size (default: 8192).",
+    )
     args = parser.parse_args()
 
     llm_overrides: dict[str, object] = {}
@@ -1921,6 +2170,11 @@ def _cli() -> None:
             Path(args._background_ready_file),
             llm=llm_overrides or None,
             allowed_hosts=args.allowed_host or None,
+            local_ai=args.local_ai,
+            local_ai_model=args.local_ai_model,
+            local_ai_bin=args.local_ai_bin,
+            local_ai_idle_timeout=args.local_ai_idle_timeout,
+            local_ai_ctx_size=args.local_ai_ctx_size,
         )
         return
     if args.stop:
@@ -1940,6 +2194,16 @@ def _cli() -> None:
             llm_flags += ["--llm-api-key-file", args.llm_api_key_file]
         for allowed in args.allowed_host:
             llm_flags += ["--allowed-host", allowed]
+        if args.local_ai:
+            llm_flags.append("--local-ai")
+        if args.local_ai_model:
+            llm_flags += ["--local-ai-model", args.local_ai_model]
+        if args.local_ai_bin:
+            llm_flags += ["--local-ai-bin", args.local_ai_bin]
+        if args.local_ai_idle_timeout is not None:
+            llm_flags += ["--local-ai-idle-timeout", str(args.local_ai_idle_timeout)]
+        if args.local_ai_ctx_size is not None:
+            llm_flags += ["--local-ai-ctx-size", str(args.local_ai_ctx_size)]
         _start_background(args.host, args.port, not args.no_browser, llm_flags)
         return
     server(
@@ -1949,6 +2213,11 @@ def _cli() -> None:
         allow_project_files=True if args.allow_project_files else None,
         llm=llm_overrides or None,
         allowed_hosts=args.allowed_host or None,
+        local_ai=args.local_ai,
+        local_ai_model=args.local_ai_model,
+        local_ai_bin=args.local_ai_bin,
+        local_ai_idle_timeout=args.local_ai_idle_timeout,
+        local_ai_ctx_size=args.local_ai_ctx_size,
     )
 
 

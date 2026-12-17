@@ -1,0 +1,768 @@
+"""Managed native ``llama-server`` (llama.cpp) sidecar for OPT_SP local AI.
+
+Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+  State Invariants:
+    - Model-agnostic: works with any GGUF file (stock ``Qwen3.5-4B`` ``Q4_K_M``
+      by default in docs, or a fine-tuned SpaceLang GGUF via ``--local-ai-model``
+      / ``SPACELANG_LOCAL_AI_MODEL``).
+    - Never accepts executable paths, model paths, or CLI flags from HTTP
+      requests; paths are resolved strictly from local CLI flags, environment
+      variables, or the user's trusted non-symlink config file.
+    - Binds strictly to ``127.0.0.1`` on an ephemeral loopback port with a
+      per-session random ``LLAMA_API_KEY`` passed via environment variable
+      (never in process argv).
+    - Always drains child stdout/stderr continuously into a bounded ring buffer
+      on a daemon reader thread to prevent Windows 4 KiB pipe deadlocks.
+  Ownership & Boundaries:
+    - Standard library only (zero third-party runtime dependencies).
+    - Fault-isolated: child crashes (OOM, bad GGUF) transition state to
+      ``error`` with a bounded stderr tail without taking down OPT_SP.
+    - Orphan prevention: ``stop()`` terminates cleanly, with best-effort Win32
+      Job Object (``KILL_ON_JOB_CLOSE``) on Windows and ``PR_SET_PDEATHSIG``
+      on Linux so abrupt host exits reclaim VRAM.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import ctypes
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+from threading import Event, Lock, RLock, Thread, Timer
+import time
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request, build_opener
+
+ENV_MODEL = "SPACELANG_LOCAL_AI_MODEL"
+ENV_BIN = "SPACELANG_LOCAL_AI_BIN"
+ENV_CTX_SIZE = "SPACELANG_LOCAL_AI_CTX_SIZE"
+ENV_IDLE_TIMEOUT = "SPACELANG_LOCAL_AI_IDLE_TIMEOUT"
+ENV_CONFIG = "SPACELANG_LOCAL_AI_CONFIG"
+
+DEFAULT_CTX_SIZE = 8192
+MIN_CTX_SIZE = 512
+MAX_CTX_SIZE = 131072
+DEFAULT_STARTUP_TIMEOUT = 90.0
+DEFAULT_STARTER_MODEL = "Qwen3.5-4B (Q4_K_M GGUF)"
+
+_RING_BUFFER_LINES = 200
+_STATUS_TAIL_LINES = 15
+_MAX_LOG_LINE_CHARS = 400
+_HEALTH_POLL_INTERVAL = 0.15
+
+
+def _clamp_ctx_size(raw: Any, default: int = DEFAULT_CTX_SIZE) -> int:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_CTX_SIZE, min(MAX_CTX_SIZE, value))
+
+
+def _parse_idle_timeout(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _default_config_path() -> Path:
+    override = os.environ.get(ENV_CONFIG, "").strip()
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        base = os.environ.get("APPDATA", "").strip()
+        if base:
+            return Path(base) / "spacelang" / "local_ai.json"
+        return Path.home() / ".config" / "spacelang" / "local_ai.json"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base_dir = Path(xdg) if xdg else (Path.home() / ".config")
+    return base_dir / "spacelang" / "local_ai.json"
+
+
+def _load_trusted_local_config(path: Path | None = None) -> dict[str, Any]:
+    cfg_path = path or _default_config_path()
+    try:
+        st = os.lstat(cfg_path)
+    except OSError:
+        return {}
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return {}
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cfg_path, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _find_llama_server_binary() -> Path | None:
+    names = ("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server",)
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    return None
+
+
+@dataclass(frozen=True)
+class LocalAIConfig:
+    enabled: bool = False
+    model_path: Path | None = None
+    binary_path: Path | None = None
+    ctx_size: int = DEFAULT_CTX_SIZE
+    idle_timeout: float | None = None
+    startup_timeout: float = DEFAULT_STARTUP_TIMEOUT
+    # Internal-only launcher prefix (e.g. `(sys.executable,)` in mocked tests);
+    # never populated from HTTP, env, or config files.
+    _launcher_prefix: tuple[str, ...] = ()
+
+    @property
+    def model_name(self) -> str:
+        if self.model_path is None:
+            return ""
+        return self.model_path.stem or self.model_path.name
+
+    def availability(self) -> tuple[bool, str | None]:
+        """Return ``(configured, unavailability_reason)``."""
+        if self.model_path is None:
+            return False, "model_not_configured"
+        try:
+            if not self.model_path.is_file():
+                return False, "model_not_found"
+        except OSError:
+            return False, "model_not_found"
+        if self.model_path.suffix.lower() != ".gguf":
+            return False, "model_not_gguf"
+        if self.binary_path is None:
+            return False, "binary_not_found"
+        try:
+            if not self.binary_path.is_file():
+                return False, "binary_not_found"
+        except OSError:
+            return False, "binary_not_found"
+        return True, None
+
+
+def resolve_local_ai_config(
+    *,
+    enabled: bool = False,
+    model_path: str | Path | None = None,
+    binary_path: str | Path | None = None,
+    ctx_size: int | None = None,
+    idle_timeout: float | None = None,
+    startup_timeout: float = DEFAULT_STARTUP_TIMEOUT,
+    config_path: Path | None = None,
+    _launcher_prefix: tuple[str, ...] = (),
+) -> LocalAIConfig:
+    """Resolve local AI config: explicit args > env vars > trusted local config > PATH."""
+    file_cfg = _load_trusted_local_config(config_path)
+
+    raw_model = (
+        str(model_path).strip()
+        if model_path is not None and str(model_path).strip()
+        else (os.environ.get(ENV_MODEL, "").strip() or str(file_cfg.get("model_path") or "").strip())
+    )
+    resolved_model = Path(raw_model).expanduser() if raw_model else None
+
+    raw_bin = (
+        str(binary_path).strip()
+        if binary_path is not None and str(binary_path).strip()
+        else (os.environ.get(ENV_BIN, "").strip() or str(file_cfg.get("binary_path") or "").strip())
+    )
+    if raw_bin:
+        candidate = Path(raw_bin).expanduser()
+        if not candidate.is_file():
+            which_hit = shutil.which(raw_bin)
+            resolved_bin = Path(which_hit) if which_hit else candidate
+        else:
+            resolved_bin = candidate
+    else:
+        resolved_bin = _find_llama_server_binary()
+
+    eff_ctx = (
+        _clamp_ctx_size(ctx_size)
+        if ctx_size is not None
+        else _clamp_ctx_size(os.environ.get(ENV_CTX_SIZE) or file_cfg.get("ctx_size"))
+    )
+
+    if idle_timeout is not None:
+        eff_idle = _parse_idle_timeout(idle_timeout)
+    else:
+        env_idle = os.environ.get(ENV_IDLE_TIMEOUT)
+        eff_idle = _parse_idle_timeout(
+            env_idle if env_idle is not None else file_cfg.get("idle_timeout")
+        )
+
+    return LocalAIConfig(
+        enabled=bool(enabled),
+        model_path=resolved_model,
+        binary_path=resolved_bin,
+        ctx_size=eff_ctx,
+        idle_timeout=eff_idle,
+        startup_timeout=max(1.0, float(startup_timeout)),
+        _launcher_prefix=_launcher_prefix,
+    )
+
+
+def _pick_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _attach_windows_job_object(proc: subprocess.Popen[bytes]) -> Any:
+    """Best-effort Win32 Job Object with KILL_ON_JOB_CLOSE so crashes never leak VRAM."""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000; JobObjectExtendedLimitInformation = 9.
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        ok_set = kernel32.SetInformationJobObject(
+            job,
+            9,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        proc_handle = getattr(proc, "_handle", None)
+        if not ok_set or not proc_handle:
+            kernel32.CloseHandle(job)
+            return None
+        ok_assign = kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc_handle)))
+        if not ok_assign:
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except Exception:  # noqa: BLE001 - best-effort OS hygiene
+        return None
+
+
+def _close_windows_job_object(job: Any) -> None:
+    if os.name != "nt" or not job:
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(job))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _linux_pdeathsig_preexec() -> Any:
+    if not sys.platform.startswith("linux"):
+        return None
+
+    def _set_pdeathsig() -> None:
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            # PR_SET_PDEATHSIG = 1
+            libc.prctl(1, int(signal.SIGTERM))
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _set_pdeathsig
+
+
+def _probe_health(port: int, timeout: float = 1.5) -> str:
+    """Return ``'ok'``, ``'loading'``, or ``'down'`` from ``GET /health`` bypassing OS proxies."""
+    url = f"http://127.0.0.1:{port}/health"
+    req = Request(url, method="GET")
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read(4096)
+            if status == 200:
+                if body:
+                    try:
+                        parsed = json.loads(body.decode("utf-8", errors="replace"))
+                        if isinstance(parsed, dict) and parsed.get("status") == "loading model":
+                            return "loading"
+                    except ValueError:
+                        pass
+                return "ok"
+            if status == 503:
+                return "loading"
+            return "down"
+    except HTTPError as err:
+        return "loading" if err.code == 503 else "down"
+    except (URLError, TimeoutError, OSError):
+        return "down"
+
+
+class LocalAIManager:
+    """Thread-safe lifecycle controller for a single managed ``llama-server`` subprocess."""
+
+    def __init__(self, config: LocalAIConfig) -> None:
+        self.config = config
+        self._configured, self._unavailability_reason = config.availability()
+        self._lock = RLock()
+        self._log_lock = Lock()
+        self._log_ring: deque[str] = deque(maxlen=_RING_BUFFER_LINES)
+        self._state: str = "stopped" if self._configured else "unavailable"
+        self._error: str | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._job_handle: Any = None
+        self._port: int | None = None
+        self._session_key: str | None = None
+        self._reader_thread: Thread | None = None
+        self._startup_thread: Thread | None = None
+        self._ready_event = Event()
+        self._generation = 0
+        self._last_activity = 0.0
+        self._idle_timer: Timer | None = None
+
+    @property
+    def configured(self) -> bool:
+        return self._configured
+
+    def _append_log_line(self, raw_line: bytes) -> None:
+        text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not text:
+            return
+        if len(text) > _MAX_LOG_LINE_CHARS:
+            text = text[: _MAX_LOG_LINE_CHARS - 3] + "..."
+        with self._log_lock:
+            self._log_ring.append(text)
+
+    def _stderr_tail(self, limit: int = _STATUS_TAIL_LINES) -> list[str]:
+        with self._log_lock:
+            if not self._log_ring:
+                return []
+            return list(self._log_ring)[-limit:]
+
+    def _drain_pipe(self, pipe: Any) -> None:
+        try:
+            while True:
+                line = pipe.readline()
+                if not line:
+                    break
+                self._append_log_line(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _reconcile_live_process_locked(self) -> None:
+        """Detect unexpected mid-session crashes (e.g., OOM) and isolate the fault."""
+        if self._state == "ready" and self._proc is not None:
+            rc = self._proc.poll()
+            if rc is not None:
+                self._cancel_idle_timer_locked()
+                reader = self._reader_thread
+                if reader is not None and reader.is_alive():
+                    reader.join(timeout=0.3)
+                tail = self._stderr_tail(3)
+                detail = f": {tail[-1]}" if tail else ""
+                self._state = "error"
+                self._error = f"llama-server exited unexpectedly (code {rc}){detail}"
+                self._proc = None
+                self._port = None
+                self._session_key = None
+                self._reader_thread = None
+                job = self._job_handle
+                self._job_handle = None
+                _close_windows_job_object(job)
+
+    def _cancel_idle_timer_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _arm_idle_watchdog_locked(self, gen: int) -> None:
+        self._cancel_idle_timer_locked()
+        idle_limit = self.config.idle_timeout
+        if idle_limit is None or idle_limit <= 0:
+            return
+
+        def _check_idle() -> None:
+            should_stop = False
+            with self._lock:
+                if self._generation != gen or self._state != "ready":
+                    return
+                elapsed = time.monotonic() - self._last_activity
+                if elapsed >= idle_limit:
+                    should_stop = True
+                else:
+                    remaining = max(0.05, idle_limit - elapsed)
+                    self._idle_timer = Timer(remaining, _check_idle)
+                    self._idle_timer.daemon = True
+                    self._idle_timer.start()
+            if should_stop:
+                self._stop_if_generation(gen)
+
+        self._idle_timer = Timer(idle_limit, _check_idle)
+        self._idle_timer.daemon = True
+        self._idle_timer.start()
+
+    def touch(self) -> None:
+        """Record sidecar inference activity to reset the idle-timeout clock."""
+        with self._lock:
+            if self._state == "ready":
+                self._last_activity = time.monotonic()
+
+    def is_ready(self) -> bool:
+        with self._lock:
+            self._reconcile_live_process_locked()
+            return (
+                self._state == "ready"
+                and self._port is not None
+                and self._session_key is not None
+            )
+
+    def active_endpoint(self, *, touch: bool = True) -> tuple[str, str, str] | None:
+        """Return ``(base_url, api_key, model_name)`` if ready, else ``None``."""
+        with self._lock:
+            self._reconcile_live_process_locked()
+            if self._state != "ready" or self._port is None or not self._session_key:
+                return None
+            if touch:
+                self._last_activity = time.monotonic()
+            return (
+                f"http://127.0.0.1:{self._port}/v1",
+                self._session_key,
+                self.config.model_name or "local-4b",
+            )
+
+    def status_dict(self) -> dict[str, Any]:
+        with self._lock:
+            self._reconcile_live_process_locked()
+            tail = self._stderr_tail() if self._state == "error" else []
+            return {
+                "state": self._state,
+                "configured": self._configured,
+                "reason": self._unavailability_reason if not self._configured else None,
+                "model_name": self.config.model_name or None,
+                "ctx_size": self.config.ctx_size,
+                "idle_timeout": self.config.idle_timeout,
+                "port": self._port if self._state in ("starting", "ready") else None,
+                "error": self._error,
+                "stderr_tail": tail,
+                "starter_model": DEFAULT_STARTER_MODEL,
+            }
+
+    def start_async(self) -> dict[str, Any]:
+        """Idempotently begin starting ``llama-server`` in the background."""
+        with self._lock:
+            self._reconcile_live_process_locked()
+            if not self._configured:
+                return self.status_dict()
+            if self._state in ("starting", "ready") and self._proc is not None and self._proc.poll() is None:
+                return self.status_dict()
+
+            # Clean up any leftover handle from a previous crashed run before spawning.
+            old_job = self._job_handle
+            self._job_handle = None
+            _close_windows_job_object(old_job)
+            self._cancel_idle_timer_locked()
+            with self._log_lock:
+                self._log_ring.clear()
+
+            assert self.config.binary_path is not None
+            assert self.config.model_path is not None
+            port = _pick_free_loopback_port()
+            session_key = secrets.token_urlsafe(24)
+            cmd = [
+                *self.config._launcher_prefix,
+                str(self.config.binary_path),
+                "--model",
+                str(self.config.model_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--ctx-size",
+                str(self.config.ctx_size),
+                "--jinja",
+            ]
+            child_env = os.environ.copy()
+            child_env["LLAMA_API_KEY"] = session_key
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "env": child_env,
+                "close_fds": True,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                preexec = _linux_pdeathsig_preexec()
+                if preexec is not None:
+                    popen_kwargs["preexec_fn"] = preexec
+
+            try:
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+            except OSError as exc:
+                self._state = "error"
+                self._error = f"Failed to spawn llama-server: {exc}"
+                return self.status_dict()
+
+            job = _attach_windows_job_object(proc)
+            self._generation += 1
+            gen = self._generation
+            self._proc = proc
+            self._job_handle = job
+            self._port = port
+            self._session_key = session_key
+            self._state = "starting"
+            self._error = None
+            self._ready_event = Event()
+
+            reader = Thread(
+                target=self._drain_pipe,
+                args=(proc.stdout,),
+                name=f"spacelang-local-ai-log-{gen}",
+                daemon=True,
+            )
+            reader.start()
+            self._reader_thread = reader
+
+            poller = Thread(
+                target=self._poll_until_ready,
+                args=(gen, proc, port),
+                name=f"spacelang-local-ai-health-{gen}",
+                daemon=True,
+            )
+            poller.start()
+            self._startup_thread = poller
+            return self.status_dict()
+
+    def start(self, *, wait: bool = True, timeout: float | None = None) -> dict[str, Any]:
+        status = self.start_async()
+        if not wait or status["state"] != "starting":
+            return status
+        wait_limit = self.config.startup_timeout + 2.0 if timeout is None else max(0.1, float(timeout))
+        ev = self._ready_event
+        ev.wait(timeout=wait_limit)
+        return self.status_dict()
+
+    def _poll_until_ready(self, gen: int, proc: subprocess.Popen[bytes], port: int) -> None:
+        deadline = time.monotonic() + self.config.startup_timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._generation != gen:
+                    self._ready_event.set()
+                    return
+            rc = proc.poll()
+            if rc is not None:
+                reader = self._reader_thread
+                if reader is not None and reader.is_alive():
+                    reader.join(timeout=0.5)
+                tail = self._stderr_tail(3)
+                detail = f": {tail[-1]}" if tail else ""
+                self._fail_generation(gen, proc, f"llama-server exited with code {rc}{detail}")
+                return
+            probe = _probe_health(port)
+            if probe == "ok":
+                with self._lock:
+                    if self._generation != gen:
+                        self._ready_event.set()
+                        return
+                    self._state = "ready"
+                    self._error = None
+                    self._last_activity = time.monotonic()
+                    self._arm_idle_watchdog_locked(gen)
+                    self._ready_event.set()
+                return
+            time.sleep(_HEALTH_POLL_INTERVAL)
+
+        self._fail_generation(
+            gen,
+            proc,
+            f"llama-server did not become ready within {int(self.config.startup_timeout)}s",
+        )
+
+    def _fail_generation(self, gen: int, proc: subprocess.Popen[bytes], message: str) -> None:
+        job = None
+        reader = None
+        with self._lock:
+            if self._generation != gen:
+                self._ready_event.set()
+                return
+            self._cancel_idle_timer_locked()
+            self._state = "error"
+            self._error = message
+            self._proc = None
+            self._port = None
+            self._session_key = None
+            job = self._job_handle
+            self._job_handle = None
+            reader = self._reader_thread
+            self._reader_thread = None
+            self._ready_event.set()
+        self._terminate_process(proc, reader, job)
+
+    def _stop_if_generation(self, expected_gen: int) -> None:
+        proc = None
+        reader = None
+        job = None
+        with self._lock:
+            if self._generation != expected_gen:
+                return
+            self._generation += 1
+            self._cancel_idle_timer_locked()
+            proc = self._proc
+            reader = self._reader_thread
+            job = self._job_handle
+            self._proc = None
+            self._reader_thread = None
+            self._job_handle = None
+            self._port = None
+            self._session_key = None
+            self._state = "stopped" if self._configured else "unavailable"
+            self._error = None
+            self._ready_event.set()
+        if proc is not None:
+            self._terminate_process(proc, reader, job)
+        else:
+            _close_windows_job_object(job)
+
+    def stop(self) -> dict[str, Any]:
+        """Idempotently stop any running or starting ``llama-server`` and reclaim VRAM."""
+        proc = None
+        reader = None
+        job = None
+        with self._lock:
+            self._generation += 1
+            self._cancel_idle_timer_locked()
+            proc = self._proc
+            reader = self._reader_thread
+            job = self._job_handle
+            self._proc = None
+            self._reader_thread = None
+            self._job_handle = None
+            self._port = None
+            self._session_key = None
+            self._state = "stopped" if self._configured else "unavailable"
+            self._error = None
+            self._ready_event.set()
+        if proc is not None:
+            self._terminate_process(proc, reader, job)
+        else:
+            _close_windows_job_object(job)
+        return self.status_dict()
+
+    @staticmethod
+    def _terminate_process(
+        proc: subprocess.Popen[bytes],
+        reader: Thread | None,
+        job: Any,
+    ) -> None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+        except OSError:
+            pass
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=1.0)
+            _close_windows_job_object(job)
+
+
+__all__ = [
+    "DEFAULT_CTX_SIZE",
+    "DEFAULT_STARTER_MODEL",
+    "DEFAULT_STARTUP_TIMEOUT",
+    "ENV_BIN",
+    "ENV_CONFIG",
+    "ENV_CTX_SIZE",
+    "ENV_IDLE_TIMEOUT",
+    "ENV_MODEL",
+    "LocalAIConfig",
+    "LocalAIManager",
+    "resolve_local_ai_config",
+]

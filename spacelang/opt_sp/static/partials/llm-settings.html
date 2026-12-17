@@ -1,6 +1,20 @@
 <dialog id="llm-settings" class="app-dialog" aria-labelledby="llm-settings-title">
   <h2 id="llm-settings-title">LLM settings</h2>
   <p id="llm-server-status" class="llm-status-banner" role="status">Checking active configuration…</p>
+  <section id="llm-local-ai-box" class="llm-local-ai" hidden>
+    <div class="llm-local-ai-head">
+      <span class="llm-local-ai-title">Local 4B AI sidecar</span>
+      <span id="llm-local-ai-state" class="llm-local-ai-state" data-state="stopped">stopped</span>
+    </div>
+    <p id="llm-local-ai-detail" class="llm-hint"></p>
+    <div id="llm-local-ai-actions" class="llm-local-ai-actions" hidden>
+      <button id="llm-local-ai-start" type="button">Start local AI</button>
+      <button id="llm-local-ai-stop" type="button" hidden>Stop local AI</button>
+    </div>
+    <p id="llm-local-ai-setup" class="llm-hint" hidden>
+      Starter model: <code>--local-ai-model path/to/Qwen3.5-4B-Q4_K_M.gguf</code> or <code>SPACELANG_LOCAL_AI_MODEL</code> (model-agnostic; swap any fine-tuned GGUF later).
+    </p>
+  </section>
   <label class="llm-field">
     <span>Base URL</span>
     <input id="llm-base-url" type="url" spellcheck="false" placeholder="https://host/litellm/v1">

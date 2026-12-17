@@ -22,6 +22,8 @@ const ERRORS = {
   not_verifiable_impure: "Mirror rejected: program uses file, OS, or random operations, so exact instruction equality is required.",
   not_verifiable_timeout: "Mirror rejected: behavioral testing exceeded the sandbox step or resource budget.",
   not_verifiable: "Mirror rejected: could not verify behavioral equivalence within sandbox rules.",
+  local_ai_unavailable: "Local 4B AI is not configured. Pass --local-ai-model or configure an endpoint in LLM settings.",
+  local_ai_failed: "Local 4B AI failed to start.",
 };
 
 function formatCounterexample(cx) {
@@ -74,7 +76,9 @@ export function describeError(result) {
     (result.error === "upstream_error"
       || result.error === "bad_config"
       || result.error === "python_unparsable"
-      || result.error === "bad_key")
+      || result.error === "bad_key"
+      || result.error === "local_ai_unavailable"
+      || result.error === "local_ai_failed")
     && result.message
   ) {
     return `${base} (${result.message})`;
@@ -130,14 +134,383 @@ export async function refinePy({
   };
 }
 
-export async function fetchLlmStatus(headers = {}) {
+export async function fetchLlmStatus(headers = {}, { signal } = {}) {
   try {
-    const response = await fetch("api/llm-status", { headers, cache: "no-store" });
+    const response = await fetch("api/llm-status", { headers, cache: "no-store", signal });
     if (!response.ok) return null;
     return await response.json();
   } catch {
     return null;
   }
+}
+
+async function postLocalAIControl(endpoint, controlToken, { signal } = {}) {
+  if (!controlToken) {
+    return {
+      ok: false,
+      status: 403,
+      error: "unauthorized",
+      message: "Local AI control is only available on direct local sessions.",
+      local_ai: null,
+    };
+  }
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${controlToken}`,
+      },
+      body: "{}",
+      signal,
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") return { ok: false, error: "cancelled", local_ai: null };
+    return {
+      ok: false,
+      error: "network_error",
+      message: String(error?.message ?? error),
+      local_ai: null,
+    };
+  }
+  let body = {};
+  try {
+    body = await response.json();
+  } catch {
+    body = {};
+  }
+  if (response.ok && body.ok) {
+    return { ok: true, status: response.status, local_ai: body.local_ai ?? null };
+  }
+  return {
+    ok: false,
+    status: response.status,
+    error: body.error || "local_ai_failed",
+    message: body.message || "",
+    local_ai: body.local_ai ?? null,
+  };
+}
+
+export function startLocalAI(controlToken, options = {}) {
+  return postLocalAIControl("api/local-ai/start", controlToken, options);
+}
+
+export function stopLocalAI(controlToken, options = {}) {
+  return postLocalAIControl("api/local-ai/stop", controlToken, options);
+}
+
+function abortableSleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, Math.max(0, ms));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function waitForLocalAIReady({
+  fetchStatus = fetchLlmStatus,
+  headers = {},
+  intervalMs = 500,
+  timeoutMs = 90_000,
+  signal,
+  onProgress,
+  now = Date.now,
+  sleep = abortableSleep,
+} = {}) {
+  const startedAt = now();
+  let lastLocalAi = null;
+
+  while (true) {
+    if (signal?.aborted) {
+      return { ok: false, error: "cancelled", local_ai: lastLocalAi };
+    }
+    const info = await fetchStatus(headers, { signal });
+    if (signal?.aborted) {
+      return { ok: false, error: "cancelled", local_ai: lastLocalAi };
+    }
+    const localAi = info?.local_ai ?? null;
+    if (localAi) lastLocalAi = localAi;
+    onProgress?.(info);
+
+    const state = localAi?.state;
+    if (state === "ready") {
+      return { ok: true, info, local_ai: localAi };
+    }
+    if (state === "error") {
+      return {
+        ok: false,
+        error: "local_ai_failed",
+        message: localAi.error || "Local 4B AI exited before becoming ready.",
+        local_ai: localAi,
+      };
+    }
+    if (state === "stopped" || state === "unavailable") {
+      return {
+        ok: false,
+        error: "local_ai_unavailable",
+        message: localAi.error || "Local 4B AI stopped before becoming ready.",
+        local_ai: localAi,
+      };
+    }
+    if (now() - startedAt >= timeoutMs) {
+      return {
+        ok: false,
+        error: "local_ai_failed",
+        message: "Timed out waiting for Local 4B AI to become ready.",
+        local_ai: lastLocalAi,
+      };
+    }
+    const slept = await sleep(intervalMs, signal);
+    if (!slept || signal?.aborted) {
+      return { ok: false, error: "cancelled", local_ai: lastLocalAi };
+    }
+  }
+}
+
+/**
+ * Pure state machine for the Studio on-demand `.spasm` stale-mirror prompt.
+ *
+ * Kept DOM-free so it can be unit-tested directly in Node.js while driving
+ * the Studio inline banner in `app.js`.
+ */
+export function createLocalAIPromptController({
+  getMode = () => "manual",
+  getHeaders = () => ({}),
+  hasControlToken = () => false,
+  isSyncing = () => false,
+  fetchStatus = fetchLlmStatus,
+  startSidecar = () => Promise.resolve({ ok: false, error: "local_ai_unavailable" }),
+  waitForReady = waitForLocalAIReady,
+  onRender = () => {},
+  onStartSync = () => {},
+  pollIntervalMs = 500,
+  pollTimeoutMs = 90_000,
+} = {}) {
+  let dismissed = false;
+  let shownOnce = false;
+  let visible = false;
+  let starting = false;
+  let checkSeq = 0;
+  let activeModelName = null;
+  let pollController = null;
+  let currentView = { visible: false };
+
+  const render = (view) => {
+    currentView = view;
+    visible = Boolean(view.visible);
+    onRender(view);
+  };
+
+  const abortPoll = () => {
+    if (pollController) {
+      const controller = pollController;
+      pollController = null;
+      controller.abort();
+    }
+    starting = false;
+  };
+
+  const awaitReadyAndSync = async (controller, modelName) => {
+    const waitRes = await waitForReady({
+      fetchStatus,
+      headers: getHeaders() ?? {},
+      intervalMs: pollIntervalMs,
+      timeoutMs: pollTimeoutMs,
+      signal: controller.signal,
+      onProgress: (info) => {
+        if (controller.signal.aborted) return;
+        const name = info?.local_ai?.model_name || modelName;
+        activeModelName = name;
+        if (info?.local_ai?.state === "starting") {
+          render({
+            visible: true,
+            kind: "starting",
+            modelName: name,
+            message: name
+              ? `Starting local 4B AI (${name})\u2026`
+              : "Starting local 4B AI\u2026",
+          });
+        }
+      },
+    });
+    if (pollController === controller) {
+      pollController = null;
+      starting = false;
+    }
+    if (controller.signal.aborted || waitRes.error === "cancelled") {
+      return { ok: false, error: "cancelled" };
+    }
+    if (waitRes.ok) {
+      render({ visible: false });
+      await onStartSync();
+      return waitRes;
+    }
+    render({
+      visible: true,
+      kind: "error",
+      modelName: waitRes.local_ai?.model_name || activeModelName || modelName,
+      error: waitRes.message || describeError(waitRes),
+      canRetry: Boolean(hasControlToken()),
+    });
+    return waitRes;
+  };
+
+  const onPyStale = async () => {
+    if (getMode() === "off" || dismissed || shownOnce || visible || starting || isSyncing()) {
+      return null;
+    }
+    const seq = ++checkSeq;
+    const info = await fetchStatus(getHeaders() ?? {});
+    if (seq !== checkSeq) return null;
+    if (getMode() === "off" || dismissed || starting || isSyncing()) {
+      return null;
+    }
+    if (!info || info.key_present) {
+      render({ visible: false });
+      return null;
+    }
+    shownOnce = true;
+    const localAi = info.local_ai ?? null;
+    const canControlLocal = Boolean(hasControlToken()) && Boolean(localAi?.configured);
+    if (canControlLocal && localAi.state === "starting") {
+      const modelName = localAi.model_name || localAi.starter_model || "local 4B";
+      activeModelName = modelName;
+      const controller = new AbortController();
+      pollController = controller;
+      starting = true;
+      render({
+        visible: true,
+        kind: "starting",
+        modelName,
+        message: `Starting local 4B AI (${modelName})\u2026`,
+      });
+      return awaitReadyAndSync(controller, modelName);
+    }
+    if (canControlLocal) {
+      const modelName = localAi.model_name || localAi.starter_model || "local 4B";
+      activeModelName = modelName;
+      render({
+        visible: true,
+        kind: "start_local",
+        modelName,
+        error: localAi.state === "error" ? (localAi.error || null) : null,
+      });
+      return currentView;
+    }
+    render({
+      visible: true,
+      kind: "configure",
+      starterModel: localAi?.starter_model || "Qwen3.5-4B (Q4_K_M GGUF)",
+      reason: localAi?.reason || null,
+    });
+    return currentView;
+  };
+
+  const startAndSync = async () => {
+    if (starting) return { ok: false, error: "busy" };
+    if (!hasControlToken()) {
+      return { ok: false, error: "unauthorized" };
+    }
+    const modelName = activeModelName || "local 4B";
+    const controller = new AbortController();
+    pollController = controller;
+    starting = true;
+    render({
+      visible: true,
+      kind: "starting",
+      modelName,
+      message: `Starting local 4B AI (${modelName})\u2026`,
+    });
+    const startRes = await startSidecar({ signal: controller.signal });
+    if (controller.signal.aborted || startRes?.error === "cancelled") {
+      if (pollController === controller) {
+        pollController = null;
+        starting = false;
+      }
+      return { ok: false, error: "cancelled" };
+    }
+    if (!startRes?.ok) {
+      if (pollController === controller) {
+        pollController = null;
+        starting = false;
+      }
+      render({
+        visible: true,
+        kind: "error",
+        modelName: startRes?.local_ai?.model_name || modelName,
+        error: startRes?.message || describeError(startRes || { error: "local_ai_failed" }),
+        canRetry: true,
+      });
+      return startRes ?? { ok: false, error: "local_ai_failed" };
+    }
+    if (startRes.local_ai?.state === "ready") {
+      if (pollController === controller) {
+        pollController = null;
+        starting = false;
+      }
+      render({ visible: false });
+      await onStartSync();
+      return { ok: true, local_ai: startRes.local_ai };
+    }
+    return awaitReadyAndSync(controller, startRes.local_ai?.model_name || modelName);
+  };
+
+  const dismiss = () => {
+    checkSeq += 1;
+    dismissed = true;
+    abortPoll();
+    if (visible) render({ visible: false });
+  };
+
+  const hide = () => {
+    checkSeq += 1;
+    abortPoll();
+    if (visible) render({ visible: false });
+  };
+
+  const onPyCleared = () => {
+    hide();
+  };
+
+  const reset = () => {
+    checkSeq += 1;
+    dismissed = false;
+    shownOnce = false;
+    abortPoll();
+    if (visible) render({ visible: false });
+  };
+
+  const dispose = () => {
+    checkSeq += 1;
+    abortPoll();
+  };
+
+  const getState = () => ({
+    dismissed,
+    shownOnce,
+    visible,
+    starting,
+    view: currentView,
+  });
+
+  return {
+    onPyStale,
+    onPyCleared,
+    startAndSync,
+    dismiss,
+    hide,
+    reset,
+    dispose,
+    getState,
+  };
 }
 
 export async function testLlmConnection(headers = {}) {
