@@ -6,6 +6,14 @@ checkpoints/
 runs/
 tmp/
 .cache/
+*.so
+*.dylib
+*.dll
+*.pyd
+*.o
+*.obj
+*.lib
+*.exp
 *.gguf
 *.safetensors
 *.bin

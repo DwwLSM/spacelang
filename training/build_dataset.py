@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import random
 import sys
+import time
 from typing import Any, Mapping, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -128,72 +129,102 @@ def build_dataset(
     near_threshold: float,
     seed: int,
     strict_mix: bool = True,
+    progress_interval: float = 5.0,
 ) -> dict[str, Any]:
     ratios = _parse_mix(mix_spec)
+    t_start = time.monotonic()
+    last_progress = t_start
     golden_ast, golden_spasm, golden_near = _build_golden_guard(
         golden_path, near_threshold=near_threshold
     )
 
     train_near = NearDedupIndex(threshold=0.85)
+    dedup_backend = train_near.backend_name
     seen_exact_pair: set[str] = set()
     by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
     drops: Counter[str] = Counter()
     loaded = 0
+    kept = 0
 
-    for path in inputs:
-        if not path.is_file():
-            continue
-        for rec in iter_jsonl(path):
-            loaded += 1
-            msgs = rec.get("messages")
-            if not isinstance(msgs, list) or len(msgs) < 2:
-                drops["bad_schema"] += 1
-                continue
-            if msgs[-1].get("role") != "assistant":
-                drops["no_assistant_target"] += 1
-                continue
-            total_chars = sum(len(str(m.get("content") or "")) for m in msgs)
-            if total_chars > max_chars:
-                drops["too_long"] += 1
-                continue
-            if any(has_think_leak(str(m.get("content") or "")) for m in msgs):
-                drops["think_leak"] += 1
-                continue
+    def _log_progress(*, force: bool = False) -> None:
+        nonlocal last_progress
+        if progress_interval <= 0:
+            return
+        now = time.monotonic()
+        if not force and (now - last_progress) < progress_interval:
+            return
+        last_progress = now
+        elapsed = max(0.001, now - t_start)
+        print(
+            f"[build_dataset] backend={dedup_backend} loaded={loaded} kept={kept} "
+            f"drops={sum(drops.values())} ({loaded / elapsed:.0f} rec/s, elapsed={elapsed:.1f}s)",
+            file=sys.stderr,
+            flush=True,
+        )
 
-            user_t, asst_t, ast_h, spasm_h = _extract_texts_for_dedup(rec)
-            # Strict anti-contamination against held-out eval_golden.jsonl.
-            if (ast_h and ast_h in golden_ast) or (spasm_h and spasm_h in golden_spasm):
-                drops["golden_hash_leak"] += 1
+    try:
+        for path in inputs:
+            if not path.is_file():
                 continue
-            if (user_t and golden_near.is_duplicate(user_t)) or (asst_t and golden_near.is_duplicate(asst_t)):
-                drops["golden_ngram_leak"] += 1
-                continue
+            for rec in iter_jsonl(path):
+                loaded += 1
+                if loaded % 500 == 0:
+                    _log_progress(force=False)
+                msgs = rec.get("messages")
+                if not isinstance(msgs, list) or len(msgs) < 2:
+                    drops["bad_schema"] += 1
+                    continue
+                if msgs[-1].get("role") != "assistant":
+                    drops["no_assistant_target"] += 1
+                    continue
+                total_chars = sum(len(str(m.get("content") or "")) for m in msgs)
+                if total_chars > max_chars:
+                    drops["too_long"] += 1
+                    continue
+                if any(has_think_leak(str(m.get("content") or "")) for m in msgs):
+                    drops["think_leak"] += 1
+                    continue
 
-            bucket = _normalize_record_bucket(rec)
-            # Within-pool dedup: allow the same program across DIFFERENT tasks (e.g. diff vs repair),
-            # but deduplicate identical (task_type, ast_hash) and near-duplicate conversations.
-            task_type = str(rec.get("task_type") or bucket)
-            pair_key = f"{task_type}:{ast_h}:{spasm_h}"
-            if ast_h and pair_key in seen_exact_pair:
-                drops["duplicate_task_ast"] += 1
-                continue
-            conv_sig = f"{task_type}\n{user_t}\n{asst_t}"
-            if not train_near.add(conv_sig):
-                drops["near_duplicate_train"] += 1
-                continue
-            seen_exact_pair.add(pair_key)
+                user_t, asst_t, ast_h, spasm_h = _extract_texts_for_dedup(rec)
+                # Strict anti-contamination against held-out eval_golden.jsonl.
+                if (ast_h and ast_h in golden_ast) or (spasm_h and spasm_h in golden_spasm):
+                    drops["golden_hash_leak"] += 1
+                    continue
+                if (user_t and golden_near.is_duplicate(user_t)) or (asst_t and golden_near.is_duplicate(asst_t)):
+                    drops["golden_ngram_leak"] += 1
+                    continue
 
-            by_bucket[bucket].append(
-                {
-                    "id": str(rec.get("id") or f"ds_{loaded}"),
-                    "bucket": bucket,
-                    "task_type": task_type,
-                    "messages": [
-                        {"role": str(m["role"]), "content": str(m["content"])}
-                        for m in msgs
-                    ],
-                }
-            )
+                bucket = _normalize_record_bucket(rec)
+                # Within-pool dedup: allow the same program across DIFFERENT tasks (e.g. diff vs repair),
+                # but deduplicate identical (task_type, ast_hash) and near-duplicate conversations.
+                task_type = str(rec.get("task_type") or bucket)
+                pair_key = f"{task_type}:{ast_h}:{spasm_h}"
+                if ast_h and pair_key in seen_exact_pair:
+                    drops["duplicate_task_ast"] += 1
+                    continue
+                conv_sig = f"{task_type}\n{user_t}\n{asst_t}"
+                if not train_near.add(conv_sig):
+                    drops["near_duplicate_train"] += 1
+                    continue
+                seen_exact_pair.add(pair_key)
+                kept += 1
+
+                by_bucket[bucket].append(
+                    {
+                        "id": str(rec.get("id") or f"ds_{loaded}"),
+                        "bucket": bucket,
+                        "task_type": task_type,
+                        "messages": [
+                            {"role": str(m["role"]), "content": str(m["content"])}
+                            for m in msgs
+                        ],
+                    }
+                )
+    finally:
+        golden_near.close()
+        train_near.close()
+
+    _log_progress(force=True)
 
     rng = random.Random(seed)
     for b in BUCKET_ORDER:
@@ -280,6 +311,8 @@ def build_dataset(
         "schema_version": 1,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "enable_thinking": False,
+        "dedup_backend": dedup_backend,
+        "elapsed_seconds": round(time.monotonic() - t_start, 2),
         "inputs": [str(p) for p in inputs],
         "golden_path": str(golden_path),
         "loaded_records": loaded,
@@ -342,6 +375,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-chars", type=int, default=24_000)
     parser.add_argument("--near-threshold", type=float, default=0.65)
     parser.add_argument("--no-strict-mix", action="store_true", help="Keep surplus samples even if buckets are imbalanced")
+    parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=5.0,
+        help="Periodic stderr progress interval in seconds during deduplication (0 = quiet)",
+    )
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--push-hf", default=None, help=f"Push dataset to HF repo (e.g. {DEFAULT_HF_DATASET_REPO})")
     parser.add_argument("--pull-hf", default=None, help=f"Pull dataset from HF repo into --out-dir")
@@ -369,6 +408,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         near_threshold=args.near_threshold,
         seed=args.seed,
         strict_mix=not args.no_strict_mix,
+        progress_interval=args.progress_interval,
     )
     if args.push_hf:
         push_dataset_to_hf(args.out_dir, args.push_hf, private=not args.public)

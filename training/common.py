@@ -426,26 +426,58 @@ def canonical_spasm_hash(spasm_src: str) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:24]
 
 
+_ASCII_LOWER_TABLE = bytes(b + 32 if 65 <= b <= 90 else b for b in range(256))
+_UTF8_TOK_RE = re.compile(
+    rb"[a-z_][a-z0-9_]*|[0-9]+|[\x80-\xFF][\x80-\xBF]*|[^\x09-\x0D\x20a-z0-9_\x80-\xFF]"
+)
+
+
+def _fnv1a_32(data: bytes) -> int:
+    h = 0x811C9DC5
+    for byte in data:
+        h = ((h ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def _combine_ngram(tok_hashes: Sequence[int], start: int, count: int) -> int:
+    h = 0x811C9DC5
+    for k in range(count):
+        v = tok_hashes[start + k]
+        h = (h ^ ((v + 0x9E3779B9 + ((h << 6) & 0xFFFFFFFF) + (h >> 2)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    h ^= h >> 16
+    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+    h ^= h >> 13
+    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
+    h ^= h >> 16
+    return h
+
+
+def _splitmix64(x: int) -> int:
+    x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return x ^ (x >> 31)
+
+
 def _token_shingles(text: str, n: int = 5) -> set[int]:
-    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+|[^\sA-Za-z0-9_]", text.lower())
+    """Deterministic UTF-8 token 5-gram hashes (bit-for-bit identical to `_near_dedup.cpp`)."""
+    raw = text.encode("utf-8").translate(_ASCII_LOWER_TABLE)
+    tokens = _UTF8_TOK_RE.findall(raw)
     if not tokens:
         return set()
-    if len(tokens) < n:
-        return {hash(" ".join(tokens)) & 0xFFFFFFFF}
-    shingles: set[int] = set()
-    for i in range(len(tokens) - n + 1):
-        gram = " ".join(tokens[i : i + n])
-        # Deterministic 32-bit FNV-1a-like digest via blake2b (fast & reproducible across processes).
-        digest = hashlib.blake2b(gram.encode("utf-8"), digest_size=4).digest()
-        shingles.add(int.from_bytes(digest, "little"))
-    return shingles
+    tok_hashes = [_fnv1a_32(tok) for tok in tokens]
+    ntok = len(tok_hashes)
+    if ntok < n:
+        return {_combine_ngram(tok_hashes, 0, ntok)}
+    return {_combine_ngram(tok_hashes, i, n) for i in range(ntok - n + 1)}
 
 
 class NearDedupIndex:
     """Fast 5-gram Jaccard near-duplicate index using banded MinHash signatures.
 
-    Designed to scale cleanly to 100k+ samples in O(N) time and memory while catching
-    renamed/reformatted near-duplicates against `eval_golden.jsonl` and within datasets.
+    Uses the standalone C++20 accelerator (`training/_near_dedup.cpp`) when a
+    compiler is available, falling back seamlessly to a bit-for-bit equivalent
+    pure-Python implementation. Scales to 100k-500k+ samples in O(N) time/memory.
     """
 
     def __init__(
@@ -455,20 +487,69 @@ class NearDedupIndex:
         ngram: int = 5,
         num_hashes: int = 64,
         bands: int = 16,
+        max_bucket_size: int = 512,
+        backend: str = "auto",
     ) -> None:
         assert num_hashes % bands == 0
-        self.threshold = threshold
-        self.ngram = ngram
-        self.num_hashes = num_hashes
-        self.bands = bands
-        self.rows_per_band = num_hashes // bands
-        # Deterministic odd multipliers + offsets for fast universal hashing.
-        self._coeffs: list[tuple[int, int]] = [
-            (((i * 2654435761 + 1) | 1) & 0xFFFFFFFF, (i * 2246822519 + 3266489917) & 0xFFFFFFFF)
-            for i in range(num_hashes)
-        ]
-        self._buckets: list[dict[tuple[int, ...], list[int]]] = [defaultdict(list) for _ in range(bands)]
+        self.threshold = float(threshold)
+        self.ngram = int(ngram)
+        self.num_hashes = int(num_hashes)
+        self.bands = int(bands)
+        self.rows_per_band = self.num_hashes // self.bands
+        self.max_bucket_size = int(max_bucket_size)
+
+        self._native_lib: Any = None
+        self._handle: Any = None
+        self.backend_name = "python"
+
+        req = (backend or "auto").strip().lower()
+        if req == "auto":
+            req = os.environ.get("SPACELANG_DEDUP_BACKEND", "auto").strip().lower() or "auto"
+        if req not in ("auto", "cpp", "python"):
+            raise ValueError(f"unsupported NearDedupIndex backend: {req!r}")
+
+        if req in ("auto", "cpp"):
+            from training._near_dedup_loader import load_native_near_dedup
+
+            lib = load_native_near_dedup()
+            if lib is not None:
+                handle = lib.nd_create(
+                    self.threshold,
+                    self.ngram,
+                    self.num_hashes,
+                    self.bands,
+                    self.max_bucket_size,
+                )
+                if handle:
+                    self._native_lib = lib
+                    self._handle = handle
+                    self.backend_name = "cpp"
+            if req == "cpp" and self.backend_name != "cpp":
+                raise RuntimeError("C++20 NearDedupIndex backend requested but unavailable.")
+
+        # Python fallback state (allocated only when native backend is inactive).
+        self._coeffs: list[tuple[int, int]] = []
+        self._buckets: list[dict[int, list[int]]] = []
         self._shingles: list[set[int]] = []
+        if self.backend_name == "python":
+            self._coeffs = [
+                (((i * 2654435761 + 1) | 1) & 0xFFFFFFFF, (i * 2246822519 + 3266489917) & 0xFFFFFFFF)
+                for i in range(self.num_hashes)
+            ]
+            self._buckets = [defaultdict(list) for _ in range(self.bands)]
+
+    def close(self) -> None:
+        handle = getattr(self, "_handle", None)
+        lib = getattr(self, "_native_lib", None)
+        if handle is not None and lib is not None:
+            self._handle = None
+            try:
+                lib.nd_destroy(handle)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def __del__(self) -> None:
+        self.close()
 
     def _signature(self, shingles: set[int]) -> list[int]:
         if not shingles:
@@ -477,17 +558,31 @@ class NearDedupIndex:
         for a, b in self._coeffs:
             m = 0xFFFFFFFF
             for s in shingles:
-                v = ((a * s + b) & 0xFFFFFFFF)
+                v = (a * s + b) & 0xFFFFFFFF
                 if v < m:
                     m = v
             sig.append(m)
         return sig
 
-    def _band_keys(self, sig: list[int]) -> list[tuple[int, ...]]:
+    def _band_keys(self, sig: list[int]) -> list[int]:
         r = self.rows_per_band
-        return [tuple(sig[i * r : (i + 1) * r]) for i in range(self.bands)]
+        keys: list[int] = []
+        for band_idx in range(self.bands):
+            key = 0
+            base = band_idx * r
+            for k in range(r):
+                key = _splitmix64(key ^ sig[base + k])
+            keys.append(key)
+        return keys
 
     def is_duplicate(self, text: str) -> bool:
+        if self._handle is not None:
+            raw = text.encode("utf-8")
+            rc = int(self._native_lib.nd_is_duplicate(self._handle, raw, len(raw)))
+            if rc < 0:
+                raise RuntimeError("native NearDedupIndex.is_duplicate failed")
+            return rc == 1
+
         shingles = _token_shingles(text, self.ngram)
         if not shingles:
             return False
@@ -497,16 +592,29 @@ class NearDedupIndex:
             hits = self._buckets[band_idx].get(key)
             if hits:
                 candidates.update(hits)
+        len_a = len(shingles)
         for doc_id in candidates:
             other = self._shingles[doc_id]
+            len_b = len(other)
+            min_len = len_a if len_a < len_b else len_b
+            max_len = len_b if len_a < len_b else len_a
+            if min_len < self.threshold * max_len - 1e-12:
+                continue
             inter = len(shingles & other)
-            union = len(shingles | other)
+            union = len_a + len_b - inter
             if union > 0 and (inter / union) >= self.threshold:
                 return True
         return False
 
     def add(self, text: str) -> bool:
         """Insert `text` if not a near-duplicate. Returns True if inserted, False if duplicate."""
+        if self._handle is not None:
+            raw = text.encode("utf-8")
+            rc = int(self._native_lib.nd_add(self._handle, raw, len(raw)))
+            if rc < 0:
+                raise RuntimeError("native NearDedupIndex.add failed")
+            return rc == 1
+
         shingles = _token_shingles(text, self.ngram)
         if not shingles:
             return False
@@ -517,19 +625,29 @@ class NearDedupIndex:
             hits = self._buckets[band_idx].get(key)
             if hits:
                 candidates.update(hits)
+        len_a = len(shingles)
         for doc_id in candidates:
             other = self._shingles[doc_id]
+            len_b = len(other)
+            min_len = len_a if len_a < len_b else len_b
+            max_len = len_b if len_a < len_b else len_a
+            if min_len < self.threshold * max_len - 1e-12:
+                continue
             inter = len(shingles & other)
-            union = len(shingles | other)
+            union = len_a + len_b - inter
             if union > 0 and (inter / union) >= self.threshold:
                 return False
         doc_id = len(self._shingles)
         self._shingles.append(shingles)
         for band_idx, key in enumerate(keys):
-            self._buckets[band_idx][key].append(doc_id)
+            bucket = self._buckets[band_idx][key]
+            if self.max_bucket_size == 0 or len(bucket) < self.max_bucket_size:
+                bucket.append(doc_id)
         return True
 
     def __len__(self) -> int:
+        if self._handle is not None:
+            return int(self._native_lib.nd_len(self._handle))
         return len(self._shingles)
 
 
