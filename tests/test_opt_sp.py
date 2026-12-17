@@ -1433,15 +1433,29 @@ def test_remediation_compile_py_gate_overload_csp_and_html_routes():
             assert "base-uri 'none'" in csp, path
             assert "form-action 'self'" in csp, path
 
-        # Overload rejection must not perform a blocking recv in the accept thread.
+        # Overload rejection must drain only in non-blocking mode: tolerate
+        # BlockingIOError on idle clients and still write the 503 response.
         class _FakeRequest:
-            def __init__(self):
+            def __init__(self, chunks=()):
                 self.sent = b""
                 self.recv_calls = 0
+                self.blocking_errors = 0
+                self._chunks = list(chunks)
+                self._blocking = True
+                self._events = []
+
+            def setblocking(self, flag):
+                self._blocking = bool(flag)
+                self._events.append(("setblocking", bool(flag)))
 
             def recv(self, n):
                 self.recv_calls += 1
-                return b""
+                self._events.append(("recv", None))
+                assert self._blocking is False, "drain must run in non-blocking mode"
+                if self._chunks:
+                    return self._chunks.pop(0)
+                self.blocking_errors += 1
+                raise BlockingIOError("no more buffered request bytes")
 
             def sendall(self, data):
                 self.sent += data
@@ -1459,13 +1473,17 @@ def test_remediation_compile_py_gate_overload_csp_and_html_routes():
         original_sem = httpd._req_semaphore
         httpd._req_semaphore = _Exhausted()
         try:
-            req = _FakeRequest()
-            httpd.process_request(req, ("127.0.0.1", 1))
+            for chunks in ([b"GET /editor HTTP/1.1\r\nHost: x\r\n\r\n"], []):
+                req = _FakeRequest(chunks)
+                httpd.process_request(req, ("127.0.0.1", 1))
+                assert req.recv_calls >= 1
+                assert req.blocking_errors >= 1
+                first_recv = next(i for i, (name, _) in enumerate(req._events) if name == "recv")
+                assert req._events[first_recv - 1] == ("setblocking", False)
+                assert b"503" in req.sent
+                assert b"server_overloaded" in req.sent
         finally:
             httpd._req_semaphore = original_sem
-        assert req.recv_calls == 0
-        assert b"503" in req.sent
-        assert b"server_overloaded" in req.sent
     finally:
         httpd.shutdown()
         httpd.server_close()

@@ -62,6 +62,8 @@ _MAX_SOURCE_FILE_SIZE = 1024 * 1024
 _MAX_LLM_REQUEST = 64 * 1024
 _MAX_CHAT_REQUEST = 64 * 1024
 _MAX_CONCURRENT_REQUESTS = 64
+_MAX_DEFERRED_REJECTIONS = 256
+_REJECTION_LINGER_SECONDS = 0.05
 _LLM_STATUS = {
     "bad_config": 400,
     "bad_context": 400,
@@ -1208,12 +1210,54 @@ class _OPTSPHTTPServer(ThreadingHTTPServer):
         except ValueError:
             pass
         self._req_semaphore = BoundedSemaphore(max_concurrent_requests)
+        self._deferred_rejections: list[tuple[float, object]] = []
         super().__init__((bind_host, server_address[1]), *args, **kwargs)
 
     def server_bind(self) -> None:
         TCPServer.server_bind(self)
         self.server_name = self.server_address[0]
         self.server_port = self.server_address[1]
+
+    @staticmethod
+    def _drain_incoming(request) -> None:
+        """Drain only bytes already buffered, never blocking the caller."""
+        try:
+            request.setblocking(False)
+            drained = 0
+            while drained < 262_144:
+                try:
+                    chunk = request.recv(4096)
+                except (BlockingIOError, InterruptedError):
+                    break
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+
+    def _reap_deferred_rejections(self, *, force: bool = False) -> None:
+        if not self._deferred_rejections:
+            return
+        now = time.monotonic()
+        pending: list[tuple[float, object]] = []
+        for created, rejected in self._deferred_rejections:
+            if force or now - created >= _REJECTION_LINGER_SECONDS:
+                self._drain_incoming(rejected)
+                try:
+                    self.shutdown_request(rejected)
+                except OSError:
+                    pass
+            else:
+                pending.append((created, rejected))
+        self._deferred_rejections = pending
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        self._reap_deferred_rejections()
+
+    def server_close(self) -> None:
+        self._reap_deferred_rejections(force=True)
+        super().server_close()
 
     def process_request(self, request, client_address) -> None:
         if not self._req_semaphore.acquire(blocking=False):
@@ -1229,8 +1273,23 @@ class _OPTSPHTTPServer(ThreadingHTTPServer):
                 request.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
-            self.shutdown_request(request)
+            # Why Not: closing immediately while request bytes are still unread
+            # or in flight sends a TCP RST on macOS/Windows (RFC 1122 §4.2.2.13),
+            # discarding this 503 before the client can read it. A blocking recv
+            # or timeout here would stall the accept thread on idle clients, so
+            # drain only buffered bytes non-blockingly and defer the final close
+            # briefly so the peer can read the response and FIN first.
+            self._drain_incoming(request)
+            self._reap_deferred_rejections()
+            if len(self._deferred_rejections) >= _MAX_DEFERRED_REJECTIONS:
+                _, oldest = self._deferred_rejections.pop(0)
+                try:
+                    self.shutdown_request(oldest)
+                except OSError:
+                    pass
+            self._deferred_rejections.append((time.monotonic(), request))
             return
+        self._reap_deferred_rejections()
         try:
             super().process_request(request, client_address)
         except BaseException:
