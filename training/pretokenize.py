@@ -33,18 +33,25 @@ if _REPO_ROOT not in sys.path:
 from training.common import (  # noqa: E402
     DEFAULT_BASE_MODEL,
     detect_system_resources,
+    format_messages_qwen35,
     unwrap_text_tokenizer,
     write_json_atomic,
 )
 
 AOT_MANIFEST_SCHEMA_VERSION = 1
 AOT_MANIFEST_FILENAME = "aot_manifest.json"
+CHAT_TEMPLATE_CONTRACT_VERSION = "qwen35_nothink_v1"
 DEFAULT_AOT_BUCKET_SPECS: tuple[tuple[str, int, int], ...] = (
     ("S", 1, 2048),
     ("M", 2049, 4096),
     ("L", 4097, 8192),
 )
 _FINGERPRINT_CHUNK_BYTES = 64 * 1024
+_CANARY_CONVERSATION: tuple[dict[str, str], ...] = (
+    {"role": "system", "content": "SpaceLang AOT tokenizer canary."},
+    {"role": "user", "content": "def f(x): return x + 1"},
+    {"role": "assistant", "content": "```python\ndef f(x):\n    return x + 1\n```"},
+)
 
 
 # ------------------------------------------------------------------ Pure CPU Manifest & Buckets
@@ -68,6 +75,58 @@ def fingerprint_source_file(path: Path) -> dict[str, Any]:
         "name": path.name,
         "size": size,
         "head_tail_sha256": h.hexdigest(),
+    }
+
+
+def compute_tokenizer_fingerprint(tokenizer: Any) -> dict[str, Any]:
+    """Compute a deterministic tokenizer + chat-template fingerprint via a fixed canary encode."""
+    tok = unwrap_text_tokenizer(tokenizer)
+    vocab_size: int | None = None
+    try:
+        vocab_size = int(len(tok))
+    except Exception:  # noqa: BLE001
+        raw_vocab = getattr(tok, "vocab_size", None)
+        vocab_size = int(raw_vocab) if raw_vocab is not None else None
+
+    raw_eos = getattr(tok, "eos_token_id", None)
+    raw_pad = getattr(tok, "pad_token_id", None)
+    eos_id = int(raw_eos) if raw_eos is not None else None
+    pad_id = int(raw_pad) if raw_pad is not None else None
+
+    raw_tpl = getattr(tok, "chat_template", None)
+    tpl_sha = hashlib.sha256(str(raw_tpl).encode("utf-8")).hexdigest()[:16] if raw_tpl else None
+
+    canary_text = format_messages_qwen35(
+        tok,
+        _CANARY_CONVERSATION,
+        add_generation_prompt=False,
+        enable_thinking=False,
+    )
+    try:
+        canary_ids = [int(x) for x in tok.encode(canary_text, add_special_tokens=False)]
+    except TypeError:
+        canary_ids = [int(x) for x in tok.encode(canary_text)]
+
+    payload = json.dumps(
+        {
+            "chat_template_version": CHAT_TEMPLATE_CONTRACT_VERSION,
+            "tokenizer_vocab_size": vocab_size,
+            "eos_token_id": eos_id,
+            "pad_token_id": pad_id,
+            "chat_template_sha256": tpl_sha,
+            "canary_ids": canary_ids,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    combined_fp = hashlib.sha256(payload).hexdigest()[:16]
+
+    return {
+        "tokenizer_vocab_size": vocab_size,
+        "eos_token_id": eos_id,
+        "pad_token_id": pad_id,
+        "chat_template_version": CHAT_TEMPLATE_CONTRACT_VERSION,
+        "chat_template_sha256": tpl_sha,
+        "tokenizer_template_fingerprint": combined_fp,
     }
 
 
@@ -166,6 +225,10 @@ def build_aot_manifest(
     val_lengths: Sequence[int] | None = None,
     train_arrow_name: str = "train_arrow",
     val_arrow_name: str | None = "val_arrow",
+    tokenizer_fingerprint: Mapping[str, Any] | None = None,
+    drop_truncated_target: bool = True,
+    train_truncation_stats: Mapping[str, Any] | None = None,
+    val_truncation_stats: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the AOT pre-tokenization manifest written next to Arrow outputs."""
     train_stats, train_buckets = compute_length_stats_and_buckets(
@@ -176,15 +239,24 @@ def build_aot_manifest(
     if val_lengths is not None:
         val_stats, _ = compute_length_stats_and_buckets(val_lengths, max_seq_length=max_seq_length)
 
+    fp = dict(tokenizer_fingerprint) if tokenizer_fingerprint is not None else {}
+    eff_vocab = tokenizer_vocab_size if tokenizer_vocab_size is not None else fp.get("tokenizer_vocab_size")
+    eff_eos = eos_token_id if eos_token_id is not None else fp.get("eos_token_id")
+    eff_pad = pad_token_id if pad_token_id is not None else fp.get("pad_token_id")
+
     return {
         "schema_version": AOT_MANIFEST_SCHEMA_VERSION,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "model": str(model),
-        "tokenizer_vocab_size": int(tokenizer_vocab_size) if tokenizer_vocab_size is not None else None,
-        "eos_token_id": int(eos_token_id) if eos_token_id is not None else None,
-        "pad_token_id": int(pad_token_id) if pad_token_id is not None else None,
+        "tokenizer_vocab_size": int(eff_vocab) if eff_vocab is not None else None,
+        "eos_token_id": int(eff_eos) if eff_eos is not None else None,
+        "pad_token_id": int(eff_pad) if eff_pad is not None else None,
+        "chat_template_version": str(fp.get("chat_template_version") or CHAT_TEMPLATE_CONTRACT_VERSION),
+        "chat_template_sha256": fp.get("chat_template_sha256"),
+        "tokenizer_template_fingerprint": fp.get("tokenizer_template_fingerprint"),
         "max_seq_length": int(max_seq_length),
         "mask_prior_assistant_turns": bool(mask_prior_assistant_turns),
+        "drop_truncated_target": bool(drop_truncated_target),
         "packing": bool(packing),
         "enable_thinking": False,
         "train_arrow": train_arrow_name,
@@ -193,11 +265,13 @@ def build_aot_manifest(
         "val_source": dict(val_source) if val_source is not None else None,
         "train_stats": train_stats,
         "train_buckets": train_buckets,
+        "train_truncation_stats": dict(train_truncation_stats) if train_truncation_stats is not None else None,
         "val_stats": val_stats,
+        "val_truncation_stats": dict(val_truncation_stats) if val_truncation_stats is not None else None,
     }
 
 
-def validate_aot_manifest(
+def validate_aot_manifest_detailed(
     manifest: Mapping[str, Any],
     *,
     model: str,
@@ -206,13 +280,23 @@ def validate_aot_manifest(
     packing: bool,
     train_file: Path | None = None,
     val_file: Path | None = None,
-) -> tuple[bool, list[str]]:
-    """Verify an `aot_manifest.json` matches the active training contract."""
-    reasons: list[str] = []
-    if not isinstance(manifest, Mapping):
-        return False, ["manifest is not a JSON object"]
+    tokenizer: Any = None,
+    drop_truncated_target: bool = True,
+) -> dict[str, Any]:
+    """Verify an `aot_manifest.json` contract, returning `{ok, reasons, warnings}`.
 
-    if int(manifest.get("schema_version") or 0) != AOT_MANIFEST_SCHEMA_VERSION:
+    Maintains backward compatibility with `schema_version == 1` manifests emitted by
+    `31b724e` (such as live `v8` pre-tokenization runs): vocab/EOS/PAD IDs are checked
+    strictly when a live tokenizer is supplied, while missing new fingerprint/truncation
+    fields produce non-fatal compatibility warnings instead of rejecting the cache.
+    """
+    reasons: list[str] = []
+    warnings: list[str] = []
+    if not isinstance(manifest, Mapping):
+        return {"ok": False, "reasons": ["manifest is not a JSON object"], "warnings": []}
+
+    schema_ver = int(manifest.get("schema_version") or 0)
+    if schema_ver != AOT_MANIFEST_SCHEMA_VERSION:
         reasons.append(
             f"schema_version mismatch: got {manifest.get('schema_version')!r}, expected {AOT_MANIFEST_SCHEMA_VERSION}"
         )
@@ -234,6 +318,49 @@ def validate_aot_manifest(
             f"packing mismatch: got {manifest.get('packing')!r}, expected {bool(packing)!r}"
         )
 
+    if manifest.get("drop_truncated_target") is not None:
+        if bool(manifest.get("drop_truncated_target")) != bool(drop_truncated_target):
+            reasons.append(
+                f"drop_truncated_target mismatch: got {manifest.get('drop_truncated_target')!r}, "
+                f"expected {bool(drop_truncated_target)!r}"
+            )
+    elif schema_ver == AOT_MANIFEST_SCHEMA_VERSION:
+        warnings.append(
+            "legacy schema_version=1 manifest missing drop_truncated_target; reusing cache with compatibility notice"
+        )
+
+    # Tokenizer & chat-template verification.
+    live_fp = compute_tokenizer_fingerprint(tokenizer) if tokenizer is not None else None
+    if live_fp is not None:
+        for field in ("tokenizer_vocab_size", "eos_token_id", "pad_token_id"):
+            m_val = manifest.get(field)
+            l_val = live_fp.get(field)
+            if m_val is not None and l_val is not None and int(m_val) != int(l_val):
+                reasons.append(f"{field} mismatch: manifest={int(m_val)} vs live_tokenizer={int(l_val)}")
+
+    m_tpl_ver = manifest.get("chat_template_version")
+    if m_tpl_ver:
+        expected_ver = str(live_fp["chat_template_version"]) if live_fp is not None else CHAT_TEMPLATE_CONTRACT_VERSION
+        if str(m_tpl_ver) != expected_ver:
+            reasons.append(f"chat_template_version mismatch: got {m_tpl_ver!r}, expected {expected_ver!r}")
+    elif schema_ver == AOT_MANIFEST_SCHEMA_VERSION:
+        warnings.append(
+            "legacy schema_version=1 manifest missing chat_template_version; reusing cache with compatibility notice"
+        )
+
+    m_tok_fp = manifest.get("tokenizer_template_fingerprint")
+    if m_tok_fp:
+        if live_fp is not None and str(m_tok_fp) != str(live_fp["tokenizer_template_fingerprint"]):
+            reasons.append(
+                f"tokenizer_template_fingerprint mismatch: manifest={m_tok_fp!r} vs "
+                f"live_tokenizer={live_fp['tokenizer_template_fingerprint']!r}"
+            )
+    elif schema_ver == AOT_MANIFEST_SCHEMA_VERSION:
+        warnings.append(
+            "legacy schema_version=1 manifest missing tokenizer_template_fingerprint; "
+            "reusing cache with compatibility notice"
+        )
+
     def _check_source(label: str, src_path: Path | None, expected: Any) -> None:
         if src_path is None or not src_path.is_file() or not isinstance(expected, Mapping):
             return
@@ -248,7 +375,37 @@ def validate_aot_manifest(
 
     _check_source("train_source", train_file, manifest.get("train_source"))
     _check_source("val_source", val_file, manifest.get("val_source"))
-    return len(reasons) == 0, reasons
+    return {"ok": len(reasons) == 0, "reasons": reasons, "warnings": warnings}
+
+
+def validate_aot_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    model: str,
+    max_seq_length: int,
+    mask_prior_assistant_turns: bool,
+    packing: bool,
+    train_file: Path | None = None,
+    val_file: Path | None = None,
+    tokenizer: Any = None,
+    drop_truncated_target: bool = True,
+    warnings_out: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Backward-compatible wrapper returning `(ok, reasons)` (populating `warnings_out` if given)."""
+    res = validate_aot_manifest_detailed(
+        manifest,
+        model=model,
+        max_seq_length=max_seq_length,
+        mask_prior_assistant_turns=mask_prior_assistant_turns,
+        packing=packing,
+        train_file=train_file,
+        val_file=val_file,
+        tokenizer=tokenizer,
+        drop_truncated_target=drop_truncated_target,
+    )
+    if warnings_out is not None:
+        warnings_out.extend(res["warnings"])
+    return bool(res["ok"]), list(res["reasons"])
 
 
 # ------------------------------------------------------------------ Live Stage I Pre-Compilation
@@ -281,19 +438,25 @@ def _pretokenize_split(
     tokenizer: Any,
     max_seq_length: int,
     mask_prior_assistant_turns: bool,
+    drop_truncated_target: bool,
     pack: bool,
     num_proc: int,
     label: str,
-) -> tuple[Any, list[int]]:
+) -> tuple[Any, list[int], dict[str, Any]]:
     from datasets import Dataset  # type: ignore[import-not-found]
-    from training.train_sft import _map_tokenize_batch, pack_tokenized_examples
+    from training.train_sft import (
+        _map_tokenize_batch,
+        finalize_tokenized_dataset,
+        pack_tokenized_examples,
+    )
 
     t0 = time.monotonic()
     raw_ds = Dataset.from_json(str(path))
     eff_proc = num_proc if len(raw_ds) >= 512 else 1
     print(
         f"[pretokenize] {label}: {len(raw_ds)} rows (batched=2048, num_proc={eff_proc}, "
-        f"max_seq_length={max_seq_length}, mask_prior={mask_prior_assistant_turns}, pack={pack})...",
+        f"max_seq_length={max_seq_length}, mask_prior={mask_prior_assistant_turns}, "
+        f"drop_truncated_target={drop_truncated_target}, pack={pack})...",
         file=sys.stderr,
         flush=True,
     )
@@ -305,6 +468,8 @@ def _pretokenize_split(
             "tokenizer": tokenizer,
             "max_seq_length": max_seq_length,
             "mask_prior_assistant_turns": mask_prior_assistant_turns,
+            "drop_truncated_target": drop_truncated_target,
+            "include_status": True,
         },
         "desc": f"AOT pretokenize {label}",
     }
@@ -332,6 +497,8 @@ def _pretokenize_split(
         else:
             os.environ["TOKENIZERS_PARALLELISM"] = prev_tok_par
 
+    ds, trunc_stats = finalize_tokenized_dataset(ds)
+
     if pack:
         packed_rows = pack_tokenized_examples(ds.to_list(), max_seq_length=max_seq_length)
         ds = Dataset.from_list(packed_rows)
@@ -339,12 +506,16 @@ def _pretokenize_split(
     lengths = [int(x) for x in ds["length"]] if len(ds) > 0 and "length" in ds.column_names else []
     elapsed = time.monotonic() - t0
     print(
-        f"[pretokenize] {label}: wrote {len(ds)} rows in {elapsed:.1f}s "
+        f"[pretokenize] {label}: kept {trunc_stats['rows_kept']}/{trunc_stats['rows_input']} rows "
+        f"(dropped: truncated_target={trunc_stats['rows_dropped_truncated_target']}, "
+        f"zero_target={trunc_stats['rows_dropped_zero_target']}, "
+        f"invalid={trunc_stats['rows_dropped_invalid']}, "
+        f"ratio={trunc_stats['dropped_ratio'] * 100:.2f}%) in {elapsed:.1f}s "
         f"({len(ds) / max(1e-3, elapsed):.0f} rows/s)",
         file=sys.stderr,
         flush=True,
     )
-    return ds, lengths
+    return ds, lengths, trunc_stats
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -366,6 +537,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Mask non-final assistant turns to -100 (default: True)",
+    )
+    parser.add_argument(
+        "--drop-truncated-target",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop rows whose final assistant target + EOS overflows max_seq_length (default: True)",
     )
     parser.add_argument(
         "--packing",
@@ -395,6 +572,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             val_source=val_fp,
             train_lengths=[],
             val_lengths=[] if val_fp is not None else None,
+            drop_truncated_target=args.drop_truncated_target,
         )
         summary = {
             "dry_run": "ok",
@@ -420,13 +598,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     tokenizer = unwrap_text_tokenizer(AutoTokenizer.from_pretrained(args.model))
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
+    tok_fp = compute_tokenizer_fingerprint(tokenizer)
 
     train_fp = fingerprint_source_file(args.train_file)
-    train_ds, train_lengths = _pretokenize_split(
+    train_ds, train_lengths, train_trunc_stats = _pretokenize_split(
         args.train_file,
         tokenizer=tokenizer,
         max_seq_length=args.max_seq_length,
         mask_prior_assistant_turns=args.mask_prior_assistant_turns,
+        drop_truncated_target=args.drop_truncated_target,
         pack=args.packing,
         num_proc=num_proc,
         label="train",
@@ -435,13 +615,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     val_fp: dict[str, Any] | None = None
     val_ds = None
     val_lengths: list[int] | None = None
+    val_trunc_stats: dict[str, Any] | None = None
     if args.val_file is not None and args.val_file.is_file():
         val_fp = fingerprint_source_file(args.val_file)
-        val_ds, val_lengths = _pretokenize_split(
+        val_ds, val_lengths, val_trunc_stats = _pretokenize_split(
             args.val_file,
             tokenizer=tokenizer,
             max_seq_length=args.max_seq_length,
             mask_prior_assistant_turns=args.mask_prior_assistant_turns,
+            drop_truncated_target=args.drop_truncated_target,
             pack=False,
             num_proc=num_proc,
             label="val",
@@ -454,17 +636,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         val_lengths = None
 
-    vocab_size: int | None = None
-    try:
-        vocab_size = len(tokenizer)
-    except Exception:  # noqa: BLE001
-        vocab_size = getattr(tokenizer, "vocab_size", None)
-
     manifest = build_aot_manifest(
         model=args.model,
-        tokenizer_vocab_size=vocab_size,
-        eos_token_id=getattr(tokenizer, "eos_token_id", None),
-        pad_token_id=getattr(tokenizer, "pad_token_id", None),
+        tokenizer_vocab_size=tok_fp["tokenizer_vocab_size"],
+        eos_token_id=tok_fp["eos_token_id"],
+        pad_token_id=tok_fp["pad_token_id"],
         max_seq_length=args.max_seq_length,
         mask_prior_assistant_turns=args.mask_prior_assistant_turns,
         packing=args.packing,
@@ -472,6 +648,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         val_source=val_fp,
         train_lengths=train_lengths,
         val_lengths=val_lengths,
+        tokenizer_fingerprint=tok_fp,
+        drop_truncated_target=args.drop_truncated_target,
+        train_truncation_stats=train_trunc_stats,
+        val_truncation_stats=val_trunc_stats,
     )
     manifest["elapsed_seconds"] = round(time.monotonic() - t_start, 2)
     write_json_atomic(out_dir / AOT_MANIFEST_FILENAME, manifest)
@@ -482,9 +662,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "status": "ok",
                 "out_dir": str(out_dir),
                 "manifest_path": str(out_dir / AOT_MANIFEST_FILENAME),
+                "tokenizer_template_fingerprint": manifest["tokenizer_template_fingerprint"],
                 "train_stats": manifest["train_stats"],
                 "train_buckets": manifest["train_buckets"],
+                "train_truncation_stats": manifest["train_truncation_stats"],
                 "val_stats": manifest["val_stats"],
+                "val_truncation_stats": manifest["val_truncation_stats"],
                 "elapsed_seconds": manifest["elapsed_seconds"],
             },
             indent=2,

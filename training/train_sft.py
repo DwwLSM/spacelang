@@ -56,7 +56,8 @@ from training.common import (  # noqa: E402
 from training.pretokenize import (  # noqa: E402
     AOT_MANIFEST_FILENAME,
     compute_length_stats_and_buckets,
-    validate_aot_manifest,
+    compute_tokenizer_fingerprint,
+    validate_aot_manifest_detailed,
 )
 
 _CKPT_RE = re.compile(r"^checkpoint-(\d+)$")
@@ -72,6 +73,11 @@ _HYBRID_FRAGMENTS: tuple[str, ...] = (
 _CU_SEQLENS_PARAMS: frozenset[str] = frozenset({"cu_seqlens", "cu_seq_lens_q", "seq_idx"})
 _MODEL_KEYS_UNPACKED: tuple[str, ...] = ("input_ids", "attention_mask", "labels")
 _MODEL_KEYS_PACKED: tuple[str, ...] = ("input_ids", "labels", "position_ids")
+
+_TOK_STATUS_KEPT = 0
+_TOK_STATUS_INVALID = 1
+_TOK_STATUS_ZERO_TARGET = 2
+_TOK_STATUS_TRUNCATED_TARGET = 3
 
 
 # ------------------------------------------------------------------ Checkpoints & Resume
@@ -135,6 +141,8 @@ def load_resume_preserved_config(
         preserved["group_by_length"] = bool(hp["group_by_length"])
     if isinstance(hp.get("mask_prior_assistant_turns"), bool):
         preserved["mask_prior_assistant_turns"] = bool(hp["mask_prior_assistant_turns"])
+    if isinstance(hp.get("drop_truncated_target"), bool):
+        preserved["drop_truncated_target"] = bool(hp["drop_truncated_target"])
     return preserved
 
 
@@ -178,26 +186,137 @@ def _encode_batch_no_special(tokenizer: Any, texts: Sequence[str]) -> list[list[
     return [_encode_no_special(tok, t) for t in texts]
 
 
+def _init_truncation_stats() -> dict[str, int]:
+    return {
+        "rows_input": 0,
+        "rows_kept": 0,
+        "rows_dropped_invalid": 0,
+        "rows_dropped_zero_target": 0,
+        "rows_dropped_truncated_target": 0,
+        "rows_dropped_total": 0,
+    }
+
+
+def _record_truncation_status(stats: dict[str, int] | None, status: int) -> None:
+    if stats is None:
+        return
+    stats["rows_input"] = stats.get("rows_input", 0) + 1
+    if status == _TOK_STATUS_KEPT:
+        stats["rows_kept"] = stats.get("rows_kept", 0) + 1
+    else:
+        stats["rows_dropped_total"] = stats.get("rows_dropped_total", 0) + 1
+        if status == _TOK_STATUS_INVALID:
+            stats["rows_dropped_invalid"] = stats.get("rows_dropped_invalid", 0) + 1
+        elif status == _TOK_STATUS_ZERO_TARGET:
+            stats["rows_dropped_zero_target"] = stats.get("rows_dropped_zero_target", 0) + 1
+        elif status == _TOK_STATUS_TRUNCATED_TARGET:
+            stats["rows_dropped_truncated_target"] = stats.get("rows_dropped_truncated_target", 0) + 1
+
+
+def summarize_tokenization_statuses(statuses: Sequence[int]) -> dict[str, Any]:
+    """Summarize per-row tokenization status codes into exact drop counters + ratio."""
+    counts = _init_truncation_stats()
+    for st in statuses:
+        _record_truncation_status(counts, int(st))
+    total = counts["rows_input"]
+    return {
+        **counts,
+        "dropped_ratio": round(counts["rows_dropped_total"] / total, 4) if total > 0 else 0.0,
+    }
+
+
+def finalize_tokenized_dataset(ds: Any) -> tuple[Any, dict[str, Any]]:
+    """Tally `_status` counters in C++ PyArrow (or pure Python) and drop non-kept rows + `_status`."""
+    # 1. Pure-Python dict-of-lists path (CPU tests or fallback).
+    if isinstance(ds, Mapping):
+        statuses = [int(x) for x in ds.get("_status", [])]
+        summary = summarize_tokenization_statuses(statuses)
+        keep_idx = [i for i, st in enumerate(statuses) if st == _TOK_STATUS_KEPT]
+        filtered = {
+            k: [v[i] for i in keep_idx]
+            for k, v in ds.items()
+            if k != "_status"
+        }
+        return filtered, summary
+
+    # 2. Hugging Face Arrow Dataset fast path.
+    col_names = list(getattr(ds, "column_names", []) or [])
+    if "_status" not in col_names:
+        n = len(ds)
+        return ds, {
+            "rows_input": n,
+            "rows_kept": n,
+            "rows_dropped_invalid": 0,
+            "rows_dropped_zero_target": 0,
+            "rows_dropped_truncated_target": 0,
+            "rows_dropped_total": 0,
+            "dropped_ratio": 0.0,
+        }
+
+    try:
+        import pyarrow.compute as pc  # type: ignore[import-not-found]
+
+        status_col = ds.data.column("_status")
+        vc = pc.value_counts(status_col)
+        counts = _init_truncation_stats()
+        counts["rows_input"] = len(status_col)
+        for item in vc.to_pylist():
+            val = int(item["values"])
+            cnt = int(item["counts"])
+            if val == _TOK_STATUS_KEPT:
+                counts["rows_kept"] += cnt
+            else:
+                counts["rows_dropped_total"] += cnt
+                if val == _TOK_STATUS_INVALID:
+                    counts["rows_dropped_invalid"] += cnt
+                elif val == _TOK_STATUS_ZERO_TARGET:
+                    counts["rows_dropped_zero_target"] += cnt
+                elif val == _TOK_STATUS_TRUNCATED_TARGET:
+                    counts["rows_dropped_truncated_target"] += cnt
+        total = counts["rows_input"]
+        summary: dict[str, Any] = {
+            **counts,
+            "dropped_ratio": round(counts["rows_dropped_total"] / total, 4) if total > 0 else 0.0,
+        }
+        if counts["rows_dropped_total"] == 0:
+            return ds.remove_columns(["_status"]), summary
+        keep_indices = pc.indices_nonzero(pc.equal(status_col, _TOK_STATUS_KEPT)).to_pylist()
+        return ds.select(keep_indices).remove_columns(["_status"]), summary
+    except Exception:  # noqa: BLE001
+        statuses = [int(x) for x in ds["_status"]]
+        summary = summarize_tokenization_statuses(statuses)
+        if summary["rows_dropped_total"] == 0:
+            return ds.remove_columns(["_status"]), summary
+        keep_indices = [i for i, st in enumerate(statuses) if st == _TOK_STATUS_KEPT]
+        return ds.select(keep_indices).remove_columns(["_status"]), summary
+
+
 def tokenize_and_mask_batch(
     tokenizer: Any,
     batch_messages: Sequence[Any],
     *,
     max_seq_length: int,
     mask_prior_assistant_turns: bool = True,
+    drop_truncated_target: bool = True,
+    include_status: bool = False,
+    stats: dict[str, int] | None = None,
 ) -> dict[str, list[Any]]:
     """Batched equivalent of `tokenize_and_mask_conversation` (bit-for-bit identical output).
 
     Formats all conversations & prompt prefixes in a batch and encodes them in two batched
-    Rust tokenizer calls, giving 10-30x speedup over per-row `tok.encode()` loops while
-    preserving exact `-100` masking on system/user and non-final `error_repair` turns.
+    Rust tokenizer calls. By default (`drop_truncated_target=True`), drops any row whose
+    final assistant target + EOS overflows `max_seq_length` rather than supervising on a
+    mid-answer truncation.
     """
-    valid_convs: list[tuple[list[dict[str, str]], list[int]]] = []
+    n_in = len(batch_messages)
+    valid_convs: list[tuple[int, list[dict[str, str]], list[int]]] = []
     full_texts: list[str] = []
     span_texts: list[str] = []
-    # Each span entry: `(conv_slot, prefix_idx, upto_idx_or_none)`
-    span_refs: list[tuple[int, int, int | None]] = []
+    # Each span entry: `(conv_slot, prefix_idx, upto_idx_or_none, is_final_turn)`
+    span_refs: list[tuple[int, int, int | None, bool]] = []
+    statuses = [_TOK_STATUS_INVALID] * n_in
 
-    for raw_msgs in batch_messages:
+    for raw_idx, raw_msgs in enumerate(batch_messages):
         if not isinstance(raw_msgs, (list, tuple)) or len(raw_msgs) < 2:
             continue
         msg_list = [{"role": str(m["role"]), "content": str(m["content"])} for m in raw_msgs]
@@ -206,10 +325,11 @@ def tokenize_and_mask_batch(
         assistant_indices = [i for i, m in enumerate(msg_list) if m["role"] == "assistant"]
         if not assistant_indices:
             continue
-        target_indices = [assistant_indices[-1]] if mask_prior_assistant_turns else assistant_indices
+        final_asst_idx = assistant_indices[-1]
+        target_indices = [final_asst_idx] if mask_prior_assistant_turns else assistant_indices
 
         conv_slot = len(valid_convs)
-        valid_convs.append((msg_list, target_indices))
+        valid_convs.append((raw_idx, msg_list, target_indices))
         full_texts.append(
             format_messages_qwen35(
                 tokenizer,
@@ -239,45 +359,102 @@ def tokenize_and_mask_batch(
                         enable_thinking=False,
                     )
                 )
-            span_refs.append((conv_slot, prefix_i, upto_i))
+            span_refs.append((conv_slot, prefix_i, upto_i, idx == final_asst_idx))
 
     if not valid_convs:
+        for st in statuses:
+            _record_truncation_status(stats, st)
+        if include_status:
+            return {
+                "input_ids": [[] for _ in range(n_in)],
+                "labels": [[] for _ in range(n_in)],
+                "attention_mask": [[] for _ in range(n_in)],
+                "length": [0] * n_in,
+                "_status": statuses,
+            }
         return {"input_ids": [], "labels": [], "attention_mask": [], "length": []}
 
     full_ids_batch = _encode_batch_no_special(tokenizer, full_texts)
     span_ids_batch = _encode_batch_no_special(tokenizer, span_texts)
 
     # Group span descriptors by conv_slot.
-    spans_by_conv: list[list[tuple[int, int | None]]] = [[] for _ in range(len(valid_convs))]
-    for conv_slot, prefix_i, upto_i in span_refs:
-        spans_by_conv[conv_slot].append((prefix_i, upto_i))
+    spans_by_conv: list[list[tuple[int, int | None, bool]]] = [[] for _ in range(len(valid_convs))]
+    for conv_slot, prefix_i, upto_i, is_final in span_refs:
+        spans_by_conv[conv_slot].append((prefix_i, upto_i, is_final))
+
+    kept_by_raw: dict[int, tuple[list[int], list[int]]] = {}
+
+    for conv_slot, full_ids in enumerate(full_ids_batch):
+        raw_idx = valid_convs[conv_slot][0]
+        if not full_ids:
+            statuses[raw_idx] = _TOK_STATUS_INVALID
+            continue
+        labels = [-100] * len(full_ids)
+        final_target_start = len(full_ids)
+        for prefix_i, upto_i, is_final in spans_by_conv[conv_slot]:
+            start = _common_prefix_len(full_ids, span_ids_batch[prefix_i])
+            if is_final:
+                final_target_start = start
+            end = len(full_ids) if upto_i is None else _common_prefix_len(full_ids, span_ids_batch[upto_i])
+            for pos in range(start, min(end, len(full_ids))):
+                labels[pos] = full_ids[pos]
+
+        if max_seq_length > 0 and len(full_ids) > max_seq_length:
+            if final_target_start >= max_seq_length:
+                statuses[raw_idx] = _TOK_STATUS_ZERO_TARGET
+                continue
+            if drop_truncated_target:
+                statuses[raw_idx] = _TOK_STATUS_TRUNCATED_TARGET
+                continue
+            full_ids = full_ids[:max_seq_length]
+            labels = labels[:max_seq_length]
+
+        if not any(lbl != -100 for lbl in labels):
+            statuses[raw_idx] = _TOK_STATUS_ZERO_TARGET
+            continue
+
+        statuses[raw_idx] = _TOK_STATUS_KEPT
+        kept_by_raw[raw_idx] = (full_ids, labels)
+
+    for st in statuses:
+        _record_truncation_status(stats, st)
 
     out_ids: list[list[int]] = []
     out_labels: list[list[int]] = []
     out_mask: list[list[int]] = []
     out_len: list[int] = []
 
-    for conv_slot, full_ids in enumerate(full_ids_batch):
-        if not full_ids:
+    if include_status:
+        for raw_idx in range(n_in):
+            pair = kept_by_raw.get(raw_idx)
+            if pair is None:
+                out_ids.append([])
+                out_labels.append([])
+                out_mask.append([])
+                out_len.append(0)
+            else:
+                f_ids, f_lbls = pair
+                out_ids.append(f_ids)
+                out_labels.append(f_lbls)
+                out_mask.append([1] * len(f_ids))
+                out_len.append(len(f_ids))
+        return {
+            "input_ids": out_ids,
+            "labels": out_labels,
+            "attention_mask": out_mask,
+            "length": out_len,
+            "_status": statuses,
+        }
+
+    for raw_idx in range(n_in):
+        pair = kept_by_raw.get(raw_idx)
+        if pair is None:
             continue
-        labels = [-100] * len(full_ids)
-        for prefix_i, upto_i in spans_by_conv[conv_slot]:
-            start = _common_prefix_len(full_ids, span_ids_batch[prefix_i])
-            end = len(full_ids) if upto_i is None else _common_prefix_len(full_ids, span_ids_batch[upto_i])
-            for pos in range(start, min(end, len(full_ids))):
-                labels[pos] = full_ids[pos]
-
-        if max_seq_length > 0 and len(full_ids) > max_seq_length:
-            full_ids = full_ids[:max_seq_length]
-            labels = labels[:max_seq_length]
-
-        if not any(lbl != -100 for lbl in labels):
-            continue
-
-        out_ids.append(full_ids)
-        out_labels.append(labels)
-        out_mask.append([1] * len(full_ids))
-        out_len.append(len(full_ids))
+        f_ids, f_lbls = pair
+        out_ids.append(f_ids)
+        out_labels.append(f_lbls)
+        out_mask.append([1] * len(f_ids))
+        out_len.append(len(f_ids))
 
     return {
         "input_ids": out_ids,
@@ -293,6 +470,8 @@ def _map_tokenize_batch(
     tokenizer: Any,
     max_seq_length: int,
     mask_prior_assistant_turns: bool,
+    drop_truncated_target: bool = True,
+    include_status: bool = False,
 ) -> dict[str, list[Any]]:
     """Top-level picklable adapter for `datasets.Dataset.map(batched=True, num_proc=...)`."""
     return tokenize_and_mask_batch(
@@ -300,6 +479,8 @@ def _map_tokenize_batch(
         batch.get("messages") or [],
         max_seq_length=max_seq_length,
         mask_prior_assistant_turns=mask_prior_assistant_turns,
+        drop_truncated_target=drop_truncated_target,
+        include_status=include_status,
     )
 
 
@@ -317,15 +498,20 @@ def tokenize_and_mask_conversation(
     *,
     max_seq_length: int,
     mask_prior_assistant_turns: bool = True,
+    drop_truncated_target: bool = True,
+    stats: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
     """Tokenize a Qwen3.5 non-thinking conversation with exact assistant-only label masking.
 
     When `mask_prior_assistant_turns=True` (default), masks ALL system/user turns AND
     any earlier assistant turns (e.g. intentionally broken turn-1 code in `error_repair`)
     with `-100`, computing loss strictly on the final verified assistant turn + EOS.
+    When `drop_truncated_target=True` (default), drops rows whose final assistant target
+    (including EOS) overflows `max_seq_length` instead of supervising on partial answers.
     """
     msg_list = [{"role": str(m["role"]), "content": str(m["content"])} for m in messages]
     if len(msg_list) < 2 or msg_list[-1]["role"] != "assistant":
+        _record_truncation_status(stats, _TOK_STATUS_INVALID)
         return None
 
     full_text = format_messages_qwen35(
@@ -336,11 +522,14 @@ def tokenize_and_mask_conversation(
     )
     full_ids = _encode_no_special(tokenizer, full_text)
     if not full_ids:
+        _record_truncation_status(stats, _TOK_STATUS_INVALID)
         return None
 
     labels = [-100] * len(full_ids)
     assistant_indices = [i for i, m in enumerate(msg_list) if m["role"] == "assistant"]
-    target_indices = [assistant_indices[-1]] if mask_prior_assistant_turns else assistant_indices
+    final_asst_idx = assistant_indices[-1]
+    target_indices = [final_asst_idx] if mask_prior_assistant_turns else assistant_indices
+    final_target_start = len(full_ids)
 
     for idx in target_indices:
         prefix_text = format_messages_qwen35(
@@ -351,6 +540,8 @@ def tokenize_and_mask_conversation(
         )
         prefix_ids = _encode_no_special(tokenizer, prefix_text)
         start = _common_prefix_len(full_ids, prefix_ids)
+        if idx == final_asst_idx:
+            final_target_start = start
 
         if idx == len(msg_list) - 1:
             end = len(full_ids)
@@ -368,12 +559,20 @@ def tokenize_and_mask_conversation(
             labels[pos] = full_ids[pos]
 
     if max_seq_length > 0 and len(full_ids) > max_seq_length:
+        if final_target_start >= max_seq_length:
+            _record_truncation_status(stats, _TOK_STATUS_ZERO_TARGET)
+            return None
+        if drop_truncated_target:
+            _record_truncation_status(stats, _TOK_STATUS_TRUNCATED_TARGET)
+            return None
         full_ids = full_ids[:max_seq_length]
         labels = labels[:max_seq_length]
 
     if not any(lbl != -100 for lbl in labels):
+        _record_truncation_status(stats, _TOK_STATUS_ZERO_TARGET)
         return None
 
+    _record_truncation_status(stats, _TOK_STATUS_KEPT)
     return {
         "input_ids": full_ids,
         "labels": labels,
@@ -554,10 +753,15 @@ def resolve_packing_mode(
     hybrid_info: Mapping[str, Any],
     group_by_length_requested: bool = True,
 ) -> dict[str, Any]:
-    """Resolve `--packing auto|on|off` safely for hybrid linear-attention vs. full-attention."""
+    """Resolve `--packing auto|on|off` conservatively until collator mask isolation is verified.
+
+    `AssistantOnlyCollator` emits resetting `position_ids` without explicit `cu_seqlens` or
+    4D block-diagonal attention masks. Therefore `--packing auto` defaults to unpacked
+    (`packing=False`, `group_by_length=True`) across both hybrid linear-attention and standard
+    attention paths, while `--packing on` remains available as an explicit override with warning.
+    """
     req = (requested or "auto").strip().lower()
     is_hybrid = bool(hybrid_info.get("is_hybrid_linear_attention", False))
-    safe_hybrid_pack = bool(hybrid_info.get("supports_packed_cu_seqlens", False))
 
     if req == "off":
         return {
@@ -567,11 +771,16 @@ def resolve_packing_mode(
             "warning": None,
         }
     if req == "on":
-        warn = None
-        if is_hybrid and not safe_hybrid_pack:
+        if is_hybrid:
             warn = (
-                "Hybrid linear-attention (GatedDeltaNet/causal_conv1d) detected without verified "
-                "FA2 cu_seqlens isolation; packing=True is enabled by explicit --packing on override."
+                "Hybrid linear-attention (GatedDeltaNet/causal_conv1d) detected and collator does "
+                "not pass explicit cu_seqlens/block-diagonal masks; packing=True is enabled by "
+                "explicit --packing on override."
+            )
+        else:
+            warn = (
+                "Collator emits resetting position_ids without explicit cu_seqlens or 4D "
+                "block-diagonal attention masks; packing=True is enabled by explicit --packing on override."
             )
         return {
             "packing": True,
@@ -579,18 +788,16 @@ def resolve_packing_mode(
             "reason": "explicit_on",
             "warning": warn,
         }
-    # auto
-    if is_hybrid and not safe_hybrid_pack:
-        return {
-            "packing": False,
-            "group_by_length": bool(group_by_length_requested),
-            "reason": "auto_disabled_for_hybrid_linear_attention_sdpa_using_group_by_length",
-            "warning": None,
-        }
+    # auto — conservative unpacked default across all attention architectures.
+    reason = (
+        "auto_disabled_for_hybrid_linear_attention_sdpa_using_group_by_length"
+        if is_hybrid
+        else "auto_unpacked_group_by_length_until_verified_mask_isolation"
+    )
     return {
-        "packing": True,
-        "group_by_length": False,
-        "reason": "auto_enabled_verified_safe",
+        "packing": False,
+        "group_by_length": bool(group_by_length_requested),
+        "reason": reason,
         "warning": None,
     }
 
@@ -888,6 +1095,8 @@ def inspect_pretokenized_dir(
     packing: bool,
     train_file: Path | None = None,
     val_file: Path | None = None,
+    tokenizer: Any = None,
+    drop_truncated_target: bool = True,
 ) -> dict[str, Any]:
     """Validate an AOT pre-tokenized directory and manifest (zero ML imports)."""
     if pretok_dir is None:
@@ -896,6 +1105,7 @@ def inspect_pretokenized_dir(
             "usable": False,
             "path": None,
             "reasons": ["disabled_or_not_found"],
+            "warnings": [],
             "manifest": None,
         }
     manifest_path = pretok_dir / AOT_MANIFEST_FILENAME
@@ -905,6 +1115,7 @@ def inspect_pretokenized_dir(
             "usable": False,
             "path": str(pretok_dir),
             "reasons": [f"missing {AOT_MANIFEST_FILENAME}"],
+            "warnings": [],
             "manifest": None,
         }
     try:
@@ -915,10 +1126,11 @@ def inspect_pretokenized_dir(
             "usable": False,
             "path": str(pretok_dir),
             "reasons": [f"unreadable {AOT_MANIFEST_FILENAME}: {exc}"],
+            "warnings": [],
             "manifest": None,
         }
 
-    ok, reasons = validate_aot_manifest(
+    res = validate_aot_manifest_detailed(
         manifest,
         model=model,
         max_seq_length=max_seq_length,
@@ -926,7 +1138,12 @@ def inspect_pretokenized_dir(
         packing=packing,
         train_file=train_file,
         val_file=val_file,
+        tokenizer=tokenizer,
+        drop_truncated_target=drop_truncated_target,
     )
+    ok = bool(res["ok"])
+    reasons = list(res["reasons"])
+    warnings = list(res["warnings"])
     train_arrow_name = str(manifest.get("train_arrow") or "train_arrow")
     if ok and not (pretok_dir / train_arrow_name).is_dir():
         ok = False
@@ -937,6 +1154,7 @@ def inspect_pretokenized_dir(
         "usable": ok,
         "path": str(pretok_dir),
         "reasons": reasons,
+        "warnings": warnings,
         "manifest": manifest if ok else None,
     }
 
@@ -1663,6 +1881,27 @@ def _select_best_checkpoint(
     return selection
 
 
+def resolve_eval_steps(eval_steps: int, *, save_steps: int) -> int | None:
+    """Resolve `--eval-steps`: `0` -> auto `max(save_steps * 2, 500)`, `>0` -> exact, `<0` -> disabled."""
+    raw = int(eval_steps)
+    if raw < 0:
+        return None
+    if raw == 0:
+        return max(int(save_steps) * 2, 500)
+    return raw
+
+
+def subsample_eval_indices(total: int, max_samples: int) -> list[int]:
+    """Return deterministic uniform-stride validation indices (`max_samples <= 0` -> full set)."""
+    n = max(0, int(total))
+    if n == 0:
+        return []
+    cap = int(max_samples)
+    if cap <= 0 or cap >= n:
+        return list(range(n))
+    return [int(i * n / cap) for i in range(cap)]
+
+
 def _build_sft_config(
     SFTConfig: Any,
     *,
@@ -1684,6 +1923,7 @@ def _build_sft_config(
     logging_steps: int,
     has_val: bool,
     seed: int,
+    eval_steps: int | None = 0,
 ) -> Any:
     """Construct `trl.SFTConfig` safely across TRL 0.16–0.25+ parameter renames."""
     sig = inspect.signature(SFTConfig.__init__)
@@ -1735,13 +1975,24 @@ def _build_sft_config(
         kwargs["max_seq_length"] = max_seq_length
     if "dataset_num_proc" in params:
         kwargs["dataset_num_proc"] = sys_res.dataset_num_proc
-    if has_val:
+
+    eff_eval_steps = (
+        resolve_eval_steps(0, save_steps=save_steps)
+        if eval_steps == 0
+        else (None if eval_steps is None or int(eval_steps) < 0 else int(eval_steps))
+    )
+    if has_val and eff_eval_steps is not None:
         if "eval_strategy" in params:
             kwargs["eval_strategy"] = "steps"
-            kwargs["eval_steps"] = save_steps
+            kwargs["eval_steps"] = eff_eval_steps
         elif "evaluation_strategy" in params:
             kwargs["evaluation_strategy"] = "steps"
-            kwargs["eval_steps"] = save_steps
+            kwargs["eval_steps"] = eff_eval_steps
+    else:
+        if "eval_strategy" in params:
+            kwargs["eval_strategy"] = "no"
+        elif "evaluation_strategy" in params:
+            kwargs["evaluation_strategy"] = "no"
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     if not has_var_kw:
         kwargs = {k: v for k, v in kwargs.items() if k in params}
@@ -1788,6 +2039,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=True,
         help="Mask non-final assistant turns (e.g. broken error_repair turn 1) to -100 (default: True)",
     )
+    parser.add_argument(
+        "--drop-truncated-target",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop rows whose final assistant target + EOS overflows max_seq_length (default: True)",
+    )
     parser.add_argument("--vram-target-ratio", type=float, default=0.80, help="Max VRAM fraction for compute ladder probe")
     parser.add_argument(
         "--vram-probe",
@@ -1808,6 +2065,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Strategy C dynamic gradient checkpointing per sequence length bucket (default: auto)",
     )
     parser.add_argument("--save-steps", type=int, default=250)
+    parser.add_argument(
+        "--eval-steps",
+        type=int,
+        default=0,
+        help="Mid-run eval cadence: 0 = auto max(save_steps*2, 500), >0 = exact steps, -1 = disable mid-run eval",
+    )
+    parser.add_argument(
+        "--eval-max-samples",
+        type=int,
+        default=0,
+        help="Optional deterministic uniform-stride cap on mid-run eval samples (0 = full validation set)",
+    )
     parser.add_argument("--save-total-limit", type=int, default=4)
     parser.add_argument("--logging-steps", type=int, default=10)
     parser.add_argument("--resume-from-checkpoint", default="auto", help="'auto', 'none', or checkpoint path")
@@ -1835,6 +2104,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     eff_r = args.lora_r or profile.lora_r
     eff_alpha = args.lora_alpha or profile.lora_alpha
     mask_prior = bool(preserved.get("mask_prior_assistant_turns", args.mask_prior_assistant_turns))
+    drop_truncated_target = bool(preserved.get("drop_truncated_target", args.drop_truncated_target))
+    eff_eval_steps = resolve_eval_steps(args.eval_steps, save_steps=args.save_steps)
 
     if "packing" in preserved:
         packing_spec = "on" if preserved["packing"] else "off"
@@ -1875,8 +2146,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         packing=bool(packing_plan["packing"]),
         train_file=args.train_file if args.train_file.is_file() else None,
         val_file=args.val_file if args.val_file.is_file() else None,
+        drop_truncated_target=drop_truncated_target,
     )
     pretok_manifest_preview = pretok_check.get("manifest") or {}
+    pretok_init_status = (
+        "hit_pending_live_tokenizer"
+        if pretok_check["usable"]
+        else ("fallback" if pretok_check["configured"] else "disabled")
+    )
     plan: dict[str, Any] = {
         "mode": "sft_bf16_lora",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -1891,12 +2168,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "compute_candidates": candidates,
         "resumed_preserved_fields": preserved,
         "pretokenized_aot": {
+            "status": pretok_init_status,
             "configured": pretok_check["configured"],
             "usable": pretok_check["usable"],
+            "loaded": False,
             "path": pretok_check["path"],
             "reasons": pretok_check["reasons"],
+            "warnings": pretok_check["warnings"],
             "train_stats": pretok_manifest_preview.get("train_stats"),
             "train_buckets": pretok_manifest_preview.get("train_buckets"),
+            "train_truncation_stats": pretok_manifest_preview.get("train_truncation_stats"),
+            "val_truncation_stats": pretok_manifest_preview.get("val_truncation_stats"),
         },
         "aot_schedule_mode": args.aot_schedule,
         "effective_hparams": {
@@ -1909,6 +2191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "packing": packing_plan["packing"],
             "group_by_length": packing_plan["group_by_length"],
             "mask_prior_assistant_turns": mask_prior,
+            "drop_truncated_target": drop_truncated_target,
             "lora_r": eff_r,
             "lora_alpha": eff_alpha,
             "epochs": args.epochs,
@@ -1917,6 +2200,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "warmup_ratio": args.warmup_ratio,
             "weight_decay": args.weight_decay,
             "save_steps": args.save_steps,
+            "eval_steps": eff_eval_steps,
+            "eval_max_samples": int(args.eval_max_samples),
             "resume_from_checkpoint": resume_ckpt,
         },
         "train_check": _validate_dataset_file(args.train_file),
@@ -2002,8 +2287,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     use_packing = bool(packing_plan["packing"])
     use_group_by_len = bool(packing_plan["group_by_length"])
+    live_tok_fp = compute_tokenizer_fingerprint(tokenizer)
+    plan["tokenizer_fingerprint"] = live_tok_fp
 
-    # Stage II zero-wait AOT Arrow loading (re-validated against live packing mode).
+    # Stage II zero-wait AOT Arrow loading (re-validated against live tokenizer & packing mode).
     live_pretok = inspect_pretokenized_dir(
         pretok_dir,
         model=args.model,
@@ -2012,21 +2299,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         packing=use_packing,
         train_file=args.train_file if args.train_file.is_file() else None,
         val_file=args.val_file if args.val_file.is_file() else None,
+        tokenizer=tokenizer,
+        drop_truncated_target=drop_truncated_target,
     )
+    for warn in live_pretok["warnings"]:
+        print(f"[train_sft] AOT manifest notice: {warn}", file=sys.stderr, flush=True)
     plan["pretokenized_aot"].update(
         {
             "configured": live_pretok["configured"],
             "usable": live_pretok["usable"],
             "path": live_pretok["path"],
             "reasons": live_pretok["reasons"],
+            "warnings": live_pretok["warnings"],
         }
     )
 
-    def _build_tokenized_dataset(path: Path, *, pack: bool, label: str) -> tuple[Any, float, int]:
+    def _build_tokenized_dataset(path: Path, *, pack: bool, label: str) -> tuple[Any, float, int, dict[str, Any]]:
         t_tok0 = time.monotonic()
         st = path.stat()
+        tok_fp_key = str(live_tok_fp.get("tokenizer_template_fingerprint") or "none")
         cache_key = hashlib.sha256(
-            f"{path.name}:{st.st_size}:{int(st.st_mtime)}:{args.model}:{eff_seq}:{mask_prior}:{pack}:v2".encode("utf-8")
+            f"{path.name}:{st.st_size}:{int(st.st_mtime)}:{args.model}:{tok_fp_key}:"
+            f"{eff_seq}:{mask_prior}:{drop_truncated_target}:{pack}:v3".encode("utf-8")
         ).hexdigest()[:16]
         tok_cache_dir = Path(sys_res.fast_stage_dir) / "spacelang_tok_cache" / cache_key
 
@@ -2036,13 +2330,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lengths = ds["length"] if "length" in ds.column_names else [len(x) for x in ds["input_ids"]]
                 mean_len = sum(lengths) / max(1, len(lengths))
                 max_len = max(lengths, default=eff_seq)
+                trunc_sidecar = tok_cache_dir / "truncation_stats.json"
+                cached_trunc = (
+                    json.loads(trunc_sidecar.read_text(encoding="utf-8-sig"))
+                    if trunc_sidecar.is_file()
+                    else {
+                        "rows_input": len(ds),
+                        "rows_kept": len(ds),
+                        "rows_dropped_invalid": 0,
+                        "rows_dropped_zero_target": 0,
+                        "rows_dropped_truncated_target": 0,
+                        "rows_dropped_total": 0,
+                        "dropped_ratio": 0.0,
+                    }
+                )
                 print(
                     f"[train_sft] Loaded cached tokenized {label} dataset ({len(ds)} rows, "
                     f"mean_len={mean_len:.1f}, max_len={max_len}) in {time.monotonic() - t_tok0:.2f}s",
                     file=sys.stderr,
                     flush=True,
                 )
-                return ds, mean_len, max_len
+                return ds, mean_len, max_len, cached_trunc
             except Exception:  # noqa: BLE001
                 pass
 
@@ -2050,7 +2358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_proc = sys_res.dataset_num_proc if len(raw_ds) >= 512 else 1
         print(
             f"[train_sft] Tokenizing {label} ({len(raw_ds)} rows, batched=2048, num_proc={num_proc}, "
-            f"pack={pack}, mask_prior={mask_prior})...",
+            f"pack={pack}, mask_prior={mask_prior}, drop_truncated_target={drop_truncated_target})...",
             file=sys.stderr,
             flush=True,
         )
@@ -2062,6 +2370,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "tokenizer": tokenizer,
                 "max_seq_length": eff_seq,
                 "mask_prior_assistant_turns": mask_prior,
+                "drop_truncated_target": drop_truncated_target,
+                "include_status": True,
             },
             "desc": f"Tokenize {label}",
         }
@@ -2089,6 +2399,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 os.environ["TOKENIZERS_PARALLELISM"] = prev_tok_par
 
+        ds, trunc_stats = finalize_tokenized_dataset(ds)
+
         if pack:
             packed_rows = pack_tokenized_examples(ds.to_list(), max_seq_length=eff_seq)
             ds = Dataset.from_list(packed_rows)
@@ -2098,7 +2410,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_len = max(lengths, default=eff_seq)
         elapsed_tok = time.monotonic() - t_tok0
         print(
-            f"[train_sft] Tokenized {label}: {len(ds)} rows in {elapsed_tok:.1f}s "
+            f"[train_sft] Tokenized {label}: kept {trunc_stats['rows_kept']}/{trunc_stats['rows_input']} rows "
+            f"(dropped: truncated_target={trunc_stats['rows_dropped_truncated_target']}, "
+            f"zero_target={trunc_stats['rows_dropped_zero_target']}, "
+            f"invalid={trunc_stats['rows_dropped_invalid']}, "
+            f"ratio={trunc_stats['dropped_ratio'] * 100:.2f}%) in {elapsed_tok:.1f}s "
             f"({len(ds) / max(1e-3, elapsed_tok):.0f} rows/s, mean_len={mean_len:.1f}, max_len={max_len})",
             file=sys.stderr,
             flush=True,
@@ -2112,6 +2428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if tmp_dir.exists():
                     shutil.rmtree(tmp_dir, ignore_errors=True)
                 ds.save_to_disk(str(tmp_dir))
+                write_json_atomic(tmp_dir / "truncation_stats.json", trunc_stats)
                 if not tok_cache_dir.exists():
                     os.replace(tmp_dir, tok_cache_dir)
                 else:
@@ -2119,13 +2436,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         except OSError:
             pass
 
-        return ds, mean_len, max_len
+        return ds, mean_len, max_len, trunc_stats
 
     train_ds = None
     val_ds = None
     train_lengths: list[int] = []
     train_stats: dict[str, Any] = {}
     train_buckets: list[dict[str, Any]] = []
+    train_trunc_stats: dict[str, Any] | None = None
+    val_trunc_stats: dict[str, Any] | None = None
     mean_train_len = 0.0
     max_train_len = eff_seq
 
@@ -2152,6 +2471,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 train_lengths,
                 max_seq_length=eff_seq,
             )
+            train_trunc_stats = manifest.get("train_truncation_stats")
+            val_trunc_stats = manifest.get("val_truncation_stats")
             mean_train_len = float(train_stats["mean"])
             max_train_len = int(train_stats["max"] or eff_seq)
             load_s = round(time.monotonic() - t_aot0, 2)
@@ -2162,17 +2483,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             plan["pretokenized_aot"].update(
                 {
+                    "status": "hit",
                     "loaded": True,
                     "staged_locally": pretok_was_staged,
                     "load_seconds": load_s,
                     "train_stats": train_stats,
                     "train_buckets": train_buckets,
+                    "train_truncation_stats": train_trunc_stats,
+                    "val_truncation_stats": val_trunc_stats,
                 }
             )
+            trunc_msg = ""
+            if isinstance(train_trunc_stats, Mapping):
+                trunc_msg = (
+                    f", dropped_truncated={train_trunc_stats.get('rows_dropped_truncated_target', 0)}"
+                    f", dropped_zero={train_trunc_stats.get('rows_dropped_zero_target', 0)}"
+                )
             print(
                 f"[train_sft] Loaded Stage I AOT pre-tokenized dataset ({len(train_ds)} train"
                 f"{f', {len(val_ds)} val' if val_ds is not None else ''}, "
-                f"mean_len={mean_train_len:.1f}, p95={train_stats['p95']}, max_len={max_train_len}) "
+                f"mean_len={mean_train_len:.1f}, p95={train_stats['p95']}, max_len={max_train_len}{trunc_msg}) "
                 f"in {load_s:.2f}s (staged={pretok_was_staged})",
                 file=sys.stderr,
                 flush=True,
@@ -2185,6 +2515,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             train_ds = None
             val_ds = None
+            plan["pretokenized_aot"]["status"] = "fallback"
             plan["pretokenized_aot"]["loaded"] = False
             plan["pretokenized_aot"]["reasons"] = [*live_pretok["reasons"], f"load_error: {exc}"]
     elif live_pretok["configured"]:
@@ -2193,6 +2524,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
             flush=True,
         )
+        plan["pretokenized_aot"]["status"] = "fallback"
+        plan["pretokenized_aot"]["loaded"] = False
+    else:
+        plan["pretokenized_aot"]["status"] = "disabled"
         plan["pretokenized_aot"]["loaded"] = False
 
     if train_ds is None:
@@ -2224,7 +2559,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
 
-        train_ds, mean_train_len, max_train_len = _build_tokenized_dataset(
+        train_ds, mean_train_len, max_train_len, train_trunc_stats = _build_tokenized_dataset(
             staged_train, pack=use_packing, label="train"
         )
         train_lengths = (
@@ -2238,9 +2573,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         val_ds = None
         if args.val_file.is_file():
-            val_ds, _, _ = _build_tokenized_dataset(staged_val, pack=False, label="val")
+            val_ds, _, _, val_trunc_stats = _build_tokenized_dataset(staged_val, pack=False, label="val")
             if len(val_ds) == 0:
                 val_ds = None
+
+    # Prepare mid-run eval dataset (optional deterministic uniform-stride cap; full val stays intact on disk).
+    val_rows_total = len(val_ds) if val_ds is not None else 0
+    eval_ds_for_trainer = None
+    if val_ds is not None and eff_eval_steps is not None:
+        if args.eval_max_samples > 0 and len(val_ds) > args.eval_max_samples:
+            eval_indices = subsample_eval_indices(len(val_ds), args.eval_max_samples)
+            eval_ds_for_trainer = val_ds.select(eval_indices)
+            print(
+                f"[train_sft] Mid-run eval: {len(eval_ds_for_trainer)}/{len(val_ds)} uniform-stride rows "
+                f"every {eff_eval_steps} steps (save_steps={args.save_steps})",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            eval_ds_for_trainer = val_ds
+            print(
+                f"[train_sft] Mid-run eval: full {len(val_ds)} val rows every {eff_eval_steps} steps "
+                f"(save_steps={args.save_steps})",
+                file=sys.stderr,
+                flush=True,
+            )
+    elif val_ds is not None and eff_eval_steps is None:
+        print(
+            "[train_sft] Mid-run eval disabled (--eval-steps -1); val set preserved for post-run eval.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     # Run 1-step worst-case VRAM probe on the compute ladder (unless disabled).
     if args.vram_probe and torch.cuda.is_available():
@@ -2302,11 +2665,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan["assistant_only_loss"] = True
     plan["dataset_token_stats"] = {
         "train_rows": len(train_ds),
-        "val_rows": len(val_ds) if val_ds is not None else 0,
+        "val_rows": val_rows_total,
+        "val_rows_total": val_rows_total,
+        "val_rows_used": len(eval_ds_for_trainer) if eval_ds_for_trainer is not None else 0,
         "mean_train_seq_len": round(mean_train_len, 1),
         "max_train_seq_len": max_train_len,
         "percentiles": train_stats,
         "buckets": train_buckets,
+        "train_truncation_stats": train_trunc_stats,
+        "val_truncation_stats": val_trunc_stats,
     }
     plan["effective_hparams"].update(
         {
@@ -2319,6 +2686,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "packing": use_packing,
             "group_by_length": use_group_by_len,
             "mask_prior_assistant_turns": mask_prior,
+            "drop_truncated_target": drop_truncated_target,
+            "eval_steps": eff_eval_steps,
+            "eval_max_samples": int(args.eval_max_samples),
         }
     )
 
@@ -2344,8 +2714,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         logging_steps=args.logging_steps,
-        has_val=val_ds is not None,
+        has_val=eval_ds_for_trainer is not None,
         seed=args.seed,
+        eval_steps=eff_eval_steps,
     )
 
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (tokenizer.eos_token_id or 0))
@@ -2359,7 +2730,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     trainer_kwargs: dict[str, Any] = {
         "model": model,
         "train_dataset": train_ds,
-        "eval_dataset": val_ds,
+        "eval_dataset": eval_ds_for_trainer,
         "args": sft_cfg,
         "data_collator": collator,
         "callbacks": [telemetry_cb],

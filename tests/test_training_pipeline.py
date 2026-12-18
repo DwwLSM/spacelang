@@ -204,8 +204,18 @@ def test_hybrid_qwen35_packing_resolution_and_g4_96gb_vram_detection() -> None:
 
     pure_info = train_sft.detect_hybrid_linear_attention(_FakePureAttnModel())
     assert pure_info["is_hybrid_linear_attention"] is False
+    # Conservative auto-guard: `--packing auto` defaults to unpacked + group_by_length even on pure attention
+    # or when `supports_packed_cu_seqlens=True` is reported in metadata.
     res_pure = train_sft.resolve_packing_mode("auto", hybrid_info=pure_info)
-    assert res_pure["packing"] is True
+    assert res_pure["packing"] is False and res_pure["group_by_length"] is True
+    res_pure_on = train_sft.resolve_packing_mode("on", hybrid_info=pure_info)
+    assert res_pure_on["packing"] is True and res_pure_on["warning"] is not None
+
+    claimed_safe_hybrid = dict(q_info, supports_packed_cu_seqlens=True)
+    res_claimed = train_sft.resolve_packing_mode("auto", hybrid_info=claimed_safe_hybrid)
+    assert res_claimed["packing"] is False and res_claimed["group_by_length"] is True
+    res_claimed_on = train_sft.resolve_packing_mode("on", hybrid_info=claimed_safe_hybrid)
+    assert res_claimed_on["packing"] is True and res_claimed_on["warning"] is not None
 
     # Colab G4 96 GB detected strictly by VRAM capacity (non-"A100" GPU name).
     g4_prof = common.detect_gpu_profile("auto", vram_gb_override=95.5, gpu_name_override="NVIDIA RTX PRO 6000")
@@ -932,3 +942,326 @@ def test_run03_strategy_c_bucket_planner_and_aot_grad_ckpt_controller() -> None:
     assert model._hooks == []
     assert all(layer.gradient_checkpointing is True for layer in model._layers)
     assert all(layer._gradient_checkpointing_func is _unsloth_ckpt_fn for layer in model._layers)
+
+
+def test_prerun03_target_preserving_truncation_and_multiproc_status_counters() -> None:
+    tok = _MockQwenTokenizer(inject_empty_think=False)
+
+    short_ok = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Q1"},
+        {"role": "assistant", "content": "A1 A2"},
+    ]
+    # Long assistant answer overflows max_seq_length mid-answer (prompt fits, EOS cut off).
+    mid_trunc = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Q2"},
+        {"role": "assistant", "content": " ".join(f"TOK{i}" for i in range(40))},
+    ]
+    # Long prompt overflows max_seq_length before final assistant turn starts.
+    zero_target = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": " ".join(f"PROMPT{i}" for i in range(40))},
+        {"role": "assistant", "content": "FINAL_ANS"},
+    ]
+    invalid_row = [{"role": "user", "content": "NO_ASSISTANT"}]
+
+    # Multi-turn error_repair where turn-1 fits but final turn-2 starts past cap.
+    multiturn_zero_final = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "U1"},
+        {"role": "assistant", "content": "BAD1"},
+        {"role": "user", "content": " ".join(f"ERR{i}" for i in range(35))},
+        {"role": "assistant", "content": "FIXED2"},
+    ]
+
+    cap = 24
+    # 1. Single-row API: drop_truncated_target=True (default) drops mid-answer cutoffs & counts accurately.
+    single_stats: dict[str, int] = {}
+    assert train_sft.tokenize_and_mask_conversation(tok, short_ok, max_seq_length=cap, stats=single_stats) is not None
+    assert train_sft.tokenize_and_mask_conversation(tok, mid_trunc, max_seq_length=cap, stats=single_stats) is None
+    assert train_sft.tokenize_and_mask_conversation(tok, zero_target, max_seq_length=cap, stats=single_stats) is None
+    assert train_sft.tokenize_and_mask_conversation(tok, invalid_row, max_seq_length=cap, stats=single_stats) is None
+    assert single_stats == {
+        "rows_input": 4,
+        "rows_kept": 1,
+        "rows_dropped_invalid": 1,
+        "rows_dropped_zero_target": 1,
+        "rows_dropped_truncated_target": 1,
+        "rows_dropped_total": 3,
+    }
+
+    # Even with mask_prior_assistant_turns=False, a final turn starting past cap counts as zero_target.
+    mt_stats: dict[str, int] = {}
+    assert (
+        train_sft.tokenize_and_mask_conversation(
+            tok,
+            multiturn_zero_final,
+            max_seq_length=cap,
+            mask_prior_assistant_turns=False,
+            stats=mt_stats,
+        )
+        is None
+    )
+    assert mt_stats["rows_dropped_zero_target"] == 1
+
+    # Opt-out drop_truncated_target=False retains legacy slice for mid_trunc but still drops zero_target.
+    kept_legacy = train_sft.tokenize_and_mask_conversation(
+        tok, mid_trunc, max_seq_length=cap, drop_truncated_target=False
+    )
+    assert kept_legacy is not None and kept_legacy["length"] == cap
+    assert (
+        train_sft.tokenize_and_mask_conversation(tok, zero_target, max_seq_length=cap, drop_truncated_target=False)
+        is None
+    )
+
+    # 2. Batched multi-proc `_status` path + `finalize_tokenized_dataset` exact counters.
+    batch = [short_ok, mid_trunc, zero_target, invalid_row]
+    mapped = train_sft._map_tokenize_batch(
+        {"messages": batch},
+        tokenizer=tok,
+        max_seq_length=cap,
+        mask_prior_assistant_turns=True,
+        drop_truncated_target=True,
+        include_status=True,
+    )
+    assert len(mapped["_status"]) == 4
+    filtered, summary = train_sft.finalize_tokenized_dataset(mapped)
+    assert "_status" not in filtered
+    assert len(filtered["input_ids"]) == 1
+    assert summary == {
+        "rows_input": 4,
+        "rows_kept": 1,
+        "rows_dropped_invalid": 1,
+        "rows_dropped_zero_target": 1,
+        "rows_dropped_truncated_target": 1,
+        "rows_dropped_total": 3,
+        "dropped_ratio": 0.75,
+    }
+
+    # 3. Manifest persists truncation stats cleanly.
+    manifest = pretokenize.build_aot_manifest(
+        model="unsloth/Qwen3.5-4B",
+        tokenizer_vocab_size=100,
+        eos_token_id=2,
+        pad_token_id=0,
+        max_seq_length=cap,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        train_source=None,
+        val_source=None,
+        train_lengths=filtered["length"],
+        train_truncation_stats=summary,
+    )
+    assert manifest["drop_truncated_target"] is True
+    assert manifest["train_truncation_stats"] == summary
+
+
+def test_prerun03_decoupled_eval_steps_and_eval_max_samples(tmp_path: Path) -> None:
+    # 1. resolve_eval_steps defaults & overrides.
+    assert train_sft.resolve_eval_steps(0, save_steps=250) == 500
+    assert train_sft.resolve_eval_steps(0, save_steps=400) == 800
+    assert train_sft.resolve_eval_steps(0, save_steps=100) == 500
+    assert train_sft.resolve_eval_steps(1000, save_steps=250) == 1000
+    assert train_sft.resolve_eval_steps(-1, save_steps=250) is None
+
+    # 2. subsample_eval_indices deterministic uniform stride (`0` = full).
+    assert train_sft.subsample_eval_indices(1000, 0) == list(range(1000))
+    assert train_sft.subsample_eval_indices(100, 256) == list(range(100))
+    idx_256 = train_sft.subsample_eval_indices(1000, 256)
+    assert len(idx_256) == 256
+    assert idx_256[0] == 0 and idx_256[-1] < 1000
+    assert all(idx_256[i] < idx_256[i + 1] for i in range(len(idx_256) - 1))
+    assert train_sft.subsample_eval_indices(1000, 256) == idx_256
+
+    # 3. _build_sft_config propagates decoupled eval_steps and disabled eval cleanly.
+    sys_res = common.detect_system_resources(
+        has_cuda=True, cpu_count_override=8, ram_total_gb_override=64.0, ram_avail_gb_override=48.0
+    )
+
+    class _FakeEvalSFTConfig:
+        def __init__(
+            self,
+            output_dir: str,
+            per_device_train_batch_size: int,
+            gradient_accumulation_steps: int,
+            num_train_epochs: float,
+            learning_rate: float,
+            lr_scheduler_type: str,
+            weight_decay: float,
+            optim: str,
+            bf16: bool,
+            fp16: bool,
+            logging_steps: int,
+            save_strategy: str,
+            save_steps: int,
+            save_total_limit: int,
+            seed: int,
+            report_to: str,
+            packing: bool,
+            eval_strategy: str = "no",
+            eval_steps: int | None = None,
+            dataloader_num_workers: int = 0,
+            dataloader_pin_memory: bool = False,
+        ) -> None:
+            self.kwargs = {k: v for k, v in locals().items() if k != "self"}
+
+    common_cfg = dict(
+        output_dir=tmp_path,
+        max_seq_length=8192,
+        batch_size=8,
+        grad_accum=2,
+        epochs=1.0,
+        max_steps=0,
+        lr=1.0e-4,
+        warmup_ratio=0.05,
+        weight_decay=0.01,
+        bf16=True,
+        optim="adamw_torch_fused",
+        group_by_length=True,
+        sys_res=sys_res,
+        save_steps=250,
+        save_total_limit=4,
+        logging_steps=10,
+        has_val=True,
+        seed=2026,
+    )
+    cfg_auto = train_sft._build_sft_config(_FakeEvalSFTConfig, eval_steps=0, **common_cfg)
+    assert cfg_auto.kwargs["eval_strategy"] == "steps"
+    assert cfg_auto.kwargs["eval_steps"] == 500
+    assert cfg_auto.kwargs["save_steps"] == 250
+
+    cfg_custom = train_sft._build_sft_config(_FakeEvalSFTConfig, eval_steps=1000, **common_cfg)
+    assert cfg_custom.kwargs["eval_strategy"] == "steps"
+    assert cfg_custom.kwargs["eval_steps"] == 1000
+
+    cfg_off = train_sft._build_sft_config(_FakeEvalSFTConfig, eval_steps=-1, **common_cfg)
+    assert cfg_off.kwargs["eval_strategy"] == "no"
+    assert cfg_off.kwargs["eval_steps"] is None
+
+
+def test_prerun03_aot_tokenizer_fingerprint_and_v8_31b724e_backward_compat(tmp_path: Path) -> None:
+    class _FingerprintedMockTok(_MockQwenTokenizer):
+        def __init__(
+            self,
+            *,
+            vocab_size: int = 151936,
+            eos_id: int = 248044,
+            pad_id: int = 248044,
+            chat_template: str = "qwen35-default-tpl",
+            inject_empty_think: bool = True,
+        ) -> None:
+            super().__init__(inject_empty_think=inject_empty_think)
+            self._reported_vocab_size = vocab_size
+            self.eos_token_id = eos_id
+            self.pad_token_id = pad_id
+            self.chat_template = chat_template
+
+        def __len__(self) -> int:
+            return self._reported_vocab_size
+
+    tok_base = _FingerprintedMockTok()
+    fp_base = pretokenize.compute_tokenizer_fingerprint(tok_base)
+    assert fp_base["tokenizer_vocab_size"] == 151936
+    assert fp_base["eos_token_id"] == 248044
+    assert fp_base["chat_template_version"] == pretokenize.CHAT_TEMPLATE_CONTRACT_VERSION
+    assert fp_base["tokenizer_template_fingerprint"]
+
+    # Any drift (vocab size, EOS ID, chat_template, or think-block behavior) changes the fingerprint.
+    fp_tpl_drift = pretokenize.compute_tokenizer_fingerprint(_FingerprintedMockTok(chat_template="qwen35-v2-tpl"))
+    fp_eos_drift = pretokenize.compute_tokenizer_fingerprint(_FingerprintedMockTok(eos_id=248045))
+    fp_think_drift = pretokenize.compute_tokenizer_fingerprint(_FingerprintedMockTok(inject_empty_think=False))
+    assert fp_tpl_drift["tokenizer_template_fingerprint"] != fp_base["tokenizer_template_fingerprint"]
+    assert fp_eos_drift["tokenizer_template_fingerprint"] != fp_base["tokenizer_template_fingerprint"]
+    assert fp_think_drift["tokenizer_template_fingerprint"] != fp_base["tokenizer_template_fingerprint"]
+
+    # 1. Current manifest with full fingerprint passes matching tokenizer & rejects drifted tokenizer.
+    new_manifest = pretokenize.build_aot_manifest(
+        model="unsloth/Qwen3.5-4B",
+        tokenizer_vocab_size=fp_base["tokenizer_vocab_size"],
+        eos_token_id=fp_base["eos_token_id"],
+        pad_token_id=fp_base["pad_token_id"],
+        max_seq_length=8192,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        train_source=None,
+        val_source=None,
+        train_lengths=[512, 1024],
+        tokenizer_fingerprint=fp_base,
+        drop_truncated_target=True,
+    )
+    ok_res = pretokenize.validate_aot_manifest_detailed(
+        new_manifest,
+        model="unsloth/Qwen3.5-4B",
+        max_seq_length=8192,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        tokenizer=tok_base,
+        drop_truncated_target=True,
+    )
+    assert ok_res == {"ok": True, "reasons": [], "warnings": []}
+
+    drift_res = pretokenize.validate_aot_manifest_detailed(
+        new_manifest,
+        model="unsloth/Qwen3.5-4B",
+        max_seq_length=8192,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        tokenizer=_FingerprintedMockTok(chat_template="qwen35-v2-tpl", eos_id=248045),
+        drop_truncated_target=False,
+    )
+    assert drift_res["ok"] is False
+    assert any("eos_token_id mismatch" in r for r in drift_res["reasons"])
+    assert any("tokenizer_template_fingerprint mismatch" in r for r in drift_res["reasons"])
+    assert any("drop_truncated_target mismatch" in r for r in drift_res["reasons"])
+
+    # 2. Legacy `31b724e` (`v8`) schema_version=1 manifest (no new fingerprint/truncation fields):
+    #    accepted with non-fatal warnings when vocab/EOS/PAD match, rejected when vocab/EOS drift!
+    legacy_v8_manifest = {
+        "schema_version": 1,
+        "created_utc": "2026-12-18T04:00:00+00:00",
+        "model": "unsloth/Qwen3.5-4B",
+        "tokenizer_vocab_size": 151936,
+        "eos_token_id": 248044,
+        "pad_token_id": 248044,
+        "max_seq_length": 8192,
+        "mask_prior_assistant_turns": True,
+        "packing": False,
+        "enable_thinking": False,
+        "train_arrow": "train_arrow",
+        "val_arrow": None,
+        "train_source": None,
+        "val_source": None,
+        "train_stats": {"count": 2, "mean": 768.0, "max": 1024},
+        "train_buckets": [],
+        "val_stats": None,
+    }
+    aot_dir = tmp_path / "legacy_v8_aot"
+    (aot_dir / "train_arrow").mkdir(parents=True)
+    (aot_dir / pretokenize.AOT_MANIFEST_FILENAME).write_text(json.dumps(legacy_v8_manifest), encoding="utf-8")
+
+    insp_ok = train_sft.inspect_pretokenized_dir(
+        aot_dir,
+        model="unsloth/Qwen3.5-4B",
+        max_seq_length=8192,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        tokenizer=tok_base,
+        drop_truncated_target=True,
+    )
+    assert insp_ok["usable"] is True
+    assert insp_ok["reasons"] == []
+    assert any("tokenizer_template_fingerprint" in w for w in insp_ok["warnings"])
+    assert any("drop_truncated_target" in w for w in insp_ok["warnings"])
+
+    insp_bad_vocab = train_sft.inspect_pretokenized_dir(
+        aot_dir,
+        model="unsloth/Qwen3.5-4B",
+        max_seq_length=8192,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        tokenizer=_FingerprintedMockTok(vocab_size=99999),
+        drop_truncated_target=True,
+    )
+    assert insp_bad_vocab["usable"] is False
+    assert any("tokenizer_vocab_size mismatch" in r for r in insp_bad_vocab["reasons"])
