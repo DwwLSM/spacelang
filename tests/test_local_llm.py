@@ -855,6 +855,71 @@ def test_provisioner_host_platform_detection_and_release_selection() -> None:
     assert chosen.asset_name == "llama-b8550-bin-win-vulkan-x64.zip"
     assert chosen.sha256 == fake_sha and chosen.size == 2000
 
+    # Regression: GitHub /releases?per_page=15 skips metadata-only semver releases (v1.2.0 with
+    # only nightly-tag.txt), drafts, old builds (< b7973), and incomplete CI builds to pick b13435.
+    releases_list = [
+        {
+            "tag_name": "v1.2.0",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "nightly-tag.txt",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/v1.2.0/nightly-tag.txt",
+                    "size": 12,
+                }
+            ],
+        },
+        {
+            "tag_name": "b13436",
+            "draft": True,
+            "assets": [
+                {
+                    "name": "llama-b13436-bin-win-vulkan-x64.zip",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13436/llama-b13436-bin-win-vulkan-x64.zip",
+                    "size": 2500,
+                }
+            ],
+        },
+        {
+            "tag_name": "b13435",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "llama-b13435-bin-win-vulkan-x64.zip",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-win-vulkan-x64.zip",
+                    "size": 3000,
+                    "digest": f"sha256:{'c' * 64}",
+                },
+                {
+                    "name": "llama-b13435-bin-macos-arm64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-macos-arm64.tar.gz",
+                    "size": 2800,
+                    "digest": f"sha256:{'d' * 64}",
+                },
+            ],
+        },
+        {
+            "tag_name": "b13433",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "llama-b13433-bin-win-vulkan-x64.zip",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13433/llama-b13433-bin-win-vulkan-x64.zip",
+                    "size": 2900,
+                }
+            ],
+        },
+    ]
+    picked_win = prov._select_asset_from_releases(releases_list, win_vk)
+    assert picked_win.tag == "b13435"
+    assert picked_win.asset_name == "llama-b13435-bin-win-vulkan-x64.zip"
+    assert picked_win.sha256 == "c" * 64
+
+    picked_mac = prov._select_asset_from_releases(releases_list, mac_arm)
+    assert picked_mac.tag == "b13435"
+    assert picked_mac.asset_name == "llama-b13435-bin-macos-arm64.tar.gz"
+    assert picked_mac.sha256 == "d" * 64
+
     # HF tree GGUF discovery: prefers root over subfolders, and lexicographically newest subfolder
     # (e.g. run03/ over run02_1_preview/) for both basename matches and Q4_K_M fallbacks.
     tree_subfolders = [

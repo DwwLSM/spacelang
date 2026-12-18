@@ -470,6 +470,8 @@ def _select_release_asset(
             continue
         name = str(asset.get("name") or "")
         low = name.lower()
+        if not low.startswith("llama-"):
+            continue
         for prio, suffix in enumerate(host_platform.asset_suffixes):
             if low.endswith(suffix):
                 by_suffix.append((prio, asset))
@@ -497,6 +499,52 @@ def _select_release_asset(
     )
 
 
+def _select_asset_from_releases(
+    releases: Sequence[Mapping[str, Any]],
+    host_platform: HostPlatform,
+    *,
+    allow_loopback_http: bool = False,
+) -> ResolvedBinaryAsset:
+    """Pick the newest non-draft `b<num>` (`>= b7973`) release containing a matching `llama-*` archive.
+
+    Skips metadata-only semver releases (such as `v1.2.0` shipping only `nightly-tag.txt`),
+    draft releases, and in-flight CI builds that do not yet include the host platform archive.
+    """
+    build_candidates: list[tuple[int, Mapping[str, Any]]] = []
+    other_candidates: list[Mapping[str, Any]] = []
+
+    for rel in releases:
+        if not isinstance(rel, Mapping) or rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "").strip()
+        m = _BUILD_TAG_RE.match(tag)
+        if m:
+            build_num = int(m.group(1))
+            if build_num >= MIN_QWEN35_LLAMA_BUILD:
+                build_candidates.append((build_num, rel))
+        else:
+            other_candidates.append(rel)
+
+    build_candidates.sort(key=lambda pair: pair[0], reverse=True)
+    ordered = [rel for _, rel in build_candidates] + other_candidates
+    last_err: ProvisionError | None = None
+
+    for rel in ordered:
+        try:
+            return _select_release_asset(rel, host_platform, allow_loopback_http=allow_loopback_http)
+        except ProvisionError as exc:
+            last_err = exc
+            continue
+
+    if last_err is not None:
+        raise last_err
+    raise ProvisionError(
+        "unsupported_platform",
+        f"No prebuilt llama.cpp release (>= b{MIN_QWEN35_LLAMA_BUILD}) matching "
+        f"{host_platform.os_family}/{host_platform.arch} was found.",
+    )
+
+
 def resolve_llama_release_asset(
     host_platform: HostPlatform,
     *,
@@ -508,11 +556,21 @@ def resolve_llama_release_asset(
 ) -> ResolvedBinaryAsset:
     """Resolve the matching `ggml-org/llama.cpp` release archive for `host_platform`."""
     eff_tag = (tag or os.environ.get(ENV_LLAMA_TAG, "").strip() or DEFAULT_LLAMA_CPP_TAG).strip()
-    if eff_tag.lower() == "latest":
-        url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases/latest"
-    else:
-        url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases/tags/{quote(eff_tag, safe='')}"
     tok = github_token if github_token is not None else (os.environ.get(ENV_GITHUB_TOKEN, "").strip() or None)
+
+    if eff_tag.lower() == "latest":
+        url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases?per_page=15"
+        payload = _fetch_json(
+            url,
+            token=tok,
+            auth_hosts=_GH_AUTH_HOSTS,
+            allow_loopback_http=allow_loopback_http,
+        )
+        if not isinstance(payload, list):
+            raise ProvisionError("network_error", "Unexpected GitHub releases list API response format.")
+        return _select_asset_from_releases(payload, host_platform, allow_loopback_http=allow_loopback_http)
+
+    url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases/tags/{quote(eff_tag, safe='')}"
     payload = _fetch_json(
         url,
         token=tok,
