@@ -404,3 +404,211 @@ def test_rest_em_safe_batch_size_and_parquet_safe_collector(
     assert "Dataset scripts are no longer supported" in stats["skipped_sources"]["apps"]
     assert stats["verified_ok"] == 1
     assert "apps" not in collect_python.DEFAULT_SPACELANG_SOURCES
+
+
+def test_compute_ladder_ranks_large_microbatch_unsloth_ahead_of_tiny_bs_none() -> None:
+    for profile_name in ("a100-80", "g4-96"):
+        prof = common.detect_gpu_profile(profile_name)
+        cands = train_sft.build_compute_candidates(
+            effective_batch_size=16,
+            profile=prof,
+            max_seq_length=8192,
+        )
+        assert all(c["effective_batch_size"] == 16 for c in cands)
+        # First tier: bs=16, 8, 4 with grad_ckpt="none" + adamw_torch_fused.
+        assert [(c["per_device_train_batch_size"], c["gradient_checkpointing"], c["optim"]) for c in cands[:3]] == [
+            (16, "none", "adamw_torch_fused"),
+            (8, "none", "adamw_torch_fused"),
+            (4, "none", "adamw_torch_fused"),
+        ]
+        # Second tier MUST be bs=16, 8, 4 with grad_ckpt="unsloth" + adamw_torch_fused (never bs=1/2 none!).
+        assert [(c["per_device_train_batch_size"], c["gradient_checkpointing"], c["optim"]) for c in cands[3:6]] == [
+            (16, "unsloth", "adamw_torch_fused"),
+            (8, "unsloth", "adamw_torch_fused"),
+            (4, "unsloth", "adamw_torch_fused"),
+        ]
+        # bs=1/2 with grad_ckpt="none" must not appear in auto ladder at all.
+        assert not any(
+            c["per_device_train_batch_size"] <= 2 and c["gradient_checkpointing"] == "none"
+            for c in cands
+        )
+        # Last-resort floor is bs=1, unsloth, adamw_8bit.
+        assert (
+            cands[-1]["per_device_train_batch_size"],
+            cands[-1]["gradient_checkpointing"],
+            cands[-1]["optim"],
+        ) == (1, "unsloth", "adamw_8bit")
+
+
+def test_set_model_gradient_checkpointing_preserves_unsloth_offloaded_func() -> None:
+    def _unsloth_offloaded_fn(*args: Any, **kwargs: Any) -> Any:
+        return (args, kwargs)
+
+    class _Layer:
+        def __init__(self) -> None:
+            self.gradient_checkpointing = True
+            self._gradient_checkpointing_func = _unsloth_offloaded_fn
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.config = types.SimpleNamespace(use_cache=True)
+            self._layers = [_Layer(), _Layer()]
+
+        def modules(self) -> list[Any]:
+            return [self, *self._layers]
+
+    model = _FakeModel()
+    saved = train_sft._snapshot_gradient_checkpointing_funcs(model)
+    assert len(saved) == 2
+
+    train_sft._set_model_gradient_checkpointing(model, "none", saved_funcs=saved)
+    assert all(layer.gradient_checkpointing is False for layer in model._layers)
+    assert model.config.use_cache is False
+
+    # Re-enabling "unsloth" restores the original offloaded callable without clobbering it.
+    train_sft._set_model_gradient_checkpointing(model, "unsloth", saved_funcs=saved)
+    assert all(layer.gradient_checkpointing is True for layer in model._layers)
+    assert all(layer._gradient_checkpointing_func is _unsloth_offloaded_fn for layer in model._layers)
+
+
+def test_batched_tokenization_bit_identical_to_single_row_for_single_and_multiturn() -> None:
+    class _CallableMockTokenizer(_MockQwenTokenizer):
+        def __init__(self) -> None:
+            super().__init__(inject_empty_think=True)
+            self.batch_calls = 0
+
+        def __call__(
+            self,
+            texts: Sequence[str],
+            *,
+            add_special_tokens: bool = False,
+            padding: bool = False,
+            truncation: bool = False,
+        ) -> dict[str, list[list[int]]]:
+            del padding, truncation
+            self.batch_calls += 1
+            return {"input_ids": [self.encode(t, add_special_tokens=add_special_tokens) for t in texts]}
+
+    batch_messages: list[Any] = [
+        [
+            {"role": "system", "content": "SYS_1"},
+            {"role": "user", "content": "PROMPT_1"},
+            {"role": "assistant", "content": "ANS_1_A ANS_1_B"},
+        ],
+        [
+            {"role": "system", "content": "SYS_2"},
+            {"role": "user", "content": "USER_SPASM"},
+            {"role": "assistant", "content": "BROKEN_TURN_1"},
+            {"role": "user", "content": "FEEDBACK_ERR"},
+            {"role": "assistant", "content": "VERIFIED_TURN_2"},
+        ],
+        [{"role": "user", "content": "INVALID_NO_ASSISTANT"}],
+        [],
+    ]
+
+    for mask_prior in (True, False):
+        tok_single = _MockQwenTokenizer(inject_empty_think=True)
+        tok_batch = _CallableMockTokenizer()
+
+        expected_rows = []
+        for msgs in batch_messages:
+            if not msgs:
+                continue
+            item = train_sft.tokenize_and_mask_conversation(
+                tok_single,
+                msgs,
+                max_seq_length=256,
+                mask_prior_assistant_turns=mask_prior,
+            )
+            if item is not None:
+                expected_rows.append(item)
+
+        got = train_sft.tokenize_and_mask_batch(
+            tok_batch,
+            batch_messages,
+            max_seq_length=256,
+            mask_prior_assistant_turns=mask_prior,
+        )
+        assert tok_batch.batch_calls == 2  # 1 batched call for full_texts + 1 for span_texts
+        assert len(got["input_ids"]) == len(expected_rows) == 2
+        for idx, exp in enumerate(expected_rows):
+            # Token values decoded back to strings must match bit-for-bit across vocab orders.
+            assert tok_batch.decode_tokens(got["input_ids"][idx]) == tok_single.decode_tokens(exp["input_ids"])
+            got_mask_pos = [p for p, lbl in enumerate(got["labels"][idx]) if lbl != -100]
+            exp_mask_pos = [p for p, lbl in enumerate(exp["labels"]) if lbl != -100]
+            assert got_mask_pos == exp_mask_pos
+            assert got["attention_mask"][idx] == exp["attention_mask"]
+            assert got["length"][idx] == exp["length"]
+
+
+def test_build_sft_config_transformers_518_sampling_strategy_skip_prepare_and_kernels(tmp_path: Path) -> None:
+    sys_res = common.detect_system_resources(
+        has_cuda=True, cpu_count_override=8, ram_total_gb_override=64.0, ram_avail_gb_override=48.0
+    )
+    captured_518: dict[str, Any] = {}
+
+    class _FakeSFTConfig518:
+        def __init__(
+            self,
+            output_dir: str,
+            per_device_train_batch_size: int,
+            gradient_accumulation_steps: int,
+            num_train_epochs: float,
+            learning_rate: float,
+            lr_scheduler_type: str,
+            weight_decay: float,
+            optim: str,
+            bf16: bool,
+            fp16: bool,
+            logging_steps: int,
+            save_strategy: str,
+            save_steps: int,
+            save_total_limit: int,
+            seed: int,
+            report_to: str,
+            packing: bool,
+            train_sampling_strategy: str = "random",
+            group_by_length: bool | None = None,
+            length_column_name: str = "length",
+            remove_unused_columns: bool = False,
+            dataset_kwargs: dict[str, Any] | None = None,
+            dataloader_num_workers: int = 0,
+            dataloader_pin_memory: bool = False,
+            dataloader_prefetch_factor: int | None = None,
+            warmup_ratio: float = 0.05,
+            max_length: int = 8192,
+            dataset_num_proc: int = 4,
+        ) -> None:
+            captured_518.update(locals())
+            captured_518.pop("self", None)
+
+    train_sft._build_sft_config(
+        _FakeSFTConfig518,
+        output_dir=tmp_path,
+        max_seq_length=8192,
+        batch_size=8,
+        grad_accum=2,
+        epochs=1.5,
+        max_steps=0,
+        lr=1.5e-4,
+        warmup_ratio=0.05,
+        weight_decay=0.01,
+        bf16=True,
+        optim="adamw_torch_fused",
+        group_by_length=True,
+        sys_res=sys_res,
+        save_steps=250,
+        save_total_limit=4,
+        logging_steps=10,
+        has_val=False,
+        seed=2026,
+    )
+    assert captured_518["train_sampling_strategy"] == "group_by_length"
+    # Must omit deprecated `group_by_length` kwarg when `train_sampling_strategy` is available.
+    assert captured_518["group_by_length"] is None
+    assert captured_518["dataset_kwargs"] == {"skip_prepare_dataset": True}
+    assert captured_518["length_column_name"] == "length"
+
+    kernels = train_sft.detect_kernel_availability()
+    assert set(kernels.keys()) == {"causal_conv1d", "fla", "flash_attn", "xformers"}
+    assert all(isinstance(v, bool) for v in kernels.values())

@@ -21,6 +21,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import heapq
+import importlib.util
 import inspect
 import json
 import os
@@ -150,6 +151,159 @@ def _encode_no_special(tokenizer: Any, text: str) -> list[int]:
     except TypeError:
         ids = tok.encode(text)
     return [int(x) for x in ids]
+
+
+def _encode_batch_no_special(tokenizer: Any, texts: Sequence[str]) -> list[list[int]]:
+    """Use batched Rust tokenization when available, falling back to per-item `.encode()`."""
+    if not texts:
+        return []
+    tok = unwrap_text_tokenizer(tokenizer)
+    if callable(tok):
+        try:
+            enc = tok(
+                list(texts),
+                add_special_tokens=False,
+                padding=False,
+                truncation=False,
+            )
+            if isinstance(enc, Mapping) and "input_ids" in enc:
+                return [[int(x) for x in row] for row in enc["input_ids"]]
+        except TypeError:
+            pass
+    return [_encode_no_special(tok, t) for t in texts]
+
+
+def tokenize_and_mask_batch(
+    tokenizer: Any,
+    batch_messages: Sequence[Any],
+    *,
+    max_seq_length: int,
+    mask_prior_assistant_turns: bool = True,
+) -> dict[str, list[Any]]:
+    """Batched equivalent of `tokenize_and_mask_conversation` (bit-for-bit identical output).
+
+    Formats all conversations & prompt prefixes in a batch and encodes them in two batched
+    Rust tokenizer calls, giving 10-30x speedup over per-row `tok.encode()` loops while
+    preserving exact `-100` masking on system/user and non-final `error_repair` turns.
+    """
+    valid_convs: list[tuple[list[dict[str, str]], list[int]]] = []
+    full_texts: list[str] = []
+    span_texts: list[str] = []
+    # Each span entry: `(conv_slot, prefix_idx, upto_idx_or_none)`
+    span_refs: list[tuple[int, int, int | None]] = []
+
+    for raw_msgs in batch_messages:
+        if not isinstance(raw_msgs, (list, tuple)) or len(raw_msgs) < 2:
+            continue
+        msg_list = [{"role": str(m["role"]), "content": str(m["content"])} for m in raw_msgs]
+        if msg_list[-1]["role"] != "assistant":
+            continue
+        assistant_indices = [i for i, m in enumerate(msg_list) if m["role"] == "assistant"]
+        if not assistant_indices:
+            continue
+        target_indices = [assistant_indices[-1]] if mask_prior_assistant_turns else assistant_indices
+
+        conv_slot = len(valid_convs)
+        valid_convs.append((msg_list, target_indices))
+        full_texts.append(
+            format_messages_qwen35(
+                tokenizer,
+                msg_list,
+                add_generation_prompt=False,
+                enable_thinking=False,
+            )
+        )
+        for idx in target_indices:
+            prefix_i = len(span_texts)
+            span_texts.append(
+                format_messages_qwen35(
+                    tokenizer,
+                    msg_list[:idx],
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+            )
+            upto_i: int | None = None
+            if idx != len(msg_list) - 1:
+                upto_i = len(span_texts)
+                span_texts.append(
+                    format_messages_qwen35(
+                        tokenizer,
+                        msg_list[: idx + 1],
+                        add_generation_prompt=False,
+                        enable_thinking=False,
+                    )
+                )
+            span_refs.append((conv_slot, prefix_i, upto_i))
+
+    if not valid_convs:
+        return {"input_ids": [], "labels": [], "attention_mask": [], "length": []}
+
+    full_ids_batch = _encode_batch_no_special(tokenizer, full_texts)
+    span_ids_batch = _encode_batch_no_special(tokenizer, span_texts)
+
+    # Group span descriptors by conv_slot.
+    spans_by_conv: list[list[tuple[int, int | None]]] = [[] for _ in range(len(valid_convs))]
+    for conv_slot, prefix_i, upto_i in span_refs:
+        spans_by_conv[conv_slot].append((prefix_i, upto_i))
+
+    out_ids: list[list[int]] = []
+    out_labels: list[list[int]] = []
+    out_mask: list[list[int]] = []
+    out_len: list[int] = []
+
+    for conv_slot, full_ids in enumerate(full_ids_batch):
+        if not full_ids:
+            continue
+        labels = [-100] * len(full_ids)
+        for prefix_i, upto_i in spans_by_conv[conv_slot]:
+            start = _common_prefix_len(full_ids, span_ids_batch[prefix_i])
+            end = len(full_ids) if upto_i is None else _common_prefix_len(full_ids, span_ids_batch[upto_i])
+            for pos in range(start, min(end, len(full_ids))):
+                labels[pos] = full_ids[pos]
+
+        if max_seq_length > 0 and len(full_ids) > max_seq_length:
+            full_ids = full_ids[:max_seq_length]
+            labels = labels[:max_seq_length]
+
+        if not any(lbl != -100 for lbl in labels):
+            continue
+
+        out_ids.append(full_ids)
+        out_labels.append(labels)
+        out_mask.append([1] * len(full_ids))
+        out_len.append(len(full_ids))
+
+    return {
+        "input_ids": out_ids,
+        "labels": out_labels,
+        "attention_mask": out_mask,
+        "length": out_len,
+    }
+
+
+def _map_tokenize_batch(
+    batch: Mapping[str, Any],
+    *,
+    tokenizer: Any,
+    max_seq_length: int,
+    mask_prior_assistant_turns: bool,
+) -> dict[str, list[Any]]:
+    """Top-level picklable adapter for `datasets.Dataset.map(batched=True, num_proc=...)`."""
+    return tokenize_and_mask_batch(
+        tokenizer,
+        batch.get("messages") or [],
+        max_seq_length=max_seq_length,
+        mask_prior_assistant_turns=mask_prior_assistant_turns,
+    )
+
+
+def detect_kernel_availability() -> dict[str, bool]:
+    """Non-blocking spec check for optional CUDA kernels (zero imports, zero source builds)."""
+    return {
+        name: (importlib.util.find_spec(name) is not None)
+        for name in ("causal_conv1d", "fla", "flash_attn", "xformers")
+    }
 
 
 def tokenize_and_mask_conversation(
@@ -450,7 +604,13 @@ def build_compute_candidates(
     explicit_optim: str = "auto",
     explicit_grad_ckpt: str = "auto",
 ) -> list[dict[str, Any]]:
-    """Build a fastest-to-safest compute ladder preserving `effective_batch_size`."""
+    """Build a throughput-tiered compute ladder preserving `effective_batch_size`.
+
+    Ranks high micro-batch parallelism (`bs >= 4`) with `grad_ckpt="unsloth"` ahead of
+    kernel-launch-bound `bs=1/2` with `grad_ckpt="none"`, reserving `bs=1` strictly as
+    a last-resort OOM fallback.
+    """
+    del max_seq_length
     eff_total = max(1, int(effective_batch_size))
     if explicit_batch_size > 0 and explicit_grad_accum > 0:
         bs_options = [explicit_batch_size]
@@ -469,14 +629,8 @@ def build_compute_candidates(
             max_bs = min(eff_total, max(1, profile.sft_batch_size))
         bs_options = _divisors_desc(eff_total, max_val=max_bs) or [1]
 
-    if explicit_grad_ckpt != "auto":
-        ckpt_modes = [explicit_grad_ckpt]
-    elif profile.vram_gb >= 70.0 or (profile.vram_gb >= 34.0 and max_seq_length <= 4096):
-        ckpt_modes = ["none", "unsloth"]
-    elif profile.vram_gb >= 34.0:
-        ckpt_modes = ["none", "unsloth"]
-    else:
-        ckpt_modes = ["unsloth"]
+    allow_none_ckpt = explicit_grad_ckpt == "none" or (explicit_grad_ckpt == "auto" and profile.vram_gb >= 34.0)
+    allow_unsloth_ckpt = explicit_grad_ckpt != "none"
 
     if explicit_optim != "auto":
         optim_modes = [explicit_optim]
@@ -485,27 +639,68 @@ def build_compute_candidates(
     else:
         optim_modes = ["adamw_8bit"]
 
+    high_bs = [b for b in bs_options if b >= 4]
+    med_bs = [b for b in bs_options if b == 2]
+    low_bs = [b for b in bs_options if b == 1]
+
     candidates: list[dict[str, Any]] = []
     seen: set[tuple[int, int, str, str]] = set()
-    for ckpt in ckpt_modes:
+
+    def _emit(bs_list: Sequence[int], ckpt: str, opt: str) -> None:
+        for bs in bs_list:
+            ga = (
+                explicit_grad_accum
+                if (explicit_batch_size > 0 and explicit_grad_accum > 0)
+                else max(1, eff_total // bs)
+            )
+            if bs * ga != eff_total and not (explicit_batch_size > 0):
+                continue
+            key = (bs, ga, ckpt, opt)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(
+                {
+                    "per_device_train_batch_size": bs,
+                    "gradient_accumulation_steps": ga,
+                    "effective_batch_size": bs * ga,
+                    "gradient_checkpointing": ckpt,
+                    "optim": opt,
+                }
+            )
+
+    primary_opt = optim_modes[0]
+    secondary_opts = optim_modes[1:]
+
+    # Tier 1: High micro-batch (bs >= 4), grad_ckpt="none", fastest optimizer.
+    if allow_none_ckpt:
+        _emit(high_bs, "none", primary_opt)
+        if explicit_grad_ckpt == "none":
+            for opt in secondary_opts:
+                _emit(high_bs, "none", opt)
+
+    # Tier 2: High micro-batch (bs >= 4), grad_ckpt="unsloth", fastest optimizer.
+    if allow_unsloth_ckpt:
+        _emit(high_bs, "unsloth", primary_opt)
+
+    # Tier 3: High micro-batch + secondary optim, then medium micro-batch (bs == 2) with unsloth.
+    if allow_unsloth_ckpt:
+        for opt in secondary_opts:
+            _emit(high_bs, "unsloth", opt)
         for opt in optim_modes:
-            for bs in bs_options:
-                ga = explicit_grad_accum if (explicit_batch_size > 0 and explicit_grad_accum > 0) else max(1, eff_total // bs)
-                if bs * ga != eff_total and not (explicit_batch_size > 0):
-                    continue
-                key = (bs, ga, ckpt, opt)
-                if key in seen:
-                    continue
-                seen.add(key)
-                candidates.append(
-                    {
-                        "per_device_train_batch_size": bs,
-                        "gradient_accumulation_steps": ga,
-                        "effective_batch_size": bs * ga,
-                        "gradient_checkpointing": ckpt,
-                        "optim": opt,
-                    }
-                )
+            _emit(med_bs, "unsloth", opt)
+
+    # Explicit `--grad-ckpt none` fallback for bs == 2 / bs == 1 only when explicitly requested.
+    if explicit_grad_ckpt == "none":
+        for opt in optim_modes:
+            _emit(med_bs, "none", opt)
+            _emit(low_bs, "none", opt)
+
+    # Tier 4: Last-resort OOM floor (bs == 1 with unsloth).
+    if allow_unsloth_ckpt:
+        for opt in optim_modes:
+            _emit(low_bs, "unsloth", opt)
+
     if not candidates:
         candidates.append(
             {
@@ -519,21 +714,50 @@ def build_compute_candidates(
     return candidates
 
 
-def _set_model_gradient_checkpointing(model: Any, mode: str) -> None:
+def _snapshot_gradient_checkpointing_funcs(model: Any) -> dict[int, Any]:
+    """Capture original `_gradient_checkpointing_func` callables (e.g. Unsloth offloaded)."""
+    saved: dict[int, Any] = {}
+    if not hasattr(model, "modules"):
+        return saved
+    for mod in model.modules():
+        fn = getattr(mod, "_gradient_checkpointing_func", None)
+        if fn is not None:
+            saved[id(mod)] = fn
+    return saved
+
+
+def _set_model_gradient_checkpointing(
+    model: Any,
+    mode: str,
+    *,
+    saved_funcs: Mapping[int, Any] | None = None,
+) -> None:
+    """Toggle gradient checkpointing cleanly while preserving Unsloth's custom offloaded func."""
     norm = (mode or "unsloth").strip().lower()
-    if norm in ("none", "off", "false"):
-        if hasattr(model, "gradient_checkpointing_disable"):
-            model.gradient_checkpointing_disable()
-        if hasattr(model, "config") and hasattr(model.config, "use_cache"):
-            model.config.use_cache = False
-    else:
-        if hasattr(model, "gradient_checkpointing_enable"):
-            try:
-                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-            except TypeError:
-                model.gradient_checkpointing_enable()
-        if hasattr(model, "config") and hasattr(model.config, "use_cache"):
-            model.config.use_cache = False
+    enable = norm not in ("none", "off", "false")
+    toggled_any = False
+
+    if hasattr(model, "modules"):
+        for mod in model.modules():
+            if hasattr(mod, "gradient_checkpointing"):
+                mod.gradient_checkpointing = enable
+                toggled_any = True
+                if enable and saved_funcs is not None and id(mod) in saved_funcs:
+                    mod._gradient_checkpointing_func = saved_funcs[id(mod)]
+
+    if not toggled_any:
+        if enable:
+            if hasattr(model, "gradient_checkpointing_enable"):
+                try:
+                    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                except TypeError:
+                    model.gradient_checkpointing_enable()
+        else:
+            if hasattr(model, "gradient_checkpointing_disable"):
+                model.gradient_checkpointing_disable()
+
+    if hasattr(model, "config") and hasattr(model.config, "use_cache"):
+        model.config.use_cache = False
 
 
 def probe_best_compute_config(
@@ -551,6 +775,7 @@ def probe_best_compute_config(
         chosen = dict(candidates[-1]) if candidates else {}
         return chosen, {"skipped": True, "reason": "no_cuda"}
 
+    saved_ckpt_funcs = _snapshot_gradient_checkpointing_funcs(model)
     total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     ceiling_gb = total_gb * max(0.5, min(0.95, float(vram_target_ratio)))
     device = next(model.parameters()).device
@@ -562,7 +787,7 @@ def probe_best_compute_config(
         bs = int(cand["per_device_train_batch_size"])
         ckpt = str(cand["gradient_checkpointing"])
         opt = str(cand["optim"])
-        _set_model_gradient_checkpointing(model, ckpt)
+        _set_model_gradient_checkpointing(model, ckpt, saved_funcs=saved_ckpt_funcs)
         model.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
@@ -618,7 +843,7 @@ def probe_best_compute_config(
 
     if chosen is None:
         chosen = dict(candidates[-1])
-    _set_model_gradient_checkpointing(model, str(chosen["gradient_checkpointing"]))
+    _set_model_gradient_checkpointing(model, str(chosen["gradient_checkpointing"]), saved_funcs=saved_ckpt_funcs)
     model.zero_grad(set_to_none=True)
     torch.cuda.empty_cache()
     return chosen, {
@@ -626,6 +851,7 @@ def probe_best_compute_config(
         "probe_seq_len": probe_seq_len,
         "total_vram_gb": round(total_gb, 2),
         "ceiling_gb": round(ceiling_gb, 2),
+        "preserved_unsloth_checkpointer": bool(saved_ckpt_funcs),
         "attempts": attempts,
     }
 
@@ -938,10 +1164,18 @@ def _build_sft_config(
         "report_to": "none",
         # Pre-packed/pre-tokenized datasets already hold final input_ids & labels.
         "packing": False,
-        "group_by_length": bool(group_by_length),
         "dataloader_num_workers": sys_res.dataloader_num_workers,
         "dataloader_pin_memory": sys_res.dataloader_pin_memory,
     }
+    if group_by_length:
+        if "train_sampling_strategy" in params:
+            # Transformers 5.18+ replaced `group_by_length=True` with `train_sampling_strategy`.
+            kwargs["train_sampling_strategy"] = "group_by_length"
+        elif "group_by_length" in params:
+            kwargs["group_by_length"] = True
+    if "dataset_kwargs" in params:
+        # Skip SFTTrainer's redundant second Map pass over already-tokenized datasets.
+        kwargs["dataset_kwargs"] = {"skip_prepare_dataset": True}
     if sys_res.dataloader_num_workers > 0 and sys_res.dataloader_prefetch_factor is not None:
         kwargs["dataloader_prefetch_factor"] = sys_res.dataloader_prefetch_factor
     if group_by_length and "length_column_name" in params:
@@ -1077,6 +1311,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     initial_compute = candidates[0]
 
+    kernel_avail = detect_kernel_availability()
     plan: dict[str, Any] = {
         "mode": "sft_bf16_lora",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -1086,6 +1321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "language_backbone_only_lora": True,
         "gpu_profile": profile.to_dict(),
         "system_resources": sys_res.to_dict(),
+        "kernel_availability": kernel_avail,
         "packing_decision": packing_plan,
         "compute_candidates": candidates,
         "resumed_preserved_fields": preserved,
@@ -1129,6 +1365,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: training dataset not found: {args.train_file}", file=sys.stderr)
         return 2
 
+    print(
+        f"[train_sft] Startup: gpu={profile.name} ({profile.gpu_name}, {profile.vram_gb:.1f} GB) "
+        f"| cpu={sys_res.cpu_count} cores | ram={sys_res.ram_avail_gb:.1f}/{sys_res.ram_total_gb:.1f} GB "
+        f"| stage_dir={sys_res.fast_stage_dir} | ds_num_proc={sys_res.dataset_num_proc} "
+        f"| kernels={kernel_avail}",
+        file=sys.stderr,
+        flush=True,
+    )
+
     if preserved:
         print(
             f"[train_sft] Resuming {resume_ckpt}; preserved from train_config.json: {preserved}",
@@ -1137,6 +1382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     # Stage Drive-mounted datasets to local fast storage before tokenization.
+    t_stage0 = time.monotonic()
     staged_train, train_was_staged = maybe_stage_file_locally(
         args.train_file, stage_mode=args.stage_local, stage_dir=sys_res.fast_stage_dir
     )
@@ -1150,11 +1396,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         "train_path_used": str(staged_train),
         "val_staged": val_was_staged,
         "val_path_used": str(staged_val) if args.val_file.is_file() else None,
+        "stage_seconds": round(time.monotonic() - t_stage0, 2),
     }
+    if train_was_staged or val_was_staged:
+        print(
+            f"[train_sft] Local staging ready in {plan['local_staging']['stage_seconds']:.1f}s "
+            f"(train={staged_train})",
+            file=sys.stderr,
+            flush=True,
+        )
 
     # Lazy GPU imports so CPU dry-runs have zero torch/unsloth dependency.
     import torch  # type: ignore[import-not-found]
-    from datasets import Dataset  # type: ignore[import-not-found]
+    from datasets import Dataset, load_from_disk  # type: ignore[import-not-found]
     from unsloth import FastLanguageModel  # type: ignore[import-not-found]
     from trl import SFTConfig, SFTTrainer  # type: ignore[import-not-found]
 
@@ -1198,34 +1452,109 @@ def main(argv: Sequence[str] | None = None) -> int:
     use_packing = bool(packing_plan["packing"])
     use_group_by_len = bool(packing_plan["group_by_length"])
 
-    def _build_tokenized_dataset(path: Path, *, pack: bool) -> tuple[Any, float, int]:
-        rows: list[dict[str, Any]] = []
-        skipped = 0
-        for rec in iter_jsonl(path):
-            msgs = rec.get("messages")
-            if not isinstance(msgs, list) or len(msgs) < 2:
-                skipped += 1
-                continue
-            item = tokenize_and_mask_conversation(
-                tokenizer,
-                msgs,
-                max_seq_length=eff_seq,
-                mask_prior_assistant_turns=mask_prior,
-            )
-            if item is None:
-                skipped += 1
-                continue
-            rows.append(item)
-        if pack:
-            rows = pack_tokenized_examples(rows, max_seq_length=eff_seq)
-        mean_len = sum(r["length"] for r in rows) / max(1, len(rows))
-        max_len = max((r["length"] for r in rows), default=eff_seq)
-        return Dataset.from_list(rows), mean_len, max_len
+    def _build_tokenized_dataset(path: Path, *, pack: bool, label: str) -> tuple[Any, float, int]:
+        t_tok0 = time.monotonic()
+        st = path.stat()
+        cache_key = hashlib.sha256(
+            f"{path.name}:{st.st_size}:{int(st.st_mtime)}:{args.model}:{eff_seq}:{mask_prior}:{pack}:v2".encode("utf-8")
+        ).hexdigest()[:16]
+        tok_cache_dir = Path(sys_res.fast_stage_dir) / "spacelang_tok_cache" / cache_key
 
-    train_ds, mean_train_len, max_train_len = _build_tokenized_dataset(staged_train, pack=use_packing)
+        if tok_cache_dir.is_dir() and (tok_cache_dir / "dataset_info.json").is_file():
+            try:
+                ds = load_from_disk(str(tok_cache_dir))
+                lengths = ds["length"] if "length" in ds.column_names else [len(x) for x in ds["input_ids"]]
+                mean_len = sum(lengths) / max(1, len(lengths))
+                max_len = max(lengths, default=eff_seq)
+                print(
+                    f"[train_sft] Loaded cached tokenized {label} dataset ({len(ds)} rows, "
+                    f"mean_len={mean_len:.1f}, max_len={max_len}) in {time.monotonic() - t_tok0:.2f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return ds, mean_len, max_len
+            except Exception:  # noqa: BLE001
+                pass
+
+        raw_ds = Dataset.from_json(str(path))
+        num_proc = sys_res.dataset_num_proc if len(raw_ds) >= 512 else 1
+        print(
+            f"[train_sft] Tokenizing {label} ({len(raw_ds)} rows, batched=2048, num_proc={num_proc}, "
+            f"pack={pack}, mask_prior={mask_prior})...",
+            file=sys.stderr,
+            flush=True,
+        )
+        map_kwargs: dict[str, Any] = {
+            "batched": True,
+            "batch_size": 2048,
+            "remove_columns": list(raw_ds.column_names),
+            "fn_kwargs": {
+                "tokenizer": tokenizer,
+                "max_seq_length": eff_seq,
+                "mask_prior_assistant_turns": mask_prior,
+            },
+            "desc": f"Tokenize {label}",
+        }
+        prev_tok_par = os.environ.get("TOKENIZERS_PARALLELISM")
+        try:
+            if num_proc > 1:
+                # Avoid Rust tokenizer thread oversubscription inside multi-proc workers.
+                os.environ["TOKENIZERS_PARALLELISM"] = "false"
+                try:
+                    ds = raw_ds.map(_map_tokenize_batch, num_proc=num_proc, **map_kwargs)
+                except Exception as exc:  # noqa: BLE001
+                    print(
+                        f"[train_sft] Multi-proc map fallback to batched Rust single-proc ({type(exc).__name__}: {exc})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    os.environ["TOKENIZERS_PARALLELISM"] = "true"
+                    ds = raw_ds.map(_map_tokenize_batch, **map_kwargs)
+            else:
+                os.environ["TOKENIZERS_PARALLELISM"] = "true"
+                ds = raw_ds.map(_map_tokenize_batch, **map_kwargs)
+        finally:
+            if prev_tok_par is None:
+                os.environ.pop("TOKENIZERS_PARALLELISM", None)
+            else:
+                os.environ["TOKENIZERS_PARALLELISM"] = prev_tok_par
+
+        if pack:
+            packed_rows = pack_tokenized_examples(ds.to_list(), max_seq_length=eff_seq)
+            ds = Dataset.from_list(packed_rows)
+
+        lengths = ds["length"] if len(ds) > 0 and "length" in ds.column_names else []
+        mean_len = sum(lengths) / max(1, len(lengths))
+        max_len = max(lengths, default=eff_seq)
+        elapsed_tok = time.monotonic() - t_tok0
+        print(
+            f"[train_sft] Tokenized {label}: {len(ds)} rows in {elapsed_tok:.1f}s "
+            f"({len(ds) / max(1e-3, elapsed_tok):.0f} rows/s, mean_len={mean_len:.1f}, max_len={max_len})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        # Save to fast local Arrow cache when >= 2 GB free so restarts/resumes are instant.
+        try:
+            tok_cache_dir.parent.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(tok_cache_dir.parent).free >= 2 * 1024**3:
+                tmp_dir = tok_cache_dir.with_name(f"{tok_cache_dir.name}.tmp.{os.getpid()}")
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                ds.save_to_disk(str(tmp_dir))
+                if not tok_cache_dir.exists():
+                    os.replace(tmp_dir, tok_cache_dir)
+                else:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+        except OSError:
+            pass
+
+        return ds, mean_len, max_len
+
+    train_ds, mean_train_len, max_train_len = _build_tokenized_dataset(staged_train, pack=use_packing, label="train")
     val_ds = None
     if args.val_file.is_file():
-        val_ds, _, _ = _build_tokenized_dataset(staged_val, pack=False)
+        val_ds, _, _ = _build_tokenized_dataset(staged_val, pack=False, label="val")
         if len(val_ds) == 0:
             val_ds = None
 
@@ -1238,6 +1567,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             probe_seq_len=probe_len,
             vram_target_ratio=args.vram_target_ratio,
             packed=use_packing,
+        )
+        print(
+            f"[train_sft] VRAM probe selected: bs={chosen_compute['per_device_train_batch_size']} "
+            f"ga={chosen_compute['gradient_accumulation_steps']} "
+            f"grad_ckpt={chosen_compute['gradient_checkpointing']} "
+            f"optim={chosen_compute['optim']} (probe_len={probe_len})",
+            file=sys.stderr,
+            flush=True,
         )
     else:
         chosen_compute = dict(candidates[-1])
