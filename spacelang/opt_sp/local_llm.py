@@ -40,7 +40,7 @@ import subprocess
 import sys
 from threading import Event, Lock, RLock, Thread, Timer
 import time
-from typing import Any
+from typing import Any, Callable, Mapping
 
 ENV_MODEL = "SPACELANG_LOCAL_AI_MODEL"
 ENV_BIN = "SPACELANG_LOCAL_AI_BIN"
@@ -121,6 +121,23 @@ def _find_llama_server_binary() -> Path | None:
         found = shutil.which(name)
         if found:
             return Path(found)
+    # Fallback to user-scoped SpaceLang cache (`~/.spacelang/bin/llama-cpp-*/`).
+    cache_env = os.environ.get("SPACELANG_CACHE_DIR", "").strip()
+    cache_bin = (Path(cache_env).expanduser() if cache_env else (Path.home() / ".spacelang")) / "bin"
+    if cache_bin.is_dir():
+        try:
+            dirs = sorted(
+                (d for d in cache_bin.iterdir() if d.is_dir() and d.name.startswith("llama-cpp-")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for d in dirs:
+                for name in names:
+                    for hit in d.rglob(name):
+                        if hit.is_file():
+                            return hit
+        except OSError:
+            pass
     return None
 
 
@@ -371,14 +388,21 @@ def _probe_health(port: int, timeout: float = 1.5) -> str:
 class LocalAIManager:
     """Thread-safe lifecycle controller for a single managed ``llama-server`` subprocess."""
 
-    def __init__(self, config: LocalAIConfig) -> None:
+    def __init__(
+        self,
+        config: LocalAIConfig,
+        *,
+        _provision_fn: Callable[..., Any] | None = None,
+    ) -> None:
         self.config = config
+        self._provision_fn = _provision_fn
         self._configured, self._unavailability_reason = config.availability()
         self._lock = RLock()
         self._log_lock = Lock()
         self._log_ring: deque[str] = deque(maxlen=_RING_BUFFER_LINES)
         self._state: str = "stopped" if self._configured else "unavailable"
         self._error: str | None = None
+        self._error_code: str | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._job_handle: Any = None
         self._port: int | None = None
@@ -388,6 +412,11 @@ class LocalAIManager:
         self._ready_event = Event()
         self._stop_done = Event()
         self._stop_done.set()
+        self._provision_thread: Thread | None = None
+        self._provision_cancel: Event | None = None
+        self._provision_done = Event()
+        self._provision_done.set()
+        self._provisioning: dict[str, Any] | None = None
         self._generation = 0
         self._last_activity = 0.0
         self._idle_timer: Timer | None = None
@@ -511,6 +540,13 @@ class LocalAIManager:
         with self._lock:
             self._reconcile_live_process_locked()
             tail = self._stderr_tail() if self._state == "error" else []
+            can_provision = (not self._configured) and self._state not in (
+                "starting",
+                "ready",
+                "stopping",
+                "downloading_binary",
+                "downloading_model",
+            )
             return {
                 "state": self._state,
                 "configured": self._configured,
@@ -520,9 +556,178 @@ class LocalAIManager:
                 "idle_timeout": self.config.idle_timeout,
                 "port": self._port if self._state in ("starting", "ready") else None,
                 "error": self._error,
+                "error_code": self._error_code,
                 "stderr_tail": tail,
                 "starter_model": DEFAULT_STARTER_MODEL,
+                "can_provision": can_provision,
+                "provisioning": dict(self._provisioning) if self._provisioning is not None else None,
             }
+
+    def reconfigure(self, new_config: LocalAIConfig) -> dict[str, Any]:
+        """Thread-safely replace `self.config` when idle and recompute availability."""
+        with self._lock:
+            self.config = new_config
+            self._configured, self._unavailability_reason = new_config.availability()
+            if self._state in ("unavailable", "stopped", "error"):
+                self._state = "stopped" if self._configured else "unavailable"
+                self._error = None
+                self._error_code = None
+            return self.status_dict()
+
+    def start_provision_async(
+        self,
+        *,
+        auto_start: bool = True,
+        cleanup_part_on_cancel: bool = False,
+        provision_kwargs: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently download missing `llama-server`/GGUF in the background and boot ready."""
+        with self._lock:
+            self._reconcile_live_process_locked()
+            if self._state in ("downloading_binary", "downloading_model", "starting", "ready"):
+                return self.status_dict()
+            if self._configured:
+                return self.start_async() if auto_start else self.status_dict()
+
+            self._generation += 1
+            gen = self._generation
+            cancel_ev = Event()
+            done_ev = Event()
+            self._provision_cancel = cancel_ev
+            self._provision_done = done_ev
+            self._error = None
+            self._error_code = None
+
+            has_bin = self.config.binary_path is not None and self.config.binary_path.is_file()
+            initial_phase = "downloading_model" if has_bin else "downloading_binary"
+            self._state = initial_phase
+            self._provisioning = {
+                "active": True,
+                "phase": initial_phase,
+                "asset_name": "",
+                "bytes_downloaded": 0,
+                "total_bytes": None,
+                "percent": None,
+                "speed_mbps": 0.0,
+                "detail": "Preparing local 4B AI setup...",
+                "cancellable": True,
+            }
+
+            worker = Thread(
+                target=self._run_provision,
+                args=(gen, cancel_ev, done_ev, auto_start, cleanup_part_on_cancel, dict(provision_kwargs or {})),
+                name=f"spacelang-local-ai-provision-{gen}",
+                daemon=True,
+            )
+            self._provision_thread = worker
+            worker.start()
+            return self.status_dict()
+
+    def _run_provision(
+        self,
+        gen: int,
+        cancel_ev: Event,
+        done_ev: Event,
+        auto_start: bool,
+        cleanup_part_on_cancel: bool,
+        extra_kwargs: dict[str, Any],
+    ) -> None:
+        from .local_llm_provisioner import ProvisionCancelled, ProvisionError, provision_local_ai
+
+        provision_fn = self._provision_fn or provision_local_ai
+
+        def _on_progress(phase: str, info: dict[str, Any]) -> None:
+            with self._lock:
+                if self._generation != gen or cancel_ev.is_set():
+                    return
+                if phase in ("downloading_binary", "downloading_model"):
+                    self._state = phase
+                self._provisioning = {
+                    "active": True,
+                    "phase": phase,
+                    "asset_name": str(info.get("asset_name") or ""),
+                    "bytes_downloaded": int(info.get("bytes_downloaded") or 0),
+                    "total_bytes": info.get("total_bytes"),
+                    "percent": info.get("percent"),
+                    "speed_mbps": float(info.get("speed_mbps") or 0.0),
+                    "detail": str(info.get("detail") or ""),
+                    "cancellable": True,
+                }
+
+        try:
+            call_kwargs: dict[str, Any] = {
+                "existing_model_path": self.config.model_path,
+                "existing_binary_path": self.config.binary_path,
+                "cancel_event": cancel_ev,
+                "cleanup_part_on_cancel": cleanup_part_on_cancel,
+                "progress_cb": _on_progress,
+                **extra_kwargs,
+            }
+            result = provision_fn(**call_kwargs)
+            with self._lock:
+                if self._generation != gen or cancel_ev.is_set():
+                    return
+                updated = LocalAIConfig(
+                    enabled=self.config.enabled,
+                    model_path=result.model_path,
+                    binary_path=result.binary_path,
+                    ctx_size=self.config.ctx_size,
+                    idle_timeout=self.config.idle_timeout,
+                    startup_timeout=self.config.startup_timeout,
+                    _launcher_prefix=self.config._launcher_prefix,
+                )
+                self.config = updated
+                self._configured, self._unavailability_reason = updated.availability()
+                self._provisioning = None
+                self._error = None
+                self._error_code = None
+                self._state = "stopped" if self._configured else "unavailable"
+            if auto_start and self._configured:
+                self.start_async()
+        except ProvisionCancelled:
+            with self._lock:
+                if self._generation == gen:
+                    self._provisioning = None
+                    self._error = None
+                    self._error_code = None
+                    self._state = "stopped" if self._configured else "unavailable"
+        except ProvisionError as exc:
+            with self._lock:
+                if self._generation == gen:
+                    self._provisioning = None
+                    self._state = "error"
+                    self._error = exc.message
+                    self._error_code = exc.code
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                if self._generation == gen:
+                    self._provisioning = None
+                    self._state = "error"
+                    self._error = f"Local AI setup failed: {exc}"
+                    self._error_code = "provision_failed"
+        finally:
+            with self._lock:
+                if self._provision_cancel is cancel_ev:
+                    self._provision_cancel = None
+            done_ev.set()
+
+    def cancel_provision(self, *, wait: bool = True, timeout: float = 5.0) -> dict[str, Any]:
+        """Cancel any active provisioning download cleanly."""
+        done_ev: Event | None = None
+        with self._lock:
+            if self._provision_cancel is not None:
+                self._provision_cancel.set()
+                done_ev = self._provision_done
+        if wait and done_ev is not None:
+            done_ev.wait(timeout=max(0.1, float(timeout)))
+        with self._lock:
+            if self._state in ("downloading_binary", "downloading_model"):
+                self._generation += 1
+                self._provisioning = None
+                self._error = None
+                self._error_code = None
+                self._state = "stopped" if self._configured else "unavailable"
+            return self.status_dict()
 
     def start_async(self) -> dict[str, Any]:
         """Idempotently begin starting ``llama-server`` in the background."""
@@ -590,6 +795,7 @@ class LocalAIManager:
             self._session_key = session_key
             self._state = "starting"
             self._error = None
+            self._error_code = None
             self._ready_event = Event()
 
             reader = Thread(
@@ -686,9 +892,14 @@ class LocalAIManager:
         stop_gen = 0
         stop_done: Event | None = None
         pending_stop: Event | None = None
+        provision_done: Event | None = None
         with self._lock:
             if expected_gen is not None and self._generation != expected_gen:
                 return
+            if self._provision_cancel is not None:
+                self._provision_cancel.set()
+                provision_done = self._provision_done
+                self._provisioning = None
             if self._proc is None and self._state == "stopping" and not self._stop_done.is_set():
                 pending_stop = self._stop_done
             else:
@@ -704,6 +915,8 @@ class LocalAIManager:
                 self._port = None
                 self._session_key = None
                 self._error = None
+                self._error_code = None
+                self._provisioning = None
                 if proc is not None:
                     self._state = "stopping"
                     stop_done = Event()
@@ -711,6 +924,8 @@ class LocalAIManager:
                 else:
                     self._state = "stopped" if self._configured else "unavailable"
                 self._ready_event.set()
+        if provision_done is not None:
+            provision_done.wait(timeout=3.0)
         if pending_stop is not None:
             pending_stop.wait(timeout=8.0)
             return

@@ -1,0 +1,1254 @@
+"""Stdlib-only One-Click Local 4B AI Provisioner for OPT_SP.
+
+Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+  State Invariants:
+    - Strictly standard library only (zero third-party runtime dependencies).
+    - Downloads exclusively from pinned official/configured HTTPS origins
+      (``github.com``, ``api.github.com``, ``*.githubusercontent.com``,
+      ``huggingface.co``, ``*.hf.co``, ``*.huggingface.co``).
+    - Strips ``Authorization`` headers on every cross-origin redirect so
+      ``HF_TOKEN`` / ``GITHUB_TOKEN`` never leaks to third-party CDNs.
+    - Verifies byte size, SHA-256 digest (when provided by release/LFS
+      metadata), and GGUF magic bytes (``b"GGUF"``) before atomically
+      promoting ``.part`` files to final paths.
+    - Extracts multi-file ``llama.cpp`` archives safely (rejecting path
+      traversal, symlinks/hardlinks, and zip bombs) into a versioned
+      user-scoped directory so sibling ``.dll``/``.dylib``/``.so`` libs stay
+      intact alongside ``llama-server``.
+    - Persists resolved paths atomically to the trusted non-symlink
+      ``local_ai.json`` config file (``0o600`` on POSIX), preserving CLI and
+      environment overrides.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import ctypes.util
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import sys
+import tarfile
+from threading import Event
+import time
+from typing import Any, Callable, Mapping, Sequence
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
+import zipfile
+
+from .local_llm import (
+    _default_config_path,
+    _find_llama_server_binary,
+    _load_trusted_local_config,
+)
+
+DEFAULT_HF_MODEL_REPO = "dawenwenL/spacelang-qwen3.5-4b-gguf"
+DEFAULT_HF_MODEL_FILENAME = "Qwen3.5-4B.Q4_K_M.gguf"
+DEFAULT_LLAMA_CPP_REPO = "ggml-org/llama.cpp"
+DEFAULT_LLAMA_CPP_TAG = "latest"
+MIN_QWEN35_LLAMA_BUILD = 7973
+
+ENV_CACHE_DIR = "SPACELANG_CACHE_DIR"
+ENV_HF_REPO = "SPACELANG_LOCAL_AI_HF_REPO"
+ENV_HF_FILE = "SPACELANG_LOCAL_AI_HF_FILE"
+ENV_HF_TOKEN = "HF_TOKEN"
+ENV_HF_TOKEN_ALT = "HUGGING_FACE_HUB_TOKEN"
+ENV_LLAMA_TAG = "SPACELANG_LLAMA_CPP_TAG"
+ENV_GITHUB_TOKEN = "GITHUB_TOKEN"
+
+_ALLOWED_EXACT_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "huggingface.co",
+        "hf.co",
+    }
+)
+_ALLOWED_HOST_SUFFIXES: tuple[str, ...] = (
+    ".githubusercontent.com",
+    ".hf.co",
+    ".huggingface.co",
+)
+_HF_AUTH_HOSTS: frozenset[str] = frozenset({"huggingface.co"})
+_GH_AUTH_HOSTS: frozenset[str] = frozenset({"api.github.com", "github.com"})
+
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_DEFAULT_FREE_BUFFER_BYTES = 512 * 1024 * 1024
+_MAX_ARCHIVE_EXTRACT_BYTES = 512 * 1024 * 1024
+_MAX_ARCHIVE_MEMBERS = 2048
+_MAX_REDIRECTS = 10
+_BUILD_TAG_RE = re.compile(r"^b(\d+)$", re.IGNORECASE)
+_USER_AGENT = "SpaceLang-OPT-SP/0.2.5"
+
+
+# ------------------------------------------------------------------ Errors & Models
+
+
+class ProvisionError(RuntimeError):
+    """Actionable, structured provisioning failure."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = str(code)
+        self.message = str(message)
+
+
+class ProvisionCancelled(ProvisionError):
+    """Raised when the user cancels an in-flight provisioning job."""
+
+    def __init__(self, message: str = "Local AI setup was cancelled.") -> None:
+        super().__init__("cancelled", message)
+
+
+@dataclass(frozen=True)
+class HostPlatform:
+    os_family: str  # "darwin", "windows", "linux"
+    arch: str  # "arm64", "x86_64"
+    accelerator: str  # "metal", "vulkan", "cpu"
+    asset_suffixes: tuple[str, ...]
+    binary_name: str  # "llama-server.exe" or "llama-server"
+
+
+@dataclass(frozen=True)
+class ResolvedBinaryAsset:
+    tag: str
+    asset_name: str
+    url: str
+    size: int | None
+    sha256: str | None
+
+
+@dataclass(frozen=True)
+class ResolvedModelAsset:
+    repo: str
+    filename: str
+    local_name: str
+    url: str
+    size: int | None
+    sha256: str | None
+
+
+@dataclass(frozen=True)
+class ProvisionResult:
+    binary_path: Path
+    model_path: Path
+    config_path: Path
+    release_tag: str | None
+    model_repo: str
+    model_file: str
+    binary_reused: bool
+    model_reused: bool
+
+
+ProgressCallback = Callable[[str, dict[str, Any]], None]
+
+
+# ------------------------------------------------------------------ Paths & Platform Detection
+
+
+def default_cache_root(cache_dir: str | Path | None = None) -> Path:
+    """Return user-scoped SpaceLang cache root (default ``~/.spacelang``)."""
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir).expanduser()
+    env_dir = os.environ.get(ENV_CACHE_DIR, "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".spacelang"
+
+
+def _detect_vulkan(os_family: str) -> bool:
+    if os_family == "windows":
+        sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        return (sys_root / "System32" / "vulkan-1.dll").is_file()
+    if os_family == "linux":
+        candidates = (
+            Path("/usr/lib/x86_64-linux-gnu/libvulkan.so.1"),
+            Path("/usr/lib64/libvulkan.so.1"),
+            Path("/usr/lib/libvulkan.so.1"),
+        )
+        if any(p.is_file() for p in candidates):
+            return True
+        try:
+            return bool(ctypes.util.find_library("vulkan"))
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+def detect_host_platform(
+    *,
+    system_override: str | None = None,
+    machine_override: str | None = None,
+    has_vulkan_override: bool | None = None,
+) -> HostPlatform:
+    """Detect host OS/arch/accelerator and return ordered `llama.cpp` release asset suffixes."""
+    raw_sys = (system_override if system_override is not None else sys.platform).strip().lower()
+    raw_mach = (machine_override if machine_override is not None else platform.machine()).strip().lower()
+
+    if raw_sys.startswith("darwin") or raw_sys == "macos":
+        os_family = "darwin"
+    elif raw_sys.startswith("win") or raw_sys in ("nt", "cygwin", "msys"):
+        os_family = "windows"
+    elif raw_sys.startswith("linux"):
+        os_family = "linux"
+    else:
+        raise ProvisionError(
+            "unsupported_platform",
+            f"Unsupported operating system for one-click llama-server setup: {raw_sys!r}. "
+            "Install llama-server manually and pass --local-ai-bin.",
+        )
+
+    if raw_mach in ("arm64", "aarch64"):
+        arch = "arm64"
+    elif raw_mach in ("x86_64", "amd64", "x64"):
+        arch = "x86_64"
+    else:
+        raise ProvisionError(
+            "unsupported_platform",
+            f"Unsupported CPU architecture for one-click llama-server setup: {raw_mach!r}. "
+            "Install llama-server manually and pass --local-ai-bin.",
+        )
+
+    binary_name = "llama-server.exe" if os_family == "windows" else "llama-server"
+
+    if os_family == "darwin":
+        if arch == "arm64":
+            return HostPlatform(
+                os_family="darwin",
+                arch="arm64",
+                accelerator="metal",
+                asset_suffixes=("-bin-macos-arm64.tar.gz", "-bin-macos-arm64.zip"),
+                binary_name=binary_name,
+            )
+        return HostPlatform(
+            os_family="darwin",
+            arch="x86_64",
+            accelerator="cpu",
+            asset_suffixes=("-bin-macos-x64.tar.gz", "-bin-macos-x64.zip"),
+            binary_name=binary_name,
+        )
+
+    has_vulkan = bool(has_vulkan_override) if has_vulkan_override is not None else _detect_vulkan(os_family)
+
+    if os_family == "windows":
+        if arch == "arm64":
+            return HostPlatform(
+                os_family="windows",
+                arch="arm64",
+                accelerator="cpu",
+                asset_suffixes=("-bin-win-cpu-arm64.zip",),
+                binary_name=binary_name,
+            )
+        if has_vulkan:
+            return HostPlatform(
+                os_family="windows",
+                arch="x86_64",
+                accelerator="vulkan",
+                asset_suffixes=("-bin-win-vulkan-x64.zip", "-bin-win-cpu-x64.zip"),
+                binary_name=binary_name,
+            )
+        return HostPlatform(
+            os_family="windows",
+            arch="x86_64",
+            accelerator="cpu",
+            asset_suffixes=("-bin-win-cpu-x64.zip", "-bin-win-vulkan-x64.zip"),
+            binary_name=binary_name,
+        )
+
+    # Linux
+    if arch == "arm64":
+        return HostPlatform(
+            os_family="linux",
+            arch="arm64",
+            accelerator="cpu",
+            asset_suffixes=("-bin-ubuntu-arm64.tar.gz", "-bin-ubuntu-arm64.zip"),
+            binary_name=binary_name,
+        )
+    if has_vulkan:
+        return HostPlatform(
+            os_family="linux",
+            arch="x86_64",
+            accelerator="vulkan",
+            asset_suffixes=(
+                "-bin-ubuntu-vulkan-x64.tar.gz",
+                "-bin-ubuntu-vulkan-x64.zip",
+                "-bin-ubuntu-x64.tar.gz",
+                "-bin-ubuntu-x64.zip",
+            ),
+            binary_name=binary_name,
+        )
+    return HostPlatform(
+        os_family="linux",
+        arch="x86_64",
+        accelerator="cpu",
+        asset_suffixes=("-bin-ubuntu-x64.tar.gz", "-bin-ubuntu-x64.zip"),
+        binary_name=binary_name,
+    )
+
+
+def find_cached_llama_binary(cache_root: Path, *, binary_name: str | None = None) -> Path | None:
+    """Locate an already-extracted `llama-server` under `<cache_root>/bin/llama-cpp-*/`."""
+    bin_root = cache_root / "bin"
+    if not bin_root.is_dir():
+        return None
+    want = binary_name or ("llama-server.exe" if os.name == "nt" else "llama-server")
+    dirs = sorted(
+        (d for d in bin_root.iterdir() if d.is_dir() and d.name.startswith("llama-cpp-")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for d in dirs:
+        for candidate in (d / want, d / "build" / "bin" / want):
+            if candidate.is_file():
+                return candidate
+        for hit in d.rglob(want):
+            if hit.is_file():
+                return hit
+    return None
+
+
+# ------------------------------------------------------------------ URL Security & Redirects
+
+
+def validate_download_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = False,
+) -> tuple[str, str]:
+    """Validate that `url` targets a pinned HTTPS origin (or loopback in tests)."""
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ProvisionError("network_error", f"Invalid download URL (missing host): {url!r}")
+    if allow_loopback_http and scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1"):
+        return scheme, host
+    if scheme != "https":
+        raise ProvisionError(
+            "network_error",
+            f"Refusing insecure non-HTTPS download URL: {scheme}://{host}",
+        )
+    if host in _ALLOWED_EXACT_HOSTS or any(host.endswith(sfx) for sfx in _ALLOWED_HOST_SUFFIXES):
+        return scheme, host
+    raise ProvisionError(
+        "network_error",
+        f"Refusing download from untrusted host {host!r} (outside official GitHub/Hugging Face allowlist).",
+    )
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    """Validate redirect targets against the origin allowlist and strip auth cross-origin."""
+
+    def __init__(
+        self,
+        *,
+        auth_hosts: frozenset[str],
+        allow_loopback_http: bool = False,
+    ) -> None:
+        super().__init__()
+        self._auth_hosts = auth_hosts
+        self._allow_loopback_http = allow_loopback_http
+        self._redirect_count = 0
+
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        self._redirect_count += 1
+        if self._redirect_count > _MAX_REDIRECTS:
+            raise ProvisionError("network_error", f"Too many redirects (>{_MAX_REDIRECTS}) while downloading.")
+        resolved = urljoin(req.full_url, newurl)
+        _, new_host = validate_download_url(resolved, allow_loopback_http=self._allow_loopback_http)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is None:
+            return None
+        # Strip Authorization whenever redirecting to any host not explicitly authorized for tokens.
+        if new_host not in self._auth_hosts:
+            for hdr_name in list(new_req.headers.keys()):
+                if hdr_name.lower() == "authorization":
+                    new_req.remove_header(hdr_name)
+            for hdr_name in list(new_req.unredirected_hdrs.keys()):
+                if hdr_name.lower() == "authorization":
+                    del new_req.unredirected_hdrs[hdr_name]
+        return new_req
+
+
+def _build_safe_opener(*, auth_hosts: frozenset[str], allow_loopback_http: bool = False) -> OpenerDirector:
+    return build_opener(
+        _SafeRedirectHandler(auth_hosts=auth_hosts, allow_loopback_http=allow_loopback_http)
+    )
+
+
+def _fetch_json(
+    url: str,
+    *,
+    token: str | None = None,
+    auth_hosts: frozenset[str] = frozenset(),
+    timeout: float = 20.0,
+    allow_loopback_http: bool = False,
+) -> Any:
+    _, host = validate_download_url(url, allow_loopback_http=allow_loopback_http)
+    headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
+    if token and (host in auth_hosts or allow_loopback_http):
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(url, headers=headers, method="GET")
+    opener = _build_safe_opener(auth_hosts=auth_hosts, allow_loopback_http=allow_loopback_http)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(8 * 1024 * 1024)
+            return json.loads(raw.decode("utf-8"))
+    except HTTPError as exc:
+        if exc.code in (401, 403):
+            if "github.com" in host and exc.headers and exc.headers.get("X-RateLimit-Remaining") == "0":
+                raise ProvisionError(
+                    "rate_limited",
+                    "GitHub API rate limit reached while looking up llama-server releases. "
+                    "Wait a few minutes or set GITHUB_TOKEN / SPACELANG_LOCAL_AI_BIN.",
+                ) from exc
+            raise ProvisionError(
+                "auth_required",
+                f"Access denied (HTTP {exc.code}) for {url}. "
+                "If using a private Hugging Face repo, set the HF_TOKEN environment variable and retry.",
+            ) from exc
+        if exc.code == 404:
+            raise ProvisionError("model_not_found", f"Resource not found (HTTP 404): {url}") from exc
+        raise ProvisionError("network_error", f"HTTP {exc.code} fetching metadata from {host}.") from exc
+    except (URLError, OSError, TimeoutError, http.client.HTTPException, ValueError) as exc:
+        if isinstance(exc, ProvisionError):
+            raise
+        raise ProvisionError("network_error", f"Network error contacting {host}: {exc}") from exc
+
+
+# ------------------------------------------------------------------ Release & Model Resolution
+
+
+def _parse_sha256_digest(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().strip('"').lower()
+    if text.startswith("sha256:"):
+        text = text[len("sha256:") :]
+    if len(text) == 64 and all(ch in "0123456789abcdef" for ch in text):
+        return text
+    return None
+
+
+def _select_release_asset(
+    release_payload: Mapping[str, Any],
+    host_platform: HostPlatform,
+    *,
+    allow_loopback_http: bool = False,
+) -> ResolvedBinaryAsset:
+    tag = str(release_payload.get("tag_name") or "").strip()
+    m = _BUILD_TAG_RE.match(tag)
+    if m and int(m.group(1)) < MIN_QWEN35_LLAMA_BUILD:
+        raise ProvisionError(
+            "unsupported_platform",
+            f"llama.cpp release {tag} is older than b{MIN_QWEN35_LLAMA_BUILD} (required for Qwen3.5).",
+        )
+    assets = release_payload.get("assets")
+    if not isinstance(assets, list) or not assets:
+        raise ProvisionError("network_error", f"No downloadable assets found in llama.cpp release {tag or 'latest'}.")
+
+    by_suffix: list[tuple[int, Mapping[str, Any]]] = []
+    for asset in assets:
+        if not isinstance(asset, Mapping):
+            continue
+        name = str(asset.get("name") or "")
+        low = name.lower()
+        for prio, suffix in enumerate(host_platform.asset_suffixes):
+            if low.endswith(suffix):
+                by_suffix.append((prio, asset))
+                break
+
+    if not by_suffix:
+        raise ProvisionError(
+            "unsupported_platform",
+            f"No prebuilt llama.cpp archive matching {host_platform.os_family}/{host_platform.arch} "
+            f"({', '.join(host_platform.asset_suffixes)}) found in release {tag or 'latest'}.",
+        )
+    by_suffix.sort(key=lambda pair: pair[0])
+    chosen = by_suffix[0][1]
+    url = str(chosen.get("browser_download_url") or "").strip()
+    validate_download_url(url, allow_loopback_http=allow_loopback_http)
+    raw_size = chosen.get("size")
+    size = int(raw_size) if isinstance(raw_size, int) and raw_size > 0 else None
+    sha256 = _parse_sha256_digest(chosen.get("digest"))
+    return ResolvedBinaryAsset(
+        tag=tag or "latest",
+        asset_name=str(chosen.get("name") or "llama-cpp-archive"),
+        url=url,
+        size=size,
+        sha256=sha256,
+    )
+
+
+def resolve_llama_release_asset(
+    host_platform: HostPlatform,
+    *,
+    repo: str = DEFAULT_LLAMA_CPP_REPO,
+    tag: str | None = None,
+    github_token: str | None = None,
+    api_base_url: str = "https://api.github.com",
+    allow_loopback_http: bool = False,
+) -> ResolvedBinaryAsset:
+    """Resolve the matching `ggml-org/llama.cpp` release archive for `host_platform`."""
+    eff_tag = (tag or os.environ.get(ENV_LLAMA_TAG, "").strip() or DEFAULT_LLAMA_CPP_TAG).strip()
+    if eff_tag.lower() == "latest":
+        url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases/latest"
+    else:
+        url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases/tags/{quote(eff_tag, safe='')}"
+    tok = github_token if github_token is not None else (os.environ.get(ENV_GITHUB_TOKEN, "").strip() or None)
+    payload = _fetch_json(
+        url,
+        token=tok,
+        auth_hosts=_GH_AUTH_HOSTS,
+        allow_loopback_http=allow_loopback_http,
+    )
+    if not isinstance(payload, Mapping):
+        raise ProvisionError("network_error", "Unexpected GitHub releases API response format.")
+    return _select_release_asset(payload, host_platform, allow_loopback_http=allow_loopback_http)
+
+
+def _select_gguf_from_tree(
+    tree_entries: Sequence[Mapping[str, Any]],
+    *,
+    repo: str,
+    preferred_filename: str | None,
+    hf_base_url: str = "https://huggingface.co",
+) -> ResolvedModelAsset:
+    gguf_files = [
+        e for e in tree_entries
+        if isinstance(e, Mapping)
+        and str(e.get("type") or "file") == "file"
+        and str(e.get("path") or "").lower().endswith(".gguf")
+    ]
+    if not gguf_files:
+        raise ProvisionError(
+            "model_not_found",
+            f"No .gguf model files found in Hugging Face repository {repo!r}.",
+        )
+
+    chosen: Mapping[str, Any] | None = None
+    if preferred_filename:
+        pref_norm = preferred_filename.strip().lstrip("/")
+        for entry in gguf_files:
+            p = str(entry.get("path") or "")
+            if p == pref_norm:
+                chosen = entry
+                break
+        if chosen is None:
+            for entry in gguf_files:
+                p = str(entry.get("path") or "")
+                if p.lower().endswith("/" + pref_norm.lower()) or Path(p).name.lower() == pref_norm.lower():
+                    chosen = entry
+                    break
+        if chosen is None and os.environ.get(ENV_HF_FILE, "").strip():
+            raise ProvisionError(
+                "model_not_found",
+                f"Configured GGUF file {pref_norm!r} was not found in repository {repo!r}.",
+            )
+
+    if chosen is None:
+        # Prefer Q4_K_M quantizations (root files first, then newest/lexicographically last tag).
+        q4 = [e for e in gguf_files if "q4_k_m" in str(e.get("path") or "").lower()]
+        pool = q4 if q4 else gguf_files
+        pool.sort(key=lambda e: (0 if "/" not in str(e.get("path") or "") else 1, str(e.get("path") or "")))
+        chosen = pool[0]
+
+    remote_path = str(chosen["path"]).lstrip("/")
+    lfs = chosen.get("lfs") if isinstance(chosen.get("lfs"), Mapping) else {}
+    raw_size = lfs.get("size") if isinstance(lfs.get("size"), int) else chosen.get("size")
+    size = int(raw_size) if isinstance(raw_size, int) and raw_size > 0 else None
+    sha256 = _parse_sha256_digest(lfs.get("oid"))
+    encoded_path = "/".join(quote(seg, safe="") for seg in remote_path.split("/"))
+    url = f"{hf_base_url.rstrip('/')}/{repo}/resolve/main/{encoded_path}"
+    local_name = Path(remote_path).name
+    return ResolvedModelAsset(
+        repo=repo,
+        filename=remote_path,
+        local_name=local_name,
+        url=url,
+        size=size,
+        sha256=sha256,
+    )
+
+
+def resolve_hf_model_asset(
+    *,
+    repo: str | None = None,
+    filename: str | None = None,
+    hf_token: str | None = None,
+    hf_base_url: str = "https://huggingface.co",
+    allow_loopback_http: bool = False,
+) -> ResolvedModelAsset:
+    """Resolve the GGUF model download URL, exact byte size, and LFS SHA-256 from Hugging Face."""
+    eff_repo = (repo or os.environ.get(ENV_HF_REPO, "").strip() or DEFAULT_HF_MODEL_REPO).strip()
+    eff_file = (
+        filename
+        if filename is not None
+        else (os.environ.get(ENV_HF_FILE, "").strip() or DEFAULT_HF_MODEL_FILENAME)
+    )
+    tok = (
+        hf_token
+        if hf_token is not None
+        else (
+            os.environ.get(ENV_HF_TOKEN, "").strip()
+            or os.environ.get(ENV_HF_TOKEN_ALT, "").strip()
+            or None
+        )
+    )
+    tree_url = f"{hf_base_url.rstrip('/')}/api/models/{eff_repo}/tree/main?recursive=true"
+    entries = _fetch_json(
+        tree_url,
+        token=tok,
+        auth_hosts=_HF_AUTH_HOSTS,
+        allow_loopback_http=allow_loopback_http,
+    )
+    if not isinstance(entries, list):
+        raise ProvisionError("network_error", f"Unexpected Hugging Face tree response for {eff_repo!r}.")
+    return _select_gguf_from_tree(
+        entries,
+        repo=eff_repo,
+        preferred_filename=eff_file,
+        hf_base_url=hf_base_url,
+    )
+
+
+# ------------------------------------------------------------------ Resumable Download & Integrity
+
+
+def _sha256_file(path: Path, *, cancel_event: Event | None = None) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProvisionCancelled()
+            chunk = fh.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_disk_space(target_dir: Path, required_bytes: int, *, buffer_bytes: int) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(target_dir).free
+    need = max(0, int(required_bytes)) + max(0, int(buffer_bytes))
+    if free_bytes < need:
+        need_gb = need / (1024**3)
+        free_gb = free_bytes / (1024**3)
+        raise ProvisionError(
+            "insufficient_disk_space",
+            f"Insufficient disk space in {target_dir}: need {need_gb:.2f} GB free, only {free_gb:.2f} GB available.",
+        )
+
+
+def download_file_resumable(
+    url: str,
+    dest_path: Path,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+    require_gguf_magic: bool = False,
+    token: str | None = None,
+    auth_hosts: frozenset[str] = frozenset(),
+    cancel_event: Event | None = None,
+    cleanup_part_on_cancel: bool = False,
+    progress_cb: Callable[[int, int | None, float], None] | None = None,
+    timeout: float = 30.0,
+    min_free_buffer_bytes: int = _DEFAULT_FREE_BUFFER_BYTES,
+    allow_loopback_http: bool = False,
+) -> Path:
+    """Download `url` to `dest_path` via `<name>.part` with Range resume, cancel & SHA-256 checks."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ProvisionCancelled()
+    _, host = validate_download_url(url, allow_loopback_http=allow_loopback_http)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_path.with_name(dest_path.name + ".part")
+
+    resume_offset = 0
+    if part_path.is_file():
+        part_size = part_path.stat().st_size
+        if expected_size is not None and part_size > expected_size:
+            part_path.unlink(missing_ok=True)
+            resume_offset = 0
+        else:
+            resume_offset = part_size
+
+    if expected_size is not None:
+        _check_disk_space(
+            dest_path.parent,
+            max(0, expected_size - resume_offset),
+            buffer_bytes=min_free_buffer_bytes,
+        )
+
+    need_download = not (expected_size is not None and resume_offset == expected_size and part_path.is_file())
+    if need_download:
+        headers = {"User-Agent": _USER_AGENT}
+        if token and (host in auth_hosts or allow_loopback_http):
+            headers["Authorization"] = f"Bearer {token}"
+        if resume_offset > 0:
+            headers["Range"] = f"bytes={resume_offset}-"
+
+        req = Request(url, headers=headers, method="GET")
+        opener = _build_safe_opener(auth_hosts=auth_hosts, allow_loopback_http=allow_loopback_http)
+
+        try:
+            resp = opener.open(req, timeout=timeout)
+        except HTTPError as exc:
+            if exc.code == 416 and expected_size is not None and resume_offset == expected_size:
+                need_download = False
+                resp = None
+            elif exc.code in (401, 403):
+                raise ProvisionError(
+                    "auth_required",
+                    f"Download authentication required (HTTP {exc.code}) for {url}. "
+                    "Set HF_TOKEN if accessing a private repository.",
+                ) from exc
+            elif exc.code == 404:
+                raise ProvisionError("model_not_found", f"Download target not found (HTTP 404): {url}") from exc
+            else:
+                raise ProvisionError("network_error", f"HTTP {exc.code} while downloading {dest_path.name}.") from exc
+        except (URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+            if isinstance(exc, ProvisionError):
+                raise
+            raise ProvisionError("network_error", f"Network error downloading {dest_path.name}: {exc}") from exc
+
+        if need_download and resp is not None:
+            try:
+                status = getattr(resp, "status", 200)
+                resp_headers = resp.headers
+                content_len_hdr = resp_headers.get("Content-Length") if resp_headers else None
+                resp_len = int(content_len_hdr) if content_len_hdr and content_len_hdr.isdigit() else None
+
+                # Capture HF X-Linked-Etag SHA-256 if expected_sha256 wasn't supplied yet.
+                if expected_sha256 is None and resp_headers is not None:
+                    expected_sha256 = _parse_sha256_digest(resp_headers.get("X-Linked-Etag"))
+
+                if status == 206 and resume_offset > 0:
+                    file_mode = "ab"
+                    downloaded = resume_offset
+                    total_bytes = (
+                        expected_size
+                        if expected_size is not None
+                        else (resume_offset + resp_len if resp_len is not None else None)
+                    )
+                else:
+                    file_mode = "wb"
+                    resume_offset = 0
+                    downloaded = 0
+                    total_bytes = expected_size if expected_size is not None else resp_len
+
+                if total_bytes is not None and expected_size is None:
+                    _check_disk_space(
+                        dest_path.parent,
+                        max(0, total_bytes - downloaded),
+                        buffer_bytes=min_free_buffer_bytes,
+                    )
+
+                t_start = time.monotonic()
+                session_bytes = 0
+                last_emit = 0.0
+                if progress_cb is not None:
+                    progress_cb(downloaded, total_bytes, 0.0)
+
+                with part_path.open(file_mode) as fh:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise ProvisionCancelled()
+                        chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise ProvisionCancelled()
+                        fh.write(chunk)
+                        n = len(chunk)
+                        downloaded += n
+                        session_bytes += n
+                        now = time.monotonic()
+                        if progress_cb is not None and (now - last_emit >= 0.1 or (total_bytes and downloaded >= total_bytes)):
+                            elapsed = max(1e-3, now - t_start)
+                            speed_mbps = (session_bytes / (1024 * 1024)) / elapsed
+                            progress_cb(downloaded, total_bytes, speed_mbps)
+                            last_emit = now
+                    fh.flush()
+            except ProvisionCancelled:
+                if cleanup_part_on_cancel:
+                    part_path.unlink(missing_ok=True)
+                raise
+            except (OSError, TimeoutError, http.client.HTTPException, URLError) as exc:
+                raise ProvisionError("network_error", f"Download interrupted for {dest_path.name}: {exc}") from exc
+            finally:
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    # Final integrity verification before atomic rename.
+    actual_size = part_path.stat().st_size if part_path.is_file() else 0
+    if expected_size is not None and actual_size != expected_size:
+        part_path.unlink(missing_ok=True)
+        raise ProvisionError(
+            "integrity_error",
+            f"Size mismatch for {dest_path.name}: got {actual_size} bytes, expected {expected_size} bytes.",
+        )
+
+    if require_gguf_magic:
+        with part_path.open("rb") as fh:
+            magic = fh.read(4)
+        if magic != b"GGUF":
+            part_path.unlink(missing_ok=True)
+            raise ProvisionError(
+                "integrity_error",
+                f"Downloaded model {dest_path.name} is not a valid GGUF file (bad header magic).",
+            )
+
+    if expected_sha256:
+        actual_sha = _sha256_file(part_path, cancel_event=cancel_event)
+        if actual_sha.lower() != expected_sha256.lower():
+            part_path.unlink(missing_ok=True)
+            raise ProvisionError(
+                "integrity_error",
+                f"SHA-256 verification failed for {dest_path.name} (got {actual_sha[:12]}..., expected {expected_sha256[:12]}...).",
+            )
+
+    os.replace(part_path, dest_path)
+    if progress_cb is not None:
+        progress_cb(actual_size, actual_size, 0.0)
+    return dest_path
+
+
+# ------------------------------------------------------------------ Safe Archive Extraction
+
+
+def _validate_archive_member_path(raw_name: str, dest_root: Path) -> Path:
+    norm = raw_name.replace("\\", "/")
+    if not norm or norm.startswith("/") or (len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":"):
+        raise ProvisionError("archive_error", f"Refusing unsafe absolute archive entry: {raw_name!r}")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ProvisionError("archive_error", f"Refusing path-traversal archive entry: {raw_name!r}")
+    if not parts:
+        return dest_root
+    target = (dest_root / Path(*parts)).resolve()
+    root_resolved = dest_root.resolve()
+    try:
+        target.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ProvisionError("archive_error", f"Archive entry escapes target directory: {raw_name!r}") from exc
+    return target
+
+
+def extract_llama_archive(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    binary_name: str,
+    cancel_event: Event | None = None,
+) -> Path:
+    """Safely extract a multi-file `llama.cpp` `.zip` or `.tar.gz` archive and return `llama-server`."""
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = dest_dir.with_name(f"{dest_dir.name}.tmp.{os.getpid()}")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    total_written = 0
+    member_count = 0
+    low_name = archive_path.name.lower()
+
+    try:
+        if low_name.endswith(".zip"):
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for info in zf.infolist():
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ProvisionCancelled()
+                    member_count += 1
+                    if member_count > _MAX_ARCHIVE_MEMBERS:
+                        raise ProvisionError("archive_error", "Archive contains too many entries.")
+                    # Reject symlinks encoded in POSIX external_attr.
+                    unix_mode = (info.external_attr >> 16) & 0xFFFF
+                    if stat.S_ISLNK(unix_mode):
+                        raise ProvisionError("archive_error", f"Refusing symlink inside zip archive: {info.filename!r}")
+                    out_path = _validate_archive_member_path(info.filename, tmp_dir)
+                    if info.is_dir():
+                        out_path.mkdir(parents=True, exist_ok=True)
+                        continue
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, out_path.open("wb") as dst:
+                        while True:
+                            chunk = src.read(_DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            total_written += len(chunk)
+                            if total_written > _MAX_ARCHIVE_EXTRACT_BYTES:
+                                raise ProvisionError("archive_error", "Archive exceeded maximum extracted size limit.")
+                            dst.write(chunk)
+                    if os.name != "nt" and (unix_mode & 0o111):
+                        os.chmod(out_path, 0o755)
+        elif low_name.endswith(".tar.gz") or low_name.endswith(".tgz"):
+            with tarfile.open(archive_path, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ProvisionCancelled()
+                    member_count += 1
+                    if member_count > _MAX_ARCHIVE_MEMBERS:
+                        raise ProvisionError("archive_error", "Archive contains too many entries.")
+                    if member.issym() or member.islnk() or member.isdev():
+                        raise ProvisionError("archive_error", f"Refusing symlink/special entry in tar archive: {member.name!r}")
+                    out_path = _validate_archive_member_path(member.name, tmp_dir)
+                    if member.isdir():
+                        out_path.mkdir(parents=True, exist_ok=True)
+                        continue
+                    if not member.isfile():
+                        continue
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    with extracted, out_path.open("wb") as dst:
+                        while True:
+                            chunk = extracted.read(_DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            total_written += len(chunk)
+                            if total_written > _MAX_ARCHIVE_EXTRACT_BYTES:
+                                raise ProvisionError("archive_error", "Archive exceeded maximum extracted size limit.")
+                            dst.write(chunk)
+                    if os.name != "nt" and (member.mode & 0o111):
+                        os.chmod(out_path, 0o755)
+        else:
+            raise ProvisionError("archive_error", f"Unsupported llama.cpp archive format: {archive_path.name}")
+
+        # Verify expected binary exists inside extracted tree before promoting.
+        found_tmp: Path | None = None
+        for hit in tmp_dir.rglob(binary_name):
+            if hit.is_file():
+                found_tmp = hit
+                break
+        if found_tmp is None:
+            raise ProvisionError(
+                "archive_error",
+                f"Extracted archive {archive_path.name} did not contain {binary_name!r}.",
+            )
+        if os.name != "nt":
+            os.chmod(found_tmp, 0o755)
+
+        rel_bin = found_tmp.relative_to(tmp_dir)
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        os.replace(tmp_dir, dest_dir)
+        return dest_dir / rel_bin
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+# ------------------------------------------------------------------ Trusted Config Persistence
+
+
+def save_trusted_local_config(
+    *,
+    model_path: Path,
+    binary_path: Path,
+    config_path: Path | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> Path:
+    """Persist provisioned paths atomically into the trusted non-symlink `local_ai.json`."""
+    cfg_path = config_path or _default_config_path()
+    try:
+        st = os.lstat(cfg_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise ProvisionError("archive_error", f"Refusing to write symlinked config file: {cfg_path}")
+    except FileNotFoundError:
+        pass
+
+    existing = _load_trusted_local_config(cfg_path)
+    merged: dict[str, Any] = dict(existing)
+    merged["model_path"] = str(model_path)
+    merged["binary_path"] = str(binary_path)
+    if extra_meta:
+        for k, v in extra_meta.items():
+            if v is not None:
+                merged[k] = v
+
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cfg_path.with_name(f"{cfg_path.name}.tmp.{os.getpid()}")
+    data = json.dumps(merged, indent=2) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    if os.name != "nt":
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp_path, cfg_path)
+    return cfg_path
+
+
+# ------------------------------------------------------------------ Top-Level Provisioning Workflow
+
+
+def provision_local_ai(
+    *,
+    existing_model_path: Path | None = None,
+    existing_binary_path: Path | None = None,
+    cache_dir: str | Path | None = None,
+    config_path: Path | None = None,
+    hf_repo: str | None = None,
+    hf_filename: str | None = None,
+    hf_token: str | None = None,
+    llama_repo: str = DEFAULT_LLAMA_CPP_REPO,
+    llama_tag: str | None = None,
+    github_token: str | None = None,
+    cancel_event: Event | None = None,
+    cleanup_part_on_cancel: bool = False,
+    progress_cb: ProgressCallback | None = None,
+    host_platform: HostPlatform | None = None,
+    github_api_base: str = "https://api.github.com",
+    hf_base_url: str = "https://huggingface.co",
+    min_free_buffer_bytes: int = _DEFAULT_FREE_BUFFER_BYTES,
+    allow_loopback_http: bool = False,
+    search_system_path: bool = True,
+) -> ProvisionResult:
+    """Provision `llama-server` and the default SpaceLang 4B GGUF model, then persist `local_ai.json`."""
+    cache_root = default_cache_root(cache_dir)
+    plat = host_platform or detect_host_platform()
+
+    def _emit(phase: str, *, asset_name: str = "", downloaded: int = 0, total: int | None = None, speed: float = 0.0, detail: str = "") -> None:
+        if progress_cb is None:
+            return
+        pct = round((downloaded * 100.0) / total, 1) if (total is not None and total > 0) else None
+        progress_cb(
+            phase,
+            {
+                "phase": phase,
+                "asset_name": asset_name,
+                "bytes_downloaded": int(downloaded),
+                "total_bytes": int(total) if total is not None else None,
+                "percent": pct,
+                "speed_mbps": round(float(speed), 2),
+                "detail": detail,
+            },
+        )
+
+    # 1. Resolve or acquire llama-server binary.
+    binary_path: Path | None = None
+    binary_reused = False
+    release_tag: str | None = None
+
+    if existing_binary_path is not None and existing_binary_path.is_file():
+        binary_path = existing_binary_path
+        binary_reused = True
+    else:
+        cached_bin = find_cached_llama_binary(cache_root, binary_name=plat.binary_name)
+        if cached_bin is not None:
+            binary_path = cached_bin
+            binary_reused = True
+        else:
+            path_bin = _find_llama_server_binary() if search_system_path else None
+            if path_bin is not None and path_bin.is_file():
+                binary_path = path_bin
+                binary_reused = True
+
+    if binary_path is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProvisionCancelled()
+        _emit(
+            "downloading_binary",
+            detail=f"Resolving llama-server ({plat.os_family}/{plat.arch}, {plat.accelerator})...",
+        )
+        bin_asset = resolve_llama_release_asset(
+            plat,
+            repo=llama_repo,
+            tag=llama_tag,
+            github_token=github_token,
+            api_base_url=github_api_base,
+            allow_loopback_http=allow_loopback_http,
+        )
+        release_tag = bin_asset.tag
+        safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", bin_asset.tag)
+        archive_dest = cache_root / "downloads" / bin_asset.asset_name
+        extract_dir = cache_root / "bin" / f"llama-cpp-{safe_tag}"
+
+        download_file_resumable(
+            bin_asset.url,
+            archive_dest,
+            expected_size=bin_asset.size,
+            expected_sha256=bin_asset.sha256,
+            token=github_token or (os.environ.get(ENV_GITHUB_TOKEN, "").strip() or None),
+            auth_hosts=_GH_AUTH_HOSTS,
+            cancel_event=cancel_event,
+            cleanup_part_on_cancel=cleanup_part_on_cancel,
+            progress_cb=lambda dl, tot, spd: _emit(
+                "downloading_binary",
+                asset_name=bin_asset.asset_name,
+                downloaded=dl,
+                total=tot,
+                speed=spd,
+                detail=f"Downloading {bin_asset.asset_name}...",
+            ),
+            min_free_buffer_bytes=min_free_buffer_bytes,
+            allow_loopback_http=allow_loopback_http,
+        )
+        _emit(
+            "downloading_binary",
+            asset_name=bin_asset.asset_name,
+            downloaded=bin_asset.size or 0,
+            total=bin_asset.size,
+            detail=f"Extracting {bin_asset.asset_name}...",
+        )
+        try:
+            binary_path = extract_llama_archive(
+                archive_dest,
+                extract_dir,
+                binary_name=plat.binary_name,
+                cancel_event=cancel_event,
+            )
+        finally:
+            archive_dest.unlink(missing_ok=True)
+
+    # 2. Resolve or download SpaceLang 4B GGUF model.
+    model_path: Path | None = None
+    model_reused = False
+    eff_repo = (hf_repo or os.environ.get(ENV_HF_REPO, "").strip() or DEFAULT_HF_MODEL_REPO).strip()
+    eff_file_name = hf_filename or os.environ.get(ENV_HF_FILE, "").strip() or DEFAULT_HF_MODEL_FILENAME
+
+    if existing_model_path is not None and existing_model_path.is_file() and existing_model_path.suffix.lower() == ".gguf":
+        model_path = existing_model_path
+        model_reused = True
+        eff_file_name = existing_model_path.name
+    else:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProvisionCancelled()
+        _emit("downloading_model", detail=f"Resolving model metadata from {eff_repo}...")
+        model_asset = resolve_hf_model_asset(
+            repo=eff_repo,
+            filename=hf_filename,
+            hf_token=hf_token,
+            hf_base_url=hf_base_url,
+            allow_loopback_http=allow_loopback_http,
+        )
+        eff_repo = model_asset.repo
+        eff_file_name = model_asset.filename
+        dest_model = cache_root / "models" / model_asset.local_name
+
+        # Reuse already-downloaded valid GGUF when exact size & magic match.
+        if dest_model.is_file():
+            try:
+                size_ok = model_asset.size is None or dest_model.stat().st_size == model_asset.size
+                with dest_model.open("rb") as fh:
+                    magic_ok = fh.read(4) == b"GGUF"
+                if size_ok and magic_ok:
+                    model_path = dest_model
+                    model_reused = True
+            except OSError:
+                pass
+
+        if model_path is None:
+            tok = (
+                hf_token
+                if hf_token is not None
+                else (
+                    os.environ.get(ENV_HF_TOKEN, "").strip()
+                    or os.environ.get(ENV_HF_TOKEN_ALT, "").strip()
+                    or None
+                )
+            )
+            model_path = download_file_resumable(
+                model_asset.url,
+                dest_model,
+                expected_size=model_asset.size,
+                expected_sha256=model_asset.sha256,
+                require_gguf_magic=True,
+                token=tok,
+                auth_hosts=_HF_AUTH_HOSTS,
+                cancel_event=cancel_event,
+                cleanup_part_on_cancel=cleanup_part_on_cancel,
+                progress_cb=lambda dl, tot, spd: _emit(
+                    "downloading_model",
+                    asset_name=model_asset.local_name,
+                    downloaded=dl,
+                    total=tot,
+                    speed=spd,
+                    detail=f"Downloading {model_asset.local_name}...",
+                ),
+                min_free_buffer_bytes=min_free_buffer_bytes,
+                allow_loopback_http=allow_loopback_http,
+            )
+
+    # 3. Persist resolved paths atomically into trusted local_ai.json.
+    saved_cfg = save_trusted_local_config(
+        model_path=model_path,
+        binary_path=binary_path,
+        config_path=config_path,
+        extra_meta={
+            "provisioned_tag": release_tag,
+            "provisioned_repo": eff_repo,
+            "provisioned_file": eff_file_name,
+        },
+    )
+    return ProvisionResult(
+        binary_path=binary_path,
+        model_path=model_path,
+        config_path=saved_cfg,
+        release_tag=release_tag,
+        model_repo=eff_repo,
+        model_file=eff_file_name,
+        binary_reused=binary_reused,
+        model_reused=model_reused,
+    )
+
+
+__all__ = [
+    "DEFAULT_HF_MODEL_FILENAME",
+    "DEFAULT_HF_MODEL_REPO",
+    "DEFAULT_LLAMA_CPP_REPO",
+    "DEFAULT_LLAMA_CPP_TAG",
+    "ENV_CACHE_DIR",
+    "ENV_GITHUB_TOKEN",
+    "ENV_HF_FILE",
+    "ENV_HF_REPO",
+    "ENV_HF_TOKEN",
+    "ENV_LLAMA_TAG",
+    "HostPlatform",
+    "MIN_QWEN35_LLAMA_BUILD",
+    "ProvisionCancelled",
+    "ProvisionError",
+    "ProvisionResult",
+    "ResolvedBinaryAsset",
+    "ResolvedModelAsset",
+    "default_cache_root",
+    "detect_host_platform",
+    "download_file_resumable",
+    "extract_llama_archive",
+    "find_cached_llama_binary",
+    "provision_local_ai",
+    "resolve_hf_model_asset",
+    "resolve_llama_release_asset",
+    "save_trusted_local_config",
+    "validate_download_url",
+]
