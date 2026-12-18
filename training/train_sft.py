@@ -53,6 +53,11 @@ from training.common import (  # noqa: E402
     unwrap_text_tokenizer,
     write_json_atomic,
 )
+from training.pretokenize import (  # noqa: E402
+    AOT_MANIFEST_FILENAME,
+    compute_length_stats_and_buckets,
+    validate_aot_manifest,
+)
 
 _CKPT_RE = re.compile(r"^checkpoint-(\d+)$")
 _HYBRID_FRAGMENTS: tuple[str, ...] = (
@@ -767,6 +772,7 @@ def probe_best_compute_config(
     probe_seq_len: int,
     vram_target_ratio: float,
     packed: bool,
+    saved_funcs: Mapping[int, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Probe the compute ladder with 1 worst-case synthetic forward+backward step."""
     import torch  # type: ignore[import-not-found]
@@ -775,7 +781,7 @@ def probe_best_compute_config(
         chosen = dict(candidates[-1]) if candidates else {}
         return chosen, {"skipped": True, "reason": "no_cuda"}
 
-    saved_ckpt_funcs = _snapshot_gradient_checkpointing_funcs(model)
+    saved_ckpt_funcs = dict(saved_funcs) if saved_funcs is not None else _snapshot_gradient_checkpointing_funcs(model)
     total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     ceiling_gb = total_gb * max(0.5, min(0.95, float(vram_target_ratio)))
     device = next(model.parameters()).device
@@ -856,6 +862,499 @@ def probe_best_compute_config(
     }
 
 
+# ------------------------------------------------------------------ Stage II AOT Pre-Tokenized & Strategy C
+
+
+DEFAULT_AOT_CUTOFF_CANDIDATES: tuple[int, ...] = (4096, 2048, 1024)
+
+
+def resolve_pretokenized_dir(spec: str, train_file: Path) -> Path | None:
+    """Resolve `--pretokenized-dir` (`auto`, `none`, or explicit directory path)."""
+    norm = (spec or "auto").strip()
+    if not norm or norm.lower() in ("none", "off", "false", "0"):
+        return None
+    if norm.lower() == "auto":
+        candidate = train_file.parent / "aot_pretokenized"
+        return candidate if (candidate / AOT_MANIFEST_FILENAME).is_file() else None
+    return Path(norm)
+
+
+def inspect_pretokenized_dir(
+    pretok_dir: Path | None,
+    *,
+    model: str,
+    max_seq_length: int,
+    mask_prior_assistant_turns: bool,
+    packing: bool,
+    train_file: Path | None = None,
+    val_file: Path | None = None,
+) -> dict[str, Any]:
+    """Validate an AOT pre-tokenized directory and manifest (zero ML imports)."""
+    if pretok_dir is None:
+        return {
+            "configured": False,
+            "usable": False,
+            "path": None,
+            "reasons": ["disabled_or_not_found"],
+            "manifest": None,
+        }
+    manifest_path = pretok_dir / AOT_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return {
+            "configured": True,
+            "usable": False,
+            "path": str(pretok_dir),
+            "reasons": [f"missing {AOT_MANIFEST_FILENAME}"],
+            "manifest": None,
+        }
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return {
+            "configured": True,
+            "usable": False,
+            "path": str(pretok_dir),
+            "reasons": [f"unreadable {AOT_MANIFEST_FILENAME}: {exc}"],
+            "manifest": None,
+        }
+
+    ok, reasons = validate_aot_manifest(
+        manifest,
+        model=model,
+        max_seq_length=max_seq_length,
+        mask_prior_assistant_turns=mask_prior_assistant_turns,
+        packing=packing,
+        train_file=train_file,
+        val_file=val_file,
+    )
+    train_arrow_name = str(manifest.get("train_arrow") or "train_arrow")
+    if ok and not (pretok_dir / train_arrow_name).is_dir():
+        ok = False
+        reasons.append(f"missing Arrow directory: {train_arrow_name}")
+
+    return {
+        "configured": True,
+        "usable": ok,
+        "path": str(pretok_dir),
+        "reasons": reasons,
+        "manifest": manifest if ok else None,
+    }
+
+
+def plan_aot_schedule_buckets(
+    lengths_or_buckets: Sequence[Any],
+    *,
+    max_seq_length: int,
+    max_train_len: int | None = None,
+    candidate_ceilings: Sequence[int] = DEFAULT_AOT_CUTOFF_CANDIDATES,
+    min_covered_ratio: float = 0.25,
+) -> list[dict[str, Any]]:
+    """Plan descending Strategy C `no_ckpt_max_seq_len` probe candidates from lengths or AOT buckets."""
+    if not lengths_or_buckets:
+        return []
+
+    first = lengths_or_buckets[0]
+    is_bucket_dicts = isinstance(first, Mapping)
+    if is_bucket_dicts:
+        buckets = [dict(b) for b in lengths_or_buckets if isinstance(b, Mapping)]
+        total_rows = sum(int(b.get("count") or 0) for b in buckets)
+        total_tokens = sum(int(b.get("total_tokens") or 0) for b in buckets)
+        inferred_max = max(
+            (int(b.get("actual_max") or b.get("ceiling") or b.get("max_len") or 0) for b in buckets),
+            default=0,
+        )
+        raw_lengths: list[int] | None = None
+    else:
+        raw_lengths = [int(x) for x in lengths_or_buckets if int(x) > 0]
+        total_rows = len(raw_lengths)
+        total_tokens = sum(raw_lengths)
+        inferred_max = max(raw_lengths, default=0)
+        buckets = []
+
+    if total_rows <= 0:
+        return []
+
+    eff_max_train = int(max_train_len) if max_train_len is not None and max_train_len > 0 else inferred_max
+    cap = int(max_seq_length) if max_seq_length > 0 else eff_max_train
+    planned: list[dict[str, Any]] = []
+
+    for cutoff in sorted({int(c) for c in candidate_ceilings if int(c) > 0}, reverse=True):
+        if cutoff > cap or cutoff >= eff_max_train:
+            continue
+        if raw_lengths is not None:
+            covered_rows = sum(1 for length in raw_lengths if length <= cutoff)
+            covered_tokens = sum(length for length in raw_lengths if length <= cutoff)
+        else:
+            covered_rows = sum(
+                int(b.get("count") or 0)
+                for b in buckets
+                if int(b.get("ceiling") or b.get("max_len") or 0) <= cutoff
+            )
+            covered_tokens = sum(
+                int(b.get("total_tokens") or 0)
+                for b in buckets
+                if int(b.get("ceiling") or b.get("max_len") or 0) <= cutoff
+            )
+        ratio = covered_rows / total_rows
+        if covered_rows <= 0 or ratio < float(min_covered_ratio):
+            continue
+        planned.append(
+            {
+                "cutoff_seq_len": cutoff,
+                "covered_rows": covered_rows,
+                "covered_row_ratio": round(ratio, 4),
+                "covered_token_share": round(covered_tokens / max(1, total_tokens), 4),
+            }
+        )
+    return planned
+
+
+class AOTGradCkptController:
+    """Strategy C pre-forward hook toggling gradient checkpointing by batch `seq_len`.
+
+    Skips toggling whenever `not model.training` or `not torch.is_grad_enabled()` so
+    validation passes stay completely overhead-free, and only mutates module flags on
+    bucket transitions while preserving Unsloth's custom `_gradient_checkpointing_func`.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        no_ckpt_max_seq_len: int,
+        baseline_mode: str = "unsloth",
+        saved_funcs: Mapping[int, Any] | None = None,
+        grad_enabled_fn: Any = None,
+    ) -> None:
+        self.model = model
+        self.no_ckpt_max_seq_len = int(no_ckpt_max_seq_len)
+        self.baseline_mode = str(baseline_mode or "unsloth")
+        self.saved_funcs: dict[int, Any] = (
+            dict(saved_funcs) if saved_funcs is not None else _snapshot_gradient_checkpointing_funcs(model)
+        )
+        self._grad_enabled_fn = grad_enabled_fn
+        self._handle: Any = None
+        self._last_enable: bool | None = None
+        self.steps_no_ckpt: int = 0
+        self.steps_with_ckpt: int = 0
+        self.toggles: int = 0
+        self.eval_skips: int = 0
+
+    def _is_grad_enabled(self) -> bool:
+        if self._grad_enabled_fn is not None:
+            return bool(self._grad_enabled_fn())
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None and hasattr(torch_mod, "is_grad_enabled"):
+            return bool(torch_mod.is_grad_enabled())
+        return True
+
+    @staticmethod
+    def _extract_seq_len(obj: Any) -> int:
+        if obj is None:
+            return 0
+        shape = getattr(obj, "shape", None)
+        if shape is not None:
+            if len(shape) >= 2:
+                return int(shape[1])
+            if len(shape) == 1:
+                return int(shape[0])
+            return 0
+        if isinstance(obj, (list, tuple)) and obj:
+            first = obj[0]
+            if isinstance(first, (list, tuple)):
+                return len(first)
+            return len(obj)
+        return 0
+
+    def pre_forward_hook(
+        self,
+        module: Any,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any] | None = None,
+    ) -> None:
+        del module
+        if not bool(getattr(self.model, "training", True)) or not self._is_grad_enabled():
+            self.eval_skips += 1
+            return
+
+        tensor_obj = None
+        if isinstance(kwargs, Mapping):
+            tensor_obj = kwargs.get("input_ids")
+            if tensor_obj is None:
+                tensor_obj = kwargs.get("inputs_embeds")
+        if tensor_obj is None and args:
+            tensor_obj = args[0]
+
+        seq_len = self._extract_seq_len(tensor_obj)
+        if seq_len <= 0:
+            return
+
+        want_enable = seq_len > self.no_ckpt_max_seq_len
+        if want_enable:
+            self.steps_with_ckpt += 1
+        else:
+            self.steps_no_ckpt += 1
+
+        if self._last_enable is None or want_enable != self._last_enable:
+            mode = self.baseline_mode if want_enable else "none"
+            _set_model_gradient_checkpointing(self.model, mode, saved_funcs=self.saved_funcs)
+            self._last_enable = want_enable
+            self.toggles += 1
+
+    def attach(self) -> "AOTGradCkptController":
+        if self._handle is not None:
+            return self
+        reg = getattr(self.model, "register_forward_pre_hook", None)
+        if reg is None:
+            return self
+        try:
+            self._handle = reg(self.pre_forward_hook, with_kwargs=True)
+        except TypeError:
+            self._handle = reg(lambda mod, args: self.pre_forward_hook(mod, args, None))
+        return self
+
+    def detach(self) -> None:
+        if self._handle is not None:
+            try:
+                self._handle.remove()
+            finally:
+                self._handle = None
+        _set_model_gradient_checkpointing(self.model, self.baseline_mode, saved_funcs=self.saved_funcs)
+        self._last_enable = self.baseline_mode.strip().lower() not in ("none", "off", "false")
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "no_ckpt_max_seq_len": self.no_ckpt_max_seq_len,
+            "baseline_mode": self.baseline_mode,
+            "steps_no_ckpt": self.steps_no_ckpt,
+            "steps_with_ckpt": self.steps_with_ckpt,
+            "toggles": self.toggles,
+            "eval_skips": self.eval_skips,
+        }
+
+
+def _read_dynamo_compile_count() -> int:
+    """Read cumulative TorchDynamo compiled frame counter (returns 0 if unavailable)."""
+    try:
+        import torch._dynamo.utils as dynamo_utils  # type: ignore[import-not-found]
+
+        counters = getattr(dynamo_utils, "counters", None)
+        if isinstance(counters, Mapping):
+            frames = counters.get("frames")
+            if isinstance(frames, Mapping):
+                return int(frames.get("total", 0))
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def probe_aot_grad_ckpt_schedule(
+    model: Any,
+    *,
+    chosen_compute: Mapping[str, Any],
+    lengths_or_buckets: Sequence[Any],
+    max_seq_length: int,
+    max_train_len: int,
+    vram_target_ratio: float,
+    packed: bool,
+    saved_funcs: Mapping[int, Any] | None = None,
+    schedule_mode: str = "auto",
+) -> dict[str, Any]:
+    """Strategy C probe: find highest OOM-safe `grad_ckpt="none"` cutoff and verify Dynamo stability."""
+    mode = (schedule_mode or "auto").strip().lower()
+    baseline_ckpt = str(chosen_compute.get("gradient_checkpointing") or "unsloth")
+    if mode == "off":
+        return {"active": False, "mode": mode, "reason": "disabled_by_flag", "no_ckpt_max_seq_len": 0}
+    if baseline_ckpt.lower() in ("none", "off", "false"):
+        return {
+            "active": False,
+            "mode": mode,
+            "reason": "already_static_grad_ckpt_none",
+            "no_ckpt_max_seq_len": max_train_len,
+        }
+
+    import torch  # type: ignore[import-not-found]
+
+    if not torch.cuda.is_available():
+        return {"active": False, "mode": mode, "reason": "no_cuda", "no_ckpt_max_seq_len": 0}
+
+    candidates = plan_aot_schedule_buckets(
+        lengths_or_buckets,
+        max_seq_length=max_seq_length,
+        max_train_len=max_train_len,
+    )
+    if not candidates:
+        return {
+            "active": False,
+            "mode": mode,
+            "reason": "no_eligible_short_buckets",
+            "no_ckpt_max_seq_len": 0,
+            "bucket_probes": [],
+        }
+
+    saved_ckpt_funcs = dict(saved_funcs) if saved_funcs is not None else _snapshot_gradient_checkpointing_funcs(model)
+    bs = int(chosen_compute["per_device_train_batch_size"])
+    opt = str(chosen_compute.get("optim") or "adamw_8bit")
+    opt_reserve_gb = 0.7 if opt == "adamw_torch_fused" else 0.3
+    total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    ceiling_gb = total_gb * max(0.5, min(0.95, float(vram_target_ratio)))
+    device = next(model.parameters()).device
+    max_probe_len = min(max_seq_length, max(256, int(max_train_len)))
+
+    def _run_step(ckpt_mode: str, seq_len: int) -> tuple[float, float]:
+        _set_model_gradient_checkpointing(model, ckpt_mode, saved_funcs=saved_ckpt_funcs)
+        model.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        ids = torch.full((bs, seq_len), 1, dtype=torch.long, device=device)
+        labels = ids.clone()
+        fwd_kwargs: dict[str, Any] = {"input_ids": ids, "labels": labels}
+        if packed:
+            fwd_kwargs["position_ids"] = torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0).expand(bs, -1)
+        else:
+            fwd_kwargs["attention_mask"] = torch.ones_like(ids)
+        out = model(**fwd_kwargs)
+        loss = out.loss
+        loss.backward()
+        torch.cuda.synchronize()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
+        del out, loss, ids, labels, fwd_kwargs
+        model.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
+        return peak_gb, elapsed_ms
+
+    model.train()
+    bucket_probes: list[dict[str, Any]] = []
+    selected_cand: dict[str, Any] | None = None
+
+    for cand in candidates:
+        cutoff = int(cand["cutoff_seq_len"])
+        probe_len = ((cutoff + 7) // 8) * 8
+        try:
+            peak_gb, elapsed_ms = _run_step("none", probe_len)
+            ok = (peak_gb + opt_reserve_gb) <= ceiling_gb
+            bucket_probes.append(
+                {
+                    "cutoff_seq_len": cutoff,
+                    "probe_seq_len": probe_len,
+                    "covered_row_ratio": cand["covered_row_ratio"],
+                    "covered_token_share": cand["covered_token_share"],
+                    "peak_vram_gb": round(peak_gb, 2),
+                    "est_total_gb": round(peak_gb + opt_reserve_gb, 2),
+                    "ceiling_gb": round(ceiling_gb, 2),
+                    "step_ms": round(elapsed_ms, 1),
+                    "accepted": ok,
+                }
+            )
+            if ok:
+                selected_cand = cand
+                break
+        except RuntimeError as exc:
+            err_str = str(exc).lower()
+            bucket_probes.append(
+                {
+                    "cutoff_seq_len": cutoff,
+                    "probe_seq_len": probe_len,
+                    "covered_row_ratio": cand["covered_row_ratio"],
+                    "covered_token_share": cand["covered_token_share"],
+                    "accepted": False,
+                    "error": "oom" if "out of memory" in err_str else str(exc)[:160],
+                }
+            )
+            model.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            if "out of memory" not in err_str:
+                break
+
+    if selected_cand is None:
+        _set_model_gradient_checkpointing(model, baseline_ckpt, saved_funcs=saved_ckpt_funcs)
+        return {
+            "active": False,
+            "mode": mode,
+            "reason": "no_bucket_fit_vram_ceiling",
+            "no_ckpt_max_seq_len": 0,
+            "bs": bs,
+            "ceiling_gb": round(ceiling_gb, 2),
+            "bucket_probes": bucket_probes,
+        }
+
+    fast_len = int(selected_cand["cutoff_seq_len"])
+    fast_probe_len = ((fast_len + 7) // 8) * 8
+    dynamo_check: dict[str, Any] = {"ok": False}
+    try:
+        # Round 1: warm up both transition endpoints (absorbs one-time SymInt specialization).
+        _run_step(baseline_ckpt, max_probe_len)
+        _run_step("none", fast_probe_len)
+
+        # Round 2: steady-state toggle check — verify zero TorchDynamo recompiles.
+        frames_before = _read_dynamo_compile_count()
+        _run_step(baseline_ckpt, max_probe_len)
+        _, none_fast_ms = _run_step("none", fast_probe_len)
+        frames_after = _read_dynamo_compile_count()
+        delta_recompiles = max(0, frames_after - frames_before)
+
+        # Speedup verification at identical `fast_probe_len` (1 warmup + 1 timed baseline).
+        _run_step(baseline_ckpt, fast_probe_len)
+        _, ckpt_fast_ms = _run_step(baseline_ckpt, fast_probe_len)
+        speedup = round(ckpt_fast_ms / max(1e-3, none_fast_ms), 3)
+        faster_ok = none_fast_ms < ckpt_fast_ms * 0.97
+
+        dynamo_check = {
+            "ok": delta_recompiles == 0 and (faster_ok or mode == "on"),
+            "frames_before_round2": frames_before,
+            "frames_after_round2": frames_after,
+            "delta_recompiles": delta_recompiles,
+            "none_fast_ms": round(none_fast_ms, 1),
+            "ckpt_fast_ms": round(ckpt_fast_ms, 1),
+            "speedup": speedup,
+            "faster_threshold_met": faster_ok,
+        }
+    except Exception as exc:  # noqa: BLE001
+        dynamo_check = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+        }
+    finally:
+        _set_model_gradient_checkpointing(model, baseline_ckpt, saved_funcs=saved_ckpt_funcs)
+        model.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
+
+    if not dynamo_check.get("ok"):
+        reason = (
+            "dynamo_recompiled_on_toggle"
+            if dynamo_check.get("delta_recompiles", 0) > 0
+            else ("no_measured_speedup" if "error" not in dynamo_check else "transition_check_error")
+        )
+        return {
+            "active": False,
+            "mode": mode,
+            "reason": reason,
+            "no_ckpt_max_seq_len": 0,
+            "candidate_cutoff_seq_len": fast_len,
+            "bs": bs,
+            "ceiling_gb": round(ceiling_gb, 2),
+            "bucket_probes": bucket_probes,
+            "dynamo_check": dynamo_check,
+        }
+
+    return {
+        "active": True,
+        "mode": mode,
+        "reason": "verified_vram_and_dynamo_safe",
+        "no_ckpt_max_seq_len": fast_len,
+        "covered_row_ratio": selected_cand["covered_row_ratio"],
+        "covered_token_share": selected_cand["covered_token_share"],
+        "bs": bs,
+        "baseline_grad_ckpt": baseline_ckpt,
+        "ceiling_gb": round(ceiling_gb, 2),
+        "bucket_probes": bucket_probes,
+        "dynamo_check": dynamo_check,
+    }
+
+
 # ------------------------------------------------------------------ Local Staging & Telemetry
 
 
@@ -897,6 +1396,50 @@ def maybe_stage_file_locally(
         return dest, True
     except OSError:
         return src, False
+
+
+def maybe_stage_dir_locally(
+    src_dir: Path,
+    *,
+    stage_mode: str,
+    stage_dir: str,
+) -> tuple[Path, bool]:
+    """Copy a Drive-mounted pre-tokenized Arrow directory to fast local storage when headroom allows."""
+    if not src_dir.is_dir():
+        return src_dir, False
+    mode = (stage_mode or "auto").strip().lower()
+    if mode == "off":
+        return src_dir, False
+    if mode == "auto" and not _is_remote_or_drive_path(src_dir):
+        return src_dir, False
+
+    try:
+        total_bytes = sum(p.stat().st_size for p in src_dir.rglob("*") if p.is_file())
+        dest_root = Path(stage_dir) / "spacelang_sft_stage"
+        dest_root.mkdir(parents=True, exist_ok=True)
+        free_bytes = shutil.disk_usage(dest_root).free
+        needed = int(total_bytes * 2.0) + 512 * 1024 * 1024
+        if free_bytes < needed:
+            return src_dir, False
+        manifest_path = src_dir / AOT_MANIFEST_FILENAME
+        m_mtime = int(manifest_path.stat().st_mtime) if manifest_path.is_file() else 0
+        key = hashlib.sha256(f"{src_dir.resolve()}:{total_bytes}:{m_mtime}".encode("utf-8")).hexdigest()[:12]
+        dest = dest_root / f"{key}_{src_dir.name}"
+        marker = dest / ".staged_ok"
+        if dest.is_dir() and marker.is_file():
+            return dest, True
+        tmp = dest.with_name(f"{dest.name}.tmp.{os.getpid()}")
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(src_dir, tmp)
+        (tmp / ".staged_ok").write_text("ok\n", encoding="utf-8")
+        if dest.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            os.replace(tmp, dest)
+        return dest, True
+    except OSError:
+        return src_dir, False
 
 
 def format_telemetry_record(
@@ -1253,6 +1796,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Run 1-step synthetic VRAM probe before training to pick fastest safe micro-batch/grad_ckpt",
     )
     parser.add_argument("--stage-local", default="auto", choices=("auto", "on", "off"), help="Stage Drive files locally")
+    parser.add_argument(
+        "--pretokenized-dir",
+        default="auto",
+        help="Stage I AOT pre-tokenized dir ('auto' checks <train_file.parent>/aot_pretokenized, 'none' disables, or path)",
+    )
+    parser.add_argument(
+        "--aot-schedule",
+        default="auto",
+        choices=("auto", "on", "off"),
+        help="Strategy C dynamic gradient checkpointing per sequence length bucket (default: auto)",
+    )
     parser.add_argument("--save-steps", type=int, default=250)
     parser.add_argument("--save-total-limit", type=int, default=4)
     parser.add_argument("--logging-steps", type=int, default=10)
@@ -1312,6 +1866,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     initial_compute = candidates[0]
 
     kernel_avail = detect_kernel_availability()
+    pretok_dir = resolve_pretokenized_dir(args.pretokenized_dir, args.train_file)
+    pretok_check = inspect_pretokenized_dir(
+        pretok_dir,
+        model=args.model,
+        max_seq_length=eff_seq,
+        mask_prior_assistant_turns=mask_prior,
+        packing=bool(packing_plan["packing"]),
+        train_file=args.train_file if args.train_file.is_file() else None,
+        val_file=args.val_file if args.val_file.is_file() else None,
+    )
+    pretok_manifest_preview = pretok_check.get("manifest") or {}
     plan: dict[str, Any] = {
         "mode": "sft_bf16_lora",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -1325,6 +1890,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "packing_decision": packing_plan,
         "compute_candidates": candidates,
         "resumed_preserved_fields": preserved,
+        "pretokenized_aot": {
+            "configured": pretok_check["configured"],
+            "usable": pretok_check["usable"],
+            "path": pretok_check["path"],
+            "reasons": pretok_check["reasons"],
+            "train_stats": pretok_manifest_preview.get("train_stats"),
+            "train_buckets": pretok_manifest_preview.get("train_buckets"),
+        },
+        "aot_schedule_mode": args.aot_schedule,
         "effective_hparams": {
             "max_seq_length": eff_seq,
             "per_device_train_batch_size": initial_compute["per_device_train_batch_size"],
@@ -1361,7 +1935,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"dry_run": "ok", **plan}, indent=2))
         return 0
 
-    if not args.train_file.is_file():
+    if not args.train_file.is_file() and not pretok_check["usable"]:
         print(f"Error: training dataset not found: {args.train_file}", file=sys.stderr)
         return 2
 
@@ -1369,7 +1943,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"[train_sft] Startup: gpu={profile.name} ({profile.gpu_name}, {profile.vram_gb:.1f} GB) "
         f"| cpu={sys_res.cpu_count} cores | ram={sys_res.ram_avail_gb:.1f}/{sys_res.ram_total_gb:.1f} GB "
         f"| stage_dir={sys_res.fast_stage_dir} | ds_num_proc={sys_res.dataset_num_proc} "
-        f"| kernels={kernel_avail}",
+        f"| kernels={kernel_avail} | aot_schedule={args.aot_schedule}",
         file=sys.stderr,
         flush=True,
     )
@@ -1377,31 +1951,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if preserved:
         print(
             f"[train_sft] Resuming {resume_ckpt}; preserved from train_config.json: {preserved}",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    # Stage Drive-mounted datasets to local fast storage before tokenization.
-    t_stage0 = time.monotonic()
-    staged_train, train_was_staged = maybe_stage_file_locally(
-        args.train_file, stage_mode=args.stage_local, stage_dir=sys_res.fast_stage_dir
-    )
-    staged_val, val_was_staged = (
-        maybe_stage_file_locally(args.val_file, stage_mode=args.stage_local, stage_dir=sys_res.fast_stage_dir)
-        if args.val_file.is_file()
-        else (args.val_file, False)
-    )
-    plan["local_staging"] = {
-        "train_staged": train_was_staged,
-        "train_path_used": str(staged_train),
-        "val_staged": val_was_staged,
-        "val_path_used": str(staged_val) if args.val_file.is_file() else None,
-        "stage_seconds": round(time.monotonic() - t_stage0, 2),
-    }
-    if train_was_staged or val_was_staged:
-        print(
-            f"[train_sft] Local staging ready in {plan['local_staging']['stage_seconds']:.1f}s "
-            f"(train={staged_train})",
             file=sys.stderr,
             flush=True,
         )
@@ -1448,9 +1997,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         random_state=args.seed,
         use_rslora=False,
     )
+    # Capture Unsloth's original offloaded gradient-checkpointing callables once before any probes.
+    saved_ckpt_funcs = _snapshot_gradient_checkpointing_funcs(model)
 
     use_packing = bool(packing_plan["packing"])
     use_group_by_len = bool(packing_plan["group_by_length"])
+
+    # Stage II zero-wait AOT Arrow loading (re-validated against live packing mode).
+    live_pretok = inspect_pretokenized_dir(
+        pretok_dir,
+        model=args.model,
+        max_seq_length=eff_seq,
+        mask_prior_assistant_turns=mask_prior,
+        packing=use_packing,
+        train_file=args.train_file if args.train_file.is_file() else None,
+        val_file=args.val_file if args.val_file.is_file() else None,
+    )
+    plan["pretokenized_aot"].update(
+        {
+            "configured": live_pretok["configured"],
+            "usable": live_pretok["usable"],
+            "path": live_pretok["path"],
+            "reasons": live_pretok["reasons"],
+        }
+    )
 
     def _build_tokenized_dataset(path: Path, *, pack: bool, label: str) -> tuple[Any, float, int]:
         t_tok0 = time.monotonic()
@@ -1551,12 +2121,126 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return ds, mean_len, max_len
 
-    train_ds, mean_train_len, max_train_len = _build_tokenized_dataset(staged_train, pack=use_packing, label="train")
+    train_ds = None
     val_ds = None
-    if args.val_file.is_file():
-        val_ds, _, _ = _build_tokenized_dataset(staged_val, pack=False, label="val")
-        if len(val_ds) == 0:
+    train_lengths: list[int] = []
+    train_stats: dict[str, Any] = {}
+    train_buckets: list[dict[str, Any]] = []
+    mean_train_len = 0.0
+    max_train_len = eff_seq
+
+    if live_pretok["usable"] and pretok_dir is not None:
+        t_aot0 = time.monotonic()
+        staged_pretok, pretok_was_staged = maybe_stage_dir_locally(
+            pretok_dir, stage_mode=args.stage_local, stage_dir=sys_res.fast_stage_dir
+        )
+        manifest = live_pretok["manifest"] or {}
+        train_arrow_path = staged_pretok / str(manifest.get("train_arrow") or "train_arrow")
+        val_arrow_name = manifest.get("val_arrow")
+        val_arrow_path = (staged_pretok / str(val_arrow_name)) if val_arrow_name else None
+        try:
+            train_ds = load_from_disk(str(train_arrow_path))
+            if val_arrow_path is not None and val_arrow_path.is_dir():
+                loaded_val = load_from_disk(str(val_arrow_path))
+                val_ds = loaded_val if len(loaded_val) > 0 else None
+            train_lengths = (
+                [int(x) for x in train_ds["length"]]
+                if len(train_ds) > 0 and "length" in train_ds.column_names
+                else [len(x) for x in train_ds["input_ids"]]
+            )
+            train_stats, train_buckets = compute_length_stats_and_buckets(
+                train_lengths,
+                max_seq_length=eff_seq,
+            )
+            mean_train_len = float(train_stats["mean"])
+            max_train_len = int(train_stats["max"] or eff_seq)
+            load_s = round(time.monotonic() - t_aot0, 2)
+            plan["local_staging"] = {
+                "pretokenized_staged": pretok_was_staged,
+                "pretokenized_path_used": str(staged_pretok),
+                "stage_and_load_seconds": load_s,
+            }
+            plan["pretokenized_aot"].update(
+                {
+                    "loaded": True,
+                    "staged_locally": pretok_was_staged,
+                    "load_seconds": load_s,
+                    "train_stats": train_stats,
+                    "train_buckets": train_buckets,
+                }
+            )
+            print(
+                f"[train_sft] Loaded Stage I AOT pre-tokenized dataset ({len(train_ds)} train"
+                f"{f', {len(val_ds)} val' if val_ds is not None else ''}, "
+                f"mean_len={mean_train_len:.1f}, p95={train_stats['p95']}, max_len={max_train_len}) "
+                f"in {load_s:.2f}s (staged={pretok_was_staged})",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[train_sft] Stage I AOT Arrow load failed ({type(exc).__name__}: {exc}); falling back to live tokenization",
+                file=sys.stderr,
+                flush=True,
+            )
+            train_ds = None
             val_ds = None
+            plan["pretokenized_aot"]["loaded"] = False
+            plan["pretokenized_aot"]["reasons"] = [*live_pretok["reasons"], f"load_error: {exc}"]
+    elif live_pretok["configured"]:
+        print(
+            f"[train_sft] Pre-tokenized dir skipped ({'; '.join(live_pretok['reasons'])}); falling back to live tokenization",
+            file=sys.stderr,
+            flush=True,
+        )
+        plan["pretokenized_aot"]["loaded"] = False
+
+    if train_ds is None:
+        if not args.train_file.is_file():
+            print(f"Error: training dataset not found: {args.train_file}", file=sys.stderr)
+            return 2
+        # Stage Drive-mounted JSONL datasets to local fast storage before live tokenization.
+        t_stage0 = time.monotonic()
+        staged_train, train_was_staged = maybe_stage_file_locally(
+            args.train_file, stage_mode=args.stage_local, stage_dir=sys_res.fast_stage_dir
+        )
+        staged_val, val_was_staged = (
+            maybe_stage_file_locally(args.val_file, stage_mode=args.stage_local, stage_dir=sys_res.fast_stage_dir)
+            if args.val_file.is_file()
+            else (args.val_file, False)
+        )
+        plan["local_staging"] = {
+            "train_staged": train_was_staged,
+            "train_path_used": str(staged_train),
+            "val_staged": val_was_staged,
+            "val_path_used": str(staged_val) if args.val_file.is_file() else None,
+            "stage_seconds": round(time.monotonic() - t_stage0, 2),
+        }
+        if train_was_staged or val_was_staged:
+            print(
+                f"[train_sft] Local staging ready in {plan['local_staging']['stage_seconds']:.1f}s "
+                f"(train={staged_train})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        train_ds, mean_train_len, max_train_len = _build_tokenized_dataset(
+            staged_train, pack=use_packing, label="train"
+        )
+        train_lengths = (
+            [int(x) for x in train_ds["length"]]
+            if len(train_ds) > 0 and "length" in train_ds.column_names
+            else [len(x) for x in train_ds["input_ids"]]
+        )
+        train_stats, train_buckets = compute_length_stats_and_buckets(
+            train_lengths,
+            max_seq_length=eff_seq,
+        )
+        val_ds = None
+        if args.val_file.is_file():
+            val_ds, _, _ = _build_tokenized_dataset(staged_val, pack=False, label="val")
+            if len(val_ds) == 0:
+                val_ds = None
 
     # Run 1-step worst-case VRAM probe on the compute ladder (unless disabled).
     if args.vram_probe and torch.cuda.is_available():
@@ -1567,6 +2251,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             probe_seq_len=probe_len,
             vram_target_ratio=args.vram_target_ratio,
             packed=use_packing,
+            saved_funcs=saved_ckpt_funcs,
         )
         print(
             f"[train_sft] VRAM probe selected: bs={chosen_compute['per_device_train_batch_size']} "
@@ -1578,16 +2263,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     else:
         chosen_compute = dict(candidates[-1])
-        _set_model_gradient_checkpointing(model, str(chosen_compute["gradient_checkpointing"]))
+        _set_model_gradient_checkpointing(
+            model, str(chosen_compute["gradient_checkpointing"]), saved_funcs=saved_ckpt_funcs
+        )
         probe_report = {"skipped": True, "reason": "disabled_or_no_cuda"}
 
+    # Strategy C: probe highest OOM-safe `grad_ckpt="none"` bucket cutoff & verify Dynamo stability.
+    aot_schedule = probe_aot_grad_ckpt_schedule(
+        model,
+        chosen_compute=chosen_compute,
+        lengths_or_buckets=train_lengths if train_lengths else train_buckets,
+        max_seq_length=eff_seq,
+        max_train_len=max_train_len,
+        vram_target_ratio=args.vram_target_ratio,
+        packed=use_packing,
+        saved_funcs=saved_ckpt_funcs,
+        schedule_mode=args.aot_schedule,
+    )
+    if aot_schedule.get("active"):
+        dc = aot_schedule.get("dynamo_check") or {}
+        print(
+            f"[train_sft] Strategy C AOT schedule ACTIVE: no_ckpt_max_seq_len={aot_schedule['no_ckpt_max_seq_len']} "
+            f"(covered_rows={aot_schedule['covered_row_ratio']*100:.1f}%, "
+            f"speedup={dc.get('speedup')}x, delta_recompiles={dc.get('delta_recompiles')})",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(
+            f"[train_sft] Strategy C AOT schedule inactive ({aot_schedule.get('reason')}); "
+            f"using static grad_ckpt={chosen_compute['gradient_checkpointing']}",
+            file=sys.stderr,
+            flush=True,
+        )
+
     plan["vram_probe"] = probe_report
+    plan["aot_schedule"] = aot_schedule
     plan["assistant_only_loss"] = True
     plan["dataset_token_stats"] = {
         "train_rows": len(train_ds),
         "val_rows": len(val_ds) if val_ds is not None else 0,
         "mean_train_seq_len": round(mean_train_len, 1),
         "max_train_seq_len": max_train_len,
+        "percentiles": train_stats,
+        "buckets": train_buckets,
     }
     plan["effective_hparams"].update(
         {
@@ -1596,6 +2315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "effective_batch_size": chosen_compute["effective_batch_size"],
             "optim": chosen_compute["optim"],
             "gradient_checkpointing": chosen_compute["gradient_checkpointing"],
+            "aot_no_ckpt_max_seq_len": int(aot_schedule.get("no_ckpt_max_seq_len") or 0),
             "packing": use_packing,
             "group_by_length": use_group_by_len,
             "mask_prior_assistant_turns": mask_prior,
@@ -1603,6 +2323,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(args.output_dir / "aot_schedule.json", aot_schedule)
     write_json_atomic(args.output_dir / "train_config.json", plan)
 
     sft_cfg = _build_sft_config(
@@ -1650,7 +2371,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         trainer_kwargs["tokenizer"] = tokenizer
 
     trainer = SFTTrainer(**trainer_kwargs)
-    train_result = trainer.train(resume_from_checkpoint=resume_ckpt)
+    aot_controller: AOTGradCkptController | None = None
+    if aot_schedule.get("active") and int(aot_schedule.get("no_ckpt_max_seq_len") or 0) > 0:
+        aot_controller = AOTGradCkptController(
+            model,
+            no_ckpt_max_seq_len=int(aot_schedule["no_ckpt_max_seq_len"]),
+            baseline_mode=str(chosen_compute["gradient_checkpointing"]),
+            saved_funcs=saved_ckpt_funcs,
+        ).attach()
+
+    try:
+        train_result = trainer.train(resume_from_checkpoint=resume_ckpt)
+    finally:
+        if aot_controller is not None:
+            aot_controller.detach()
+
+    if aot_controller is not None:
+        aot_schedule = {**aot_schedule, "runtime_stats": aot_controller.stats()}
+        write_json_atomic(args.output_dir / "aot_schedule.json", aot_schedule)
 
     final_adapter = args.output_dir / "final_adapter"
     final_adapter.mkdir(parents=True, exist_ok=True)
@@ -1668,6 +2406,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "packing": use_packing,
         "group_by_length": use_group_by_len,
         "chosen_compute": chosen_compute,
+        "aot_schedule": aot_schedule,
+        "pretokenized_aot_loaded": bool(plan["pretokenized_aot"].get("loaded")),
         "telemetry_path": str(args.output_dir / "telemetry.jsonl"),
     }
 

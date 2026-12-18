@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 import types
 from typing import Any, Mapping, Sequence
 
 import pytest
 
 pytest.importorskip("training")
-from training import collect_python, common, train_grpo, train_sft  # noqa: E402
+from training import collect_python, common, pretokenize, train_grpo, train_sft  # noqa: E402
 
 
 class _MockQwenTokenizer:
@@ -612,3 +613,322 @@ def test_build_sft_config_transformers_518_sampling_strategy_skip_prepare_and_ke
     kernels = train_sft.detect_kernel_availability()
     assert set(kernels.keys()) == {"causal_conv1d", "fla", "flash_attn", "xformers"}
     assert all(isinstance(v, bool) for v in kernels.values())
+
+
+def test_run03_collector_four_presets_fenced_extraction_and_replay_lang_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for preset in ("self_oss_instruct", "opc_stage2", "magicoder_oss", "code_instructions_122k"):
+        assert preset in collect_python.KNOWN_HF_SOURCES
+        assert preset in collect_python.DEFAULT_SPACELANG_SOURCES
+        assert preset in collect_python.DEFAULT_REPLAY_SOURCES
+
+    def _fake_load_dataset(repo_id: str, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        del kwargs
+        subset = args[0] if args else None
+        if repo_id == "bigcode/self-oss-instruct-sc2-exec-filter-50k":
+            return [
+                {
+                    "instruction": "Compute cube of an integer.",
+                    "response": "Here is the Python solution:\n```python\ndef cube(n):\n    return n * n * n\nprint(cube(3))\n```\nDone.",
+                }
+            ]
+        if repo_id == "OpenCoder-LLM/opc-sft-stage2" and subset == "educational_instruct":
+            return [
+                {
+                    "instruction": "Sum 1 to n.",
+                    "code": "def tri(n):\n    return n * (n + 1) // 2\nprint(tri(5))\n",
+                    "testcase": ["assert tri(5) == 15"],
+                }
+            ]
+        if repo_id == "OpenCoder-LLM/opc-sft-stage2" and subset == "evol_instruct":
+            return [
+                {
+                    "instruction": "Double each element in Python.",
+                    "output": "```python\ndef dbl(xs):\n    return [x * 2 for x in xs]\nprint(dbl([1, 2]))\n```",
+                },
+                {
+                    "instruction": "Print hello in Java.",
+                    "output": "```java\npublic class Main { public static void main(String[] args) { System.out.println(1); } }\n```",
+                },
+            ]
+        if repo_id == "ise-uiuc/Magicoder-OSS-Instruct-75K":
+            return [
+                {
+                    "lang": "python",
+                    "problem": "Count even numbers.",
+                    "solution": "```python\ndef count_evens(xs):\n    return len([x for x in xs if x % 2 == 0])\nprint(count_evens([1, 2, 4]))\n```",
+                },
+                {
+                    "lang": "cpp",
+                    "problem": "C++ add.",
+                    "solution": "```cpp\nint add(int a, int b) { return a + b; }\n```",
+                },
+            ]
+        if repo_id == "TokenBender/code_instructions_122k_alpaca_style":
+            return [
+                {
+                    "instruction": "Return absolute difference in Python.",
+                    "input": "",
+                    "output": "def abs_diff(a, b):\n    return a - b if a >= b else b - a\nprint(abs_diff(9, 4))\n",
+                },
+                {
+                    "instruction": "Query active users.",
+                    "input": "",
+                    "output": "SELECT id, name FROM users WHERE active = 1;",
+                },
+                {
+                    "instruction": "Java hello world.",
+                    "input": "",
+                    "output": "public class Hello { public static void main(String[] a) {} }",
+                },
+            ]
+        raise RuntimeError(f"unexpected dataset {repo_id!r} / {subset!r}")
+
+    fake_datasets_mod = types.ModuleType("datasets")
+    fake_datasets_mod.load_dataset = _fake_load_dataset  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets_mod)
+
+    presets = ["self_oss_instruct", "opc_stage2", "magicoder_oss", "code_instructions_122k"]
+
+    # 1. SpaceLang corpus mode extracts fenced Python blocks & skips Java/C++/SQL cleanly.
+    sp_out = tmp_path / "sp_r3.jsonl"
+    sp_stats = collect_python.collect_spacelang_corpus(
+        sources=presets,
+        local_dir=None,
+        out_path=sp_out,
+        limit=20,
+        workers=1,
+        batch_size=8,
+        resume=False,
+        dry_run=False,
+        progress_interval=0.0,
+    )
+    assert sp_stats["skipped_sources"] == {}
+    assert sp_stats["verified_ok"] == 5
+
+    # 2. Replay mode accepts all 5 Python samples and filters out Java & SQL rows.
+    rep_out = tmp_path / "rep_r3.jsonl"
+    rep_stats = collect_python.collect_general_replay(
+        sources=presets,
+        out_path=rep_out,
+        limit=20,
+        resume=False,
+        dry_run=False,
+        progress_interval=0.0,
+    )
+    assert rep_stats["skipped_sources"] == {}
+    assert rep_stats["written"] == 5
+    assert rep_stats["non_python_skipped"] == 3
+    rows = [json.loads(line) for line in rep_out.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 5
+    assert all("SELECT id" not in r["messages"][-1]["content"] for r in rows)
+    assert all("public class" not in r["messages"][-1]["content"] for r in rows)
+
+
+def test_run03_pretokenize_stats_buckets_manifest_validation_and_zero_torch_dry_run(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert "torch" not in sys.modules
+    assert "unsloth" not in sys.modules
+
+    # 1. Skewed distribution (90% S <= 2048, 8% M 2049..4096, 2% L 4097..8192).
+    lengths = [900] * 90 + [3100] * 8 + [7200, 8004]
+    stats, buckets = pretokenize.compute_length_stats_and_buckets(lengths, max_seq_length=8192)
+    assert stats["count"] == 100
+    assert stats["p50"] == 900
+    assert stats["p90"] == 900
+    assert stats["p95"] == 3100
+    assert stats["p99"] == 7200
+    assert stats["max"] == 8004
+    by_name = {b["name"]: b for b in buckets}
+    assert by_name["S"]["count"] == 90 and by_name["S"]["row_ratio"] == pytest.approx(0.90)
+    assert by_name["M"]["count"] == 8 and by_name["M"]["row_ratio"] == pytest.approx(0.08)
+    assert by_name["L"]["count"] == 2 and by_name["L"]["actual_max"] == 8004
+
+    # 2. O(1) source fingerprint detects head & tail edits on >128 KB files.
+    big_file = tmp_path / "train.jsonl"
+    big_file.write_bytes(b"A" * 70_000 + b"M" * 40_000 + b"Z" * 70_000)
+    fp1 = pretokenize.fingerprint_source_file(big_file)
+    big_file.write_bytes(b"A" * 70_000 + b"M" * 40_000 + b"Z" * 69_999 + b"!")
+    fp2 = pretokenize.fingerprint_source_file(big_file)
+    assert fp1["size"] == fp2["size"]
+    assert fp1["head_tail_sha256"] != fp2["head_tail_sha256"]
+
+    # 3. Manifest build & validation contract.
+    manifest = pretokenize.build_aot_manifest(
+        model="unsloth/Qwen3.5-4B",
+        tokenizer_vocab_size=151936,
+        eos_token_id=248044,
+        pad_token_id=248044,
+        max_seq_length=8192,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        train_source=fp2,
+        val_source=None,
+        train_lengths=lengths,
+        val_lengths=None,
+    )
+    ok, reasons = pretokenize.validate_aot_manifest(
+        manifest,
+        model="unsloth/Qwen3.5-4B",
+        max_seq_length=8192,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        train_file=big_file,
+    )
+    assert ok is True and reasons == []
+
+    bad_ok, bad_reasons = pretokenize.validate_aot_manifest(
+        manifest,
+        model="other/model",
+        max_seq_length=4096,
+        mask_prior_assistant_turns=False,
+        packing=True,
+        train_file=big_file,
+    )
+    assert bad_ok is False
+    assert any("model mismatch" in r for r in bad_reasons)
+    assert any("max_seq_length mismatch" in r for r in bad_reasons)
+    assert any("mask_prior_assistant_turns mismatch" in r for r in bad_reasons)
+    assert any("packing mismatch" in r for r in bad_reasons)
+
+    # 4. Stage II auto-discovery, inspection, and local Arrow directory staging.
+    aot_dir = tmp_path / "aot_pretokenized"
+    (aot_dir / "train_arrow").mkdir(parents=True)
+    (aot_dir / "train_arrow" / "dataset_info.json").write_text("{}", encoding="utf-8")
+    (aot_dir / pretokenize.AOT_MANIFEST_FILENAME).write_text(json.dumps(manifest), encoding="utf-8")
+
+    found_dir = train_sft.resolve_pretokenized_dir("auto", big_file)
+    assert found_dir == aot_dir
+    insp = train_sft.inspect_pretokenized_dir(
+        found_dir,
+        model="unsloth/Qwen3.5-4B",
+        max_seq_length=8192,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        train_file=big_file,
+    )
+    assert insp["usable"] is True and insp["reasons"] == []
+
+    stage_root = tmp_path / "fast_stage"
+    staged_dir, did_stage = train_sft.maybe_stage_dir_locally(aot_dir, stage_mode="on", stage_dir=str(stage_root))
+    assert did_stage is True and (staged_dir / pretokenize.AOT_MANIFEST_FILENAME).is_file()
+    staged_again, did_stage_again = train_sft.maybe_stage_dir_locally(
+        aot_dir, stage_mode="on", stage_dir=str(stage_root)
+    )
+    assert did_stage_again is True and staged_again == staged_dir
+
+    # 5. CLI `--dry-run` works with zero torch/unsloth imports.
+    rc = pretokenize.main(["--train-file", str(big_file), "--out-dir", str(aot_dir), "--dry-run"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] == "ok"
+    assert payload["torch_loaded"] is False
+    assert payload["unsloth_loaded"] is False
+
+
+def test_run03_strategy_c_bucket_planner_and_aot_grad_ckpt_controller() -> None:
+    # 1. Bucket planner returns descending Strategy C cutoffs below `max_train_len`.
+    lengths = [1000] * 90 + [3000] * 8 + [7500] * 2
+    planned = train_sft.plan_aot_schedule_buckets(lengths, max_seq_length=8192)
+    assert [p["cutoff_seq_len"] for p in planned] == [4096, 2048, 1024]
+    assert planned[0]["covered_row_ratio"] == pytest.approx(0.98)
+    assert planned[1]["covered_row_ratio"] == pytest.approx(0.90)
+
+    # Also works directly from manifest bucket dicts.
+    _, buckets = pretokenize.compute_length_stats_and_buckets(lengths, max_seq_length=8192)
+    planned_from_buckets = train_sft.plan_aot_schedule_buckets(buckets, max_seq_length=8192)
+    assert [p["cutoff_seq_len"] for p in planned_from_buckets] == [4096, 2048]
+    assert planned_from_buckets[0]["covered_row_ratio"] == pytest.approx(0.98)
+
+    # 2. AOTGradCkptController toggles only on transitions, preserves Unsloth func, and skips eval/no_grad.
+    def _unsloth_ckpt_fn(*args: Any, **kwargs: Any) -> Any:
+        return (args, kwargs)
+
+    class _FakeTensor:
+        def __init__(self, bs: int, seq_len: int) -> None:
+            self.shape = (bs, seq_len)
+
+    class _FakeHandle:
+        def __init__(self, owner: Any) -> None:
+            self._owner = owner
+            self.removed = False
+
+        def remove(self) -> None:
+            self.removed = True
+            self._owner._hooks.clear()
+
+    class _FakeLayer:
+        def __init__(self) -> None:
+            self.gradient_checkpointing = True
+            self._gradient_checkpointing_func = _unsloth_ckpt_fn
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.training = True
+            self.config = types.SimpleNamespace(use_cache=False)
+            self._layers = [_FakeLayer(), _FakeLayer()]
+            self._hooks: list[Any] = []
+
+        def modules(self) -> list[Any]:
+            return [self, *self._layers]
+
+        def register_forward_pre_hook(self, fn: Any, *, with_kwargs: bool = False) -> _FakeHandle:
+            assert with_kwargs is True
+            self._hooks.append(fn)
+            return _FakeHandle(self)
+
+        def forward(self, **kwargs: Any) -> None:
+            for hook in list(self._hooks):
+                hook(self, (), kwargs)
+
+    grad_flag = {"enabled": True}
+    model = _FakeModel()
+    ctrl = train_sft.AOTGradCkptController(
+        model,
+        no_ckpt_max_seq_len=2048,
+        baseline_mode="unsloth",
+        grad_enabled_fn=lambda: grad_flag["enabled"],
+    ).attach()
+
+    # Short training batch -> disables checkpointing (toggle #1).
+    model.forward(input_ids=_FakeTensor(8, 1536))
+    assert all(layer.gradient_checkpointing is False for layer in model._layers)
+    assert ctrl.toggles == 1 and ctrl.steps_no_ckpt == 1
+
+    # Another short batch -> stays disabled with zero extra toggles.
+    model.forward(input_ids=_FakeTensor(8, 1024))
+    assert ctrl.toggles == 1 and ctrl.steps_no_ckpt == 2
+
+    # Long training batch (> 2048) -> re-enables checkpointing & preserves Unsloth func (toggle #2).
+    model.forward(input_ids=_FakeTensor(8, 6144))
+    assert all(layer.gradient_checkpointing is True for layer in model._layers)
+    assert all(layer._gradient_checkpointing_func is _unsloth_ckpt_fn for layer in model._layers)
+    assert ctrl.toggles == 2 and ctrl.steps_with_ckpt == 1
+
+    # Eval pass (`model.training = False`) with short seq_len -> STRICTLY skipped, flag untouched!
+    model.training = False
+    model.forward(input_ids=_FakeTensor(8, 512))
+    assert all(layer.gradient_checkpointing is True for layer in model._layers)
+    assert ctrl.toggles == 2 and ctrl.eval_skips == 1
+
+    # `no_grad()` pass even with `training = True` -> STRICTLY skipped!
+    model.training = True
+    grad_flag["enabled"] = False
+    model.forward(input_ids=_FakeTensor(8, 512))
+    assert all(layer.gradient_checkpointing is True for layer in model._layers)
+    assert ctrl.toggles == 2 and ctrl.eval_skips == 2
+
+    # Back to short training step -> disables again (toggle #3), then detach restores baseline `unsloth`.
+    grad_flag["enabled"] = True
+    model.forward(input_ids=_FakeTensor(8, 1024))
+    assert all(layer.gradient_checkpointing is False for layer in model._layers)
+    assert ctrl.toggles == 3
+
+    ctrl.detach()
+    assert model._hooks == []
+    assert all(layer.gradient_checkpointing is True for layer in model._layers)
+    assert all(layer._gradient_checkpointing_func is _unsloth_ckpt_fn for layer in model._layers)
