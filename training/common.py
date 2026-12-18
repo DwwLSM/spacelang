@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
+import ctypes
 from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
+import tempfile
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -99,14 +102,24 @@ class GPUProfile:
         return asdict(self)
 
 
-def detect_gpu_profile(force_profile: str | None = None) -> GPUProfile:
-    """Auto-detect CUDA VRAM and return safe BF16 LoRA settings for L4 / A100 / CPU."""
-    req = (force_profile or "auto").strip().lower()
-    gpu_name = "cpu"
-    vram_gb = 0.0
-    bf16_ok = False
+def detect_gpu_profile(
+    force_profile: str | None = None,
+    *,
+    vram_gb_override: float | None = None,
+    gpu_name_override: str | None = None,
+    bf16_override: bool | None = None,
+) -> GPUProfile:
+    """Auto-detect CUDA VRAM and return safe BF16 LoRA settings for L4 / A100 / G4 / CPU.
 
-    if req == "auto":
+    Matches high-VRAM accelerators strictly by VRAM capacity (`>= 90 GB` for G4 96 GB,
+    `>= 70 GB` for 80 GB class, `>= 34 GB` for 40 GB class) rather than device-name strings.
+    """
+    req = (force_profile or "auto").strip().lower()
+    gpu_name = gpu_name_override or "cpu"
+    vram_gb = float(vram_gb_override) if vram_gb_override is not None else 0.0
+    bf16_ok = bool(bf16_override) if bf16_override is not None else (vram_gb >= 16.0)
+
+    if req == "auto" and vram_gb_override is None:
         try:
             import torch  # type: ignore[import-not-found]
 
@@ -120,7 +133,29 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUProfile:
             vram_gb = 0.0
             bf16_ok = False
 
-    if req == "a100-80" or (req == "auto" and vram_gb >= 70.0):
+    if req in ("g4", "g4-96", "high-vram") or (req == "auto" and vram_gb >= 90.0):
+        return GPUProfile(
+            name="g4-96gb",
+            gpu_name=gpu_name if gpu_name != "cpu" else "G4-96GB",
+            vram_gb=vram_gb or 96.0,
+            bf16=True,
+            load_in_4bit=False,
+            lora_r=64,
+            lora_alpha=128,
+            sft_max_seq_length=DEFAULT_OPT_SP_CTX_SIZE,
+            sft_batch_size=8,
+            sft_grad_accum=2,
+            rest_em_batch_size=8,
+            rest_em_k=8,
+            grpo_num_generations=8,
+            grpo_max_prompt_length=2048,
+            grpo_max_completion_length=2048,
+            grpo_batch_size=4,
+            grpo_grad_accum=4,
+            eval_batch_size=16,
+        )
+
+    if req in ("a100-80", "80gb") or (req == "auto" and vram_gb >= 70.0):
         return GPUProfile(
             name="a100-80gb",
             gpu_name=gpu_name if gpu_name != "cpu" else "A100-80GB",
@@ -132,7 +167,7 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUProfile:
             sft_max_seq_length=DEFAULT_OPT_SP_CTX_SIZE,
             sft_batch_size=8,
             sft_grad_accum=2,
-            rest_em_batch_size=16,
+            rest_em_batch_size=8,
             rest_em_k=8,
             grpo_num_generations=8,
             grpo_max_prompt_length=2048,
@@ -154,7 +189,7 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUProfile:
             sft_max_seq_length=DEFAULT_OPT_SP_CTX_SIZE,
             sft_batch_size=4,
             sft_grad_accum=4,
-            rest_em_batch_size=12,
+            rest_em_batch_size=4,
             rest_em_k=8,
             grpo_num_generations=8,
             grpo_max_prompt_length=2048,
@@ -176,7 +211,7 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUProfile:
             sft_max_seq_length=4096,
             sft_batch_size=2,
             sft_grad_accum=8,
-            rest_em_batch_size=8,
+            rest_em_batch_size=2,
             rest_em_k=8,
             grpo_num_generations=4,
             grpo_max_prompt_length=1536,
@@ -197,7 +232,7 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUProfile:
         sft_max_seq_length=2048,
         sft_batch_size=1,
         sft_grad_accum=4,
-        rest_em_batch_size=2,
+        rest_em_batch_size=1,
         rest_em_k=4,
         grpo_num_generations=2,
         grpo_max_prompt_length=1024,
@@ -205,6 +240,160 @@ def detect_gpu_profile(force_profile: str | None = None) -> GPUProfile:
         grpo_batch_size=1,
         grpo_grad_accum=4,
         eval_batch_size=1,
+    )
+
+
+def parse_proc_meminfo(text: str) -> dict[str, float]:
+    """Parse Linux `/proc/meminfo` text into `{ram_total_gb, ram_avail_gb, ram_used_gb}`."""
+    kb: dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if not parts:
+            continue
+        try:
+            kb[key.strip()] = int(parts[0])
+        except ValueError:
+            continue
+    total_kb = kb.get("MemTotal", 0)
+    avail_kb = kb.get("MemAvailable", kb.get("MemFree", 0) + kb.get("Buffers", 0) + kb.get("Cached", 0))
+    total_gb = round(total_kb / (1024**2), 3)
+    avail_gb = round(min(avail_kb, total_kb) / (1024**2), 3) if total_kb > 0 else round(avail_kb / (1024**2), 3)
+    used_gb = round(max(0.0, total_gb - avail_gb), 3)
+    return {
+        "ram_total_gb": total_gb,
+        "ram_avail_gb": avail_gb,
+        "ram_used_gb": used_gb,
+    }
+
+
+def read_host_memory_gb() -> dict[str, float]:
+    """Return host RAM stats in GB using zero third-party dependencies."""
+    proc_meminfo = Path("/proc/meminfo")
+    if proc_meminfo.is_file():
+        try:
+            return parse_proc_meminfo(proc_meminfo.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+
+    if os.name == "nt":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            st = _MemoryStatusEx()
+            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                total_gb = round(st.ullTotalPhys / (1024**3), 3)
+                avail_gb = round(st.ullAvailPhys / (1024**3), 3)
+                return {
+                    "ram_total_gb": total_gb,
+                    "ram_avail_gb": avail_gb,
+                    "ram_used_gb": round(max(0.0, total_gb - avail_gb), 3),
+                }
+        except Exception:  # noqa: BLE001
+            pass
+
+    # POSIX sysconf fallback (e.g. macOS).
+    try:
+        if hasattr(os, "sysconf"):
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            total_gb = round((page_size * phys_pages) / (1024**3), 3)
+            avail_gb = total_gb
+            if "SC_AVPHYS_PAGES" in os.sysconf_names:
+                avail_pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+                avail_gb = round((page_size * avail_pages) / (1024**3), 3)
+            return {
+                "ram_total_gb": total_gb,
+                "ram_avail_gb": avail_gb,
+                "ram_used_gb": round(max(0.0, total_gb - avail_gb), 3),
+            }
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {"ram_total_gb": 0.0, "ram_avail_gb": 0.0, "ram_used_gb": 0.0}
+
+
+@dataclass(frozen=True)
+class SystemResources:
+    cpu_count: int
+    ram_total_gb: float
+    ram_avail_gb: float
+    dataloader_num_workers: int
+    dataloader_pin_memory: bool
+    dataloader_prefetch_factor: int | None
+    dataset_num_proc: int
+    fast_stage_dir: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def detect_system_resources(
+    *,
+    has_cuda: bool = False,
+    cpu_count_override: int | None = None,
+    ram_total_gb_override: float | None = None,
+    ram_avail_gb_override: float | None = None,
+) -> SystemResources:
+    """Derive safe DataLoader, preprocessing, and local staging settings from host CPU/RAM."""
+    cpu_count = max(1, int(cpu_count_override if cpu_count_override is not None else (os.cpu_count() or 2)))
+    mem = read_host_memory_gb()
+    ram_total = float(ram_total_gb_override) if ram_total_gb_override is not None else mem["ram_total_gb"]
+    ram_avail = float(ram_avail_gb_override) if ram_avail_gb_override is not None else mem["ram_avail_gb"]
+
+    # Conservative cap so forked DataLoader workers never blow up Colab host RAM.
+    if os.name == "nt":
+        dl_workers = 0
+    elif ram_avail >= 24.0 and cpu_count >= 4:
+        dl_workers = min(4, cpu_count - 1)
+    elif ram_avail >= 10.0 and cpu_count >= 2:
+        dl_workers = min(2, cpu_count - 1)
+    else:
+        dl_workers = 0
+
+    prefetch = 2 if dl_workers > 0 else None
+    pin_mem = bool(has_cuda and ram_avail >= 8.0)
+
+    if ram_avail >= 16.0:
+        ds_proc = min(8, max(1, cpu_count - 1))
+    elif ram_avail >= 8.0:
+        ds_proc = min(4, max(1, cpu_count - 1))
+    else:
+        ds_proc = min(2, cpu_count)
+
+    stage_dir = tempfile.gettempdir()
+    shm = Path("/dev/shm")
+    if os.name != "nt" and shm.is_dir() and os.access(shm, os.W_OK):
+        try:
+            free_gb = shutil.disk_usage(shm).free / (1024**3)
+            if free_gb >= 4.0 and ram_avail >= 12.0:
+                stage_dir = str(shm)
+        except OSError:
+            pass
+
+    return SystemResources(
+        cpu_count=cpu_count,
+        ram_total_gb=round(ram_total, 2),
+        ram_avail_gb=round(ram_avail, 2),
+        dataloader_num_workers=dl_workers,
+        dataloader_pin_memory=pin_mem,
+        dataloader_prefetch_factor=prefetch,
+        dataset_num_proc=ds_proc,
+        fast_stage_dir=stage_dir,
     )
 
 

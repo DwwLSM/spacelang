@@ -242,6 +242,32 @@ def _load_rl_tasks(
 # ------------------------------------------------------------------ Offline ReST^EM (L4 Default)
 
 
+def compute_safe_rest_em_batch_size(
+    *,
+    profile: Any,
+    k_samples: int,
+    requested_batch_size: int = 0,
+    free_vram_gb: float | None = None,
+) -> int:
+    """Choose an OOM-safe prompt batch size for `generate(..., num_return_sequences=k)`.
+
+    Respects explicit `--sample-batch-size > 0`; otherwise starts from `profile.rest_em_batch_size`
+    and bounds `batch_size * k_samples` conservatively against available VRAM headroom.
+    """
+    if requested_batch_size > 0:
+        return int(requested_batch_size)
+    k = max(1, int(k_samples))
+    base_bs = max(1, int(getattr(profile, "rest_em_batch_size", 2)))
+    vram = float(free_vram_gb) if free_vram_gb is not None else float(getattr(profile, "vram_gb", 0.0))
+    if vram <= 0.0:
+        return 1
+    # Reserve ~9 GB for BF16 4B weights when using total VRAM, then ~1.15 concurrent seqs/GB.
+    usable_gb = max(4.0, vram - 9.0) if free_vram_gb is None else max(2.0, vram)
+    max_concurrent_seqs = max(k, int(usable_gb * 1.15))
+    vram_safe_bs = max(1, max_concurrent_seqs // k)
+    return max(1, min(base_bs, vram_safe_bs))
+
+
 def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
     import torch  # type: ignore[import-not-found]
     from unsloth import FastLanguageModel  # type: ignore[import-not-found]
@@ -258,7 +284,6 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
 
     eff_seq = args.max_seq_length or profile.sft_max_seq_length
     eff_k = args.k_samples or profile.rest_em_k
-    eff_bs = args.sample_batch_size or profile.rest_em_batch_size
     model_src = str(args.adapter) if args.adapter else args.model
 
     model, tokenizer = FastLanguageModel.from_pretrained(
@@ -267,15 +292,25 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         dtype=torch.bfloat16 if profile.bf16 else None,
         load_in_4bit=False,
     )
-    tokenizer = unwrap_text_tokenizer(tokenizer)
-    tokenizer.padding_side = "left"
-    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
-        tokenizer.pad_token = tokenizer.eos_token
     FastLanguageModel.for_inference(model)
     tokenizer = unwrap_text_tokenizer(tokenizer)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
+
+    free_vram_gb: float | None = None
+    if torch.cuda.is_available():
+        try:
+            free_bytes, _total_bytes = torch.cuda.mem_get_info()
+            free_vram_gb = free_bytes / (1024**3)
+        except Exception:  # noqa: BLE001
+            free_vram_gb = None
+    eff_bs = compute_safe_rest_em_batch_size(
+        profile=profile,
+        k_samples=eff_k,
+        requested_batch_size=args.sample_batch_size,
+        free_vram_gb=free_vram_gb,
+    )
 
     prompts_text = [
         format_messages_qwen35(
@@ -654,7 +689,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--val-file", type=Path, default=Path("training/data/dataset_v1/val.jsonl"))
     parser.add_argument("--golden", type=Path, default=GOLDEN_EVAL_PATH)
     parser.add_argument("--output-dir", type=Path, default=Path("training/outputs/rl_run01"))
-    parser.add_argument("--gpu-profile", default="auto", choices=("auto", "l4", "a100", "a100-80", "cpu"))
+    parser.add_argument(
+        "--gpu-profile",
+        default="auto",
+        choices=("auto", "l4", "a100", "a100-40", "a100-80", "g4", "g4-96", "cpu"),
+    )
     parser.add_argument("--max-prompts", type=int, default=2000)
     parser.add_argument("--max-seq-length", type=int, default=0)
     parser.add_argument("--workers", type=int, default=None, help="C++20 verifier worker processes")

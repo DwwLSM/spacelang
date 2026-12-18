@@ -37,6 +37,8 @@ from training.verifier import (  # noqa: E402
 
 ALLOWED_IMPORT_ROOTS: frozenset[str] = frozenset({"math", "random", "re", "spacelang"})
 STRIPPED_IMPORT_ROOTS: frozenset[str] = frozenset({"typing", "__future__"})
+DEFAULT_SPACELANG_SOURCES: tuple[str, ...] = ("mbpp", "kodcode", "python_instructions")
+KNOWN_HF_SOURCES: frozenset[str] = frozenset({"mbpp", "kodcode", "apps", "python_instructions"})
 
 DEFAULT_COLLECT_MAX_SECONDS = 0.7
 DEFAULT_COLLECT_HARD_TIMEOUT = 2.5
@@ -296,7 +298,14 @@ def _iter_hf_source(source_name: str, *, mode: str) -> Iterator[dict[str, str]]:
                 "test_harness": str(row.get("test") or ""),
             }
     elif source_name == "apps":
-        ds = load_dataset("codeparrot/apps", split="train", streaming=True)
+        # `codeparrot/apps` ships a legacy loading script rejected by `datasets>=4.x`;
+        # prefer Hugging Face's auto-converted Parquet branch when available.
+        ds = load_dataset(
+            "codeparrot/apps",
+            split="train",
+            streaming=True,
+            revision="refs/convert/parquet",
+        )
         for row in ds:
             sols_raw = row.get("solutions") or ""
             try:
@@ -324,6 +333,28 @@ def _iter_hf_source(source_name: str, *, mode: str) -> Iterator[dict[str, str]]:
                 yield {"source": "python_instructions", "prompt": prompt, "python": out, "test_harness": ""}
     else:
         raise ValueError(f"unsupported source preset: {source_name!r}")
+
+
+def _iter_hf_sources_safe(
+    sources: Sequence[str],
+    *,
+    mode: str,
+    skipped_sources: dict[str, str],
+) -> Iterator[dict[str, str]]:
+    """Stream HF presets while skipping legacy-script (`datasets>=4.x`) or transient load errors."""
+    for src in sources:
+        if src not in KNOWN_HF_SOURCES:
+            raise ValueError(f"unsupported source preset: {src!r}")
+        try:
+            yield from _iter_hf_source(src, mode=mode)
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{type(exc).__name__}: {exc}"
+            skipped_sources[src] = msg[:300]
+            print(
+                f"[collect] skipping source={src} ({msg[:200]}); continuing to remaining sources.",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 def _iter_local_dir(local_dir: Path) -> Iterator[dict[str, str]]:
@@ -382,6 +413,7 @@ def collect_spacelang_corpus(
     normalized_ok = 0
     verified_ok = resumed_existing
     newly_verified = 0
+    skipped_sources: dict[str, str] = {}
     pending: list[tuple[dict[str, str], str, str, str]] = []
 
     def _emit_progress(*, force: bool = False) -> None:
@@ -421,8 +453,7 @@ def collect_spacelang_corpus(
             return
         if local_dir is not None:
             yield from _iter_local_dir(local_dir)
-        for src in sources:
-            yield from _iter_hf_source(src, mode="spacelang")
+        yield from _iter_hf_sources_safe(sources, mode="spacelang", skipped_sources=skipped_sources)
 
     cpu_count = os.cpu_count() or 2
     eff_workers = max(1, workers if workers is not None else min(cpu_count, 8))
@@ -523,6 +554,7 @@ def collect_spacelang_corpus(
         "resumed_existing": resumed_existing,
         "newly_verified": newly_verified,
         "verified_ok": verified_ok,
+        "skipped_sources": skipped_sources,
         "elapsed_seconds": elapsed,
     }
 
@@ -544,12 +576,14 @@ def collect_general_replay(
     last_progress_ts = t_start
     written = resumed_existing
     newly_written = 0
+    skipped_sources: dict[str, str] = {}
 
     if limit > 0 and written >= limit:
         return {
             "resumed_existing": resumed_existing,
             "newly_written": 0,
             "written": written,
+            "skipped_sources": skipped_sources,
             "elapsed_seconds": 0.0,
         }
 
@@ -557,8 +591,7 @@ def collect_general_replay(
         if dry_run:
             yield from _DRY_RUN_REPLAY_SEEDS
             return
-        for src in sources:
-            yield from _iter_hf_source(src, mode="replay")
+        yield from _iter_hf_sources_safe(sources, mode="replay", skipped_sources=skipped_sources)
 
     py_sys = "You are a helpful Python assistant. Reply with clean, working Python code."
     buf: list[dict[str, Any]] = []
@@ -616,6 +649,7 @@ def collect_general_replay(
         "resumed_existing": resumed_existing,
         "newly_written": newly_written,
         "written": written,
+        "skipped_sources": skipped_sources,
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
     }
 
@@ -626,8 +660,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--sources",
         nargs="+",
-        default=["mbpp", "kodcode", "apps"],
-        help="HF dataset presets (mbpp, kodcode, apps, python_instructions)",
+        default=list(DEFAULT_SPACELANG_SOURCES),
+        help="HF dataset presets (default Parquet-native: mbpp, kodcode, python_instructions; optional: apps)",
     )
     parser.add_argument("--local-dir", type=Path, default=None, help="Optional local directory of .py files")
     parser.add_argument("--out", type=Path, default=Path("training/data/collected_python.jsonl"))
@@ -664,7 +698,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.mode == "replay":
         stats = collect_general_replay(
-            sources=args.sources if args.sources != ["mbpp", "kodcode", "apps"] else ["python_instructions"],
+            sources=args.sources if tuple(args.sources) != DEFAULT_SPACELANG_SOURCES else ["python_instructions"],
             out_path=args.out,
             limit=args.limit,
             resume=args.resume,
