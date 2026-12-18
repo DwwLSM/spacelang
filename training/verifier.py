@@ -26,6 +26,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -355,6 +356,144 @@ def verify_cpython_canary(
     )
 
 
+_QA_FENCE_RE = re.compile(r"```[^\n]*\r?\n.*?\r?\n?```", re.DOTALL)
+_QA_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def _looks_like_raw_python_code(text: str) -> bool:
+    """Return True if an unfenced reply parses cleanly as executable Python statements."""
+    raw = (text or "").strip()
+    if not raw or "```" in raw:
+        return False
+    try:
+        tree = ast.parse(raw)
+    except SyntaxError:
+        return False
+    if not tree.body:
+        return False
+    code_stmt_types = (
+        ast.Assign,
+        ast.AugAssign,
+        ast.AnnAssign,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.Import,
+        ast.ImportFrom,
+        ast.For,
+        ast.While,
+        ast.If,
+        ast.Return,
+        ast.With,
+        ast.Try,
+    )
+    for stmt in tree.body:
+        if isinstance(stmt, code_stmt_types):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            return True
+    return False
+
+
+def verify_spacelang_qa(
+    completion: str,
+    *,
+    required_any_groups: Sequence[Sequence[str]],
+    forbidden_substrings: Sequence[str] = (),
+    reject_code_only: bool = True,
+) -> VerifyResult:
+    """Verify a natural-language SpaceLang Q&A canary completion in pure Python.
+
+    Rejects empty replies, bare code-only dumps (e.g. reflexively echoing the active
+    Studio pane), and forbidden hallucinations, while checking that every required
+    keyword group appears in a prose answer.
+    """
+    raw = (completion or "").strip()
+    if not raw:
+        return VerifyResult(
+            ok=False,
+            kind="qa",
+            engine="rule",
+            error="empty_response",
+            detail="completion is empty",
+            reward=0.0,
+        )
+
+    if reject_code_only:
+        if _looks_like_raw_python_code(raw):
+            return VerifyResult(
+                ok=False,
+                kind="qa",
+                engine="rule",
+                error="code_only_response",
+                detail="completion is raw Python code instead of natural-language prose",
+                reward=0.0,
+            )
+        prose_only = _QA_FENCE_RE.sub(" ", raw).strip()
+        prose_alpha = sum(1 for ch in prose_only if ch.isalpha())
+        prose_words = len(_QA_WORD_RE.findall(prose_only))
+        if prose_alpha < 20 or prose_words < 4:
+            return VerifyResult(
+                ok=False,
+                kind="qa",
+                engine="rule",
+                error="code_only_response",
+                detail="completion lacks sufficient natural-language prose outside code fences",
+                reward=0.0,
+            )
+
+    low = raw.lower()
+    for forb in forbidden_substrings:
+        needle = str(forb or "").strip().lower()
+        if needle and needle in low:
+            return VerifyResult(
+                ok=False,
+                kind="qa",
+                engine="rule",
+                error="forbidden_content",
+                detail=f"completion contained forbidden substring {forb!r}",
+                reward=0.0,
+            )
+
+    groups = [tuple(str(kw).lower() for kw in grp if str(kw).strip()) for grp in required_any_groups]
+    groups = [g for g in groups if g]
+    if not groups:
+        return VerifyResult(
+            ok=True,
+            kind="qa",
+            engine="rule",
+            verification="passed",
+            reward=1.0,
+        )
+
+    matched = 0
+    missing: list[str] = []
+    for grp in groups:
+        if any(kw in low for kw in grp):
+            matched += 1
+        else:
+            missing.append("/".join(grp[:3]))
+
+    if matched < len(groups):
+        partial = round(0.5 * (matched / len(groups)), 4)
+        return VerifyResult(
+            ok=False,
+            kind="qa",
+            engine="rule",
+            error="missing_facts",
+            detail=f"missed {len(missing)}/{len(groups)} required fact group(s): {', '.join(missing[:4])}",
+            reward=partial,
+        )
+
+    return VerifyResult(
+        ok=True,
+        kind="qa",
+        engine="rule",
+        verification="passed",
+        reward=1.0,
+    )
+
+
 def score_completion_reward(
     completion: str,
     task: Mapping[str, Any],
@@ -433,6 +572,22 @@ def score_completion_reward(
         res = verify_cpython_canary(
             completion,
             str(task.get("test_harness") or ""),
+        )
+        think_penalty = -0.5 if think_leaked else 0.0
+        return {
+            "ok": res.ok and not think_leaked,
+            "reward": round(max(0.0, res.reward + think_penalty), 4),
+            "think_leak": think_leaked,
+            "fence_violation": False,
+            "result": res.to_dict(),
+        }
+
+    if task_type in ("spacelang_qa", "spacelang_qa_canary"):
+        res = verify_spacelang_qa(
+            completion,
+            required_any_groups=task.get("required_any_groups") or (),
+            forbidden_substrings=task.get("forbidden_substrings") or (),
+            reject_code_only=bool(task.get("reject_code_only", True)),
         )
         think_penalty = -0.5 if think_leaked else 0.0
         return {

@@ -2,11 +2,12 @@
 
 Evaluates a model (BF16 LoRA via Unsloth/HF, quantized GGUF via llama-server OpenAI API,
 or deterministic mock on CPU) on the held-out `training/eval_golden.jsonl` benchmark
-across 4 explicit slices:
+across 5 explicit slices:
   1. mirror_sync           (Studio unified-diff sync + from-scratch .spasm -> Python)
   2. spacelang_codegen     (SpaceLang-subset Python + direct .spasm authoring)
   3. error_repair          (pyfront compiler-error + behavioral counterexample repair)
   4. general_python_canary (standard CPython anti-forgetting canary)
+  5. spacelang_qa_canary   (natural-language SpaceLang Q&A & Studio-context trap canary)
 
 Exit codes:
   0 = BLESSED (or BASELINE captured)
@@ -47,11 +48,16 @@ SPACELANG_SLICE_WEIGHTS: dict[str, float] = {
     "spacelang_codegen": 0.30,
     "error_repair": 0.25,
 }
+CANARY_SLICES: tuple[str, ...] = (
+    "general_python_canary",
+    "spacelang_qa_canary",
+)
 ALL_SLICES: tuple[str, ...] = (
     "mirror_sync",
     "spacelang_codegen",
     "error_repair",
     "general_python_canary",
+    "spacelang_qa_canary",
 )
 
 
@@ -63,15 +69,23 @@ def _generate_mock(cases: Sequence[dict[str, Any]], mock_mode: str) -> list[str]
         if mock_mode == "perfect":
             outputs.append(ref)
         elif mock_mode == "baseline":
-            # Simulates a realistic stock model (~50% SpaceLang, ~90% general Python).
+            # Simulates a realistic stock model (~50% SpaceLang, ~90% canaries).
             if sl == "general_python_canary":
                 outputs.append(ref if (idx % 10 != 0) else "def broken():\n    return None\n")
+            elif sl == "spacelang_qa_canary":
+                outputs.append(ref if (idx % 10 != 0) else "r = (3 - 4) / 5\nprint(r)")
             else:
                 outputs.append(ref if (idx % 2 == 0) else "invalid syntax (((")
         elif mock_mode == "canary_regress":
             # Improves SpaceLang to 100% but regresses general Python canary to 60% -> REJECTED.
             if sl == "general_python_canary":
                 outputs.append(ref if (idx % 5 < 3) else "def broken():\n    return None\n")
+            else:
+                outputs.append(ref)
+        elif mock_mode == "qa_canary_regress":
+            # Improves SpaceLang & general Python to 100% but collapses QA canary into pane echo -> REJECTED.
+            if sl == "spacelang_qa_canary":
+                outputs.append("r = (3 - 4) / 5\nprint(r)")
             else:
                 outputs.append(ref)
         elif mock_mode == "think_leak":
@@ -296,20 +310,21 @@ def evaluate_blessing(
                     f"(drop {b_rate - c_rate:.4f} > {max_slice_regression:.4f})"
                 )
 
-    if "general_python_canary" in cand_slices and "general_python_canary" in base_slices:
-        c_can = float(cand_slices["general_python_canary"]["pass_rate"])
-        b_can = float(base_slices["general_python_canary"]["pass_rate"])
-        if b_can - c_can > max_canary_drop + 1e-9:
-            reasons.append(
-                f"general_python_canary regressed from {b_can:.4f} to {c_can:.4f} "
-                f"(drop {b_can - c_can:.4f} > {max_canary_drop:.4f})"
-            )
+    for canary_sl in CANARY_SLICES:
+        if canary_sl in cand_slices and canary_sl in base_slices:
+            c_can = float(cand_slices[canary_sl]["pass_rate"])
+            b_can = float(base_slices[canary_sl]["pass_rate"])
+            if b_can - c_can > max_canary_drop + 1e-9:
+                reasons.append(
+                    f"{canary_sl} regressed from {b_can:.4f} to {c_can:.4f} "
+                    f"(drop {b_can - c_can:.4f} > {max_canary_drop:.4f})"
+                )
 
     if reasons:
         return "REJECTED", reasons
     return "BLESSED", [
         f"spacelang_overall improved {base_overall:.4f} -> {cand_overall:.4f} ({gain:+.4f}) "
-        f"with general_python_canary preserved"
+        f"with canaries preserved"
     ]
 
 
@@ -449,7 +464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--backend", choices=("mock", "openai", "unsloth", "hf"), default="openai")
     parser.add_argument(
         "--mock-mode",
-        choices=("perfect", "baseline", "canary_regress", "think_leak"),
+        choices=("perfect", "baseline", "canary_regress", "qa_canary_regress", "think_leak"),
         default="perfect",
         help="Deterministic completion mode when --backend=mock",
     )

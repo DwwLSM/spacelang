@@ -28,6 +28,7 @@ from training.common import (  # noqa: E402
     canonical_ast_hash,
     canonical_spasm_hash,
     extract_code_block,
+    has_think_leak,
     iter_jsonl,
 )
 from training.verifier import (  # noqa: E402
@@ -54,6 +55,7 @@ DEFAULT_REPLAY_SOURCES: tuple[str, ...] = (
     "opc_stage2",
     "code_instructions_122k",
 )
+DEFAULT_CHAT_REPLAY_SOURCES: tuple[str, ...] = ("ultrachat_200k",)
 KNOWN_HF_SOURCES: frozenset[str] = frozenset(
     {
         "mbpp",
@@ -64,6 +66,7 @@ KNOWN_HF_SOURCES: frozenset[str] = frozenset(
         "opc_stage2",
         "magicoder_oss",
         "code_instructions_122k",
+        "ultrachat_200k",
     }
 )
 _PYTHON_FENCE_RE = re.compile(r"```(?:python|py)\b", re.IGNORECASE)
@@ -326,6 +329,74 @@ _DRY_RUN_REPLAY_SEEDS: tuple[dict[str, str], ...] = (
     },
 )
 
+_DRY_RUN_CHAT_SEEDS: tuple[dict[str, str], ...] = (
+    {
+        "source": "ultrachat_200k",
+        "prompt": "In two sentences, what is the difference between a stack and a queue?",
+        "answer": (
+            "A stack is a Last-In, First-Out (LIFO) data structure where the most recently pushed element is popped first. "
+            "A queue is a First-In, First-Out (FIFO) structure where elements leave in the exact order they arrived."
+        ),
+    },
+    {
+        "source": "ultrachat_200k",
+        "prompt": "Why do compilers use an intermediate representation (IR) instead of generating machine code directly from source?",
+        "answer": (
+            "An intermediate representation decouples front-end language parsing from back-end code generation. "
+            "Optimizations like constant folding and dead-code elimination can be implemented once on the IR and shared across every target backend."
+        ),
+    },
+    {
+        "source": "ultrachat_200k",
+        "prompt": "What does big-O notation O(n log n) mean in practice?",
+        "answer": (
+            "O(n log n) describes algorithms whose runtime grows slightly faster than linear as input size n increases, "
+            "typically because they split work logarithmically across n items—like merge sort or heap sort."
+        ),
+    },
+    {
+        "source": "ultrachat_200k",
+        "prompt": "Explain what UTF-8 encoding is and why it is ASCII-compatible.",
+        "answer": (
+            "UTF-8 is a variable-width character encoding that represents every Unicode code point using one to four bytes. "
+            "Code points 0 through 127 are encoded as identical single bytes, so every valid ASCII string is also valid UTF-8."
+        ),
+    },
+    {
+        "source": "ultrachat_200k",
+        "prompt": "What is the purpose of a hash table collision resolution strategy?",
+        "answer": (
+            "Because distinct keys can hash to the same bucket index, a hash table needs a collision strategy—such as "
+            "separate chaining or open addressing—to store and retrieve both keys accurately without overwriting data."
+        ),
+    },
+    {
+        "source": "ultrachat_200k",
+        "prompt": "Briefly explain what deterministic execution means for software testing.",
+        "answer": (
+            "Deterministic execution means running the same program on the same inputs always produces the exact same "
+            "outputs and state transitions, making bugs reproducible and regression tests reliable."
+        ),
+    },
+)
+
+_FENCED_BLOCK_STRIP_RE = re.compile(r"```[^\n]*\r?\n.*?\r?\n```", re.DOTALL)
+
+
+def _is_clean_chat_prose(prompt: str, answer: str, *, max_chars: int = 2_000) -> bool:
+    """Keep concise, non-thinking natural-language prose Q&A (drop pure code dumps)."""
+    if not prompt or not answer:
+        return False
+    if len(prompt) < 4 or len(answer) < 20:
+        return False
+    if len(prompt) > max_chars or len(answer) > max_chars:
+        return False
+    if has_think_leak(prompt) or has_think_leak(answer):
+        return False
+    prose_only = _FENCED_BLOCK_STRIP_RE.sub(" ", answer)
+    alpha_count = sum(1 for ch in prose_only if ch.isalpha())
+    return alpha_count >= 20
+
 
 def _extract_python_code(raw: str) -> str:
     """Extract Python code from prose/markdown fences; return empty string for non-Python fences."""
@@ -550,6 +621,32 @@ def _iter_hf_source(source_name: str, *, mode: str) -> Iterator[dict[str, str]]:
                     "python": out,
                     "test_harness": "",
                 }
+    elif source_name == "ultrachat_200k":
+        ds = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", streaming=True)
+        for row in ds:
+            msgs = row.get("messages") or []
+            if not isinstance(msgs, list) or len(msgs) < 2:
+                continue
+            u_text = ""
+            a_text = ""
+            for idx in range(len(msgs) - 1):
+                m0, m1 = msgs[idx], msgs[idx + 1]
+                if (
+                    isinstance(m0, Mapping)
+                    and isinstance(m1, Mapping)
+                    and m0.get("role") == "user"
+                    and m1.get("role") == "assistant"
+                ):
+                    u_text = str(m0.get("content") or "").strip()
+                    a_text = str(m1.get("content") or "").strip()
+                    break
+            if not u_text or not a_text:
+                continue
+            yield {
+                "source": "ultrachat_200k",
+                "prompt": u_text,
+                "answer": a_text,
+            }
     else:
         raise ValueError(f"unsupported source preset: {source_name!r}")
 
@@ -879,9 +976,104 @@ def collect_general_replay(
     }
 
 
+def collect_chat_replay(
+    *,
+    sources: Sequence[str],
+    out_path: Path,
+    limit: int,
+    resume: bool,
+    dry_run: bool,
+    max_chars: int = 2_000,
+    progress_interval: float = 10.0,
+) -> dict[str, Any]:
+    """Stream concise non-thinking general prose Q&A (Tier C, swappable) for `spacelang_qa`."""
+    seen_ids, resumed_existing = _load_existing_state(out_path) if resume else (set(), 0)
+    if not resume and out_path.exists():
+        out_path.unlink()
+
+    t_start = time.monotonic()
+    last_progress_ts = t_start
+    written = resumed_existing
+    newly_written = 0
+    filtered_skipped = 0
+    skipped_sources: dict[str, str] = {}
+
+    if limit > 0 and written >= limit:
+        return {
+            "resumed_existing": resumed_existing,
+            "newly_written": 0,
+            "written": written,
+            "filtered_skipped": 0,
+            "skipped_sources": skipped_sources,
+            "elapsed_seconds": 0.0,
+        }
+
+    def _raw_stream() -> Iterator[dict[str, str]]:
+        if dry_run:
+            yield from _DRY_RUN_CHAT_SEEDS
+            return
+        yield from _iter_hf_sources_safe(sources, mode="chat_replay", skipped_sources=skipped_sources)
+
+    chat_sys = "You are a helpful, concise assistant. Answer the user's question clearly in plain prose."
+    buf: list[dict[str, Any]] = []
+    for row in _raw_stream():
+        if limit > 0 and written >= limit:
+            break
+        prompt = str(row.get("prompt") or "").strip()
+        answer = str(row.get("answer") or "").strip()
+        if not _is_clean_chat_prose(prompt, answer, max_chars=max_chars):
+            filtered_skipped += 1
+            continue
+        rid = hashlib.sha256(f"{prompt}\n{answer}".encode("utf-8")).hexdigest()[:16]
+        full_rid = f"chat_{rid}"
+        if rid in seen_ids or full_rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        seen_ids.add(full_rid)
+        buf.append(
+            {
+                "id": full_rid,
+                "bucket": "spacelang_qa",
+                "task_type": "general_chat_replay",
+                "source": str(row.get("source") or "ultrachat_200k"),
+                "messages": [
+                    {"role": "system", "content": chat_sys},
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": answer},
+                ],
+            }
+        )
+        written += 1
+        newly_written += 1
+        if len(buf) >= 256:
+            append_jsonl(out_path, buf)
+            buf.clear()
+            if not dry_run and progress_interval > 0:
+                now = time.monotonic()
+                if (now - last_progress_ts) >= progress_interval:
+                    last_progress_ts = now
+                    lim_str = str(limit) if limit > 0 else "inf"
+                    print(
+                        f"[collect:chat_replay] source={row.get('source')} written={written}/{lim_str} "
+                        f"(+{newly_written}, elapsed={now - t_start:.1f}s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+    if buf:
+        append_jsonl(out_path, buf)
+    return {
+        "resumed_existing": resumed_existing,
+        "newly_written": newly_written,
+        "written": written,
+        "filtered_skipped": filtered_skipped,
+        "skipped_sources": skipped_sources,
+        "elapsed_seconds": round(time.monotonic() - t_start, 2),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Stream & verify open-source Python corpora for SpaceLang")
-    parser.add_argument("--mode", choices=("spacelang", "replay"), default="spacelang")
+    parser = argparse.ArgumentParser(description="Stream & verify open-source Python/chat corpora for SpaceLang")
+    parser.add_argument("--mode", choices=("spacelang", "replay", "chat_replay"), default="spacelang")
     parser.add_argument(
         "--sources",
         nargs="+",
@@ -925,6 +1117,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         replay_sources = list(args.sources) if args.sources else list(DEFAULT_REPLAY_SOURCES)
         stats = collect_general_replay(
             sources=replay_sources,
+            out_path=args.out,
+            limit=args.limit,
+            resume=args.resume,
+            dry_run=args.dry_run,
+            progress_interval=args.progress_interval,
+        )
+    elif args.mode == "chat_replay":
+        chat_sources = list(args.sources) if args.sources else list(DEFAULT_CHAT_REPLAY_SOURCES)
+        stats = collect_chat_replay(
+            sources=chat_sources,
             out_path=args.out,
             limit=args.limit,
             resume=args.resume,

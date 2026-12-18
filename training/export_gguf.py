@@ -50,6 +50,28 @@ from training.common import (  # noqa: E402
 )
 from training import eval_gate  # noqa: E402
 
+CANONICAL_GGUF_PREFIX = "SpaceLang-Qwen3.5-4B"
+
+
+def canonical_gguf_filename(quant: str = "q4_k_m") -> str:
+    """Return standardized GGUF filename: `SpaceLang-Qwen3.5-4B.<QUANT>.gguf`."""
+    clean_q = (quant or "q4_k_m").strip().upper()
+    return f"{CANONICAL_GGUF_PREFIX}.{clean_q}.gguf"
+
+
+def _finalize_gguf_path(src_path: Path, export_dir: Path, quant: str) -> Path:
+    """Atomically move/rename an exported `.gguf` to `export_dir / canonical_gguf_filename(quant)`."""
+    export_dir.mkdir(parents=True, exist_ok=True)
+    target = (export_dir / canonical_gguf_filename(quant)).resolve()
+    src_resolved = src_path.resolve()
+    if src_resolved == target:
+        return target
+    try:
+        os.replace(src_resolved, target)
+    except OSError:
+        shutil.move(str(src_resolved), str(target))
+    return target
+
 
 def check_stage1_blessed(eval_report_path: Path | None) -> tuple[bool, str, dict[str, Any] | None]:
     if eval_report_path is None:
@@ -177,8 +199,8 @@ def _export_gguf_weights(
             alt = shutil.which("llama-quantize")
             if alt:
                 quant_bin = Path(alt)
-        f16_gguf = export_dir / f"spacelang-qwen3.5-4b-f16.gguf"
-        out_gguf = export_dir / f"spacelang-qwen3.5-4b-{quant.lower()}.gguf"
+        f16_gguf = export_dir / f"{CANONICAL_GGUF_PREFIX}.F16.tmp.gguf"
+        out_gguf = export_dir / canonical_gguf_filename(quant)
         subprocess.run(
             [sys.executable, str(convert_py), str(merged_dir), "--outfile", str(f16_gguf), "--outtype", "bf16"],
             check=True,
@@ -188,7 +210,7 @@ def _export_gguf_weights(
             check=True,
         )
         f16_gguf.unlink(missing_ok=True)
-        return out_gguf
+        return out_gguf.resolve()
 
     model.save_pretrained_gguf(str(export_dir), tokenizer, quantization_method=quant.lower())
     del model
@@ -197,7 +219,8 @@ def _export_gguf_weights(
     except Exception:  # noqa: BLE001
         pass
 
-    # Locate the produced GGUF file (Unsloth writes into export_dir or export_dir_gguf).
+    # Locate the produced GGUF file (Unsloth writes into export_dir or export_dir_gguf)
+    # and rename it to the canonical SpaceLang filename before Stage 2 eval & HF upload.
     search_dirs = [export_dir, export_dir.parent / f"{export_dir.name}_gguf", Path.cwd()]
     found: list[Path] = []
     for d in search_dirs:
@@ -205,9 +228,9 @@ def _export_gguf_weights(
             found.extend(sorted(d.glob("*.gguf"), key=lambda p: p.stat().st_mtime, reverse=True))
     preferred = [p for p in found if quant.lower() in p.name.lower()]
     if preferred:
-        return preferred[0]
+        return _finalize_gguf_path(preferred[0], export_dir, quant)
     if found:
-        return found[0]
+        return _finalize_gguf_path(found[0], export_dir, quant)
     raise FileNotFoundError(f"GGUF export finished but no .gguf file was found under {export_dir}")
 
 
@@ -312,9 +335,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     discovered_bin = _discover_llama_server_bin(args.llama_server_bin)
+    canonical_name = canonical_gguf_filename(args.quant)
     resolved_cfg = resolve_local_ai_config(
         enabled=True,
-        model_path=args.gguf_in or (args.export_dir / f"spacelang-qwen3.5-4b-{args.quant.lower()}.gguf"),
+        model_path=args.gguf_in or (args.export_dir / canonical_name),
         binary_path=discovered_bin,
         ctx_size=args.ctx_size,
         startup_timeout=args.startup_timeout,
@@ -325,6 +349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "dry_run": "ok",
             "stage1_gate": {"ok": stage1_ok, "detail": stage1_msg},
             "quant": args.quant.lower(),
+            "gguf_filename": canonical_name,
             "llama_server_flags_preview": [
                 str(resolved_cfg.binary_path or "llama-server"),
                 "--model",

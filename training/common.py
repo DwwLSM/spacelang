@@ -612,13 +612,43 @@ def canonical_ast_hash(py_src: str) -> str:
     return hashlib.sha256(dumped.encode("utf-8")).hexdigest()[:24]
 
 
+def strip_spasm_annotations(spasm_src: str) -> str:
+    """Strip trailing `; ...` comments/annotations from `.spasm` without breaking string literals.
+
+    Scans each line respecting `"..."` and `'...'` string literals (including `\\` escapes),
+    so semicolons inside `PUSH_STR` payloads (e.g. `PUSH_STR "a;b" ; line=1 spaces=...`)
+    are preserved verbatim while disassembler annotations outside quotes are removed.
+    """
+    cleaned_lines: list[str] = []
+    for raw in (spasm_src or "").splitlines():
+        quote: str | None = None
+        escaped = False
+        cut_idx: int | None = None
+        for idx, ch in enumerate(raw):
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            else:
+                if ch in ('"', "'"):
+                    quote = ch
+                elif ch == ";":
+                    cut_idx = idx
+                    break
+        segment = raw if cut_idx is None else raw[:cut_idx]
+        trimmed = segment.rstrip()
+        if trimmed:
+            cleaned_lines.append(trimmed)
+    return "\n".join(cleaned_lines)
+
+
 def canonical_spasm_hash(spasm_src: str) -> str:
     """Return a comment/whitespace-normalized SHA-256 hex digest of `.spasm` assembly."""
-    lines: list[str] = []
-    for raw in spasm_src.splitlines():
-        cleaned = _SPASM_ANNOTATION_RE.sub("", raw).strip()
-        if cleaned:
-            lines.append(_WS_RE.sub(" ", cleaned))
+    cleaned = strip_spasm_annotations(spasm_src)
+    lines = [_WS_RE.sub(" ", raw.strip()) for raw in cleaned.splitlines() if raw.strip()]
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:24]
 
 

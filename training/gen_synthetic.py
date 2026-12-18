@@ -40,6 +40,7 @@ from training.common import (  # noqa: E402
     canonical_ast_hash,
     canonical_spasm_hash,
     iter_jsonl,
+    strip_spasm_annotations,
 )
 from training.verifier import verify_batch, verify_python_program  # noqa: E402
 
@@ -396,20 +397,33 @@ def _build_tasks_for_program(
     rng: random.Random,
     studio_sys: str,
     editor_sys: str,
+    annotated_input_ratio: float = 0.10,
 ) -> list[dict[str, Any]]:
-    if len(py_src) > MAX_INPUT_CHARS or len(spasm_src) > MAX_INPUT_CHARS:
+    clean_spasm = strip_spasm_annotations(spasm_src)
+    annotated_spasm = spasm_src.strip()
+    if not clean_spasm or len(py_src) > MAX_INPUT_CHARS or len(clean_spasm) > MAX_INPUT_CHARS:
         return []
+
+    def _pick_input_spasm() -> str:
+        if (
+            annotated_input_ratio > 0.0
+            and annotated_spasm != clean_spasm
+            and len(annotated_spasm) <= MAX_INPUT_CHARS
+            and rng.random() < annotated_input_ratio
+        ):
+            return annotated_spasm
+        return clean_spasm
 
     records: list[dict[str, Any]] = []
     ast_h = canonical_ast_hash(py_src)
-    spasm_h = canonical_spasm_hash(spasm_src)
+    spasm_h = canonical_spasm_hash(clean_spasm)
     clean_py = py_src.strip()
-    clean_spasm = spasm_src.strip()
 
     # 1a. Mirror Diff Sync (exact `llm_proxy.build_messages(stale_py, target_spasm)`).
     stale_py = mutate_program_semantics(py_src, rng)
     if stale_py:
-        diff_msgs = _safe_build_messages(stale_py, spasm_src, verify_mode="behavioral")
+        diff_in_spasm = _pick_input_spasm()
+        diff_msgs = _safe_build_messages(stale_py, diff_in_spasm, verify_mode="behavioral")
         if diff_msgs is not None:
             records.append(
                 {
@@ -417,14 +431,15 @@ def _build_tasks_for_program(
                     "bucket": "mirror_sync",
                     "task_type": "mirror_diff",
                     "messages": [*diff_msgs, {"role": "assistant", "content": clean_py}],
-                    "target_spasm": spasm_src,
+                    "target_spasm": clean_spasm,
                     "ast_hash": ast_h,
                     "spasm_hash": spasm_h,
                 }
             )
 
     # 1b. From-Scratch Decompilation (exact `llm_proxy.build_messages("", target_spasm)`).
-    dec_msgs = _safe_build_messages("", spasm_src, verify_mode="behavioral")
+    dec_in_spasm = _pick_input_spasm()
+    dec_msgs = _safe_build_messages("", dec_in_spasm, verify_mode="behavioral")
     if dec_msgs is not None:
         records.append(
             {
@@ -432,7 +447,7 @@ def _build_tasks_for_program(
                 "bucket": "mirror_sync",
                 "task_type": "decompile",
                 "messages": [*dec_msgs, {"role": "assistant", "content": clean_py}],
-                "target_spasm": spasm_src,
+                "target_spasm": clean_spasm,
                 "ast_hash": ast_h,
                 "spasm_hash": spasm_h,
             }
@@ -455,7 +470,7 @@ def _build_tasks_for_program(
             }
         )
 
-    # 2b. Python -> .spasm assembly or execution-trace reasoning (Editor chat persona).
+    # 2b. Python -> .spasm assembly (100% clean unannotated target) or execution-trace reasoning.
     if len(clean_spasm) <= 3200:
         if rng.random() < 0.65:
             records.append(
@@ -481,6 +496,7 @@ def _build_tasks_for_program(
                 }
             )
         elif stdout.strip():
+            trace_in_spasm = _pick_input_spasm()
             records.append(
                 {
                     "id": f"{prog_id}_trace",
@@ -492,7 +508,7 @@ def _build_tasks_for_program(
                             "role": "user",
                             "content": (
                                 "What does this SpaceLang `.spasm` program print when executed?\n\n"
-                                f"```spasm\n{clean_spasm}\n```"
+                                f"```spasm\n{trace_in_spasm}\n```"
                             ),
                         },
                         {
@@ -508,11 +524,11 @@ def _build_tasks_for_program(
     # 3a. Compiler-error repair (exact `_build_repair_feedback` on `python_unparsable`).
     if dec_msgs is not None:
         broken_py = inject_forbidden_construct(py_src, rng)
-        rep_cmp = verify_py(broken_py, spasm_src, mode="behavioral")
+        rep_cmp = verify_py(broken_py, dec_in_spasm, mode="behavioral")
         if not rep_cmp.get("ok") and rep_cmp.get("error") == "python_unparsable":
             fb = _build_repair_feedback(
                 candidate=broken_py,
-                spasm_src=spasm_src,
+                spasm_src=dec_in_spasm,
                 report=rep_cmp,
                 verify_mode="behavioral",
             )
@@ -527,7 +543,7 @@ def _build_tasks_for_program(
                         {"role": "user", "content": fb},
                         {"role": "assistant", "content": clean_py},
                     ],
-                    "target_spasm": spasm_src,
+                    "target_spasm": clean_spasm,
                     "ast_hash": ast_h,
                     "spasm_hash": spasm_h,
                 }
@@ -535,13 +551,14 @@ def _build_tasks_for_program(
 
     # 3b. Counterexample repair (exact `_build_repair_feedback` on `not_equivalent`).
     if stale_py:
-        diff_base = _safe_build_messages(stale_py, spasm_src, verify_mode="behavioral")
+        cx_in_spasm = _pick_input_spasm()
+        diff_base = _safe_build_messages(stale_py, cx_in_spasm, verify_mode="behavioral")
         if diff_base is not None:
-            rep_cx = verify_py(stale_py, spasm_src, mode="behavioral")
+            rep_cx = verify_py(stale_py, cx_in_spasm, mode="behavioral")
             if not rep_cx.get("ok") and rep_cx.get("error") == "not_equivalent":
                 fb_cx = _build_repair_feedback(
                     candidate=stale_py,
-                    spasm_src=spasm_src,
+                    spasm_src=cx_in_spasm,
                     report=rep_cx,
                     verify_mode="behavioral",
                 )
@@ -556,7 +573,7 @@ def _build_tasks_for_program(
                             {"role": "user", "content": fb_cx},
                             {"role": "assistant", "content": clean_py},
                         ],
-                        "target_spasm": spasm_src,
+                        "target_spasm": clean_spasm,
                         "ast_hash": ast_h,
                         "spasm_hash": spasm_h,
                     }
@@ -574,6 +591,7 @@ def generate_synthetic_tasks(
     workers: int | None,
     batch_size: int,
     limit: int,
+    annotated_input_ratio: float = 0.10,
 ) -> dict[str, int]:
     """Generate and verify multi-task SpaceLang training records cleanly at scale."""
     if out_path.exists():
@@ -604,6 +622,7 @@ def generate_synthetic_tasks(
                 rng=rng,
                 studio_sys=studio_sys,
                 editor_sys=editor_sys,
+                annotated_input_ratio=annotated_input_ratio,
             )
             if not recs:
                 counts["programs_skipped"] += 1
@@ -694,6 +713,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--workers", type=int, default=None, help="C++20 verifier worker processes")
     parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument(
+        "--annotated-input-ratio",
+        type=float,
+        default=0.10,
+        help="Fraction of .spasm inputs that retain `; line=N spaces=...` comments (spasm_gen targets are always 100%% clean)",
+    )
     args = parser.parse_args(argv)
 
     effective_programs = args.target_programs
@@ -708,6 +733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         workers=args.workers,
         batch_size=args.batch_size,
         limit=args.limit,
+        annotated_input_ratio=max(0.0, min(1.0, float(args.annotated_input_ratio))),
     )
     print(json.dumps({"out": str(args.out), **stats}, indent=2))
     return 0

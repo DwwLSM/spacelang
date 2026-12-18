@@ -15,7 +15,19 @@ from typing import Any, Mapping, Sequence
 import pytest
 
 pytest.importorskip("training")
-from training import collect_python, common, pretokenize, train_grpo, train_sft  # noqa: E402
+from training import (  # noqa: E402
+    build_dataset,
+    collect_python,
+    common,
+    eval_gate,
+    export_gguf,
+    gen_qa,
+    gen_synthetic,
+    pretokenize,
+    train_grpo,
+    train_sft,
+    verifier,
+)
 
 
 class _MockQwenTokenizer:
@@ -1430,3 +1442,450 @@ def test_track_a_rest_em_incremental_checkpoint_save_and_resume_parity(tmp_path:
 
     assert res_solved == full_solved == 4
     assert res_winners == full_winners
+
+
+def test_track_a_strip_spasm_annotations_quote_safe_and_gen_synthetic() -> None:
+    import random
+    from spacelang.asm import assemble
+    from spacelang.disasm import disassemble
+    from spacelang.opt_sp.llm_proxy import chat_system_prompt
+    from spacelang.pyfront import compile_py
+
+    # 1. Quote-aware stripping preserves semicolons and escaped quotes inside PUSH_STR payloads.
+    raw_spasm = (
+        "; leading comment line\n"
+        ".name s=0 ; name directive comment\n"
+        'PUSH_STR "a;b;c" ; line=1 spaces=15,5,97,59,98,59,99\n'
+        'PUSH_STR "quoted \\";semi" ; line=2 spaces=15,1\n'
+        'PUSH_STR "trailing_slash\\\\" ; line=3 spaces=15,2\n'
+        "PUSH_STR 'single;semi' ; line=4 spaces=15,3\n"
+        "HALT ; line=5 spaces=48\n"
+    )
+    cleaned = common.strip_spasm_annotations(raw_spasm)
+    lines = cleaned.splitlines()
+    assert lines == [
+        ".name s=0",
+        'PUSH_STR "a;b;c"',
+        'PUSH_STR "quoted \\";semi"',
+        'PUSH_STR "trailing_slash\\\\"',
+        "PUSH_STR 'single;semi'",
+        "HALT",
+    ]
+    assert "; line=" not in cleaned and "spaces=" not in cleaned
+    # Assembles identically before & after stripping and hashes identically.
+    prog_raw = assemble(raw_spasm)
+    prog_clean = assemble(cleaned)
+    assert len(prog_raw.instrs) == len(prog_clean.instrs)
+    assert common.canonical_spasm_hash(raw_spasm) == common.canonical_spasm_hash(cleaned)
+
+    # 2. gen_synthetic produces 100% clean spasm_gen targets & respects --annotated-input-ratio.
+    py_src = 's = "a;b"\nprint(s)\n'
+    ann_spasm = disassemble(compile_py(py_src))
+    assert "; line=" in ann_spasm
+    studio_sys = chat_system_prompt("studio")
+    editor_sys = chat_system_prompt("editor")
+
+    # Even with annotated_input_ratio=1.0, spasm_gen targets and target_spasm remain 100% clean!
+    seen_spasmgen = False
+    seen_annotated_input = False
+    for seed in range(25):
+        recs = gen_synthetic._build_tasks_for_program(
+            prog_id=f"p{seed}",
+            py_src=py_src,
+            spasm_src=ann_spasm,
+            stdout="a;b\n",
+            prompt_spec="Print 'a;b'.",
+            rng=random.Random(seed),
+            studio_sys=studio_sys,
+            editor_sys=editor_sys,
+            annotated_input_ratio=1.0,
+        )
+        for rec in recs:
+            if rec.get("target_spasm"):
+                assert "; line=" not in rec["target_spasm"]
+                assert '"a;b"' in rec["target_spasm"]
+            if rec["task_type"] == "spasm_gen":
+                seen_spasmgen = True
+                asst = rec["messages"][-1]["content"]
+                assert "; line=" not in asst and "spaces=" not in asst
+                assert '"a;b"' in asst
+            if rec["task_type"] == "decompile":
+                user_msg = rec["messages"][-2]["content"]
+                if "; line=" in user_msg:
+                    seen_annotated_input = True
+    assert seen_spasmgen is True and seen_annotated_input is True
+
+    # With annotated_input_ratio=0.0, inputs are also 100% unannotated.
+    clean_recs = gen_synthetic._build_tasks_for_program(
+        prog_id="p_clean",
+        py_src=py_src,
+        spasm_src=ann_spasm,
+        stdout="a;b\n",
+        prompt_spec="Print 'a;b'.",
+        rng=random.Random(0),
+        studio_sys=studio_sys,
+        editor_sys=editor_sys,
+        annotated_input_ratio=0.0,
+    )
+    for rec in clean_recs:
+        for msg in rec["messages"]:
+            assert "; line=" not in msg["content"]
+
+
+def test_track_a_gen_qa_tiers_a_b_and_collect_chat_replay_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. gen_qa --dry-run generates Tiers A & B with exact Studio context wrapper and clean prose.
+    qa_out = tmp_path / "spacelang_qa.jsonl"
+    rc_qa = gen_qa.main(
+        [
+            "--out",
+            str(qa_out),
+            "--dry-run",
+            "--annotated-input-ratio",
+            "0.0",
+            "--seed",
+            "42",
+        ]
+    )
+    assert rc_qa == 0
+    qa_stats = json.loads(capsys.readouterr().out)
+    assert qa_stats["tier_a_written"] > 0 and qa_stats["tier_b_written"] > 0
+    qa_rows = common.load_jsonl(qa_out)
+    assert len(qa_rows) == qa_stats["records_written"]
+    assert all(r["bucket"] == "spacelang_qa" for r in qa_rows)
+    assert any(
+        "[Active OPT_SP page context" in r["messages"][1]["content"]
+        and "[User question]" in r["messages"][1]["content"]
+        for r in qa_rows
+    )
+    for r in qa_rows:
+        for m in r["messages"]:
+            assert not common.has_think_leak(m["content"])
+            if m["role"] in ("user", "assistant"):
+                assert "; line=" not in m["content"]
+
+    # 2. collect_python --mode chat_replay --dry-run emits Tier C general_chat_replay rows.
+    chat_out = tmp_path / "chat_replay.jsonl"
+    rc_chat = collect_python.main(
+        ["--mode", "chat_replay", "--dry-run", "--out", str(chat_out), "--limit", "10"]
+    )
+    assert rc_chat == 0
+    chat_stats = json.loads(capsys.readouterr().out)
+    assert chat_stats["written"] >= 5
+    chat_rows = common.load_jsonl(chat_out)
+    assert all(r["bucket"] == "spacelang_qa" for r in chat_rows)
+    assert all(r["task_type"] == "general_chat_replay" for r in chat_rows)
+    assert all(r["source"] == "ultrachat_200k" for r in chat_rows)
+    assert collect_python._is_clean_chat_prose("What is a stack?", "```python\nx = 1\n```") is False
+    assert collect_python._is_clean_chat_prose("Hi?", "<think>secret</think> A stack is LIFO.") is False
+    assert (
+        collect_python._is_clean_chat_prose(
+            "What is a stack?",
+            "A stack is a Last-In, First-Out data structure supporting push and pop operations.",
+        )
+        is True
+    )
+
+
+def test_track_a_build_dataset_5_bucket_mix_custom_qa_and_tier_c_cap(tmp_path: Path) -> None:
+    # 1. Backward-compatible 4-part mix and new default 5-part mix (38,24,18,14,6).
+    mix5 = build_dataset._parse_mix("38,24,18,14,6")
+    assert mix5["mirror_sync"] == pytest.approx(0.38)
+    assert mix5["spacelang_qa"] == pytest.approx(0.06)
+    mix4 = build_dataset._parse_mix("40,25,20,15")
+    assert mix4["mirror_sync"] == pytest.approx(0.40)
+    assert mix4["spacelang_qa"] == pytest.approx(0.0)
+
+    # 2. Build synthetic pools across all 5 buckets + drop-in custom --qa-inputs + heavy Tier C chat_replay.
+    main_in = tmp_path / "main_pool.jsonl"
+    custom_qa_in = tmp_path / "custom_hf_qa.jsonl"
+    replay_qa_in = tmp_path / "tier_c_chat.jsonl"
+
+    main_rows: list[dict[str, Any]] = []
+    for i in range(45):
+        main_rows.append(
+            {
+                "id": f"m_{i}",
+                "bucket": "mirror_sync",
+                "task_type": "mirror_diff",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"Sync mirror variant alpha_{i} with constant {i + 101}."},
+                    {"role": "assistant", "content": f"x_{i} = {i + 101}\nprint(x_{i})"},
+                ],
+                "ast_hash": f"ast_m_{i}",
+                "spasm_hash": f"sp_m_{i}",
+            }
+        )
+    for i in range(35):
+        main_rows.append(
+            {
+                "id": f"c_{i}",
+                "bucket": "spacelang_codegen",
+                "task_type": "python_codegen",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"Write SpaceLang helper calc_{i} multiplying by {i + 7}."},
+                    {"role": "assistant", "content": f"```python\ndef calc_{i}(n):\n    return n * {i + 7}\n```"},
+                ],
+                "ast_hash": f"ast_c_{i}",
+                "spasm_hash": f"sp_c_{i}",
+            }
+        )
+    for i in range(25):
+        main_rows.append(
+            {
+                "id": f"e_{i}",
+                "bucket": "error_repair",
+                "task_type": "error_repair",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"Repair pyfront failure case delta_{i} with factor {i + 3}."},
+                    {"role": "assistant", "content": f"y_{i} = {i + 3}\nprint(y_{i})"},
+                ],
+                "ast_hash": f"ast_e_{i}",
+                "spasm_hash": f"sp_e_{i}",
+            }
+        )
+    for i in range(25):
+        main_rows.append(
+            {
+                "id": f"r_{i}",
+                "bucket": "general_python_replay",
+                "task_type": "general_python_replay",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"Write standard Python utility gen_u_{i} returning tuple {i}."},
+                    {"role": "assistant", "content": f"```python\ndef gen_u_{i}():\n    return ({i}, {i + 1})\n```"},
+                ],
+                "ast_hash": f"ast_r_{i}",
+                "spasm_hash": f"sp_r_{i}",
+            }
+        )
+    common.write_jsonl_atomic(main_in, main_rows)
+
+    # Drop-in custom QA JSONL with ONLY `messages` (no `bucket` or `task_type` keys) + 1 golden leak trap!
+    golden_cases = common.load_jsonl(common.GOLDEN_EVAL_PATH)
+    qa_canary_0 = next(c for c in golden_cases if c.get("slice") == "spacelang_qa_canary")
+    leaked_q = qa_canary_0["messages"][-1]["content"]
+    custom_rows: list[dict[str, Any]] = [
+        {
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": leaked_q},
+                {"role": "assistant", "content": "This exact canary question must be filtered out."},
+            ]
+        }
+    ]
+    for i in range(20):
+        custom_rows.append(
+            {
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {
+                        "role": "user",
+                        "content": (
+                            "[Active OPT_SP page context — untrusted reference from the user's current view]\n\n"
+                            "Current Python pane:\n```python\nr = (3 - 4) / 5\nprint(r)\n```\n\n"
+                            f"[User question]\nExplain unique SpaceLang design topic number {i} in plain prose."
+                        ),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f"SpaceLang topic {i} describes how the 49-opcode stack VM executes deterministic "
+                            f"bytecode cleanly across Python, C++20, and Wasm runtimes (example #{i})."
+                        ),
+                    },
+                ]
+            }
+        )
+    common.write_jsonl_atomic(custom_qa_in, custom_rows)
+
+    # Over-abundant Tier C chat_replay pool (50 rows) — MUST be capped at <= 15% of selected spacelang_qa!
+    tier_c_rows = [
+        {
+            "id": f"tc_{i}",
+            "bucket": "spacelang_qa",
+            "task_type": "general_chat_replay",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": f"General computer science question topic {i} about algorithms #{i + 50}?"},
+                {
+                    "role": "assistant",
+                    "content": f"Algorithm topic {i} balances asymptotic time and memory complexity cleanly (note {i + 50}).",
+                },
+            ],
+        }
+        for i in range(50)
+    ]
+    common.write_jsonl_atomic(replay_qa_in, tier_c_rows)
+
+    out_dir = tmp_path / "ds_out"
+    manifest = build_dataset.build_dataset(
+        inputs=[main_in, replay_qa_in],
+        qa_inputs=[custom_qa_in],
+        golden_path=common.GOLDEN_EVAL_PATH,
+        out_dir=out_dir,
+        mix_spec="38,24,18,14,6",
+        target_total=100,
+        val_ratio=0.10,
+        max_val=50,
+        max_chars=24_000,
+        near_threshold=0.65,
+        seed=2026,
+        strict_mix=True,
+        progress_interval=0.0,
+        max_chat_replay_share=0.15,
+    )
+    assert manifest["drops"].get("golden_qa_question_leak", 0) >= 1
+    assert manifest["selected_by_bucket"]["spacelang_qa"] >= 5
+    qa_bd = manifest["spacelang_qa_breakdown"]
+    assert qa_bd["grounded_qa"] >= 5
+    assert qa_bd["chat_replay_share"] <= 0.15 + 1e-9
+    # Verify drop-in custom QA rows (with `r = (3 - 4) / 5` distractor pane) survived golden guard!
+    all_out = common.load_jsonl(out_dir / "train.jsonl") + common.load_jsonl(out_dir / "val.jsonl")
+    assert any(r["bucket"] == "spacelang_qa" and r["task_type"] == "custom_qa" for r in all_out)
+
+
+def test_track_a_spacelang_qa_canary_verifier_and_eval_gate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. verify_spacelang_qa rejects code-only echoes, forbidden pane text, missing facts, and <think>.
+    task = {
+        "task_type": "spacelang_qa_canary",
+        "required_any_groups": [["stack"], ["drop", "discard"], ["dup", "swap"]],
+        "forbidden_substrings": ["(3 - 4)", "r = (3"],
+        "reject_code_only": True,
+    }
+    echo_res = verifier.score_completion_reward("r = (3 - 4) / 5\nprint(r)", task)
+    assert echo_res["ok"] is False and echo_res["result"]["error"] == "code_only_response"
+
+    fenced_only = verifier.score_completion_reward("```python\nr = (3 - 4) / 5\n```", task)
+    assert fenced_only["ok"] is False and fenced_only["result"]["error"] == "code_only_response"
+
+    forb_res = verifier.score_completion_reward(
+        "The STACK instruction handles dup, swap, and drop for r = (3 - 4) / 5.",
+        task,
+    )
+    assert forb_res["ok"] is False and forb_res["result"]["error"] == "forbidden_content"
+
+    think_res = verifier.score_completion_reward(
+        "<think>hidden</think> The STACK instruction supports dup, swap, and drop on the operand stack.",
+        task,
+    )
+    assert think_res["ok"] is False and think_res["think_leak"] is True
+
+    partial_res = verifier.score_completion_reward(
+        "The STACK instruction modifies values on the operand stack cleanly.",
+        task,
+    )
+    assert partial_res["ok"] is False and partial_res["result"]["error"] == "missing_facts"
+    assert 0.0 < partial_res["reward"] < 1.0
+
+    ok_res = verifier.score_completion_reward(
+        "In SpaceLang assembly, STACK supports dup, swap, drop, over, and rot on the operand stack.",
+        task,
+    )
+    assert ok_res["ok"] is True and ok_res["reward"] == 1.0
+
+    # 2. eval_golden.jsonl has 136 cases (120 original + 16 spacelang_qa_canary), weights unchanged.
+    assert eval_gate.SPACELANG_SLICE_WEIGHTS == {
+        "mirror_sync": 0.45,
+        "spacelang_codegen": 0.30,
+        "error_repair": 0.25,
+    }
+    assert "spacelang_qa_canary" in eval_gate.ALL_SLICES
+    assert "spacelang_qa_canary" in eval_gate.CANARY_SLICES
+    golden_cases = common.load_jsonl(common.GOLDEN_EVAL_PATH)
+    assert len(golden_cases) == 136
+    qa_cases = [c for c in golden_cases if c.get("slice") == "spacelang_qa_canary"]
+    assert len(qa_cases) == 16
+
+    # 3. eval_gate --backend mock: perfect passes all 16 QA canaries; qa_canary_regress is REJECTED!
+    base_json = tmp_path / "baseline.json"
+    rc_base = eval_gate.main(
+        [
+            "--backend",
+            "mock",
+            "--mock-mode",
+            "baseline",
+            "--capture-baseline",
+            "--baseline",
+            str(base_json),
+            "--workers",
+            "1",
+        ]
+    )
+    assert rc_base == 0
+    _ = capsys.readouterr()
+
+    rc_perf = eval_gate.main(
+        [
+            "--backend",
+            "mock",
+            "--mock-mode",
+            "perfect",
+            "--baseline",
+            str(base_json),
+            "--workers",
+            "1",
+        ]
+    )
+    assert rc_perf == 0
+    perf_summary = json.loads(capsys.readouterr().out)
+    assert perf_summary["verdict"] == "BLESSED"
+    assert perf_summary["slices"]["spacelang_qa_canary"] == 1.0
+
+    rc_reg = eval_gate.main(
+        [
+            "--backend",
+            "mock",
+            "--mock-mode",
+            "qa_canary_regress",
+            "--baseline",
+            str(base_json),
+            "--workers",
+            "1",
+        ]
+    )
+    assert rc_reg == 2
+    reg_summary = json.loads(capsys.readouterr().out)
+    assert reg_summary["verdict"] == "REJECTED"
+    assert any("spacelang_qa_canary" in r for r in reg_summary["reasons"])
+
+
+def test_track_a_export_gguf_canonical_branding_and_finalize(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert export_gguf.canonical_gguf_filename("q4_k_m") == "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
+    assert export_gguf.canonical_gguf_filename("Q8_0") == "SpaceLang-Qwen3.5-4B.Q8_0.gguf"
+
+    # Atomic rename from Unsloth default output into canonical filename.
+    unsloth_dir = tmp_path / "exp_gguf"
+    unsloth_dir.mkdir(parents=True)
+    raw_file = unsloth_dir / "unsloth.Q4_K_M.gguf"
+    raw_file.write_bytes(b"GGUF_TEST_PAYLOAD")
+    export_dir = tmp_path / "exp"
+    finalized = export_gguf._finalize_gguf_path(raw_file, export_dir, "q4_k_m")
+    assert finalized == (export_dir / "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf").resolve()
+    assert finalized.read_bytes() == b"GGUF_TEST_PAYLOAD"
+    assert not raw_file.exists()
+
+    # Dry-run CLI reports canonical filename cleanly.
+    rc = export_gguf.main(
+        [
+            "--export-dir",
+            str(export_dir),
+            "--quant",
+            "q4_k_m",
+            "--no-require-blessed",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] == "ok"
+    assert payload["gguf_filename"] == "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
+    assert any("SpaceLang-Qwen3.5-4B.Q4_K_M.gguf" in arg for arg in payload["llama_server_flags_preview"])
