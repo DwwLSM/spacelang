@@ -50,7 +50,7 @@ from .local_llm import (
 )
 
 DEFAULT_HF_MODEL_REPO = "dawenwenL/spacelang-qwen3.5-4b-gguf"
-DEFAULT_HF_MODEL_FILENAME = "Qwen3.5-4B.Q4_K_M.gguf"
+DEFAULT_HF_MODEL_FILENAME = "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
 DEFAULT_LLAMA_CPP_REPO = "ggml-org/llama.cpp"
 DEFAULT_LLAMA_CPP_TAG = "latest"
 MIN_QWEN35_LLAMA_BUILD = 7973

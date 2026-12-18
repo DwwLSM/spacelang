@@ -920,24 +920,26 @@ def test_provisioner_host_platform_detection_and_release_selection() -> None:
     assert picked_mac.asset_name == "llama-b13435-bin-macos-arm64.tar.gz"
     assert picked_mac.sha256 == "d" * 64
 
-    # HF tree GGUF discovery: prefers root over subfolders, and lexicographically newest subfolder
-    # (e.g. run03/ over run02_1_preview/) for both basename matches and Q4_K_M fallbacks.
+    # HF tree GGUF discovery: prefers branded SpaceLang-Qwen3.5-4B.Q4_K_M.gguf (root over
+    # subfolders, lexicographically newest subfolder), while cleanly falling back to legacy
+    # Qwen3.5-4B.Q4_K_M.gguf / Q4_K_M uploads when no SpaceLang-branded file is present yet.
+    assert prov.DEFAULT_HF_MODEL_FILENAME == "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
     tree_subfolders = [
-        {"type": "file", "path": "run01/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 100, "oid": "1" * 64}},
+        {"type": "file", "path": "run01/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 100, "oid": "1" * 64}},
         {"type": "file", "path": "run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 200, "oid": "2" * 64}},
-        {"type": "file", "path": "run03/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 300, "oid": "3" * 64}},
+        {"type": "file", "path": "run03/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 300, "oid": "3" * 64}},
     ]
     picked_base = prov._select_gguf_from_tree(
         tree_subfolders,
         repo=prov.DEFAULT_HF_MODEL_REPO,
         preferred_filename=prov.DEFAULT_HF_MODEL_FILENAME,
     )
-    assert picked_base.filename == "run03/Qwen3.5-4B.Q4_K_M.gguf"
+    assert picked_base.filename == "run03/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
     assert picked_base.sha256 == "3" * 64
 
-    # Fallback pool (non-matching preferred filename) also picks newest Q4_K_M subfolder.
+    # Fallback pool: compatible with current run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf uploads.
     tree_fallback = [
-        {"type": "file", "path": "run02_1_preview/spacelang-qwen3.5-4b-q4_k_m.gguf", "lfs": {"size": 200, "oid": "2" * 64}},
+        {"type": "file", "path": "run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 200, "oid": "2" * 64}},
         {"type": "file", "path": "run03/spacelang-qwen3.5-4b-q4_k_m.gguf", "lfs": {"size": 300, "oid": "3" * 64}},
     ]
     picked_fb = prov._select_gguf_from_tree(
@@ -950,14 +952,14 @@ def test_provisioner_host_platform_detection_and_release_selection() -> None:
     # Root file still takes priority over versioned subfolders when present.
     tree_with_root = [
         *tree_subfolders,
-        {"type": "file", "path": "Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 400, "oid": "4" * 64}},
+        {"type": "file", "path": "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 400, "oid": "4" * 64}},
     ]
     picked_root = prov._select_gguf_from_tree(
         tree_with_root,
         repo=prov.DEFAULT_HF_MODEL_REPO,
         preferred_filename=prov.DEFAULT_HF_MODEL_FILENAME,
     )
-    assert picked_root.filename == "Qwen3.5-4B.Q4_K_M.gguf"
+    assert picked_root.filename == "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
 
     # Explicit subfolder pin selects that exact subfolder even if a newer one exists.
     picked_exact = prov._select_gguf_from_tree(
@@ -1330,6 +1332,10 @@ def test_local_ai_provision_state_machine_cancel_error_and_security(
         assert ready_st["local_ai"]["configured"] is True
         assert ready_st["key_source"] == "local_ai"
         assert (tmp_path / "local_ai.json").is_file()
+        # Dedicated owner thread must remain alive for the lifetime of llama-server
+        # (critical for Linux PR_SET_PDEATHSIG which tracks spawning TID, not PID).
+        assert httpd._ctx.local_ai._owner_thread is not None
+        assert httpd._ctx.local_ai._owner_thread.is_alive()
 
         # 5. Explicit manual CLI overrides still take precedence over provisioned local_ai.json.
         manual_model = tmp_path / "manual_override.gguf"
@@ -1456,3 +1462,37 @@ console.log("UI_PROVISION_OK");
     proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
     assert "UI_PROVISION_OK" in proc.stdout
+
+
+def test_local_ai_ephemeral_caller_thread_exit_keeps_sidecar_alive(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Regression for Linux PR_SET_PDEATHSIG (-15): starting from a short-lived thread must not kill child."""
+    cfg, log_path = _make_mock_local_config(tmp_path)
+    monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
+    monkeypatch.setenv("MOCK_LLAMA_MODE", "normal")
+    monkeypatch.setenv("MOCK_LLAMA_LOADING_POLLS", "0")
+
+    mgr = local_llm.LocalAIManager(cfg)
+    try:
+        # Start from an ephemeral worker thread that immediately exits (like provision/anyio worker).
+        caller = threading.Thread(target=mgr.start_async)
+        caller.start()
+        caller.join(timeout=5.0)
+        assert not caller.is_alive()
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and mgr.status_dict()["state"] == "starting":
+            time.sleep(0.05)
+
+        st = mgr.status_dict()
+        assert st["state"] == "ready", st
+        assert mgr._owner_thread is not None and mgr._owner_thread.is_alive()
+        assert mgr._proc is not None and mgr._proc.poll() is None
+    finally:
+        owner = mgr._owner_thread
+        mgr.stop()
+        if owner is not None:
+            owner.join(timeout=2.0)
+            assert not owner.is_alive()

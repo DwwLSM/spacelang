@@ -408,6 +408,7 @@ class LocalAIManager:
         self._port: int | None = None
         self._session_key: str | None = None
         self._reader_thread: Thread | None = None
+        self._owner_thread: Thread | None = None
         self._startup_thread: Thread | None = None
         self._ready_event = Event()
         self._stop_done = Event()
@@ -472,6 +473,7 @@ class LocalAIManager:
                 self._port = None
                 self._session_key = None
                 self._reader_thread = None
+                self._owner_thread = None
                 job = self._job_handle
                 self._job_handle = None
                 _close_windows_job_object(job)
@@ -779,18 +781,46 @@ class LocalAIManager:
                 if preexec is not None:
                     popen_kwargs["preexec_fn"] = preexec
 
-            try:
-                proc = subprocess.Popen(cmd, **popen_kwargs)
-            except OSError as exc:
+            next_gen = self._generation + 1
+            spawn_done = Event()
+            spawn_result: list[Any] = [None, None]
+
+            def _spawn_and_reap() -> None:
+                try:
+                    spawned = subprocess.Popen(cmd, **popen_kwargs)
+                except OSError as exc:
+                    spawn_result[1] = exc
+                    spawn_done.set()
+                    return
+                spawn_result[0] = spawned
+                spawn_done.set()
+                # Stay alive for the lifetime of `llama-server` so Linux `PR_SET_PDEATHSIG`
+                # (which tracks the spawning thread TID, not the parent PID) only fires if
+                # the OPT_SP process itself dies abruptly.
+                try:
+                    spawned.wait()
+                except OSError:
+                    pass
+
+            owner = Thread(
+                target=_spawn_and_reap,
+                name=f"spacelang-local-ai-owner-{next_gen}",
+                daemon=True,
+            )
+            owner.start()
+            spawn_done.wait(timeout=15.0)
+            proc, spawn_err = spawn_result[0], spawn_result[1]
+            if spawn_err is not None or proc is None:
                 self._state = "error"
-                self._error = f"Failed to spawn llama-server: {exc}"
+                self._error = f"Failed to spawn llama-server: {spawn_err or 'spawn timed out'}"
                 return self.status_dict()
 
             job = _attach_windows_job_object(proc)
-            self._generation += 1
+            self._generation = next_gen
             gen = self._generation
             self._proc = proc
             self._job_handle = job
+            self._owner_thread = owner
             self._port = port
             self._session_key = session_key
             self._state = "starting"
@@ -868,6 +898,7 @@ class LocalAIManager:
     def _fail_generation(self, gen: int, proc: subprocess.Popen[bytes], message: str) -> None:
         job = None
         reader = None
+        owner = None
         with self._lock:
             if self._generation != gen:
                 self._ready_event.set()
@@ -882,12 +913,15 @@ class LocalAIManager:
             self._job_handle = None
             reader = self._reader_thread
             self._reader_thread = None
+            owner = self._owner_thread
+            self._owner_thread = None
             self._ready_event.set()
-        self._terminate_process(proc, reader, job)
+        self._terminate_process(proc, reader, job, owner)
 
     def _stop_internal(self, expected_gen: int | None = None) -> None:
         proc = None
         reader = None
+        owner = None
         job = None
         stop_gen = 0
         stop_done: Event | None = None
@@ -908,9 +942,11 @@ class LocalAIManager:
                 self._cancel_idle_timer_locked()
                 proc = self._proc
                 reader = self._reader_thread
+                owner = self._owner_thread
                 job = self._job_handle
                 self._proc = None
                 self._reader_thread = None
+                self._owner_thread = None
                 self._job_handle = None
                 self._port = None
                 self._session_key = None
@@ -931,7 +967,7 @@ class LocalAIManager:
             return
         if proc is not None:
             try:
-                self._terminate_process(proc, reader, job)
+                self._terminate_process(proc, reader, job, owner)
             finally:
                 with self._lock:
                     if self._generation == stop_gen:
@@ -954,6 +990,7 @@ class LocalAIManager:
         proc: subprocess.Popen[bytes],
         reader: Thread | None,
         job: Any,
+        owner: Thread | None = None,
     ) -> None:
         try:
             if proc.poll() is None:
@@ -976,6 +1013,8 @@ class LocalAIManager:
                     pass
             if reader is not None and reader.is_alive():
                 reader.join(timeout=1.0)
+            if owner is not None and owner.is_alive():
+                owner.join(timeout=1.0)
             _close_windows_job_object(job)
 
 
