@@ -27,6 +27,7 @@ from training.common import (  # noqa: E402
     append_jsonl,
     canonical_ast_hash,
     canonical_spasm_hash,
+    extract_code_block,
     iter_jsonl,
 )
 from training.verifier import (  # noqa: E402
@@ -37,8 +38,60 @@ from training.verifier import (  # noqa: E402
 
 ALLOWED_IMPORT_ROOTS: frozenset[str] = frozenset({"math", "random", "re", "spacelang"})
 STRIPPED_IMPORT_ROOTS: frozenset[str] = frozenset({"typing", "__future__"})
-DEFAULT_SPACELANG_SOURCES: tuple[str, ...] = ("mbpp", "kodcode", "python_instructions")
-KNOWN_HF_SOURCES: frozenset[str] = frozenset({"mbpp", "kodcode", "apps", "python_instructions"})
+DEFAULT_SPACELANG_SOURCES: tuple[str, ...] = (
+    "mbpp",
+    "kodcode",
+    "self_oss_instruct",
+    "opc_stage2",
+    "magicoder_oss",
+    "python_instructions",
+    "code_instructions_122k",
+)
+DEFAULT_REPLAY_SOURCES: tuple[str, ...] = (
+    "python_instructions",
+    "self_oss_instruct",
+    "magicoder_oss",
+    "opc_stage2",
+    "code_instructions_122k",
+)
+KNOWN_HF_SOURCES: frozenset[str] = frozenset(
+    {
+        "mbpp",
+        "kodcode",
+        "apps",
+        "python_instructions",
+        "self_oss_instruct",
+        "opc_stage2",
+        "magicoder_oss",
+        "code_instructions_122k",
+    }
+)
+_PYTHON_FENCE_RE = re.compile(r"```(?:python|py)\b", re.IGNORECASE)
+_ANY_FENCE_RE = re.compile(r"```([A-Za-z0-9_+#.-]*)[ \t]*\r?\n", re.IGNORECASE)
+_NON_PYTHON_LANGS: frozenset[str] = frozenset(
+    {
+        "java", "javascript", "js", "typescript", "ts", "cpp", "c++", "c", "csharp", "c#",
+        "go", "golang", "rust", "ruby", "php", "sql", "html", "css", "bash", "sh", "shell",
+        "matlab", "r", "swift", "kotlin", "scala", "perl", "lua", "dart", "haskell", "elixir",
+    }
+)
+_PYTHON_STMT_TYPES: tuple[type[ast.AST], ...] = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Import,
+    ast.ImportFrom,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.If,
+    ast.Assign,
+    ast.AugAssign,
+    ast.AnnAssign,
+    ast.Return,
+    ast.With,
+    ast.Try,
+)
 
 DEFAULT_COLLECT_MAX_SECONDS = 0.7
 DEFAULT_COLLECT_HARD_TIMEOUT = 2.5
@@ -274,6 +327,56 @@ _DRY_RUN_REPLAY_SEEDS: tuple[dict[str, str], ...] = (
 )
 
 
+def _extract_python_code(raw: str) -> str:
+    """Extract Python code from prose/markdown fences; return empty string for non-Python fences."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    fences = [m.group(1).strip().lower() for m in _ANY_FENCE_RE.finditer(text)]
+    if fences:
+        if any(lang in ("python", "py", "python3") for lang in fences):
+            return extract_code_block(text, prefer_langs=("python", "py", "python3"))
+        if all(lang in _NON_PYTHON_LANGS for lang in fences if lang) and any(fences):
+            return ""
+        return extract_code_block(text, prefer_langs=("python", "py", ""))
+    return text
+
+
+def _is_python_replay_sample(
+    prompt: str,
+    answer: str,
+    *,
+    explicit_lang: str | None = None,
+) -> bool:
+    """Return True iff a replay sample is valid Python (keeping Java/C++/SQL/MATLAB out)."""
+    del prompt
+    if explicit_lang is not None and explicit_lang.strip():
+        return explicit_lang.strip().lower() in ("python", "py", "python3")
+
+    if _PYTHON_FENCE_RE.search(answer):
+        code = extract_code_block(answer, prefer_langs=("python", "py", "python3"))
+        if not code:
+            return False
+        try:
+            tree = ast.parse(code)
+            return bool(tree.body)
+        except SyntaxError:
+            return False
+
+    fences = [m.group(1).strip().lower() for m in _ANY_FENCE_RE.finditer(answer)]
+    if fences and all(lang in _NON_PYTHON_LANGS for lang in fences if lang) and any(fences):
+        return False
+
+    code = _extract_python_code(answer)
+    if not code:
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    return any(isinstance(node, _PYTHON_STMT_TYPES) for node in tree.body)
+
+
 def _iter_hf_source(source_name: str, *, mode: str) -> Iterator[dict[str, str]]:
     from datasets import load_dataset  # type: ignore[import-not-found]
 
@@ -284,6 +387,7 @@ def _iter_hf_source(source_name: str, *, mode: str) -> Iterator[dict[str, str]]:
             tests = "\n".join(row.get("test_list") or [])
             yield {
                 "source": "mbpp",
+                "lang": "python",
                 "prompt": str(row.get("prompt") or row.get("text") or "").strip(),
                 "python": str(row.get("code") or ""),
                 "test_harness": tests,
@@ -293,10 +397,118 @@ def _iter_hf_source(source_name: str, *, mode: str) -> Iterator[dict[str, str]]:
         for row in ds:
             yield {
                 "source": "kodcode",
+                "lang": "python",
                 "prompt": str(row.get("question") or "").strip(),
                 "python": str(row.get("solution") or ""),
                 "test_harness": str(row.get("test") or ""),
             }
+    elif source_name == "self_oss_instruct":
+        ds = load_dataset(
+            "bigcode/self-oss-instruct-sc2-exec-filter-50k",
+            split="train",
+            streaming=True,
+        )
+        for row in ds:
+            prompt = str(row.get("instruction") or "").strip()
+            resp = str(row.get("response") or "").strip()
+            if not prompt or not resp:
+                continue
+            if mode == "replay":
+                yield {"source": "self_oss_instruct", "lang": "python", "prompt": prompt, "answer": resp}
+            else:
+                yield {
+                    "source": "self_oss_instruct",
+                    "lang": "python",
+                    "prompt": prompt,
+                    "python": resp,
+                    "test_harness": "",
+                }
+    elif source_name == "opc_stage2":
+        loaded_any = False
+        last_exc: Exception | None = None
+        for subset in ("educational_instruct", "evol_instruct"):
+            try:
+                ds = load_dataset("OpenCoder-LLM/opc-sft-stage2", subset, split="train", streaming=True)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                print(
+                    f"[collect] skipping opc_stage2/{subset} ({type(exc).__name__}: {exc})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            loaded_any = True
+            is_edu = subset == "educational_instruct"
+            for row in ds:
+                prompt = str(row.get("instruction") or "").strip()
+                if mode == "replay":
+                    raw_out = str(row.get("output") or row.get("code") or "").strip()
+                else:
+                    raw_out = str(row.get("code") or row.get("output") or "").strip()
+                if not prompt or not raw_out:
+                    continue
+                tc_raw = row.get("testcase") or row.get("tests") or ""
+                if isinstance(tc_raw, list):
+                    tests = "\n".join(str(t) for t in tc_raw if t)
+                else:
+                    tests = str(tc_raw or "")
+                lang_tag = "python" if is_edu else ""
+                if mode == "replay":
+                    yield {
+                        "source": f"opc_stage2:{subset}",
+                        "lang": lang_tag,
+                        "prompt": prompt,
+                        "answer": raw_out,
+                    }
+                else:
+                    yield {
+                        "source": f"opc_stage2:{subset}",
+                        "lang": lang_tag,
+                        "prompt": prompt,
+                        "python": raw_out,
+                        "test_harness": tests,
+                    }
+        if not loaded_any and last_exc is not None:
+            raise last_exc
+    elif source_name == "magicoder_oss":
+        ds = load_dataset("ise-uiuc/Magicoder-OSS-Instruct-75K", split="train", streaming=True)
+        for row in ds:
+            lang = str(row.get("lang") or "").strip().lower()
+            if lang not in ("python", "py", "python3"):
+                continue
+            prompt = str(row.get("problem") or "").strip()
+            sol = str(row.get("solution") or "").strip()
+            if not prompt or not sol:
+                continue
+            if mode == "replay":
+                yield {"source": "magicoder_oss", "lang": "python", "prompt": prompt, "answer": sol}
+            else:
+                yield {
+                    "source": "magicoder_oss",
+                    "lang": "python",
+                    "prompt": prompt,
+                    "python": sol,
+                    "test_harness": "",
+                }
+    elif source_name == "code_instructions_122k":
+        ds = load_dataset("TokenBender/code_instructions_122k_alpaca_style", split="train", streaming=True)
+        for row in ds:
+            instr = str(row.get("instruction") or "").strip()
+            inp = str(row.get("input") or "").strip()
+            prompt = f"{instr}\n\nInput:\n{inp}" if inp else instr
+            out = str(row.get("output") or "").strip()
+            if not prompt or not out:
+                continue
+            if mode == "replay":
+                yield {"source": "code_instructions_122k", "lang": "", "prompt": prompt, "answer": out}
+            else:
+                yield {
+                    "source": "code_instructions_122k",
+                    "lang": "",
+                    "prompt": prompt,
+                    "python": out,
+                    "test_harness": "",
+                }
     elif source_name == "apps":
         # `codeparrot/apps` ships a legacy loading script rejected by `datasets>=4.x`;
         # prefer Hugging Face's auto-converted Parquet branch when available.
@@ -316,6 +528,7 @@ def _iter_hf_source(source_name: str, *, mode: str) -> Iterator[dict[str, str]]:
                 continue
             yield {
                 "source": "apps",
+                "lang": "python",
                 "prompt": str(row.get("question") or "").strip()[:2000],
                 "python": str(sols[0]),
                 "test_harness": "",
@@ -328,9 +541,15 @@ def _iter_hf_source(source_name: str, *, mode: str) -> Iterator[dict[str, str]]:
             prompt = f"{instr}\n\nInput:\n{inp}" if inp else instr
             out = str(row.get("output") or "").strip()
             if mode == "replay":
-                yield {"source": "python_instructions", "prompt": prompt, "answer": out}
+                yield {"source": "python_instructions", "lang": "python", "prompt": prompt, "answer": out}
             else:
-                yield {"source": "python_instructions", "prompt": prompt, "python": out, "test_harness": ""}
+                yield {
+                    "source": "python_instructions",
+                    "lang": "python",
+                    "prompt": prompt,
+                    "python": out,
+                    "test_harness": "",
+                }
     else:
         raise ValueError(f"unsupported source preset: {source_name!r}")
 
@@ -521,7 +740,7 @@ def collect_spacelang_corpus(
                 current_source = row_src
                 _emit_progress(force=True)
             scanned += 1
-            raw_py = (row.get("python") or "").strip()
+            raw_py = _extract_python_code(row.get("python", ""))
             if _fast_pre_ast_reject(raw_py) is not None:
                 prefilter_skipped += 1
                 _emit_progress(force=False)
@@ -594,6 +813,7 @@ def collect_general_replay(
         yield from _iter_hf_sources_safe(sources, mode="replay", skipped_sources=skipped_sources)
 
     py_sys = "You are a helpful Python assistant. Reply with clean, working Python code."
+    non_python_skipped = 0
     buf: list[dict[str, Any]] = []
     for row in _raw_stream():
         if limit > 0 and written >= limit:
@@ -603,9 +823,13 @@ def collect_general_replay(
         answer = answer.strip()
         if not prompt or not answer or len(prompt) + len(answer) > 12_000:
             continue
+        if not _is_python_replay_sample(prompt, answer, explicit_lang=row.get("lang")):
+            non_python_skipped += 1
+            continue
         rid = hashlib.sha256(f"{prompt}\n{answer}".encode("utf-8")).hexdigest()[:16]
         full_rid = f"replay_{rid}"
-        ast_h = canonical_ast_hash(answer)
+        code_for_hash = _extract_python_code(answer) or answer
+        ast_h = canonical_ast_hash(code_for_hash)
         if rid in seen_ids or full_rid in seen_ids or ast_h in seen_ids:
             continue
         seen_ids.add(rid)
@@ -649,6 +873,7 @@ def collect_general_replay(
         "resumed_existing": resumed_existing,
         "newly_written": newly_written,
         "written": written,
+        "non_python_skipped": non_python_skipped,
         "skipped_sources": skipped_sources,
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
     }
@@ -660,8 +885,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--sources",
         nargs="+",
-        default=list(DEFAULT_SPACELANG_SOURCES),
-        help="HF dataset presets (default Parquet-native: mbpp, kodcode, python_instructions; optional: apps)",
+        default=None,
+        help="HF dataset presets (defaults: multi-source Parquet/JSON pools per mode)",
     )
     parser.add_argument("--local-dir", type=Path, default=None, help="Optional local directory of .py files")
     parser.add_argument("--out", type=Path, default=Path("training/data/collected_python.jsonl"))
@@ -697,8 +922,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.mode == "replay":
+        replay_sources = list(args.sources) if args.sources else list(DEFAULT_REPLAY_SOURCES)
         stats = collect_general_replay(
-            sources=args.sources if tuple(args.sources) != DEFAULT_SPACELANG_SOURCES else ["python_instructions"],
+            sources=replay_sources,
             out_path=args.out,
             limit=args.limit,
             resume=args.resume,
@@ -706,8 +932,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             progress_interval=args.progress_interval,
         )
     else:
+        sp_sources = list(args.sources) if args.sources else list(DEFAULT_SPACELANG_SOURCES)
         stats = collect_spacelang_corpus(
-            sources=args.sources,
+            sources=sp_sources,
             local_dir=args.local_dir,
             out_path=args.out,
             limit=args.limit,
