@@ -855,6 +855,53 @@ def test_provisioner_host_platform_detection_and_release_selection() -> None:
     assert chosen.asset_name == "llama-b8550-bin-win-vulkan-x64.zip"
     assert chosen.sha256 == fake_sha and chosen.size == 2000
 
+    # HF tree GGUF discovery: prefers root over subfolders, and lexicographically newest subfolder
+    # (e.g. run03/ over run02_1_preview/) for both basename matches and Q4_K_M fallbacks.
+    tree_subfolders = [
+        {"type": "file", "path": "run01/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 100, "oid": "1" * 64}},
+        {"type": "file", "path": "run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 200, "oid": "2" * 64}},
+        {"type": "file", "path": "run03/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 300, "oid": "3" * 64}},
+    ]
+    picked_base = prov._select_gguf_from_tree(
+        tree_subfolders,
+        repo=prov.DEFAULT_HF_MODEL_REPO,
+        preferred_filename=prov.DEFAULT_HF_MODEL_FILENAME,
+    )
+    assert picked_base.filename == "run03/Qwen3.5-4B.Q4_K_M.gguf"
+    assert picked_base.sha256 == "3" * 64
+
+    # Fallback pool (non-matching preferred filename) also picks newest Q4_K_M subfolder.
+    tree_fallback = [
+        {"type": "file", "path": "run02_1_preview/spacelang-qwen3.5-4b-q4_k_m.gguf", "lfs": {"size": 200, "oid": "2" * 64}},
+        {"type": "file", "path": "run03/spacelang-qwen3.5-4b-q4_k_m.gguf", "lfs": {"size": 300, "oid": "3" * 64}},
+    ]
+    picked_fb = prov._select_gguf_from_tree(
+        tree_fallback,
+        repo=prov.DEFAULT_HF_MODEL_REPO,
+        preferred_filename=prov.DEFAULT_HF_MODEL_FILENAME,
+    )
+    assert picked_fb.filename == "run03/spacelang-qwen3.5-4b-q4_k_m.gguf"
+
+    # Root file still takes priority over versioned subfolders when present.
+    tree_with_root = [
+        *tree_subfolders,
+        {"type": "file", "path": "Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 400, "oid": "4" * 64}},
+    ]
+    picked_root = prov._select_gguf_from_tree(
+        tree_with_root,
+        repo=prov.DEFAULT_HF_MODEL_REPO,
+        preferred_filename=prov.DEFAULT_HF_MODEL_FILENAME,
+    )
+    assert picked_root.filename == "Qwen3.5-4B.Q4_K_M.gguf"
+
+    # Explicit subfolder pin selects that exact subfolder even if a newer one exists.
+    picked_exact = prov._select_gguf_from_tree(
+        tree_subfolders,
+        repo=prov.DEFAULT_HF_MODEL_REPO,
+        preferred_filename="run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf",
+    )
+    assert picked_exact.filename == "run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf"
+
 
 def test_provisioner_archive_extraction_preserves_libs_and_blocks_traversal(tmp_path: Path) -> None:
     import io

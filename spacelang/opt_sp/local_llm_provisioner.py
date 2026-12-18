@@ -543,20 +543,30 @@ def _select_gguf_from_tree(
             f"No .gguf model files found in Hugging Face repository {repo!r}.",
         )
 
+    def _pick_newest_prefer_root(candidates: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+        roots = [e for e in candidates if "/" not in str(e.get("path") or "").lstrip("/")]
+        pool = roots if roots else list(candidates)
+        return max(pool, key=lambda e: str(e.get("path") or "").lstrip("/"))
+
     chosen: Mapping[str, Any] | None = None
     if preferred_filename:
         pref_norm = preferred_filename.strip().lstrip("/")
         for entry in gguf_files:
-            p = str(entry.get("path") or "")
+            p = str(entry.get("path") or "").lstrip("/")
             if p == pref_norm:
                 chosen = entry
                 break
         if chosen is None:
-            for entry in gguf_files:
-                p = str(entry.get("path") or "")
-                if p.lower().endswith("/" + pref_norm.lower()) or Path(p).name.lower() == pref_norm.lower():
-                    chosen = entry
-                    break
+            basename_hits = [
+                entry
+                for entry in gguf_files
+                if (
+                    str(entry.get("path") or "").lstrip("/").lower().endswith("/" + pref_norm.lower())
+                    or Path(str(entry.get("path") or "")).name.lower() == pref_norm.lower()
+                )
+            ]
+            if basename_hits:
+                chosen = _pick_newest_prefer_root(basename_hits)
         if chosen is None and os.environ.get(ENV_HF_FILE, "").strip():
             raise ProvisionError(
                 "model_not_found",
@@ -564,11 +574,9 @@ def _select_gguf_from_tree(
             )
 
     if chosen is None:
-        # Prefer Q4_K_M quantizations (root files first, then newest/lexicographically last tag).
+        # Prefer Q4_K_M quantizations (root files first, then lexicographically newest subfolder).
         q4 = [e for e in gguf_files if "q4_k_m" in str(e.get("path") or "").lower()]
-        pool = q4 if q4 else gguf_files
-        pool.sort(key=lambda e: (0 if "/" not in str(e.get("path") or "") else 1, str(e.get("path") or "")))
-        chosen = pool[0]
+        chosen = _pick_newest_prefer_root(q4 if q4 else gguf_files)
 
     remote_path = str(chosen["path"]).lstrip("/")
     lfs = chosen.get("lfs") if isinstance(chosen.get("lfs"), Mapping) else {}
