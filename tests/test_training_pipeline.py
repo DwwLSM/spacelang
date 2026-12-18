@@ -379,10 +379,13 @@ def test_rest_em_safe_batch_size_and_parquet_safe_collector(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. ReST^EM batch size stays safe under default A100-40 / L4 and scales down with higher k.
+    # 1. ReST^EM batch size stays conservatively VRAM-safe for Qwen3.5-4B hybrid KV + 248k vocab
+    #    across prompt lengths and scales down with higher k / lower free VRAM.
     a40 = common.detect_gpu_profile("a100-40")
-    assert train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=8) == 4
-    assert train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=16) == 2
+    assert train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=8, prompt_len=512) == 4
+    assert train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=8, prompt_len=2048) == 2
+    assert train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=8, prompt_len=3072) == 2
+    assert train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=16, prompt_len=2048) == 1
     assert train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=8, free_vram_gb=12.0) == 1
     assert train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=8, requested_batch_size=6) == 6
 
@@ -1265,3 +1268,165 @@ def test_prerun03_aot_tokenizer_fingerprint_and_v8_31b724e_backward_compat(tmp_p
     )
     assert insp_bad_vocab["usable"] is False
     assert any("tokenizer_vocab_size mismatch" in r for r in insp_bad_vocab["reasons"])
+
+
+def test_track_a_rest_em_length_bucketed_batching_and_prompt_filtering() -> None:
+    l4 = common.detect_gpu_profile("l4")
+    a40 = common.detect_gpu_profile("a100-40")
+    a80 = common.detect_gpu_profile("a100-80")
+    g4 = common.detect_gpu_profile("g4")
+
+    # 1. Profile-aware --max-prompt-tokens caps (0 -> auto).
+    assert train_grpo.resolve_max_prompt_tokens(0, profile=l4) == 2048
+    assert train_grpo.resolve_max_prompt_tokens(0, profile=a40) == 3072
+    assert train_grpo.resolve_max_prompt_tokens(0, profile=a80) == 4096
+    assert train_grpo.resolve_max_prompt_tokens(0, profile=g4) == 4096
+    assert train_grpo.resolve_max_prompt_tokens(1536, profile=a40) == 1536
+
+    # 2. Conservative VRAM calibration scales smoothly across hardware & prompt lengths.
+    assert train_grpo.compute_safe_rest_em_batch_size(profile=l4, k_samples=8, prompt_len=2048) == 1
+    assert train_grpo.compute_safe_rest_em_batch_size(profile=l4, k_samples=8, prompt_len=512) == 2
+    assert train_grpo.compute_safe_rest_em_batch_size(profile=g4, k_samples=8, prompt_len=2048) >= 6
+    assert (
+        train_grpo.compute_safe_rest_em_batch_size(profile=a40, k_samples=8, free_vram_gb=31.0, prompt_len=3072)
+        <= 2
+    )
+
+    # 3. Filter (never truncate) prompts > max_prompt_tokens & sort ascending by length.
+    raw_tasks = [
+        {
+            "id": f"p_{i}",
+            "bucket": "mirror_sync",
+            "task_type": "spacelang_codegen",
+            "prompt_messages": [{"role": "user", "content": f"task {i}"}],
+            "task": {"task_type": "spacelang_codegen", "expected_stdout": str(i)},
+        }
+        for i in range(6)
+    ]
+    lengths = [2600, 400, 4500, 420, 2500, 410]
+    texts = [f"PROMPT_{i}" for i in range(6)]
+    sorted_items, fstats = train_grpo.filter_and_sort_rest_em_prompts(
+        raw_tasks, texts, lengths, max_prompt_tokens=3072
+    )
+    assert fstats["filtered_over_max_prompt_tokens"] == 1
+    assert fstats["kept"] == 5
+    assert [it["prompt_len"] for it in sorted_items] == [400, 410, 420, 2500, 2600]
+
+    # 4. Length-aware batching never puts 400-token and 2500-token prompts in the same batch.
+    batches = train_grpo.build_length_aware_rest_em_batches(
+        sorted_items,
+        profile=a40,
+        k_samples=8,
+        free_vram_gb=31.0,
+        max_new_tokens=1024,
+    )
+    assert len(batches) >= 2
+    assert [it["prompt_len"] for it in batches[0]] == [400, 410, 420]
+    for b in batches:
+        b_lens = [it["prompt_len"] for it in b]
+        assert max(b_lens) / min(b_lens) <= 1.35 or (max(b_lens) - min(b_lens) <= 64)
+
+
+def test_track_a_rest_em_oom_backoff_halves_bs_and_splits_k() -> None:
+    items = [{"id": f"t{i}", "task_key": f"k{i}", "prompt_len": 2400} for i in range(4)]
+    calls: list[tuple[int, int]] = []
+    cleanups = {"n": 0}
+
+    def _sim_oom_generate(sub: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
+        calls.append((len(sub), k_chunk))
+        # Fail whenever total concurrent seqs > 2 (forces bs 4->2->1, then k 8->4->2).
+        if len(sub) * k_chunk > 2:
+            raise RuntimeError("CUDA out of memory. expandable_segments: memory mapping failed")
+        return [[f"{it['id']}_g{j}" for j in range(k_chunk)] for it in sub]
+
+    out, meta = train_grpo.generate_rest_em_batch_with_oom_backoff(
+        items,
+        k_samples=8,
+        generate_fn=_sim_oom_generate,
+        on_oom_cleanup=lambda: cleanups.__setitem__("n", cleanups["n"] + 1),
+    )
+    assert len(out) == 4
+    assert all(len(gens) == 8 for gens in out)
+    # First item tried (4,8)->OOM, (2,8)->OOM, (1,8)->OOM, (1,4)->OOM, then (1,2) x 4 succeeded.
+    assert (4, 8) in calls and (2, 8) in calls and (1, 8) in calls and (1, 4) in calls and (1, 2) in calls
+    assert meta["oom_recoveries"] >= 4
+    assert meta["new_bs_cap"] == 1
+    assert meta["k_chunk_used"] == 2
+    assert cleanups["n"] >= 4
+
+    # Non-OOM runtime errors must propagate immediately rather than retrying.
+    with pytest.raises(ValueError, match="bad_prompt"):
+        train_grpo.generate_rest_em_batch_with_oom_backoff(
+            items[:1],
+            k_samples=4,
+            generate_fn=lambda _sub, _k: (_ for _ in ()).throw(ValueError("bad_prompt")),
+        )
+
+
+def test_track_a_rest_em_incremental_checkpoint_save_and_resume_parity(tmp_path: Path) -> None:
+    tasks = [
+        {
+            "id": f"p_{i}",
+            "bucket": "codegen",
+            "task_type": "spacelang_codegen",
+            "prompt_messages": [{"role": "user", "content": f"Print {i}"}],
+            "task": {"task_type": "spacelang_codegen", "expected_stdout": str(i)},
+        }
+        for i in range(4)
+    ]
+    sorted_items, _ = train_grpo.filter_and_sort_rest_em_prompts(
+        tasks, [f"P{i}" for i in range(4)], [300, 320, 340, 360], max_prompt_tokens=2048
+    )
+
+    def _det_gen(item: Mapping[str, Any]) -> list[str]:
+        val = item["task"]["expected_stdout"]
+        return [f"print({val})\n", f"x = {val}\nprint(x)\n", "print(999)\n"]
+
+    # 1. Uninterrupted baseline.
+    full_comps: list[str] = []
+    full_tasks: list[dict[str, Any]] = []
+    full_recs: list[dict[str, Any]] = []
+    for it in sorted_items:
+        for c in _det_gen(it):
+            full_comps.append(c)
+            full_tasks.append(it["task"])
+            full_recs.append(it)
+    full_scored = train_grpo.compute_decomposed_rewards(full_comps, full_tasks, workers=1)
+    full_winners, full_solved = train_grpo.select_rest_em_winners(
+        full_comps, full_recs, full_scored, round_num=1, max_per_prompt=2
+    )
+
+    # 2. Interrupted after 2 prompts + torn trailing JSON line, then resumed for remaining 2 prompts.
+    ckpt_path = tmp_path / "rest_em_round1_rollouts.jsonl"
+    train_grpo.append_rest_em_rollout_records(
+        ckpt_path, sorted_items[:2], [_det_gen(it) for it in sorted_items[:2]]
+    )
+    with ckpt_path.open("a", encoding="utf-8") as fh:
+        fh.write('{"task_key": "torn_line_from_sigkill"\n')
+
+    loaded = train_grpo.load_rest_em_rollouts_checkpoint(ckpt_path)
+    assert len(loaded) == 2
+    pending = [it for it in sorted_items if it["task_key"] not in loaded]
+    assert len(pending) == 2
+
+    appended = train_grpo.append_rest_em_rollout_records(
+        ckpt_path, pending, [_det_gen(it) for it in pending]
+    )
+    for row in appended:
+        loaded[row["task_key"]] = row
+
+    res_comps: list[str] = []
+    res_tasks: list[dict[str, Any]] = []
+    res_recs: list[dict[str, Any]] = []
+    for it in sorted_items:
+        for c in loaded[it["task_key"]]["completions"]:
+            res_comps.append(c)
+            res_tasks.append(it["task"])
+            res_recs.append(it)
+    res_scored = train_grpo.compute_decomposed_rewards(res_comps, res_tasks, workers=1)
+    res_winners, res_solved = train_grpo.select_rest_em_winners(
+        res_comps, res_recs, res_scored, round_num=1, max_per_prompt=2
+    )
+
+    assert res_solved == full_solved == 4
+    assert res_winners == full_winners

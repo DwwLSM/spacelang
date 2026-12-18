@@ -18,13 +18,16 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
+import gc
+import hashlib
 import inspect
 import json
 from pathlib import Path
 import random
 import subprocess
 import sys
-from typing import Any, Mapping, Sequence
+import time
+from typing import Any, Callable, Mapping, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
@@ -34,6 +37,7 @@ from training.common import (  # noqa: E402
     DEFAULT_BASE_MODEL,
     GOLDEN_EVAL_PATH,
     NearDedupIndex,
+    append_jsonl,
     canonical_ast_hash,
     detect_gpu_profile,
     extract_code_block,
@@ -239,7 +243,40 @@ def _load_rl_tasks(
     return tasks
 
 
-# ------------------------------------------------------------------ Offline ReST^EM (L4 Default)
+# ------------------------------------------------------------------ Offline ReST^EM (L4 / A100 / G4 Safe)
+
+_REST_EM_TOKENS_PER_GB = 2200.0
+_REST_EM_DEFAULT_PAD_RATIO = 1.35
+_REST_EM_PAD_GRACE_TOKENS = 64
+
+
+def resolve_max_prompt_tokens(requested: int, *, profile: Any) -> int:
+    """Resolve `--max-prompt-tokens`: `0` -> profile-safe cap (2048 L4 / 3072 A100-40 / 4096 80-96GB)."""
+    if int(requested) > 0:
+        return int(requested)
+    vram = float(getattr(profile, "vram_gb", 0.0) or 0.0)
+    if vram >= 70.0:
+        return 4096
+    if vram >= 34.0:
+        return 3072
+    if vram >= 16.0:
+        return 2048
+    return 1024
+
+
+def compute_task_resume_key(rec: Mapping[str, Any]) -> str:
+    """Content-addressed 16-hex key for deterministic incremental ReST^EM resume."""
+    payload = json.dumps(
+        {
+            "bucket": str(rec.get("bucket") or ""),
+            "task_type": str(rec.get("task_type") or ""),
+            "prompt_messages": rec.get("prompt_messages") or [],
+            "task": rec.get("task") or {},
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
 
 
 def compute_safe_rest_em_batch_size(
@@ -248,11 +285,15 @@ def compute_safe_rest_em_batch_size(
     k_samples: int,
     requested_batch_size: int = 0,
     free_vram_gb: float | None = None,
+    prompt_len: int = 2048,
+    max_new_tokens: int = 1024,
 ) -> int:
     """Choose an OOM-safe prompt batch size for `generate(..., num_return_sequences=k)`.
 
-    Respects explicit `--sample-batch-size > 0`; otherwise starts from `profile.rest_em_batch_size`
-    and bounds `batch_size * k_samples` conservatively against available VRAM headroom.
+    Respects explicit `--sample-batch-size > 0`; otherwise scales conservatively against
+    available VRAM and total sequence length `(prompt_len + max_new_tokens)` to keep
+    Qwen3.5-4B hybrid GatedDeltaNet + Full Attention KV caches and 248k-vocab logits well
+    within VRAM headroom across L4 / A100-40 / A100-80 / G4-96.
     """
     if requested_batch_size > 0:
         return int(requested_batch_size)
@@ -261,11 +302,303 @@ def compute_safe_rest_em_batch_size(
     vram = float(free_vram_gb) if free_vram_gb is not None else float(getattr(profile, "vram_gb", 0.0))
     if vram <= 0.0:
         return 1
-    # Reserve ~9 GB for BF16 4B weights when using total VRAM, then ~1.15 concurrent seqs/GB.
-    usable_gb = max(4.0, vram - 9.0) if free_vram_gb is None else max(2.0, vram)
-    max_concurrent_seqs = max(k, int(usable_gb * 1.15))
+    # Reserve ~9.5 GB for BF16 weights + CUDA context on total VRAM, or ~4.0 GB headroom on live free VRAM.
+    usable_gb = max(2.0, vram - 9.5) if free_vram_gb is None else max(2.0, vram - 4.0)
+    total_seq_len = max(512, int(prompt_len) + max(128, int(max_new_tokens)))
+    token_budget = usable_gb * _REST_EM_TOKENS_PER_GB
+    max_concurrent_seqs = max(1, int(token_budget // total_seq_len))
     vram_safe_bs = max(1, max_concurrent_seqs // k)
     return max(1, min(base_bs, vram_safe_bs))
+
+
+def filter_and_sort_rest_em_prompts(
+    tasks: Sequence[Mapping[str, Any]],
+    prompt_texts: Sequence[str],
+    prompt_lengths: Sequence[int],
+    *,
+    max_prompt_tokens: int,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Filter prompts exceeding `max_prompt_tokens` (never truncating) and sort ascending by length."""
+    kept: list[dict[str, Any]] = []
+    filtered = 0
+    seen_keys: set[str] = set()
+    cap = max(0, int(max_prompt_tokens))
+
+    for task, text, raw_len in zip(tasks, prompt_texts, prompt_lengths):
+        plen = max(1, int(raw_len))
+        if cap > 0 and plen > cap:
+            filtered += 1
+            continue
+        key = compute_task_resume_key(task)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        kept.append(
+            {
+                "id": str(task.get("id") or f"rl_{key}"),
+                "task_key": key,
+                "bucket": str(task.get("bucket") or "mirror_sync"),
+                "task_type": str(task.get("task_type") or ""),
+                "prompt_messages": list(task.get("prompt_messages") or []),
+                "task": dict(task.get("task") or {}),
+                "prompt_text": str(text),
+                "prompt_len": plen,
+            }
+        )
+
+    kept.sort(key=lambda item: (item["prompt_len"], item["task_key"]))
+    stats = {
+        "total_input": len(tasks),
+        "kept": len(kept),
+        "filtered_over_max_prompt_tokens": filtered,
+        "max_prompt_tokens": cap,
+        "max_kept_prompt_len": max((it["prompt_len"] for it in kept), default=0),
+    }
+    return kept, stats
+
+
+def build_length_aware_rest_em_batches(
+    sorted_items: Sequence[Mapping[str, Any]],
+    *,
+    profile: Any,
+    k_samples: int,
+    requested_batch_size: int = 0,
+    free_vram_gb: float | None = None,
+    max_new_tokens: int = 1024,
+    max_pad_ratio: float = _REST_EM_DEFAULT_PAD_RATIO,
+    active_bs_cap: int | None = None,
+) -> list[list[dict[str, Any]]]:
+    """Pack length-sorted ReST^EM prompts into tight batches honoring VRAM token budgets & pad ratio."""
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_min_len = 0
+
+    for raw_item in sorted_items:
+        item = dict(raw_item)
+        plen = max(1, int(item.get("prompt_len") or 1))
+        if not cur:
+            cur = [item]
+            cur_min_len = plen
+            continue
+
+        cand_max_len = max(cur_min_len, plen)
+        target_bs = compute_safe_rest_em_batch_size(
+            profile=profile,
+            k_samples=k_samples,
+            requested_batch_size=requested_batch_size,
+            free_vram_gb=free_vram_gb,
+            prompt_len=cand_max_len,
+            max_new_tokens=max_new_tokens,
+        )
+        if active_bs_cap is not None and active_bs_cap > 0:
+            target_bs = min(target_bs, int(active_bs_cap))
+
+        pad_ok = (cand_max_len - cur_min_len) <= _REST_EM_PAD_GRACE_TOKENS or (
+            cand_max_len / max(1, cur_min_len) <= max_pad_ratio
+        )
+        if len(cur) < target_bs and pad_ok:
+            cur.append(item)
+        else:
+            batches.append(cur)
+            cur = [item]
+            cur_min_len = plen
+
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _is_cuda_oom_error(exc: BaseException) -> bool:
+    cls_name = type(exc).__name__.lower()
+    if "outofmemory" in cls_name:
+        return True
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cudaerrormemoryallocation" in msg or "expandable_segments" in msg
+
+
+def generate_rest_em_batch_with_oom_backoff(
+    batch_items: Sequence[Mapping[str, Any]],
+    *,
+    k_samples: int,
+    generate_fn: Callable[[Sequence[Mapping[str, Any]], int], list[list[str]]],
+    on_oom_cleanup: Callable[[], None] | None = None,
+    is_oom_fn: Callable[[BaseException], bool] | None = None,
+    active_bs_cap: int | None = None,
+) -> tuple[list[list[str]], dict[str, Any]]:
+    """Run generation on `batch_items` with graceful OOM recovery (halve `bs` -> split `k`)."""
+    if not batch_items:
+        return [], {"oom_recoveries": 0, "new_bs_cap": active_bs_cap, "k_chunk_used": k_samples}
+
+    check_oom = is_oom_fn or _is_cuda_oom_error
+    eff_k = max(1, int(k_samples))
+    sub_bs = len(batch_items)
+    if active_bs_cap is not None and active_bs_cap > 0:
+        sub_bs = min(sub_bs, int(active_bs_cap))
+    new_bs_cap = active_bs_cap
+    k_chunk = eff_k
+    oom_recoveries = 0
+
+    results: list[list[str]] = []
+    idx = 0
+    while idx < len(batch_items):
+        sub = list(batch_items[idx : idx + sub_bs])
+        per_item: list[list[str]] = [[] for _ in sub]
+        remaining_k = eff_k
+
+        while remaining_k > 0:
+            cur_k = min(k_chunk, remaining_k)
+            try:
+                chunk_out = generate_fn(sub, cur_k)
+                if len(chunk_out) != len(sub):
+                    raise RuntimeError(
+                        f"generate_fn returned {len(chunk_out)} items for batch of {len(sub)}"
+                    )
+                for slot, gens in enumerate(chunk_out):
+                    per_item[slot].extend(str(g) for g in gens)
+                remaining_k -= cur_k
+                if remaining_k > 0 and on_oom_cleanup is not None:
+                    on_oom_cleanup()
+            except Exception as exc:  # noqa: BLE001
+                if not check_oom(exc):
+                    raise
+                oom_recoveries += 1
+                if on_oom_cleanup is not None:
+                    on_oom_cleanup()
+                if len(sub) > 1:
+                    sub_bs = max(1, len(sub) // 2)
+                    new_bs_cap = sub_bs if new_bs_cap is None else min(new_bs_cap, sub_bs)
+                    sub = list(batch_items[idx : idx + sub_bs])
+                    per_item = [[] for _ in sub]
+                    remaining_k = eff_k
+                    continue
+                if k_chunk > 1:
+                    k_chunk = max(1, k_chunk // 2)
+                    new_bs_cap = 1
+                    continue
+                raise
+
+        results.extend(per_item)
+        idx += len(sub)
+
+    return results, {
+        "oom_recoveries": oom_recoveries,
+        "new_bs_cap": new_bs_cap,
+        "k_chunk_used": k_chunk,
+    }
+
+
+def load_rest_em_rollouts_checkpoint(path: Path) -> dict[str, dict[str, Any]]:
+    """Load incrementally persisted ReST^EM rollouts, tolerating torn trailing lines."""
+    loaded: dict[str, dict[str, Any]] = {}
+    if not path.is_file():
+        return loaded
+    try:
+        with path.open("r", encoding="utf-8-sig") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                key = str(rec.get("task_key") or "").strip()
+                comps = rec.get("completions")
+                if not key or not isinstance(comps, list) or not comps:
+                    continue
+                loaded[key] = rec
+    except OSError:
+        return loaded
+    return loaded
+
+
+def append_rest_em_rollout_records(
+    path: Path,
+    items: Sequence[Mapping[str, Any]],
+    completions_per_item: Sequence[Sequence[str]],
+) -> list[dict[str, Any]]:
+    """Append completed prompt rollouts incrementally to the JSONL checkpoint."""
+    ts = datetime.now(timezone.utc).isoformat()
+    rows: list[dict[str, Any]] = []
+    for item, comps in zip(items, completions_per_item):
+        rows.append(
+            {
+                "task_key": str(item["task_key"]),
+                "task_id": str(item["id"]),
+                "prompt_len": int(item.get("prompt_len") or 0),
+                "completions": [str(c) for c in comps],
+                "record": {
+                    "id": str(item["id"]),
+                    "bucket": str(item["bucket"]),
+                    "task_type": str(item["task_type"]),
+                    "prompt_messages": list(item["prompt_messages"]),
+                    "task": dict(item["task"]),
+                },
+                "timestamp_utc": ts,
+            }
+        )
+    if rows:
+        append_jsonl(path, rows)
+    return rows
+
+
+def select_rest_em_winners(
+    all_completions: Sequence[str],
+    all_records_expanded: Sequence[Mapping[str, Any]],
+    scored: Mapping[str, Any],
+    *,
+    round_num: int,
+    max_per_prompt: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Deduplicate verified passing ReST^EM winners deterministically per prompt."""
+    winners_by_prompt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_hashes_per_prompt: dict[str, set[str]] = defaultdict(set)
+
+    for text, rec, eq_r, fmt_r, raw in zip(
+        all_completions,
+        all_records_expanded,
+        scored["equivalence"],
+        scored["format_no_think"],
+        scored["raw_results"],
+    ):
+        if not raw.get("ok") or eq_r < 0.9 or fmt_r < 0.0 or has_think_leak(text):
+            continue
+        pid = str(rec.get("task_key") or rec["id"])
+        code = extract_code_block(text)
+        h = canonical_ast_hash(code) if code else canonical_ast_hash(text)
+        if h in seen_hashes_per_prompt[pid]:
+            continue
+        if len(winners_by_prompt[pid]) >= max_per_prompt:
+            continue
+        seen_hashes_per_prompt[pid].add(h)
+        winners_by_prompt[pid].append(
+            {
+                "id": f"restem_r{round_num}_{rec['id']}_{len(winners_by_prompt[pid])}",
+                "bucket": rec["bucket"],
+                "task_type": rec["task_type"],
+                "source": f"rest_em_round{round_num}",
+                "messages": [*rec["prompt_messages"], {"role": "assistant", "content": text}],
+                "reward": eq_r,
+            }
+        )
+
+    winner_rows = [row for rows in winners_by_prompt.values() for row in rows]
+    return winner_rows, len(winners_by_prompt)
+
+
+def _format_eta(seconds: float) -> str:
+    if seconds <= 0 or seconds != seconds:
+        return "0s"
+    sec = int(round(seconds))
+    mins, s = divmod(sec, 60)
+    hrs, m = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}h{m:02d}m"
+    if mins > 0:
+        return f"{mins}m{s:02d}s"
+    return f"{s}s"
 
 
 def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
@@ -284,6 +617,9 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
 
     eff_seq = args.max_seq_length or profile.sft_max_seq_length
     eff_k = args.k_samples or profile.rest_em_k
+    max_prompt_cap = resolve_max_prompt_tokens(args.max_prompt_tokens, profile=profile)
+    # Never let prompt + completion exceed model max_seq_length.
+    max_prompt_cap = min(max_prompt_cap, max(512, eff_seq - args.max_new_tokens))
     model_src = str(args.adapter) if args.adapter else args.model
 
     model, tokenizer = FastLanguageModel.from_pretrained(
@@ -299,18 +635,15 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         tokenizer.pad_token = tokenizer.eos_token
 
     free_vram_gb: float | None = None
+    total_vram_gb = 0.0
     if torch.cuda.is_available():
         try:
-            free_bytes, _total_bytes = torch.cuda.mem_get_info()
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
             free_vram_gb = free_bytes / (1024**3)
+            total_vram_gb = total_bytes / (1024**3)
+            torch.cuda.reset_peak_memory_stats()
         except Exception:  # noqa: BLE001
             free_vram_gb = None
-    eff_bs = compute_safe_rest_em_batch_size(
-        profile=profile,
-        k_samples=eff_k,
-        requested_batch_size=args.sample_batch_size,
-        free_vram_gb=free_vram_gb,
-    )
 
     prompts_text = [
         format_messages_qwen35(
@@ -321,83 +654,194 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         )
         for t in tasks
     ]
+    # Measure exact tokenized prompt lengths in one batched Rust tokenizer pass.
+    try:
+        tok_lens = [
+            len(ids)
+            for ids in tokenizer(prompts_text, add_special_tokens=False, padding=False, truncation=False)["input_ids"]
+        ]
+    except Exception:  # noqa: BLE001
+        tok_lens = [len(tokenizer.encode(p, add_special_tokens=False)) for p in prompts_text]
 
+    sorted_items, filter_stats = filter_and_sort_rest_em_prompts(
+        tasks,
+        prompts_text,
+        tok_lens,
+        max_prompt_tokens=max_prompt_cap,
+    )
+    if not sorted_items:
+        print(
+            f"Error: all {len(tasks)} RL prompts exceeded --max-prompt-tokens={max_prompt_cap}",
+            file=sys.stderr,
+        )
+        return 2
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    rollouts_path = args.output_dir / f"rest_em_round{args.round}_rollouts.jsonl"
+    completed_by_key: dict[str, dict[str, Any]] = {}
+    if args.resume_rollouts:
+        completed_by_key = load_rest_em_rollouts_checkpoint(rollouts_path)
+
+    pending_items = [it for it in sorted_items if it["task_key"] not in completed_by_key]
+    resumed_count = len(sorted_items) - len(pending_items)
+
+    print(
+        f"[rest_em] Round {args.round}: {len(sorted_items)}/{len(tasks)} prompts kept "
+        f"(filtered>{max_prompt_cap}={filter_stats['filtered_over_max_prompt_tokens']}, "
+        f"max_prompt_len={filter_stats['max_kept_prompt_len']}, k={eff_k}, "
+        f"resumed={resumed_count}, pending={len(pending_items)}, "
+        f"free_vram={f'{free_vram_gb:.1f}/{total_vram_gb:.1f} GB' if free_vram_gb is not None else 'n/a'})",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    def _cuda_cleanup() -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _generate_subbatch(sub_items: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
+        batch_texts = [str(it["prompt_text"]) for it in sub_items]
+        enc = None
+        out_ids = None
+        try:
+            enc = tokenizer(
+                batch_texts,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=max_prompt_cap,
+            )
+            enc = {k: v.to(model.device) for k, v in enc.items()}
+            prompt_len = int(enc["input_ids"].shape[1])
+
+            with torch.inference_mode():
+                out_ids = model.generate(
+                    **enc,
+                    max_new_tokens=args.max_new_tokens,
+                    do_sample=True,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    num_return_sequences=k_chunk,
+                    use_cache=True,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+
+            decoded: list[list[str]] = []
+            for local_idx in range(len(sub_items)):
+                item_gens: list[str] = []
+                for k_idx in range(k_chunk):
+                    seq = out_ids[local_idx * k_chunk + k_idx]
+                    gen_text = tokenizer.decode(seq[prompt_len:], skip_special_tokens=True).strip()
+                    item_gens.append(gen_text)
+                decoded.append(item_gens)
+            return decoded
+        finally:
+            if out_ids is not None:
+                del out_ids
+            if enc is not None:
+                del enc
+
+    t_gen_start = time.monotonic()
+    last_log_t = t_gen_start
+    total_oom_recoveries = 0
+    active_bs_cap: int | None = None
+    done_new = 0
+    batch_idx = 0
+
+    remaining_pending = list(pending_items)
+    while remaining_pending:
+        batches = build_length_aware_rest_em_batches(
+            remaining_pending,
+            profile=profile,
+            k_samples=eff_k,
+            requested_batch_size=args.sample_batch_size,
+            free_vram_gb=free_vram_gb,
+            max_new_tokens=args.max_new_tokens,
+            active_bs_cap=active_bs_cap,
+        )
+        batch = batches[0]
+        remaining_pending = remaining_pending[len(batch) :]
+        batch_idx += 1
+
+        comps_per_item, b_meta = generate_rest_em_batch_with_oom_backoff(
+            batch,
+            k_samples=eff_k,
+            generate_fn=_generate_subbatch,
+            on_oom_cleanup=_cuda_cleanup,
+            active_bs_cap=active_bs_cap,
+        )
+        total_oom_recoveries += int(b_meta["oom_recoveries"])
+        if b_meta["new_bs_cap"] is not None:
+            active_bs_cap = int(b_meta["new_bs_cap"])
+
+        appended = append_rest_em_rollout_records(rollouts_path, batch, comps_per_item)
+        for row in appended:
+            completed_by_key[row["task_key"]] = row
+        done_new += len(batch)
+
+        # Periodically reclaim allocator cache (every 8 batches or under high reserved VRAM pressure).
+        high_pressure = False
+        peak_vram_gb = 0.0
+        if torch.cuda.is_available():
+            try:
+                peak_vram_gb = torch.cuda.max_memory_allocated() / (1024**3)
+                reserved_gb = torch.cuda.memory_reserved() / (1024**3)
+                high_pressure = total_vram_gb > 0.0 and (reserved_gb / total_vram_gb) >= 0.85
+            except Exception:  # noqa: BLE001
+                pass
+        if high_pressure or (batch_idx % 8 == 0):
+            _cuda_cleanup()
+
+        now = time.monotonic()
+        if (
+            done_new == len(pending_items)
+            or batch_idx == 1
+            or (now - last_log_t) >= 15.0
+            or (batch_idx % 10 == 0)
+        ):
+            elapsed = now - t_gen_start
+            rate = done_new / max(1e-3, elapsed)
+            eta_s = (len(pending_items) - done_new) / max(1e-3, rate)
+            max_b_len = max(int(it["prompt_len"]) for it in batch)
+            print(
+                f"[rest_em] {resumed_count + done_new}/{len(sorted_items)} prompts "
+                f"(new={done_new}/{len(pending_items)}, bs={len(batch)}, "
+                f"prompt_len<={max_b_len}, peak_vram={peak_vram_gb:.1f} GB, "
+                f"oom_recoveries={total_oom_recoveries}, elapsed={_format_eta(elapsed)}, "
+                f"eta={_format_eta(eta_s)})",
+                file=sys.stderr,
+                flush=True,
+            )
+            last_log_t = now
+
+    del model
+    _cuda_cleanup()
+
+    # Assemble completions in exact deterministic `sorted_items` order so resumed runs score identically.
     all_completions: list[str] = []
     all_tasks_expanded: list[dict[str, Any]] = []
     all_records_expanded: list[dict[str, Any]] = []
-
-    for start in range(0, len(tasks), max(1, eff_bs)):
-        batch_texts = prompts_text[start : start + eff_bs]
-        batch_items = tasks[start : start + eff_bs]
-        enc = tokenizer(
-            batch_texts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=max(512, eff_seq - args.max_new_tokens),
-        )
-        enc = {k: v.to(model.device) for k, v in enc.items()}
-        prompt_len = enc["input_ids"].shape[1]
-
-        with torch.inference_mode():
-            out_ids = model.generate(
-                **enc,
-                max_new_tokens=args.max_new_tokens,
-                do_sample=True,
-                temperature=args.temperature,
-                top_p=args.top_p,
-                num_return_sequences=eff_k,
-                use_cache=True,
-                pad_token_id=tokenizer.pad_token_id,
-            )
-
-        for local_idx, item in enumerate(batch_items):
-            for k_idx in range(eff_k):
-                seq = out_ids[local_idx * eff_k + k_idx]
-                gen_text = tokenizer.decode(seq[prompt_len:], skip_special_tokens=True).strip()
-                all_completions.append(gen_text)
-                all_tasks_expanded.append(item["task"])
-                all_records_expanded.append(item)
-
-    del model
-    try:
-        torch.cuda.empty_cache()
-    except Exception:  # noqa: BLE001
-        pass
+    for item in sorted_items:
+        entry = completed_by_key.get(item["task_key"])
+        if entry is None:
+            continue
+        for gen_text in entry["completions"]:
+            all_completions.append(str(gen_text))
+            all_tasks_expanded.append(item["task"])
+            all_records_expanded.append(item)
 
     scored = compute_decomposed_rewards(all_completions, all_tasks_expanded, workers=args.workers)
-    winners_by_prompt: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    seen_hashes_per_prompt: dict[str, set[str]] = defaultdict(set)
-
-    for text, rec, eq_r, fmt_r, raw in zip(
+    winner_rows, prompts_solved = select_rest_em_winners(
         all_completions,
         all_records_expanded,
-        scored["equivalence"],
-        scored["format_no_think"],
-        scored["raw_results"],
-    ):
-        if not raw.get("ok") or eq_r < 0.9 or fmt_r < 0.0 or has_think_leak(text):
-            continue
-        pid = rec["id"]
-        code = extract_code_block(text)
-        h = canonical_ast_hash(code) if code else canonical_ast_hash(text)
-        if h in seen_hashes_per_prompt[pid]:
-            continue
-        if len(winners_by_prompt[pid]) >= args.max_per_prompt:
-            continue
-        seen_hashes_per_prompt[pid].add(h)
-        winners_by_prompt[pid].append(
-            {
-                "id": f"restem_r{args.round}_{pid}_{len(winners_by_prompt[pid])}",
-                "bucket": rec["bucket"],
-                "task_type": rec["task_type"],
-                "source": f"rest_em_round{args.round}",
-                "messages": [*rec["prompt_messages"], {"role": "assistant", "content": text}],
-                "reward": eq_r,
-            }
-        )
-
-    winner_rows = [row for rows in winners_by_prompt.values() for row in rows]
+        scored,
+        round_num=args.round,
+        max_per_prompt=args.max_per_prompt,
+    )
     rng = random.Random(args.seed + args.round)
 
     anchor_rows: list[dict[str, Any]] = []
@@ -410,7 +854,6 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
     merged = winner_rows + anchor_rows
     rng.shuffle(merged)
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     out_jsonl = args.output_dir / f"rest_em_round{args.round}.jsonl"
     write_jsonl_atomic(out_jsonl, merged)
 
@@ -418,13 +861,19 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         "mode": "rest-em",
         "round": args.round,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "prompts_sampled": len(tasks),
+        "prompts_loaded": len(tasks),
+        "prompts_filtered_over_max_prompt_tokens": filter_stats["filtered_over_max_prompt_tokens"],
+        "max_prompt_tokens": max_prompt_cap,
+        "prompts_sampled": len(sorted_items),
+        "prompts_resumed": resumed_count,
+        "oom_recoveries": total_oom_recoveries,
         "k_samples": eff_k,
         "total_completions": len(all_completions),
-        "prompts_solved": len(winners_by_prompt),
-        "solve_rate": round(len(winners_by_prompt) / max(1, len(tasks)), 4),
+        "prompts_solved": prompts_solved,
+        "solve_rate": round(prompts_solved / max(1, len(sorted_items)), 4),
         "verified_winners": len(winner_rows),
         "anchor_rows_mixed": len(anchor_rows),
+        "rollouts_checkpoint": str(rollouts_path),
         "dataset_out": str(out_jsonl),
     }
     write_json_atomic(args.output_dir / f"rest_em_round{args.round}_stats.json", stats)
@@ -701,6 +1150,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--round", type=int, default=1)
     parser.add_argument("--k-samples", type=int, default=0, help="0 = auto from GPU profile (8 on L4/A100)")
     parser.add_argument("--sample-batch-size", type=int, default=0)
+    parser.add_argument(
+        "--max-prompt-tokens",
+        type=int,
+        default=0,
+        help="Filter (never truncate) ReST^EM prompts above this token length (0 = auto: 2048 L4 / 3072 A100-40 / 4096 80-96GB)",
+    )
+    parser.add_argument(
+        "--resume-rollouts",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Resume from incremental rest_em_round{r}_rollouts.jsonl checkpoint if present (default: True)",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=1024)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.95)
