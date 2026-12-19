@@ -64,6 +64,14 @@ RUN03_EXPORT_QUANT = "Q4_K_M"
 RUN03_GGUF_FILENAME = "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
 # Golden-ratio learning rate: pi * ((1 + sqrt(5)) / 2) / 6 * 1e-4 (~8.4720e-5).
 RUN03_LR = math.pi * ((1.0 + math.sqrt(5.0)) / 2.0) / 6.0 * 1e-4
+# Corrected Run 03 SFT schedule (608,823 train rows / batch 32 / 1.0 epoch -> ~19,026 steps).
+RUN03_EFFECTIVE_BATCH_SIZE = 32
+RUN03_EPOCHS = 1.0
+RUN03_SAVE_STEPS = 500
+RUN03_EVAL_STEPS = 500
+RUN03_EVAL_MAX_SAMPLES = 0
+RUN03_SAVE_TOTAL_LIMIT = 8
+RUN03_MAX_EVAL_CHECKPOINTS = 6
 
 STAGES: tuple[str, ...] = ("dataprep", "pretokenize", "sft", "rest_em", "eval", "export")
 GPU_PROFILE_CHOICES: tuple[str, ...] = (
@@ -195,7 +203,7 @@ def build_commands(
     synthetic_limit: int = 50000,
     qa_limit: int = 0,
     workers: int | None = None,
-    epochs: float = 1.5,
+    epochs: float = RUN03_EPOCHS,
     max_prompts: int = 2000,
     rest_em_round: int = 1,
     sft_max_steps: int = 0,
@@ -204,6 +212,12 @@ def build_commands(
     load_in_4bit_spec: str = "auto",
     baseline_path: Path | None = None,
     stage1_verdict: str | None = None,
+    effective_batch_size: int = RUN03_EFFECTIVE_BATCH_SIZE,
+    save_steps: int = RUN03_SAVE_STEPS,
+    eval_steps: int = RUN03_EVAL_STEPS,
+    eval_max_samples: int = RUN03_EVAL_MAX_SAMPLES,
+    save_total_limit: int = RUN03_SAVE_TOTAL_LIMIT,
+    max_eval_checkpoints: int = RUN03_MAX_EVAL_CHECKPOINTS,
 ) -> dict[str, list[list[str]]]:
     """Return {stage: [argv, ...]} for the full Run 03 workflow (pure, CPU-testable)."""
     py = sys.executable
@@ -259,13 +273,14 @@ def build_commands(
         build_cmd.extend(["--push-hf", push_dataset_hf])
     dataprep = [collect_cmd, replay_cmd, synth_cmd, qa_cmd, build_cmd]
 
-    # ---- pretokenize (Stage I CPU AOT Arrow cache)
+    # ---- pretokenize (Stage I CPU AOT Arrow cache; shared max{seq_len} layout with notebooks)
+    aot_seq_dir = p["pretok_dir"] / f"max{seq_len}"
     pretok_cmd = [
         py, _script("pretokenize.py"),
         "--train-file", str(p["train_file"]),
         "--val-file", str(p["val_file"]),
         "--model", model,
-        "--out-dir", str(p["pretok_dir"]),
+        "--out-dir", str(aot_seq_dir),
         "--max-seq-length", str(seq_len),
         "--num-proc", str(workers_n),
     ]
@@ -276,15 +291,21 @@ def build_commands(
         "--model", model,
         "--train-file", str(p["train_file"]),
         "--val-file", str(p["val_file"]),
-        "--pretokenized-dir", str(p["pretok_dir"]),
+        "--pretokenized-dir", str(aot_seq_dir),
         "--output-dir", str(p["sft_dir"]),
         "--gpu-profile", profile_name,
         "--max-seq-length", str(seq_len),
-        "--lr", _fmt_lr(RUN03_LR),
-        "--epochs", str(epochs),
         "--load-in-4bit", load_in_4bit_spec,
         "--aot-schedule", aot_schedule_setting(profile),
-        "--resume-from-checkpoint", "auto" if resume else "none",
+        "--effective-batch-size", str(effective_batch_size),
+        "--epochs", str(epochs),
+        "--lr", _fmt_lr(RUN03_LR),
+        "--save-steps", str(save_steps),
+        "--eval-steps", str(eval_steps),
+        "--eval-max-samples", str(eval_max_samples),
+        "--save-total-limit", str(save_total_limit),
+        "--max-eval-checkpoints", str(max_eval_checkpoints),
+        "--resume-from-checkpoint", "auto",
         "--seed", str(seed),
     ]
     if sft_max_steps > 0:
@@ -483,11 +504,39 @@ def run_bootstrap(*, install_deps: bool = False, dry_run: bool = False) -> dict[
     return summary
 
 
+def sft_resume_batch_size_conflict(sft_dir: Path, requested_effective_batch_size: int) -> dict[str, Any] | None:
+    """Return prior-vs-requested batch size when an old SFT run would be silently inherited."""
+    cfg_path = Path(sft_dir) / "train_config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        saved = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    hp = saved.get("effective_hparams") if isinstance(saved.get("effective_hparams"), dict) else {}
+    prior = hp.get("effective_batch_size", saved.get("effective_batch_size"))
+    try:
+        prior_int = int(prior)
+    except (TypeError, ValueError):
+        return None
+    if prior_int > 0 and prior_int != int(requested_effective_batch_size):
+        return {
+            "prior_effective_batch_size": prior_int,
+            "requested_effective_batch_size": int(requested_effective_batch_size),
+            "config_path": str(cfg_path),
+        }
+    return None
+
+
 def _artifact_ok(stage: str, paths: Mapping[str, Path], *, round_num: int = 1) -> bool:
     if stage == "dataprep":
         return (paths["dataset_dir"] / "train.jsonl").is_file() and (paths["dataset_dir"] / "dataset_manifest.json").is_file()
     if stage == "pretokenize":
-        return (paths["pretok_dir"] / AOT_MANIFEST_FILENAME).is_file()
+        if (paths["pretok_dir"] / AOT_MANIFEST_FILENAME).is_file():
+            return True
+        return any((d / AOT_MANIFEST_FILENAME).is_file() for d in paths["pretok_dir"].glob("max*"))
     if stage == "sft":
         return (paths["sft_dir"] / "final_adapter").is_dir() or (paths["sft_dir"] / "train_summary.json").is_file()
     if stage == "rest_em":
@@ -687,6 +736,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
         seed=args.seed,
         load_in_4bit_spec=args.load_in_4bit,
         baseline_path=baseline_override,
+        effective_batch_size=args.effective_batch_size,
+        save_steps=args.save_steps,
+        eval_steps=args.eval_steps,
+        eval_max_samples=args.eval_max_samples,
+        save_total_limit=args.save_total_limit,
+        max_eval_checkpoints=args.max_eval_checkpoints,
     )
 
     status = _build_status(
@@ -756,6 +811,28 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 _write_status(p["status"], status)
                 print(f"[run03] Stage {stage}: already complete, skipping (--resume)", flush=True)
                 continue
+
+            if stage == "sft":
+                conflict = sft_resume_batch_size_conflict(p["sft_dir"], int(args.effective_batch_size))
+                if conflict is not None:
+                    message = (
+                        f"[run03] ERROR: {conflict['config_path']} was created with "
+                        f"effective_batch_size={conflict['prior_effective_batch_size']} but Run 03 requests "
+                        f"{conflict['requested_effective_batch_size']}. Stop any running SFT process and "
+                        f"archive/move {p['sft_dir']} before starting a clean Run 03 SFT."
+                    )
+                    print(message, file=sys.stderr, flush=True)
+                    status["current_stage"] = "sft"
+                    status["status"] = "failed"
+                    status["finished_at"] = _utc_now_iso()
+                    status["stages"]["sft"] = {
+                        "status": "failed",
+                        "started_at": _utc_now_iso(),
+                        "finished_at": _utc_now_iso(),
+                        "error": message,
+                    }
+                    _write_status(p["status"], status)
+                    return 1
 
             status["current_stage"] = stage
             stage_doc: dict[str, Any] = {
@@ -954,6 +1031,12 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         load_in_4bit_spec=args.load_in_4bit,
         baseline_path=baseline_override,
         stage1_verdict=stage1_verdict_preview,
+        effective_batch_size=args.effective_batch_size,
+        save_steps=args.save_steps,
+        eval_steps=args.eval_steps,
+        eval_max_samples=args.eval_max_samples,
+        save_total_limit=args.save_total_limit,
+        max_eval_checkpoints=args.max_eval_checkpoints,
     )
     plan: dict[str, Any] = {
         "dry_run": "ok",
@@ -966,9 +1049,11 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         "baseline_argument": str(args.baseline) if getattr(args, "baseline", None) is not None else None,
         "stage1_verdict_preview": stage1_verdict_preview,
         "export_requires_blessed": export_requires_blessed(stage1_verdict_preview),
+        "pretokenized_dir": str(p["pretok_dir"] / f"max{profile.sft_max_seq_length}"),
         "awaiting_artifacts": {
             "dataset_dir": str(p["dataset_dir"]),
             "pretokenized_dir": str(p["pretok_dir"]),
+            "pretokenized_seq_dir": str(p["pretok_dir"] / f"max{profile.sft_max_seq_length}"),
             "sft_dir": str(p["sft_dir"]),
             "rest_em_dir": str(p["rest_em_dir"]),
             "eval_dir": str(p["eval_dir"]),
@@ -983,6 +1068,26 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         "mix": RUN03_MIX,
         "max_chat_replay_share": RUN03_MAX_CHAT_REPLAY_SHARE,
         "sft_lr": RUN03_LR,
+        "effective_batch_size": int(args.effective_batch_size),
+        "sft_epochs": float(args.epochs),
+        "save_steps": int(args.save_steps),
+        "eval_steps": int(args.eval_steps),
+        "eval_max_samples": int(args.eval_max_samples),
+        "save_total_limit": int(args.save_total_limit),
+        "max_eval_checkpoints": int(args.max_eval_checkpoints),
+        "sft_defaults": {
+            "effective_batch_size": int(args.effective_batch_size),
+            "epochs": float(args.epochs),
+            "lr": RUN03_LR,
+            "save_steps": int(args.save_steps),
+            "eval_steps": int(args.eval_steps),
+            "eval_max_samples": int(args.eval_max_samples),
+            "save_total_limit": int(args.save_total_limit),
+            "max_eval_checkpoints": int(args.max_eval_checkpoints),
+            "resume_from_checkpoint": "auto",
+            "load_in_4bit": args.load_in_4bit,
+            "aot_schedule": aot_schedule_setting(profile),
+        },
         "aot_schedule": aot_schedule_setting(profile),
         "export_quant": RUN03_EXPORT_QUANT,
         "gguf_filename": RUN03_GGUF_FILENAME,
@@ -1029,7 +1134,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--monitor-host", default=DEFAULT_MONITOR_HOST)
     parser.add_argument("--monitor-port", type=int, default=DEFAULT_MONITOR_PORT)
     parser.add_argument("--model", default=DEFAULT_BASE_MODEL)
-    parser.add_argument("--epochs", type=float, default=1.5)
+    parser.add_argument("--epochs", type=float, default=RUN03_EPOCHS)
+    parser.add_argument("--effective-batch-size", type=int, default=RUN03_EFFECTIVE_BATCH_SIZE)
+    parser.add_argument("--save-steps", type=int, default=RUN03_SAVE_STEPS)
+    parser.add_argument("--eval-steps", type=int, default=RUN03_EVAL_STEPS)
+    parser.add_argument("--eval-max-samples", type=int, default=RUN03_EVAL_MAX_SAMPLES)
+    parser.add_argument("--save-total-limit", type=int, default=RUN03_SAVE_TOTAL_LIMIT)
+    parser.add_argument("--max-eval-checkpoints", type=int, default=RUN03_MAX_EVAL_CHECKPOINTS)
     parser.add_argument("--collect-limit", type=int, default=10000)
     parser.add_argument("--replay-limit", type=int, default=10000)
     parser.add_argument("--synthetic-limit", type=int, default=50000)

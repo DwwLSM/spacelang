@@ -26,6 +26,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import math
 import re
 import shutil
 import subprocess
@@ -1665,6 +1666,24 @@ def maybe_stage_dir_locally(
         return src_dir, False
 
 
+def estimate_total_optimizer_steps(
+    train_rows: int,
+    effective_batch_size: int,
+    epochs: float,
+    max_steps: int = 0,
+) -> int:
+    """Estimate total optimizer steps for startup logging/config (ceil(rows / eff_bs) * epochs)."""
+    if int(max_steps) > 0:
+        return int(max_steps)
+    rows = max(1, int(train_rows))
+    bs = max(1, int(effective_batch_size))
+    epochs_f = float(epochs)
+    if epochs_f <= 0:
+        return 0
+    steps_per_epoch = (rows + bs - 1) // bs
+    return int(math.ceil(steps_per_epoch * epochs_f))
+
+
 def format_telemetry_record(
     *,
     step: int,
@@ -2728,7 +2747,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             "drop_truncated_target": drop_truncated_target,
             "eval_steps": eff_eval_steps,
             "eval_max_samples": int(args.eval_max_samples),
+            "save_total_limit": int(args.save_total_limit),
+            "max_eval_checkpoints": int(args.max_eval_checkpoints),
         }
+    )
+    estimated_total_steps = estimate_total_optimizer_steps(
+        len(train_ds),
+        int(chosen_compute["effective_batch_size"]),
+        float(args.epochs),
+        int(args.max_steps),
+    )
+    plan["effective_hparams"]["estimated_total_optimizer_steps"] = estimated_total_steps
+    print(
+        f"[train_sft] Effective schedule: effective_batch_size={int(chosen_compute['effective_batch_size'])} "
+        f"per_device_bs={int(chosen_compute['per_device_train_batch_size'])} "
+        f"grad_accum={int(chosen_compute['gradient_accumulation_steps'])} "
+        f"epochs={args.epochs} lr={args.lr:.12g} save_steps={args.save_steps} "
+        f"eval_steps={eff_eval_steps} save_total_limit={args.save_total_limit} "
+        f"max_seq_length={eff_seq} load_in_4bit={eff_load_in_4bit} "
+        f"train_rows={len(train_ds)} estimated_total_optimizer_steps={estimated_total_steps}",
+        file=sys.stderr,
+        flush=True,
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)

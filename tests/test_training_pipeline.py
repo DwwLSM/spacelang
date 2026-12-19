@@ -2080,13 +2080,30 @@ def test_run03_deploy_dry_run_orchestration(
     pretok_cmd = cmds["pretokenize"][0]
     assert "pretokenize.py" in " ".join(pretok_cmd)
     assert pretok_cmd[pretok_cmd.index("--max-seq-length") + 1] == "4096"
+    assert Path(pretok_cmd[pretok_cmd.index("--out-dir") + 1]).name == "max4096"
 
     sft_cmd = cmds["sft"][0]
     assert "--pretokenized-dir" in sft_cmd
+    assert Path(sft_cmd[sft_cmd.index("--pretokenized-dir") + 1]).name == "max4096"
     assert float(sft_cmd[sft_cmd.index("--lr") + 1]) == pytest.approx(plan["sft_lr"])
+    assert sft_cmd[sft_cmd.index("--lr") + 1] == "8.47200615386e-05"
     assert sft_cmd[sft_cmd.index("--aot-schedule") + 1] == "off"
     assert sft_cmd[sft_cmd.index("--load-in-4bit") + 1] == "auto"
     assert sft_cmd[sft_cmd.index("--gpu-profile") + 1] == "t4-16gb"
+    assert sft_cmd[sft_cmd.index("--max-seq-length") + 1] == "4096"
+    assert sft_cmd[sft_cmd.index("--effective-batch-size") + 1] == "32"
+    assert sft_cmd[sft_cmd.index("--epochs") + 1] == "1.0"
+    assert sft_cmd[sft_cmd.index("--save-steps") + 1] == "500"
+    assert sft_cmd[sft_cmd.index("--eval-steps") + 1] == "500"
+    assert sft_cmd[sft_cmd.index("--eval-max-samples") + 1] == "0"
+    assert sft_cmd[sft_cmd.index("--save-total-limit") + 1] == "8"
+    assert sft_cmd[sft_cmd.index("--max-eval-checkpoints") + 1] == "6"
+    assert sft_cmd[sft_cmd.index("--resume-from-checkpoint") + 1] == "auto"
+    assert plan["effective_batch_size"] == 32 and plan["sft_epochs"] == 1.0
+    assert plan["save_steps"] == 500 and plan["eval_steps"] == 500
+    assert plan["eval_max_samples"] == 0 and plan["save_total_limit"] == 8
+    assert plan["max_eval_checkpoints"] == 6
+    assert plan["sft_defaults"]["resume_from_checkpoint"] == "auto"
 
     rest_cmd = cmds["rest_em"][0]
     assert rest_cmd[rest_cmd.index("--mode") + 1] == "rest-em"
@@ -2625,3 +2642,45 @@ def test_followup_notebooks_are_environment_adaptive() -> None:
     assert "stage1_verdict" in train_src and "--require-blessed" in train_src
     assert "--no-require-blessed" not in train_src
     assert "HF_TOKEN" in dataprep_src and "HF_TOKEN" in train_src
+    # Corrected Run 03 SFT hyperparameters are baked into the notebook for future resumes.
+    assert "SFT_EPOCHS = 1.0" in train_src
+    assert "SFT_EFFECTIVE_BATCH_SIZE = 32" in train_src
+    assert "SFT_SAVE_STEPS = 500" in train_src
+    assert "SFT_EVAL_STEPS = 500" in train_src
+    assert "SFT_EVAL_MAX_SAMPLES = 0" in train_src
+    assert "SFT_SAVE_TOTAL_LIMIT = 8" in train_src
+    assert "SFT_MAX_EVAL_CHECKPOINTS = 6" in train_src
+    assert '"--effective-batch-size", str(SFT_EFFECTIVE_BATCH_SIZE)' in train_src
+    assert '"--save-steps", str(SFT_SAVE_STEPS)' in train_src
+    assert '"--eval-steps", str(SFT_EVAL_STEPS)' in train_src
+    assert '"--resume-from-checkpoint", "auto"' in train_src
+
+def test_run03_sft_resume_guard_rejects_old_batch16_metadata(tmp_path: Path) -> None:
+    sft_dir = tmp_path / "run03" / "sft"
+    sft_dir.mkdir(parents=True)
+    common.write_json_atomic(
+        sft_dir / "train_config.json",
+        {"effective_hparams": {"effective_batch_size": 16}},
+    )
+    conflict = run03_deploy.sft_resume_batch_size_conflict(sft_dir, 32)
+    assert conflict is not None
+    assert conflict["prior_effective_batch_size"] == 16
+    assert conflict["requested_effective_batch_size"] == 32
+    assert conflict["config_path"] == str(sft_dir / "train_config.json")
+
+    # Same batch size is compatible with resume; missing config has no conflict.
+    common.write_json_atomic(
+        sft_dir / "train_config.json",
+        {"effective_hparams": {"effective_batch_size": 32}},
+    )
+    assert run03_deploy.sft_resume_batch_size_conflict(sft_dir, 32) is None
+    assert run03_deploy.sft_resume_batch_size_conflict(tmp_path / "missing", 32) is None
+
+
+def test_run03_optimizer_steps_estimate_matches_corrected_schedule() -> None:
+    # Corrected Run 03: 608,823 train rows / effective batch 32 / 1.0 epoch -> 19,026 steps.
+    assert train_sft.estimate_total_optimizer_steps(608823, 32, 1.0) == 19026
+    assert train_sft.estimate_total_optimizer_steps(608823, 16, 1.5) == 57078
+    assert train_sft.estimate_total_optimizer_steps(608823, 32, 1.0, max_steps=20) == 20
+    assert train_sft.estimate_total_optimizer_steps(100, 32, 1.0) == 4
+

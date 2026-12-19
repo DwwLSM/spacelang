@@ -85,10 +85,18 @@ bash scripts/run03.sh --work-dir runs/run03 --resume --monitor \
   `python3 training/run03_deploy.py --dry-run --gpu-profile t4-16gb --monitor`
 - Single stage (e.g. only export after a blessed eval report):
   `python3 training/run03_deploy.py --stage export --work-dir runs/run03 --resume`
-- Run03 baked defaults: mix `38,24,18,14,6`, `--max-chat-replay-share 0.15`, SFT LR
-  `pi * ((1 + sqrt(5)) / 2) / 6 * 1e-4` (~`8.4720e-5`), AOT Arrow cache via
-  `--pretokenized-dir` (`--aot-schedule on` on >= 24 GB, `off` on <= 16 GB), ReST^EM with
-  `--resume-rollouts --run-sft`, export `--quant Q4_K_M`.
+- Run03 baked defaults: mix `38,24,18,14,6`, `--max-chat-replay-share 0.15`, corrected SFT
+  schedule `--effective-batch-size 32 --epochs 1.0 --lr 8.47200615386e-05
+  --save-steps 500 --eval-steps 500 --eval-max-samples 0 --save-total-limit 8
+  --max-eval-checkpoints 6 --resume-from-checkpoint auto` (~19,026 optimizer steps on the
+  608,823-row Run 03 train set), AOT Arrow cache via `--pretokenized-dir` (`--aot-schedule on`
+  on >= 24 GB, `off` on <= 16 GB), ReST^EM with `--resume-rollouts --run-sft`, export
+  `--quant Q4_K_M`.
+- **Before changing batch size on an existing run:** stop any old SFT process and archive/move
+  `<work_dir>/sft` (e.g. `mv training/runs/run03/sft training/runs/run03/sft_batch16_archive`);
+  `train_sft.py` preserves `effective_batch_size` from prior `train_config.json` on resume, so
+  both `run03_deploy.py` and `colab_train.ipynb` now refuse mismatched prior batch-16 metadata
+  and `training/runs/run03/data_cache/` stays intact.
 
 ### B. University JupyterHub / JupyterLab (T4 GPU notebook)
 
@@ -211,7 +219,10 @@ python training/train_sft.py --model unsloth/Qwen3.5-4B \
   --val-file training/data/dataset_v1/val.jsonl \
   --pretokenized-dir training/data/dataset_v1/aot_pretokenized \
   --output-dir training/outputs/sft_run03 --gpu-profile t4-16gb \
-  --load-in-4bit auto --lr 8.472006153858766e-05
+  --max-seq-length 4096 --load-in-4bit auto --aot-schedule off \
+  --effective-batch-size 32 --epochs 1.0 --lr 8.47200615386e-05 \
+  --save-steps 500 --eval-steps 500 --eval-max-samples 0 --save-total-limit 8 \
+  --max-eval-checkpoints 6 --resume-from-checkpoint auto
 
 # 6. ReST^EM refinement + clean re-SFT
 python training/train_grpo.py --mode rest-em --model unsloth/Qwen3.5-4B \
