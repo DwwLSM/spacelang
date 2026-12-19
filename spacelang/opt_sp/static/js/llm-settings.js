@@ -18,6 +18,7 @@ import {
   testLlmConnection,
   waitForLocalAIReady,
 } from "./llm-bridge.js";
+import { getControlToken, isStaticMode } from "./runtime-env.js";
 
 const KEY = "opt-sp-llm";
 const SECRET_KEY = "opt-sp-llm-key";
@@ -142,13 +143,20 @@ export function llmHeaders(settings = loadLLMSettings()) {
  * the dialog for runtime decisions breaks after a reload, when no radio is
  * checked yet.
  */
-export function initLLMSettings({ dialog, openers = [] }) {
+export function initLLMSettings({
+  dialog,
+  openers = [],
+  aiProvider = null,
+  onOpenAILoader = null,
+}) {
   if (!dialog) return { get: loadLLMSettings, read: loadLLMSettings, open: () => {} };
   const baseUrl = dialog.querySelector("#llm-base-url");
   const model = dialog.querySelector("#llm-model");
   const key = dialog.querySelector("#llm-key");
   const maxRepairs = dialog.querySelector("#llm-max-repairs");
   const disableThinking = dialog.querySelector("#llm-disable-thinking");
+  const browserHfRepo = dialog.querySelector("#llm-browser-hf-repo");
+  const browserHfFile = dialog.querySelector("#llm-browser-hf-file");
   const statusBanner = dialog.querySelector("#llm-server-status");
   const localAiBox = dialog.querySelector("#llm-local-ai-box");
   const localAiState = dialog.querySelector("#llm-local-ai-state");
@@ -166,9 +174,8 @@ export function initLLMSettings({ dialog, openers = [] }) {
   const testResult = dialog.querySelector("#llm-test-result");
   const save = dialog.querySelector("#llm-save");
   const clear = dialog.querySelector("#llm-clear");
-  const controlToken = document.querySelector(
-    'meta[name="opt-sp-control-token"]',
-  )?.content || "";
+  const controlToken = getControlToken();
+  const staticMode = isStaticMode();
   let localAiPollController = null;
 
   const abortLocalAiPoll = () => {
@@ -188,7 +195,10 @@ export function initLLMSettings({ dialog, openers = [] }) {
     const configured = Boolean(localAi.configured);
     const provisioning = isProvisioningState(state);
     const canControl = Boolean(controlToken) && configured;
-    const canProvision = Boolean(controlToken) && !configured && !provisioning;
+    const hasLoader = typeof onOpenAILoader === "function";
+    const canProvision = hasLoader
+      ? !provisioning
+      : (Boolean(controlToken) && !configured && !provisioning);
     const prog = formatLocalAIProvisionProgress(localAi);
     localAiBox.hidden = false;
     if (localAiState) {
@@ -222,7 +232,9 @@ export function initLLMSettings({ dialog, openers = [] }) {
       } else if (state === "stopped") {
         localAiDetail.textContent = `Ready to start ${modelLabel} on demand (ctx ${localAi.ctx_size || 8192}).`;
       } else if (canProvision) {
-        localAiDetail.textContent = "Install llama-server and download the SpaceLang 4B GGUF model automatically (~2.7 GB).";
+        localAiDetail.textContent = hasLoader
+          ? "Open Load AI to pick Browser AI (WebGPU) or set up the local 4B llama-server sidecar."
+          : "Install llama-server and download the SpaceLang 4B GGUF model automatically (~2.7 GB).";
       } else {
         localAiDetail.textContent = localAi.reason
           ? `Not configured (${localAi.reason}).`
@@ -241,9 +253,9 @@ export function initLLMSettings({ dialog, openers = [] }) {
     if (localAiProvision) {
       localAiProvision.hidden = !canProvision;
       localAiProvision.disabled = provisioning;
-      localAiProvision.textContent = state === "error"
-        ? "Retry Setup Local 4B AI"
-        : "One-Click Setup Local 4B AI";
+      localAiProvision.textContent = hasLoader
+        ? "Load AI"
+        : (state === "error" ? "Retry Setup Local 4B AI" : "One-Click Setup Local 4B AI");
     }
     if (localAiCancel) {
       localAiCancel.hidden = !(Boolean(controlToken) && provisioning);
@@ -274,6 +286,11 @@ export function initLLMSettings({ dialog, openers = [] }) {
     for (const radio of dialog.querySelectorAll("input[name='llm-verify-mode']")) {
       radio.checked = radio.value === settings.verify_mode;
     }
+    if (aiProvider) {
+      const prefs = aiProvider.getState().prefs;
+      if (browserHfRepo) browserHfRepo.value = prefs.hfRepo || "";
+      if (browserHfFile) browserHfFile.value = prefs.hfFile || "";
+    }
   };
 
   const read = () => {
@@ -294,6 +311,44 @@ export function initLLMSettings({ dialog, openers = [] }) {
 
   const refreshStatus = async () => {
     if (!statusBanner) return;
+    if (staticMode) {
+      const snap = aiProvider?.getState?.();
+      if (snap?.status === "ready") {
+        statusBanner.textContent = `Active (${snap.activeMode}): ${snap.modelLabel}`;
+        statusBanner.dataset.state = "ok";
+      } else {
+        statusBanner.textContent = "Static playground mode — click Load AI for Browser WebGPU or a custom local endpoint.";
+        statusBanner.dataset.state = "";
+      }
+      if (localAiBox && typeof onOpenAILoader === "function") {
+        localAiBox.hidden = false;
+        if (localAiState) {
+          localAiState.textContent = snap?.status === "ready" ? snap.activeMode : "idle";
+          localAiState.dataset.state = snap?.status === "ready" ? "ready" : "stopped";
+        }
+        if (localAiDetail) {
+          localAiDetail.textContent = snap?.status === "ready"
+            ? `Running ${snap.modelLabel}. Open Load AI to switch mode or unload.`
+            : "Open Load AI to run SpaceLang 4B in your browser via WebGPU or connect a custom local endpoint.";
+        }
+        if (localAiProgressWrap) localAiProgressWrap.hidden = true;
+        if (localAiActions) localAiActions.hidden = false;
+        if (localAiProvision) {
+          localAiProvision.hidden = false;
+          localAiProvision.disabled = false;
+          localAiProvision.textContent = "Load AI";
+        }
+        if (localAiCancel) localAiCancel.hidden = true;
+        if (localAiStart) localAiStart.hidden = true;
+        if (localAiStop) localAiStop.hidden = true;
+        if (localAiSetup) localAiSetup.hidden = true;
+      } else {
+        renderLocalAi(null);
+      }
+      if (testButton) testButton.hidden = true;
+      return;
+    }
+    if (testButton) testButton.hidden = false;
     statusBanner.textContent = "Checking active configuration\u2026";
     statusBanner.dataset.state = "";
     const info = await fetchLlmStatus(llmHeaders(read()));
@@ -380,6 +435,12 @@ export function initLLMSettings({ dialog, openers = [] }) {
 
   save?.addEventListener("click", () => {
     saveLLMSettings(read());
+    if (aiProvider && (browserHfRepo || browserHfFile)) {
+      const patch = {};
+      if (browserHfRepo && browserHfRepo.value.trim()) patch.hfRepo = browserHfRepo.value.trim();
+      if (browserHfFile && browserHfFile.value.trim()) patch.hfFile = browserHfFile.value.trim();
+      if (Object.keys(patch).length) aiProvider.updatePrefs(patch);
+    }
     dialog.close?.();
   });
 
@@ -387,6 +448,13 @@ export function initLLMSettings({ dialog, openers = [] }) {
   window.addEventListener("pagehide", abortLocalAiPoll);
 
   localAiProvision?.addEventListener("click", async () => {
+    if (typeof onOpenAILoader === "function") {
+      abortLocalAiPoll();
+      if (dialog.open) dialog.close?.();
+      else dialog.removeAttribute("open");
+      onOpenAILoader();
+      return;
+    }
     abortLocalAiPoll();
     const controller = new AbortController();
     localAiPollController = controller;

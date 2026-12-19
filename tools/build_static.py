@@ -9,12 +9,15 @@ import json
 from pathlib import Path
 import re
 import shutil
+import sys
 import tarfile
 import tempfile
 from urllib.request import urlretrieve
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 PACKAGE = ROOT / "spacelang"
 STATIC = PACKAGE / "opt_sp" / "static"
 PYODIDE_VERSION = "0.26.2"
@@ -98,8 +101,12 @@ def _check() -> int:
         STATIC / "css" / "studio.css",
         STATIC / "css" / "home.css",
         STATIC / "css" / "doc.css",
+        STATIC / "js" / "ai-loader-ui.js",
+        STATIC / "js" / "ai-prompts.js",
+        STATIC / "js" / "ai-provider.js",
         STATIC / "js" / "app.js",
         STATIC / "js" / "ascii-scene.js",
+        STATIC / "js" / "browser-ai-engine.js",
         STATIC / "js" / "chat-panel.js",
         STATIC / "js" / "docs.js",
         STATIC / "js" / "download.js",
@@ -112,6 +119,7 @@ def _check() -> int:
         STATIC / "js" / "llm-settings.js",
         STATIC / "js" / "pyodide-loader.js",
         STATIC / "js" / "pyodide-worker.js",
+        STATIC / "js" / "runtime-env.js",
         STATIC / "js" / "scene-christmas-tree.js",
         STATIC / "js" / "scene-token-rain.js",
         STATIC / "js" / "visualizer.js",
@@ -121,12 +129,14 @@ def _check() -> int:
         STATIC / "js" / "trace-panel.js",
         STATIC / "js" / "wasm-worker.js",
         STATIC / "js" / "workspace.js",
+        STATIC / "partials" / "ai-loader.html",
         STATIC / "partials" / "app-header.html",
         STATIC / "partials" / "chat-panel.html",
         STATIC / "partials" / "llm-settings.html",
         STATIC / "partials" / "settings-menu.html",
         STATIC / "partials" / "state-panels.html",
         STATIC / "partials" / "step-controls.html",
+        STATIC / "ai-prompts.json",
         STATIC / "documentation.md",
         STATIC / "spacelang_pkg" / "manifest.json",
         *(STATIC / "pyodide" / name for name in PYODIDE_FILES),
@@ -142,6 +152,16 @@ def _check() -> int:
         print(
             "Stale: spacelang/opt_sp/static/documentation.md no longer matches "
             "documentation.md; rerun tools/build_static.py."
+        )
+        return 1
+    from spacelang.opt_sp._pages import export_ai_prompts_json_bytes
+
+    expected_prompts = export_ai_prompts_json_bytes()
+    copied_prompts = STATIC / "ai-prompts.json"
+    if copied_prompts.read_bytes() != expected_prompts:
+        print(
+            "Stale: spacelang/opt_sp/static/ai-prompts.json no longer matches "
+            "spacelang/opt_sp/llm_proxy.py; rerun tools/build_static.py."
         )
         return 1
     for name, expected_hash in PYODIDE_SHA256.items():
@@ -344,6 +364,14 @@ def _copy_documentation() -> None:
     shutil.copyfile(source, STATIC / "documentation.md")
 
 
+def _write_ai_prompts_json() -> None:
+    """Export authoritative LLM prompt & Core IR metadata for Browser AI."""
+    from spacelang.opt_sp._pages import export_ai_prompts_json_bytes
+
+    STATIC.mkdir(parents=True, exist_ok=True)
+    (STATIC / "ai-prompts.json").write_bytes(export_ai_prompts_json_bytes())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="only verify built static assets")
@@ -360,6 +388,7 @@ def main() -> int:
         _copy_pyodide_distribution()
     _copy_spacelang_modules()
     _copy_documentation()
+    _write_ai_prompts_json()
     total_size = sum(path.stat().st_size for path in STATIC.rglob("*") if path.is_file())
     file_count = sum(1 for path in STATIC.rglob("*") if path.is_file())
     print(f"Prepared {file_count} files ({total_size / (1024 * 1024):.1f} MiB).")

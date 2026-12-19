@@ -12,7 +12,7 @@
       <span id="llm-local-ai-progress-meta" class="llm-local-ai-progress-meta"></span>
     </div>
     <div id="llm-local-ai-actions" class="llm-local-ai-actions" hidden>
-      <button id="llm-local-ai-provision" type="button" class="llm-local-ai-primary" hidden>One-Click Setup Local 4B AI</button>
+      <button id="llm-local-ai-provision" type="button" class="llm-local-ai-primary" hidden>Load AI</button>
       <button id="llm-local-ai-cancel" type="button" hidden>Cancel setup</button>
       <button id="llm-local-ai-start" type="button">Start local AI</button>
       <button id="llm-local-ai-stop" type="button" hidden>Stop local AI</button>
@@ -61,6 +61,18 @@
       Disable hidden reasoning (<code>chat_template_kwargs</code>; auto-falls back if rejected)
     </label>
   </fieldset>
+  <fieldset class="llm-modes">
+    <legend>Browser AI model (WebGPU GGUF)</legend>
+    <label class="llm-field">
+      <span>HF repo</span>
+      <input id="llm-browser-hf-repo" type="text" spellcheck="false" placeholder="dawenwenL/spacelang-qwen3.5-4b-gguf">
+    </label>
+    <label class="llm-field">
+      <span>GGUF file</span>
+      <input id="llm-browser-hf-file" type="text" spellcheck="false" placeholder="SpaceLang-Qwen3.5-4B.Q4_K_M.gguf">
+    </label>
+    <p class="llm-hint">Used by Browser AI (<code>@wllama/wllama</code> WebGPU). Swap to a new repo or subfolder path (e.g. <code>run03/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf</code>) without changing code.</p>
+  </fieldset>
   <p id="llm-test-result" class="llm-test-result" role="status" hidden></p>
   <p class="llm-hint">API keys stay in <code>sessionStorage</code> for this tab only (never saved to <code>localStorage</code>), but remain readable by scripts on this page. Use only for local work.</p>
   <form method="dialog" class="llm-actions">
@@ -70,3 +82,4 @@
     <button value="close">Close</button>
   </form>
 </dialog>
+<!-- #include partials/ai-loader.html -->

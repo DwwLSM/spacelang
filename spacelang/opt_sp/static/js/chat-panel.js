@@ -12,15 +12,16 @@
  */
 
 import { writeHandout } from "./handout.js";
+import { getAIProvider } from "./ai-provider.js";
 import { describeError } from "./llm-bridge.js";
-import { llmHeaders } from "./llm-settings.js";
+import { pageHref } from "./runtime-env.js";
 
 const HISTORY_LIMIT = 40;
 const SEND_HISTORY = 12;
 
 const FENCE = /```([^\n]*)\n?([\s\S]*?)```/g;
 const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g;
-const SAFE_HREF = /^(?:\/(?:docs|editor|studio|visualizer|visualize|tutorial)(?:[?#][^\s)]*)?|https?:\/\/[^\s)]+)$/i;
+const SAFE_HREF = /^(?:(?:\.\/|\/)(?:docs|editor|studio|visualizer|visualize|tutorial)(?:\.html)?(?:[?#][^\s)]*)?|https?:\/\/[^\s)]+)$/i;
 
 function appendInline(target, text) {
   if (!text) return;
@@ -220,7 +221,7 @@ function renderRich(target, text, { onApplyCode = null } = {}) {
             applyBtn.textContent = "Open in Editor";
             applyBtn.addEventListener("click", () => {
               writeHandout(mode, body, "editor");
-              location.href = "/editor";
+              location.href = pageHref("editor");
             });
           }
           actions.append(applyBtn);
@@ -295,8 +296,11 @@ export function initChatPanel({
   drawer = false,
   getContext = null,
   onApplyCode = null,
+  aiProvider = null,
+  onOpenAILoader = null,
 }) {
   if (!root) return null;
+  const provider = aiProvider ?? getAIProvider();
   const log = root.querySelector('[data-role="log"]');
   const form = root.querySelector('[data-role="form"]');
   const input = root.querySelector('[data-role="input"]');
@@ -398,43 +402,26 @@ export function initChatPanel({
     persist();
   }
 
-  function appendError(text) {
+  function appendError(text, { showLoadAI = false } = {}) {
     // Render errors in the DOM without storing them in `messages` or
     // `localStorage`, so a transient failure never bricks subsequent turns.
     const node = messageNode({ role: "error", content: text });
+    if (showLoadAI && typeof onOpenAILoader === "function") {
+      const wrap = document.createElement("div");
+      wrap.className = "chat-error-actions";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Open Load AI";
+      btn.addEventListener("click", () => onOpenAILoader());
+      wrap.append(btn);
+      node.append(wrap);
+    }
     if (log?.querySelector(".chat-empty")) {
       log.replaceChildren(node);
     } else {
       log?.append(node);
     }
     scrollToEnd();
-  }
-
-  async function askLegacy(requestBody, signal, runGen) {
-    const response = await fetch("api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...llmHeaders() },
-      body: JSON.stringify(requestBody),
-      signal,
-    });
-    const raw = await response.text();
-    if (runGen !== generation) return;
-    let payload;
-    try {
-      payload = JSON.parse(raw);
-    } catch {
-      throw new Error(
-        response.status === 404 || response.status === 405
-          ? "The running server does not serve this endpoint. Restart the OPT_SP server."
-          : `The server answered ${response.status} with a page instead of JSON.`,
-      );
-    }
-    if (!response.ok || payload.ok === false) {
-      throw new Error(formatErrorPayload(response.status, payload));
-    }
-    if (runGen !== generation) return;
-    append(payload.reply);
-    setStatus(payload.truncated ? "The answer was cut off at the token limit." : "", payload.truncated ? "warn" : "");
   }
 
   async function ask(text) {
@@ -447,55 +434,8 @@ export function initChatPanel({
 
     let streamNode = null;
     let streamedText = "";
-    try {
-      const requestBody = { page, messages: apiMessages().slice(-SEND_HISTORY) };
-      if (typeof getContext === "function" && (!includeContext || includeContext.checked)) {
-        const ctx = getContext();
-        if (ctx && typeof ctx === "object" && Object.keys(ctx).length > 0) {
-          requestBody.context = ctx;
-        }
-      }
-
-      const response = await fetch("api/chat-stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...llmHeaders() },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal,
-      });
-
-      // Check !response.ok BEFORE reading SSE: only 404/405 falls back to /api/chat.
-      if (!response.ok) {
-        if (response.status === 404 || response.status === 405) {
-          await askLegacy(requestBody, controller.signal, runGen);
-          return;
-        }
-        const raw = await response.text();
-        let payload = null;
-        try {
-          payload = JSON.parse(raw);
-        } catch {
-          payload = null;
-        }
-        throw new Error(
-          payload
-            ? formatErrorPayload(response.status, payload)
-            : `The server answered ${response.status} with a page instead of JSON.`,
-        );
-      }
-
-      const contentType = (response.headers.get("Content-Type") || "").toLowerCase();
-      if (!contentType.includes("text/event-stream") || !response.body) {
-        const payload = await response.json();
-        if (runGen !== generation) return;
-        if (payload.ok === false) throw new Error(formatErrorPayload(response.status, payload));
-        append(payload.reply);
-        setStatus(payload.truncated ? "The answer was cut off at the token limit." : "", payload.truncated ? "warn" : "");
-        return;
-      }
-
-      if (runGen !== generation) return;
-      // Create a temporary streaming bubble; commit to `messages` only once we
-      // have non-empty content or a final `done` frame.
+    const ensureStreamNode = () => {
+      if (streamNode) return streamNode;
       streamNode = document.createElement("div");
       streamNode.className = "chat-message chat-message--assistant";
       if (log?.querySelector(".chat-empty")) {
@@ -503,97 +443,69 @@ export function initChatPanel({
       } else {
         log?.append(streamNode);
       }
+      return streamNode;
+    };
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      let finalPayload = null;
-      let streamDone = false;
-      let streamError = null;
-
-      const processBlock = (block) => {
-        if (runGen !== generation) return;
-        let eventName = "message";
-        const dataLines = [];
-        for (const line of block.split("\n")) {
-          if (line.startsWith("event:")) {
-            eventName = line.slice(6).trim();
-          } else if (line.startsWith("data:")) {
-            dataLines.push(line.slice(5).trimStart());
-          }
-        }
-        if (!dataLines.length) return;
-        let parsed = null;
-        try {
-          parsed = JSON.parse(dataLines.join("\n"));
-        } catch {
-          return;
-        }
-        if (eventName === "delta" && typeof parsed?.text === "string") {
-          streamedText += parsed.text;
-          streamNode.textContent = streamedText;
-          scrollToEnd();
-        } else if (eventName === "done") {
-          finalPayload = parsed;
-          streamDone = true;
-        } else if (eventName === "error") {
-          streamError = new Error(formatErrorPayload(502, parsed));
-        }
-      };
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (runGen !== generation) {
-          await reader.cancel();
-          streamNode?.remove();
-          return;
-        }
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-        let boundary = buffer.indexOf("\n\n");
-        while (boundary !== -1) {
-          const block = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          if (block.trim()) processBlock(block);
-          boundary = buffer.indexOf("\n\n");
-        }
-        if (streamError) {
-          await reader.cancel();
-          throw streamError;
+    try {
+      let context = null;
+      if (typeof getContext === "function" && (!includeContext || includeContext.checked)) {
+        const ctx = getContext();
+        if (ctx && typeof ctx === "object" && Object.keys(ctx).length > 0) {
+          context = ctx;
         }
       }
+
+      const result = await provider.streamChat({
+        page,
+        messages: apiMessages().slice(-SEND_HISTORY),
+        context,
+        signal: controller.signal,
+        onDelta: (_delta, fullText) => {
+          if (runGen !== generation) return;
+          streamedText = fullText;
+          ensureStreamNode().textContent = streamedText;
+          scrollToEnd();
+        },
+      });
+
       if (runGen !== generation) {
         streamNode?.remove();
         return;
       }
-      if (buffer.trim()) processBlock(buffer);
-      if (streamError) throw streamError;
 
-      if (streamDone && finalPayload) {
-        const finalText = finalPayload.reply?.content || streamedText;
-        if (finalText.trim()) {
-          renderRich(streamNode, finalText, { onApplyCode });
-          messages = [...messages, { role: "assistant", content: finalText }].slice(-HISTORY_LIMIT);
+      if (result.aborted) {
+        if (streamNode && streamedText.trim()) {
+          renderRich(streamNode, streamedText, { onApplyCode });
+          messages = [...messages, { role: "assistant", content: streamedText }].slice(-HISTORY_LIMIT);
           persist();
-          scrollToEnd();
-          if (finalPayload.truncated) {
-            setStatus("The answer was cut off at the token limit.", "warn");
-          } else {
-            setStatus("");
-          }
         } else {
-          streamNode.remove();
-          setStatus("");
+          streamNode?.remove();
         }
-      } else if (streamedText.trim()) {
-        renderRich(streamNode, streamedText, { onApplyCode });
+        setStatus("Stopped.");
+        return;
+      }
+
+      const finalText = result.text || streamedText;
+      if (result.interrupted && finalText.trim()) {
+        const node = ensureStreamNode();
+        renderRich(node, finalText, { onApplyCode });
         const warning = document.createElement("p");
         warning.className = "chat-note";
         warning.textContent = "Connection interrupted before the answer finished; this reply was not saved.";
-        streamNode.append(warning);
+        node.append(warning);
         setStatus("The answer was interrupted and not saved.", "warn");
+      } else if (finalText.trim()) {
+        const node = ensureStreamNode();
+        renderRich(node, finalText, { onApplyCode });
+        messages = [...messages, { role: "assistant", content: finalText }].slice(-HISTORY_LIMIT);
+        persist();
+        scrollToEnd();
+        setStatus(
+          result.truncated ? "The answer was cut off at the token limit." : "",
+          result.truncated ? "warn" : "",
+        );
       } else {
-        streamNode.remove();
+        streamNode?.remove();
         setStatus("");
       }
     } catch (error) {
@@ -612,8 +524,9 @@ export function initChatPanel({
         setStatus("Stopped.");
       } else {
         if (streamNode && !streamedText.trim()) streamNode.remove();
-        const errText = error.message || String(error);
-        appendError(errText);
+        const errText = error?.message || String(error);
+        const showLoadAI = error?.code === "browser_ai_not_loaded" || error?.code === "no_key";
+        appendError(errText, { showLoadAI });
         setStatus("");
       }
     } finally {

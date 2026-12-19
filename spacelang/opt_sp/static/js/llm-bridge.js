@@ -30,6 +30,11 @@ const ERRORS = {
   unsupported_platform: "Automatic llama-server download is unavailable on this platform.",
   integrity_error: "Downloaded file failed integrity verification.",
   archive_error: "Downloaded llama-server archive could not be extracted safely.",
+  browser_ai_not_loaded: "Browser AI is not loaded yet. Click Load AI in the header to initialize it.",
+  browser_ai_failed: "Browser AI failed.",
+  browser_ai_oom: "Browser GPU/RAM memory limit reached for the 4B model.",
+  webgpu_unavailable: "WebGPU is unavailable on this browser/device.",
+  custom_endpoint_error: "Could not reach the custom local AI endpoint.",
 };
 
 function formatCounterexample(cx) {
@@ -91,7 +96,12 @@ export function describeError(result) {
       || result.error === "unsupported_platform"
       || result.error === "integrity_error"
       || result.error === "archive_error"
-      || result.error === "network_error")
+      || result.error === "network_error"
+      || result.error === "browser_ai_not_loaded"
+      || result.error === "browser_ai_failed"
+      || result.error === "browser_ai_oom"
+      || result.error === "webgpu_unavailable"
+      || result.error === "custom_endpoint_error")
     && result.message
   ) {
     return `${base} (${result.message})`;
