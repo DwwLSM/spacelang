@@ -2456,6 +2456,9 @@ def test_followup_detect_runtime_environment_and_workspace_alignment(
     colab_no_drive = common.detect_runtime_environment(cwd=repo, env=colab_no_drive_env)
     assert colab_no_drive["kind"] == "colab" and colab_no_drive["drive_mounted"] is False
     assert Path(colab_no_drive["work_root"]) == repo / "training" / "runs"
+    assert Path(colab_no_drive["clone_dir"]) == repo
+    assert "/content" not in str(colab_no_drive["work_root"]).replace("\\", "/")
+    assert "/content" not in str(colab_no_drive["repo_root"]).replace("\\", "/")
     assert "/content" not in json.dumps(colab_no_drive)
 
     # Colab with Drive mounted -> Drive-persisted workspace.

@@ -1031,6 +1031,7 @@ def detect_runtime_environment(
     else:
         clone_target = base / "spacelang"
     repo_root = existing if existing is not None else clone_target
+    resolved_target = repo_root
 
     override = str(env_map.get("SPACELANG_WORK_ROOT") or "").strip()
     drive_mounted = False
@@ -1073,14 +1074,14 @@ def detect_runtime_environment(
         "needs_clone": existing is None,
         "clone_needed": existing is None,
         "should_clone": existing is None,
-        "clone_dir": str(clone_target),
-        "clone_target": str(clone_target),
-        "target_repo_dir": str(clone_target),
+        "clone_dir": str(resolved_target),
+        "clone_target": str(resolved_target),
+        "target_repo_dir": str(resolved_target),
         "work_root": str(work_root),
         "workspace_root": str(work_root),
         "work_root_source": source,
         "drive_mounted": drive_mounted,
-        "colab_drive_root": str(drive_root) if (kind == "colab" and drive_root is not None) else None,
+        "colab_drive_root": str(drive_root) if (kind == "colab" and drive_mounted and drive_root is not None) else None,
     }
 
 
