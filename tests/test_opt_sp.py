@@ -766,7 +766,7 @@ def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkey
     shutil.copytree(
         STATIC_ROOT,
         fake_static,
-        ignore=shutil.ignore_patterns("pyodide", "spacelang_pkg", "documentation.md"),
+        ignore=shutil.ignore_patterns("pyodide", "spacelang_pkg", "documentation.md", "ai-prompts.json"),
     )
     pyodide_dir = fake_static / "pyodide"
     pyodide_dir.mkdir(parents=True)
@@ -787,6 +787,7 @@ def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkey
 
     mod._copy_spacelang_modules()
     mod._copy_documentation()
+    mod._write_ai_prompts_json()
     assert mod._check() == 0
 
     for excluded in mod.PYODIDE_EXCLUDED_MODULES:
@@ -808,6 +809,14 @@ def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkey
     ir_copy.write_bytes(original + b"\n# tampered\n")
     assert mod._check() == 1
     ir_copy.write_bytes(original)
+    assert mod._check() == 0
+
+    # Tampering with ai-prompts.json causes _check() staleness check to fail.
+    prompts_copy = fake_static / "ai-prompts.json"
+    orig_prompts = prompts_copy.read_bytes()
+    prompts_copy.write_bytes(b"{}\n")
+    assert mod._check() == 1
+    prompts_copy.write_bytes(orig_prompts)
     assert mod._check() == 0
 
     # Tampering with a Pyodide asset causes _check() SHA-256 check to fail.

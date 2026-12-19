@@ -41,7 +41,7 @@ def test_build_pages_creates_portable_subpath_safe_bundle_and_cname(tmp_path):
         hf_repo="dawenwenL/spacelang-qwen3.5-4b-gguf",
         hf_file="run03/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf",
         require_wasm=has_wasm,
-        sync_static=True,
+        sync_static=False,
         skip_pyodide_download=True,
     )
     assert build_pages.check_pages(
@@ -101,7 +101,7 @@ def test_static_pages_serve_cleanly_under_github_pages_subpath(tmp_path):
     build_pages.build_pages(
         site_dir,
         require_wasm=has_wasm,
-        sync_static=True,
+        sync_static=False,
         skip_pyodide_download=True,
     )
 

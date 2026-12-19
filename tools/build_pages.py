@@ -105,6 +105,14 @@ def build_pages(
         if src.is_file():
             shutil.copyfile(src, out / filename)
 
+    # When running with sync_static=False (e.g. isolated unit tests), populate
+    # generated pure-Python / Markdown / prompt assets directly in `out` so we
+    # never mutate `spacelang/opt_sp/static/` in the working tree.
+    if not sync_static:
+        build_static._copy_spacelang_modules(out)
+        build_static._copy_documentation(out)
+        build_static._write_ai_prompts_json(out)
+
     runtime_cfg = _pages.default_runtime_config(
         runtime_mode="static",
         hf_repo=hf_repo,

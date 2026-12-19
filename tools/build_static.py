@@ -312,8 +312,9 @@ def _copy_pyodide_distribution() -> None:
             shutil.copyfile(staged_dir / filename, destination / filename)
 
 
-def _copy_spacelang_modules() -> None:
-    destination = STATIC / "spacelang_pkg" / "spacelang"
+def _copy_spacelang_modules(dest_root: Path | None = None) -> None:
+    root = STATIC if dest_root is None else dest_root
+    destination = root / "spacelang_pkg" / "spacelang"
     if destination.is_dir():
         shutil.rmtree(destination)
     destination.mkdir(parents=True, exist_ok=True)
@@ -347,11 +348,11 @@ def _copy_spacelang_modules() -> None:
                 "url": f"spacelang_pkg/{relative}",
                 "sha256": _sha256_bytes(raw),
             })
-    manifest_path = STATIC / "spacelang_pkg" / "manifest.json"
+    manifest_path = root / "spacelang_pkg" / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def _copy_documentation() -> None:
+def _copy_documentation(dest_root: Path | None = None) -> None:
     """Ship the Markdown that /docs renders inside the package tree.
 
     A wheel contains only ``spacelang/``, so the document kept at the
@@ -360,16 +361,18 @@ def _copy_documentation() -> None:
     source = ROOT / "documentation.md"
     if not source.is_file():
         raise FileNotFoundError(f"Missing documentation source: {source}")
-    STATIC.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, STATIC / "documentation.md")
+    root = STATIC if dest_root is None else dest_root
+    root.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, root / "documentation.md")
 
 
-def _write_ai_prompts_json() -> None:
+def _write_ai_prompts_json(dest_root: Path | None = None) -> None:
     """Export authoritative LLM prompt & Core IR metadata for Browser AI."""
     from spacelang.opt_sp._pages import export_ai_prompts_json_bytes
 
-    STATIC.mkdir(parents=True, exist_ok=True)
-    (STATIC / "ai-prompts.json").write_bytes(export_ai_prompts_json_bytes())
+    root = STATIC if dest_root is None else dest_root
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "ai-prompts.json").write_bytes(export_ai_prompts_json_bytes())
 
 
 def main() -> int:
