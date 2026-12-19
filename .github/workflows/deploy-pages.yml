@@ -1,0 +1,116 @@
+name: Deploy SpaceLang Playground (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "spacelang/**"
+      - "csrc/**"
+      - "native/**"
+      - "wasm/**"
+      - "documentation.md"
+      - "tools/build_wasm.py"
+      - "tools/build_static.py"
+      - "tools/build_pages.py"
+      - ".github/workflows/deploy-pages.yml"
+  workflow_dispatch:
+    inputs:
+      cname:
+        description: Optional custom domain (overrides vars.PAGES_CNAME)
+        required: false
+        default: ""
+      ai_hf_repo:
+        description: Optional Browser AI Hugging Face repo override
+        required: false
+        default: ""
+      ai_hf_file:
+        description: Optional Browser AI GGUF filename override
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build static Wasm + OPT_SP Pages bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+
+      - name: Build and smoke-test SpaceLang Wasm VM
+        run: |
+          python tools/build_wasm.py
+          python tools/build_wasm.py --check --strict-sources
+          node tests/wasm_smoke.mjs
+
+      - name: Prepare and verify static runtime assets (Pyodide + spacelang_pkg + ai-prompts)
+        run: |
+          python tools/build_static.py
+          python tools/build_static.py --check
+
+      - name: Build and verify GitHub Pages static playground
+        env:
+          INPUT_CNAME: ${{ inputs.cname }}
+          VAR_CNAME: ${{ vars.PAGES_CNAME }}
+          INPUT_HF_REPO: ${{ inputs.ai_hf_repo }}
+          INPUT_HF_FILE: ${{ inputs.ai_hf_file }}
+        run: |
+          CNAME_VAL="${INPUT_CNAME:-$VAR_CNAME}"
+          ARGS=(--output _site --skip-pyodide-download)
+          if [ -n "$CNAME_VAL" ]; then
+            ARGS+=(--cname "$CNAME_VAL")
+          fi
+          if [ -n "$INPUT_HF_REPO" ]; then
+            ARGS+=(--ai-hf-repo "$INPUT_HF_REPO")
+          fi
+          if [ -n "$INPUT_HF_FILE" ]; then
+            ARGS+=(--ai-hf-file "$INPUT_HF_FILE")
+          fi
+          python tools/build_pages.py "${ARGS[@]}"
+          python tools/build_pages.py --check --output _site
+
+      - name: Syntax-check and unit-test frontend JS
+        run: |
+          for file in spacelang/opt_sp/static/js/*.js; do node --check "$file"; done
+          node --test tests/js/opt_sp/*.test.mjs
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: [build]
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
