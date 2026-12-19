@@ -49,6 +49,7 @@ from training.common import (  # noqa: E402
     has_think_leak,
     iter_jsonl,
     read_host_memory_gb,
+    resolve_load_in_4bit,
     resolve_qwen35_language_target_modules,
     unwrap_text_tokenizer,
     write_json_atomic,
@@ -143,6 +144,10 @@ def load_resume_preserved_config(
         preserved["mask_prior_assistant_turns"] = bool(hp["mask_prior_assistant_turns"])
     if isinstance(hp.get("drop_truncated_target"), bool):
         preserved["drop_truncated_target"] = bool(hp["drop_truncated_target"])
+    if isinstance(hp.get("load_in_4bit"), bool):
+        preserved["load_in_4bit"] = bool(hp["load_in_4bit"])
+    elif isinstance(saved.get("load_in_4bit"), bool):
+        preserved["load_in_4bit"] = bool(saved["load_in_4bit"])
     return preserved
 
 
@@ -1924,6 +1929,7 @@ def _build_sft_config(
     has_val: bool,
     seed: int,
     eval_steps: int | None = 0,
+    report_to: str = "none",
 ) -> Any:
     """Construct `trl.SFTConfig` safely across TRL 0.16–0.25+ parameter renames."""
     sig = inspect.signature(SFTConfig.__init__)
@@ -1944,7 +1950,7 @@ def _build_sft_config(
         "save_steps": save_steps,
         "save_total_limit": save_total_limit,
         "seed": seed,
-        "report_to": "none",
+        "report_to": report_to,
         # Pre-packed/pre-tokenized datasets already hold final input_ids & labels.
         "packing": False,
         "dataloader_num_workers": sys_res.dataloader_num_workers,
@@ -2003,7 +2009,7 @@ def _build_sft_config(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="SpaceLang Qwen3.5-4B BF16 LoRA SFT Trainer")
+    parser = argparse.ArgumentParser(description="SpaceLang Qwen3.5-4B BF16/4-bit QLoRA SFT Trainer")
     parser.add_argument("--train-file", type=Path, default=Path("training/data/dataset_v1/train.jsonl"))
     parser.add_argument("--val-file", type=Path, default=Path("training/data/dataset_v1/val.jsonl"))
     parser.add_argument("--model", default=DEFAULT_BASE_MODEL)
@@ -2011,7 +2017,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--gpu-profile",
         default="auto",
-        choices=("auto", "l4", "a100", "a100-40", "a100-80", "g4", "g4-96", "cpu"),
+        choices=(
+            "auto",
+            "l4",
+            "l4-24gb",
+            "a100",
+            "a100-40",
+            "a100-40gb",
+            "a100-80",
+            "a100-80gb",
+            "g4",
+            "g4-96",
+            "g4-96gb",
+            "t4",
+            "t4-16gb",
+            "rtx4060",
+            "rtx4060-8gb",
+            "8gb",
+            "cpu",
+        ),
+    )
+    parser.add_argument(
+        "--load-in-4bit",
+        default="auto",
+        choices=("auto", "true", "false"),
+        help="4-bit QLoRA base quantization: auto = active GPU profile (t4-16gb / rtx4060-8gb -> True)",
+    )
+    parser.add_argument(
+        "--report-to",
+        default="none",
+        choices=("none", "wandb", "tensorboard"),
+        help="Optional external tracker pass-through (default: none)",
     )
     parser.add_argument("--max-seq-length", type=int, default=0, help="0 = auto from GPU profile (4096 L4 / 8192 A100/G4)")
     parser.add_argument("--batch-size", type=int, default=0, help="0 = auto/VRAM-probed at constant effective_batch_size")
@@ -2103,6 +2139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     eff_total_bs = int(preserved.get("effective_batch_size") or default_eff_bs)
     eff_r = args.lora_r or profile.lora_r
     eff_alpha = args.lora_alpha or profile.lora_alpha
+    eff_load_in_4bit = resolve_load_in_4bit(preserved.get("load_in_4bit", args.load_in_4bit), profile)
     mask_prior = bool(preserved.get("mask_prior_assistant_turns", args.mask_prior_assistant_turns))
     drop_truncated_target = bool(preserved.get("drop_truncated_target", args.drop_truncated_target))
     eff_eval_steps = resolve_eval_steps(args.eval_steps, save_steps=args.save_steps)
@@ -2155,10 +2192,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         else ("fallback" if pretok_check["configured"] else "disabled")
     )
     plan: dict[str, Any] = {
-        "mode": "sft_bf16_lora",
+        "mode": "sft_qlora_4bit" if eff_load_in_4bit else "sft_bf16_lora",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "model": args.model,
-        "load_in_4bit": False,
+        "load_in_4bit": eff_load_in_4bit,
+        "report_to": args.report_to,
         "enable_thinking": False,
         "language_backbone_only_lora": True,
         "gpu_profile": profile.to_dict(),
@@ -2194,6 +2232,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "drop_truncated_target": drop_truncated_target,
             "lora_r": eff_r,
             "lora_alpha": eff_alpha,
+            "load_in_4bit": eff_load_in_4bit,
             "epochs": args.epochs,
             "max_steps": args.max_steps,
             "learning_rate": args.lr,
@@ -2246,12 +2285,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     from unsloth import FastLanguageModel  # type: ignore[import-not-found]
     from trl import SFTConfig, SFTTrainer  # type: ignore[import-not-found]
 
-    dtype = torch.bfloat16 if profile.bf16 else None
+    dtype = torch.bfloat16 if profile.bf16 else (torch.float16 if eff_load_in_4bit else None)
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=args.model,
         max_seq_length=eff_seq,
         dtype=dtype,
-        load_in_4bit=False,
+        load_in_4bit=eff_load_in_4bit,
     )
     tokenizer = unwrap_text_tokenizer(tokenizer)
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
@@ -2717,6 +2756,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         has_val=eval_ds_for_trainer is not None,
         seed=args.seed,
         eval_steps=eff_eval_steps,
+        report_to=args.report_to,
     )
 
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (tokenizer.eos_token_id or 0))
@@ -2772,6 +2812,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "global_step": int(getattr(train_result, "global_step", 0)),
         "training_loss": float(getattr(train_result, "training_loss", 0.0)),
         "target_modules": target_modules,
+        "load_in_4bit": eff_load_in_4bit,
         "assistant_only_loss": True,
         "mask_prior_assistant_turns": mask_prior,
         "packing": use_packing,

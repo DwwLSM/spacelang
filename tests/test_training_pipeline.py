@@ -7,7 +7,9 @@ Python 3.10-3.15 in standard SpaceLang CI.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+import random
 import sys
 import types
 from typing import Any, Mapping, Sequence
@@ -23,7 +25,9 @@ from training import (  # noqa: E402
     export_gguf,
     gen_qa,
     gen_synthetic,
+    monitor_server,
     pretokenize,
+    run03_deploy,
     train_grpo,
     train_sft,
     verifier,
@@ -1889,3 +1893,402 @@ def test_track_a_export_gguf_canonical_branding_and_finalize(
     assert payload["dry_run"] == "ok"
     assert payload["gguf_filename"] == "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
     assert any("SpaceLang-Qwen3.5-4B.Q4_K_M.gguf" in arg for arg in payload["llama_server_flags_preview"])
+
+
+def test_run03_qa_priority_and_4096_prompt_budget(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # 1. Within grounded QA rows, custom_qa (curated) and doc_qa (core ISA) always survive first;
+    #    leftover grounded slots are filled from Tier B context_qa_* and Tier C stays capped.
+    rows: list[dict[str, Any]] = []
+    rows += [{"id": f"custom_{i}", "task_type": "custom_qa"} for i in range(5)]
+    rows += [{"id": f"doc_{i}", "task_type": "doc_qa"} for i in range(10)]
+    rows += [{"id": f"ctx_{i}", "task_type": "context_qa_ops"} for i in range(60)]
+    rows += [{"id": f"chat_{i}", "task_type": "general_chat_replay"} for i in range(20)]
+    selected = build_dataset._select_spacelang_qa_rows(
+        rows, 40, max_chat_replay_share=0.15, rng=random.Random(7)
+    )
+    ids = {r["id"] for r in selected}
+    assert len(selected) == 40
+    assert all(f"custom_{i}" in ids for i in range(5))
+    assert all(f"doc_{i}" in ids for i in range(10))
+    assert any(r["task_type"] == "context_qa_ops" for r in selected)
+    replay_n = sum(1 for r in selected if r["task_type"] == "general_chat_replay")
+    assert replay_n / len(selected) <= 0.15 + 1e-9
+
+    tiny = build_dataset._select_spacelang_qa_rows(
+        rows, 7, max_chat_replay_share=0.0, rng=random.Random(1)
+    )
+    tiny_ids = {r["id"] for r in tiny}
+    assert len(tiny) == 7
+    assert {f"custom_{i}" for i in range(5)} <= tiny_ids
+    assert sum(1 for r in tiny if r["task_type"] == "doc_qa") == 2
+    assert not any(r["task_type"].startswith("context_qa") for r in tiny)
+
+    # 2. Generated QA prompts never use full_live and always stay inside the 4096-token budget.
+    for seed in range(120):
+        for tier in ("a", "b"):
+            style = gen_qa._pick_prompt_style(random.Random(seed), tier=tier)
+            assert style in ("system_only", "core_ref")
+    huge_ctx = {"mode": "spasm", "spasm": "x" * 5900}
+    downgraded_msgs, downgraded_style = gen_qa._build_budgeted_qa_messages(
+        "docs", "What does STACK do?", huge_ctx, prompt_style="core_ref"
+    )
+    assert downgraded_style == "system_only"
+    assert sum(len(m["content"]) for m in downgraded_msgs) <= gen_qa.MAX_QA_PROMPT_CHARS
+
+    qa_out = tmp_path / "spacelang_qa.jsonl"
+    rc = gen_qa.main(
+        ["--out", str(qa_out), "--dry-run", "--seed", "42", "--annotated-input-ratio", "0.0"]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    qa_rows = common.load_jsonl(qa_out)
+    assert qa_rows
+    styles = {str(r.get("prompt_style")) for r in qa_rows}
+    assert "full_live" not in styles and "core_ref" in styles
+    for row in qa_rows:
+        prompt_chars = sum(
+            len(str(m.get("content") or "")) for m in row["messages"] if m.get("role") != "assistant"
+        )
+        assert prompt_chars <= gen_qa.MAX_QA_PROMPT_CHARS
+
+
+def test_run03_t4_rtx4060_profiles_and_load_in_4bit_resolution(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    t4 = common.detect_gpu_profile(vram_gb_override=16.0, gpu_name_override="Tesla T4", bf16_override=False)
+    assert t4.name == "t4-16gb" and t4.bf16 is False and t4.load_in_4bit is True
+    assert t4.sft_max_seq_length == 4096 and t4.sft_batch_size == 1 and t4.sft_grad_accum == 16
+    assert (t4.lora_r, t4.lora_alpha, t4.rest_em_batch_size, t4.eval_batch_size) == (32, 64, 2, 2)
+    t4_auto = common.detect_gpu_profile(vram_gb_override=15.0, gpu_name_override="Tesla T4", bf16_override=False)
+    assert t4_auto.name == "t4-16gb"
+
+    rtx = common.detect_gpu_profile(
+        vram_gb_override=8.0, gpu_name_override="NVIDIA GeForce RTX 4060", bf16_override=True
+    )
+    assert rtx.name == "rtx4060-8gb" and rtx.bf16 is True and rtx.load_in_4bit is True
+    assert rtx.sft_max_seq_length == 1536 and rtx.sft_batch_size == 1 and rtx.sft_grad_accum == 16
+    assert (rtx.lora_r, rtx.lora_alpha, rtx.rest_em_batch_size, rtx.eval_batch_size) == (16, 32, 1, 1)
+    alias = common.detect_gpu_profile("8gb")
+    assert alias.name == "rtx4060-8gb" and alias.bf16 is True and alias.load_in_4bit is True
+    assert common.detect_gpu_profile("t4-16gb").name == "t4-16gb"
+    assert common.detect_gpu_profile("t4-16gb").bf16 is False
+
+    # >= 24 GB profiles stay BF16 LoRA (load_in_4bit=False).
+    l4 = common.detect_gpu_profile(vram_gb_override=24.0, gpu_name_override="L4", bf16_override=True)
+    assert l4.name == "l4-24gb" and l4.load_in_4bit is False and l4.bf16 is True
+    a100 = common.detect_gpu_profile(vram_gb_override=40.0, gpu_name_override="A100", bf16_override=True)
+    assert a100.name == "a100-40gb" and a100.load_in_4bit is False and a100.bf16 is True
+
+    assert common.resolve_load_in_4bit("auto", t4) is True
+    assert common.resolve_load_in_4bit("auto", l4) is False
+    assert common.resolve_load_in_4bit("true", l4) is True
+    assert common.resolve_load_in_4bit("false", t4) is False
+    assert common.resolve_load_in_4bit(True, l4) is True
+    with pytest.raises(ValueError):
+        common.resolve_load_in_4bit("maybe", t4)
+
+    # SFT dry-run honors profile + --load-in-4bit without importing torch.
+    rc = train_sft.main(["--dry-run", "--gpu-profile", "t4-16gb"])
+    assert rc == 0
+    plan_t4 = json.loads(capsys.readouterr().out)
+    assert plan_t4["gpu_profile"]["name"] == "t4-16gb"
+    assert plan_t4["load_in_4bit"] is True and plan_t4["mode"] == "sft_qlora_4bit"
+    assert plan_t4["effective_hparams"]["load_in_4bit"] is True
+
+    rc = train_sft.main(["--dry-run", "--gpu-profile", "rtx4060-8gb", "--load-in-4bit", "false"])
+    assert rc == 0
+    plan_rtx = json.loads(capsys.readouterr().out)
+    assert plan_rtx["gpu_profile"]["name"] == "rtx4060-8gb"
+    assert plan_rtx["load_in_4bit"] is False and plan_rtx["mode"] == "sft_bf16_lora"
+
+    # GRPO dry-run accepts the new profile + 4-bit flag.
+    rc = train_grpo.main(["--dry-run", "--gpu-profile", "t4-16gb"])
+    assert rc == 0
+    grpo_plan = json.loads(capsys.readouterr().out)
+    assert grpo_plan["gpu_profile"]["name"] == "t4-16gb" and grpo_plan["load_in_4bit"] is True
+
+    # Export merges both BF16-LoRA and 4-bit QLoRA adapters via 16-bit base weights.
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "unsloth/Qwen3.5-4B", "r": 32}),
+        encoding="utf-8",
+    )
+    merge_plan = export_gguf.resolve_export_merge_plan(adapter_dir)
+    assert merge_plan["is_lora_adapter"] is True
+    assert merge_plan["merge_load_in_4bit"] is False
+    assert merge_plan["merge_method"] == "merged_16bit"
+    assert "bf16_lora" in merge_plan["supports_training_precision"]
+    assert "qlora_4bit" in merge_plan["supports_training_precision"]
+
+
+def test_run03_deploy_dry_run_orchestration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    custom_dir = tmp_path / "custom_qa"
+    custom_dir.mkdir()
+    (custom_dir / "b.jsonl").write_text("{}\n", encoding="utf-8")
+    (custom_dir / "a.jsonl").write_text("{}\n", encoding="utf-8")
+    work = tmp_path / "run03"
+
+    rc = run03_deploy.main(
+        [
+            "--dry-run",
+            "--work-dir",
+            str(work),
+            "--gpu-profile",
+            "t4-16gb",
+            "--custom-qa-dir",
+            str(custom_dir),
+            "--monitor",
+            "--monitor-port",
+            "8765",
+            "--push-hf",
+            "dawenwenL/test-gguf",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["dry_run"] == "ok"
+    assert plan["selected_stages"] == ["dataprep", "pretokenize", "sft", "rest_em", "eval", "export"]
+    assert plan["mix"] == "38,24,18,14,6"
+    assert plan["max_chat_replay_share"] == 0.15
+    assert plan["sft_lr"] == pytest.approx(math.pi * ((1 + math.sqrt(5)) / 2) / 6 * 1e-4)
+    assert plan["sft_lr"] == pytest.approx(8.4720e-5, rel=1e-4)
+    assert plan["gpu_profile"] == "t4-16gb" and plan["load_in_4bit"] is True
+    assert plan["aot_schedule"] == "off"
+    assert plan["export_quant"] == "Q4_K_M"
+    assert plan["gguf_filename"] == "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
+    assert [Path(p).name for p in plan["custom_qa_files"]] == ["a.jsonl", "b.jsonl"]
+    assert not work.exists()
+
+    cmds = plan["commands"]
+    assert len(cmds["dataprep"]) == 5
+    build_cmd = cmds["dataprep"][-1]
+    build_joined = " ".join(build_cmd)
+    assert "build_dataset.py" in build_joined
+    assert build_cmd[build_cmd.index("--mix") + 1] == "38,24,18,14,6"
+    assert build_cmd[build_cmd.index("--max-chat-replay-share") + 1] == "0.15"
+    qa_inputs_idx = build_cmd.index("--qa-inputs")
+    out_dir_idx = build_cmd.index("--out-dir")
+    qa_inputs = build_cmd[qa_inputs_idx + 1 : out_dir_idx]
+    assert any(p.endswith("spacelang_qa.jsonl") for p in qa_inputs)
+    assert str(custom_dir / "a.jsonl") in qa_inputs and str(custom_dir / "b.jsonl") in qa_inputs
+
+    pretok_cmd = cmds["pretokenize"][0]
+    assert "pretokenize.py" in " ".join(pretok_cmd)
+    assert pretok_cmd[pretok_cmd.index("--max-seq-length") + 1] == "4096"
+
+    sft_cmd = cmds["sft"][0]
+    assert "--pretokenized-dir" in sft_cmd
+    assert float(sft_cmd[sft_cmd.index("--lr") + 1]) == pytest.approx(plan["sft_lr"])
+    assert sft_cmd[sft_cmd.index("--aot-schedule") + 1] == "off"
+    assert sft_cmd[sft_cmd.index("--load-in-4bit") + 1] == "auto"
+    assert sft_cmd[sft_cmd.index("--gpu-profile") + 1] == "t4-16gb"
+
+    rest_cmd = cmds["rest_em"][0]
+    assert rest_cmd[rest_cmd.index("--mode") + 1] == "rest-em"
+    assert "--resume-rollouts" in rest_cmd and "--run-sft" in rest_cmd
+    assert rest_cmd[rest_cmd.index("--load-in-4bit") + 1] == "auto"
+
+    assert len(cmds["eval"]) == 2
+    assert all("eval_gate.py" in " ".join(cmd) for cmd in cmds["eval"])
+
+    export_cmd = cmds["export"][0]
+    assert export_cmd[export_cmd.index("--quant") + 1] == "Q4_K_M"
+    assert export_cmd[export_cmd.index("--push-hf") + 1] == "dawenwenL/test-gguf"
+    assert "--require-blessed" in export_cmd
+
+    mon = plan["monitor"]
+    assert mon["local_url"] == "http://127.0.0.1:8765"
+    assert mon["ssh_tunnel_template"] == "ssh -L 8765:127.0.0.1:8765 <user>@<server>"
+    assert "ssh -L 8765:127.0.0.1:8765" in mon["ssh_tunnel"]
+
+    # L4 profile turns AOT grad-ckpt scheduling on and keeps BF16 LoRA (no 4-bit).
+    rc = run03_deploy.main(
+        ["--dry-run", "--stage", "sft", "--gpu-profile", "l4-24gb", "--work-dir", str(work)]
+    )
+    assert rc == 0
+    plan_l4 = json.loads(capsys.readouterr().out)
+    assert list(plan_l4["commands"]) == ["sft"]
+    assert plan_l4["aot_schedule"] == "on" and plan_l4["load_in_4bit"] is False
+    sft_l4 = plan_l4["commands"]["sft"][0]
+    assert sft_l4[sft_l4.index("--aot-schedule") + 1] == "on"
+
+    # Bootstrap plan reports dependency install + native extension build/fallback actions.
+    rc = run03_deploy.main(
+        [
+            "--dry-run",
+            "--stage",
+            "pretokenize",
+            "--bootstrap",
+            "--install-deps",
+            "--gpu-profile",
+            "t4-16gb",
+            "--work-dir",
+            str(work),
+        ]
+    )
+    assert rc == 0
+    plan_boot = json.loads(capsys.readouterr().out)
+    actions = {a["name"]: a for a in plan_boot["bootstrap"]["actions"]}
+    assert plan_boot["bootstrap"]["install_deps"] is True
+    assert actions["install_deps"]["status"] == "planned"
+    assert actions["build_spacelang_cpp"]["status"] in ("planned", "already_available", "fallback_python")
+    assert actions["build_near_dedup"]["status"] in ("planned", "fallback_python")
+
+
+def test_monitor_server_endpoints_fault_tolerant(tmp_path: Path) -> None:
+    from starlette.testclient import TestClient
+
+    run_dir = tmp_path / "run03"
+    (run_dir / "sft").mkdir(parents=True)
+    (run_dir / "logs").mkdir(parents=True)
+    (run_dir / "rest_em").mkdir(parents=True)
+    now = "2026-12-19T10:00:00+00:00"
+    common.write_json_atomic(
+        run_dir / "run_status.json",
+        {
+            "schema_version": 1,
+            "run_name": "run03",
+            "status": "running",
+            "current_stage": "sft",
+            "started_at": now,
+            "updated_at": now,
+            "hardware_profile": {"name": "t4-16gb", "bf16": False, "load_in_4bit": True, "vram_gb": 16.0},
+            "load_in_4bit": True,
+            "active_command": ["python", "training/train_sft.py"],
+            "active_pid": 1234,
+            "artifacts": {"gguf_path": str(run_dir / "export" / "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf")},
+            "eval_report_path": str(run_dir / "eval" / "eval_report.json"),
+        },
+    )
+    tel_lines = [
+        json.dumps(
+            {
+                "step": 10,
+                "loss": 2.0,
+                "learning_rate": 8e-5,
+                "grad_norm": 1.5,
+                "approx_tokens_per_sec": 1200.0,
+                "vram_alloc_gb": 9.5,
+                "vram_reserved_gb": 10.2,
+                "steps_per_sec": 0.5,
+            }
+        ),
+        "{partial corrupt json line",
+        json.dumps(
+            {
+                "step": 20,
+                "loss": 1.5,
+                "learning_rate": 7e-5,
+                "grad_norm": 1.1,
+                "approx_tokens_per_sec": 1300.0,
+                "vram_alloc_gb": 9.7,
+                "vram_reserved_gb": 10.4,
+                "steps_per_sec": 0.5,
+            }
+        ),
+    ]
+    (run_dir / "sft" / "telemetry.jsonl").write_text("\n".join(tel_lines), encoding="utf-8")
+    common.write_json_atomic(
+        run_dir / "sft" / "trainer_state.json",
+        {"global_step": 20, "max_steps": 100, "epoch": 0.4},
+    )
+    common.write_json_atomic(
+        run_dir / "sft" / "train_config.json",
+        {"load_in_4bit": True, "gpu_profile": {"name": "t4-16gb", "bf16": False}},
+    )
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir()
+    common.write_json_atomic(
+        eval_dir / "eval_report.json",
+        {
+            "stage": "bf16",
+            "verdict": "BLESSED",
+            "model": "unsloth/Qwen3.5-4B",
+            "adapter": "final_adapter",
+            "reasons": ["ok"],
+            "metrics": {
+                "spacelang_overall": 0.85,
+                "think_leak_rate": 0.0,
+                "slices": {
+                    "mirror_sync": {"passed": 9, "total": 10, "pass_rate": 0.9},
+                    "spacelang_codegen": {"pass_rate": 0.8},
+                    "error_repair": {"pass_rate": 0.75},
+                    "general_python_canary": {"pass_rate": 0.95},
+                    "spacelang_qa_canary": {"pass_rate": 0.9},
+                },
+            },
+        },
+    )
+    (run_dir / "rest_em" / "rest_em_round1_rollouts.jsonl").write_text(
+        '{"task_key": "a"}\n{"task_key": "b"}\n', encoding="utf-8"
+    )
+    common.write_json_atomic(
+        run_dir / "rest_em" / "rest_em_round1_stats.json",
+        {
+            "prompts_sampled": 4,
+            "prompts_solved": 2,
+            "solve_rate": 0.5,
+            "verified_winners": 3,
+            "anchor_rows_mixed": 1,
+            "oom_recoveries": 0,
+        },
+    )
+    (run_dir / "logs" / "sft.log").write_text("line one\nline two\n", encoding="utf-8")
+
+    # Pure loaders tolerate partial/corrupt telemetry and missing files.
+    telemetry = monitor_server.load_telemetry(run_dir)
+    assert [r["step"] for r in telemetry] == [10, 20]
+    status = monitor_server.build_status_payload(run_dir)
+    assert status["status"] == "running" and status["current_stage"] == "sft"
+    assert status["load_in_4bit"] is True and status["precision"] == "4-bit QLoRA (FP16)"
+    assert status["step"] == 20 and status["max_steps"] == 100
+    assert status["progress_percent"] == 20.0
+    assert status["eta_seconds"] == pytest.approx(160.0)
+    assert status["gpu_profile"] == "t4-16gb" and status["active_pid"] == 1234
+    assert status["rest_em"]["round"] == 1 and status["rest_em"]["completed_prompts"] == 2
+    assert status["gguf_path"].endswith("SpaceLang-Qwen3.5-4B.Q4_K_M.gguf")
+    assert monitor_server.build_status_payload(tmp_path / "missing")["status"] == "unknown"
+
+    evals = monitor_server.load_evals(run_dir)
+    assert len(evals) == 1 and evals[0]["verdict"] == "BLESSED"
+    assert evals[0]["spacelang_overall"] == pytest.approx(0.85)
+    assert evals[0]["mirror_sync"] == pytest.approx(0.9)
+    assert evals[0]["spacelang_qa_canary"] == pytest.approx(0.9)
+    logs = monitor_server.tail_logs(run_dir, limit=10)
+    assert any(e["text"] == "line two" for e in logs["lines"])
+
+    # Starlette JSON endpoints + dashboard HTML.
+    client = TestClient(monitor_server.create_app(run_dir=run_dir))
+    home = client.get("/")
+    assert home.status_code == 200 and "SpaceLang Run 03 Monitor" in home.text
+    health = client.get("/__monitor/health")
+    assert health.status_code == 200 and health.json()["ok"] is True
+    st_resp = client.get("/api/status")
+    assert st_resp.status_code == 200 and st_resp.json()["stage"] == "sft"
+    tel_resp = client.get("/api/telemetry")
+    assert tel_resp.status_code == 200 and len(tel_resp.json()["records"]) == 2
+    eval_resp = client.get("/api/evals")
+    assert eval_resp.status_code == 200 and eval_resp.json()["reports"][0]["verdict"] == "BLESSED"
+    logs_resp = client.get("/api/logs")
+    assert logs_resp.status_code == 200
+    assert any(x["text"] == "line two" for x in logs_resp.json()["lines"])
+
+    # Runs-root discovery + ?run= switcher selection.
+    other = tmp_path / "run04"
+    (other / "sft").mkdir(parents=True)
+    common.write_json_atomic(other / "run_status.json", {"status": "completed", "current_stage": "export"})
+    (other / "sft" / "telemetry.jsonl").write_text(
+        json.dumps({"step": 1, "loss": 1.0}) + "\n", encoding="utf-8"
+    )
+    root_client = TestClient(monitor_server.create_app(runs_root=tmp_path))
+    runs_resp = root_client.get("/api/runs")
+    assert runs_resp.status_code == 200
+    names = {item["name"] for item in runs_resp.json()["runs"]}
+    assert {"run03", "run04"} <= names
+    selected_resp = root_client.get("/api/status", params={"run": "run04"})
+    assert selected_resp.status_code == 200
+    assert selected_resp.json()["run"] == "run04" and selected_resp.json()["status"] == "completed"
+    assert root_client.get("/api/status", params={"run": "does-not-exist"}).status_code == 404

@@ -164,6 +164,42 @@ def _run_llama_server_smoke(base_url: str, api_key: str, model_name: str) -> dic
     }
 
 
+def _read_adapter_config(target: str | Path) -> dict[str, Any] | None:
+    """Return parsed `adapter_config.json` when `target` is a LoRA adapter directory."""
+    path = Path(target)
+    if not path.is_dir():
+        return None
+    cfg_path = path / "adapter_config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def resolve_export_merge_plan(adapter_or_model: str | Path) -> dict[str, Any]:
+    """Describe how the exporter merges the source before GGUF quantization.
+
+    BF16 LoRA and 4-bit QLoRA both store precision-independent LoRA delta weights, so the
+    exporter always loads the base model in 16-bit (`load_in_4bit=False`) and merges the
+    delta into it. That gives T4/L4/A100 one identical merge path for both training modes;
+    training precision only affects VRAM during training, never GGUF merge correctness.
+    """
+    adapter_cfg = _read_adapter_config(adapter_or_model)
+    is_adapter = adapter_cfg is not None
+    base_model = str((adapter_cfg or {}).get("base_model_name_or_path") or DEFAULT_BASE_MODEL)
+    return {
+        "source": str(adapter_or_model),
+        "is_lora_adapter": is_adapter,
+        "base_model": base_model if is_adapter else str(adapter_or_model),
+        "merge_method": "merged_16bit",
+        "merge_load_in_4bit": False,
+        "supports_training_precision": ["bf16_lora", "qlora_4bit"],
+    }
+
+
 def _export_gguf_weights(
     *,
     adapter_or_model: str,
@@ -172,17 +208,34 @@ def _export_gguf_weights(
     max_seq_length: int,
     llama_cpp_dir: Path | None,
 ) -> Path:
-    """Merge BF16 LoRA and quantize to GGUF (`q4_k_m` by default)."""
+    """Merge a BF16-LoRA or 4-bit-QLoRA adapter into 16-bit weights and quantize to GGUF."""
     import torch  # type: ignore[import-not-found]
     from unsloth import FastLanguageModel  # type: ignore[import-not-found]
 
     export_dir.mkdir(parents=True, exist_ok=True)
+    plan = resolve_export_merge_plan(adapter_or_model)
+    # T4 (Turing) has no native BF16: merge in FP16 there, BF16 everywhere else (incl. CPU).
+    use_bf16 = (not torch.cuda.is_available()) or bool(torch.cuda.is_bf16_supported())
+    merge_dtype = torch.bfloat16 if use_bf16 else torch.float16
     model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=adapter_or_model,
+        model_name=str(adapter_or_model),
         max_seq_length=max_seq_length,
-        dtype=torch.bfloat16,
+        dtype=merge_dtype,
         load_in_4bit=False,
     )
+    if plan["is_lora_adapter"] and getattr(model, "peft_config", None) is None:
+        # Older Unsloth builds may not auto-attach an adapter passed as `model_name`;
+        # explicitly load the base model and merge the PEFT delta in 16-bit.
+        base_model, tokenizer = FastLanguageModel.from_pretrained(
+            model_name=plan["base_model"],
+            max_seq_length=max_seq_length,
+            dtype=merge_dtype,
+            load_in_4bit=False,
+        )
+        from peft import PeftModel  # type: ignore[import-not-found]
+
+        model = PeftModel.from_pretrained(base_model, str(adapter_or_model))
+        model = model.merge_and_unload()
 
     if llama_cpp_dir is not None:
         merged_dir = export_dir / "merged_bf16"
@@ -350,6 +403,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stage1_gate": {"ok": stage1_ok, "detail": stage1_msg},
             "quant": args.quant.lower(),
             "gguf_filename": canonical_name,
+            "merge_plan": resolve_export_merge_plan(args.adapter or DEFAULT_BASE_MODEL),
             "llama_server_flags_preview": [
                 str(resolved_cfg.binary_path or "llama-server"),
                 "--model",

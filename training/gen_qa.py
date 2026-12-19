@@ -172,6 +172,12 @@ _CORE_REF_BEFORE_YOU_ANSWER = (
 )
 
 
+# Curated QA prompts must leave room for prose answers inside the 4096-token SFT window.
+# ~11.5k chars of docs + context (~3.2k-3.8k tokens for mixed English/code) stays safely
+# under the window after the assistant target is appended.
+MAX_QA_PROMPT_CHARS = 11_500
+
+
 def build_chat_prompt_messages(
     page: str,
     question: str,
@@ -242,19 +248,42 @@ def _make_studio_context(
 
 
 def _pick_prompt_style(rng: random.Random, *, tier: str) -> str:
+    # `full_live` injects 19.6k-22.5k chars (~5k-6k tokens), which overflows a 4096-token
+    # SFT window and is silently dropped by train_sft.py. Its share is folded into
+    # `core_ref` (the authoritative doc wrapper) so every generated prompt fits safely.
     r = rng.random()
     if tier == "a":
-        if r < 0.15:
-            return "full_live"
         if r < 0.50:
             return "core_ref"
         return "system_only"
     # Tier B scales to 30k-100k+ rows: keep token lengths compact while preserving live parity.
-    if r < 0.03:
-        return "full_live"
     if r < 0.23:
         return "core_ref"
     return "system_only"
+
+
+def _prompt_char_count(messages: Sequence[Mapping[str, str]]) -> int:
+    """Total characters of the prompt (everything except the final assistant target)."""
+    return sum(
+        len(str(m.get("content") or ""))
+        for m in messages
+        if str(m.get("role") or "") != "assistant"
+    )
+
+
+def _build_budgeted_qa_messages(
+    page: str,
+    question: str,
+    context: dict[str, Any] | None,
+    *,
+    prompt_style: str,
+) -> tuple[list[dict[str, str]], str]:
+    """Build messages and downgrade `core_ref` -> `system_only` if the prompt budget is exceeded."""
+    messages = build_chat_prompt_messages(page, question, context, prompt_style=prompt_style)
+    if prompt_style == "core_ref" and _prompt_char_count(messages) > MAX_QA_PROMPT_CHARS:
+        prompt_style = "system_only"
+        messages = build_chat_prompt_messages(page, question, context, prompt_style=prompt_style)
+    return messages, prompt_style
 
 
 # ------------------------------------------------------------------ Tier A: Authoritative ISA & Docs Q&A
@@ -722,7 +751,7 @@ def build_tier_a_records(
                 ctx = None
 
             style = _pick_prompt_style(rng, tier="a")
-            messages = build_chat_prompt_messages(page, question, ctx, prompt_style=style)
+            messages, style = _build_budgeted_qa_messages(page, question, ctx, prompt_style=style)
             messages.append({"role": "assistant", "content": answer})
             records.append(
                 {
@@ -1100,7 +1129,7 @@ def _build_tier_b_for_program(
     out: list[dict[str, Any]] = []
     for idx, (task_type, page, ctx, question, answer) in enumerate(chosen):
         style = _pick_prompt_style(rng, tier="b")
-        messages = build_chat_prompt_messages(page, question, ctx, prompt_style=style)
+        messages, style = _build_budgeted_qa_messages(page, question, ctx, prompt_style=style)
         messages.append({"role": "assistant", "content": answer})
         out.append(
             {

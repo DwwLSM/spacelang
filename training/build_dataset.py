@@ -180,7 +180,13 @@ def _select_spacelang_qa_rows(
     max_chat_replay_share: float,
     rng: random.Random,
 ) -> list[dict[str, Any]]:
-    """Select up to `want` rows for `spacelang_qa`, capping Tier C `general_chat_replay` share."""
+    """Select up to `want` rows for `spacelang_qa`, capping Tier C `general_chat_replay` share.
+
+    Within the grounded pool, curated `custom_qa` and core ISA `doc_qa` rows are prioritized
+    (preserved up to `take_grounded`) so a large Tier B `context_qa_*` pool can never dilute
+    them at full scale. Remaining grounded slots are sampled randomly from Tier B. The final
+    selected list is shuffled before returning.
+    """
     if want <= 0 or not qa_rows:
         return []
     grounded = [r for r in qa_rows if r.get("task_type") != "general_chat_replay"]
@@ -190,21 +196,36 @@ def _select_spacelang_qa_rows(
         return list(replay[: min(want, len(replay))])
 
     share = max(0.0, min(1.0, float(max_chat_replay_share)))
-    if share <= 0.0:
-        return list(grounded[: min(want, len(grounded))])
     if share >= 1.0:
         return list(qa_rows[: min(want, len(qa_rows))])
-
-    max_replay_for_want = int(want * share)
-    take_replay = min(len(replay), max_replay_for_want)
-    take_grounded = min(len(grounded), want - take_replay)
-    # Guarantee `take_replay / (take_grounded + take_replay) <= share` even if grounded < want.
-    if take_grounded > 0:
-        max_replay_for_grounded = int((take_grounded * share) / (1.0 - share) + 1e-9)
-        take_replay = min(take_replay, max_replay_for_grounded)
-    else:
+    if share <= 0.0:
+        take_grounded = min(len(grounded), want)
         take_replay = 0
-    selected = list(grounded[:take_grounded]) + list(replay[:take_replay])
+    else:
+        max_replay_for_want = int(want * share)
+        take_replay = min(len(replay), max_replay_for_want)
+        take_grounded = min(len(grounded), want - take_replay)
+        # Guarantee `take_replay / (take_grounded + take_replay) <= share` even if grounded < want.
+        if take_grounded > 0:
+            max_replay_for_grounded = int((take_grounded * share) / (1.0 - share) + 1e-9)
+            take_replay = min(take_replay, max_replay_for_grounded)
+        else:
+            take_replay = 0
+
+    priority_rows: list[dict[str, Any]] = []
+    tier_b_rows: list[dict[str, Any]] = []
+    for row in grounded:
+        task_type = str(row.get("task_type") or "").strip()
+        if task_type in ("custom_qa", "doc_qa"):
+            priority_rows.append(row)
+        else:
+            tier_b_rows.append(row)
+    # User-curated custom_qa outranks Tier A doc_qa; both beat Tier B fill rows.
+    priority_rows.sort(key=lambda row: 0 if str(row.get("task_type") or "").strip() == "custom_qa" else 1)
+    rng.shuffle(tier_b_rows)
+    chosen_priority = priority_rows[:take_grounded]
+    remaining = max(0, take_grounded - len(chosen_priority))
+    selected = list(chosen_priority) + tier_b_rows[:remaining] + list(replay[:take_replay])
     rng.shuffle(selected)
     return selected
 

@@ -102,6 +102,20 @@ class GPUProfile:
         return asdict(self)
 
 
+def resolve_load_in_4bit(spec: str | bool | None, profile: GPUProfile) -> bool:
+    """Resolve `--load-in-4bit` (`auto|true|false`) against the active GPU profile."""
+    if isinstance(spec, bool):
+        return spec
+    norm = (spec or "auto").strip().lower()
+    if norm in ("", "auto"):
+        return bool(profile.load_in_4bit)
+    if norm in ("true", "1", "yes", "on"):
+        return True
+    if norm in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"unsupported load_in_4bit value: {spec!r} (expected auto|true|false)")
+
+
 def detect_gpu_profile(
     force_profile: str | None = None,
     *,
@@ -133,7 +147,7 @@ def detect_gpu_profile(
             vram_gb = 0.0
             bf16_ok = False
 
-    if req in ("g4", "g4-96", "high-vram") or (req == "auto" and vram_gb >= 90.0):
+    if req in ("g4", "g4-96", "g4-96gb", "high-vram") or (req == "auto" and vram_gb >= 90.0):
         return GPUProfile(
             name="g4-96gb",
             gpu_name=gpu_name if gpu_name != "cpu" else "G4-96GB",
@@ -155,7 +169,7 @@ def detect_gpu_profile(
             eval_batch_size=16,
         )
 
-    if req in ("a100-80", "80gb") or (req == "auto" and vram_gb >= 70.0):
+    if req in ("a100-80", "a100-80gb", "80gb") or (req == "auto" and vram_gb >= 70.0):
         return GPUProfile(
             name="a100-80gb",
             gpu_name=gpu_name if gpu_name != "cpu" else "A100-80GB",
@@ -177,7 +191,7 @@ def detect_gpu_profile(
             eval_batch_size=16,
         )
 
-    if req in ("a100", "a100-40") or (req == "auto" and vram_gb >= 34.0):
+    if req in ("a100", "a100-40", "a100-40gb") or (req == "auto" and vram_gb >= 34.0):
         return GPUProfile(
             name="a100-40gb",
             gpu_name=gpu_name if gpu_name != "cpu" else "A100-40GB",
@@ -199,7 +213,58 @@ def detect_gpu_profile(
             eval_batch_size=8,
         )
 
-    if req in ("l4", "l4-24") or (req == "auto" and vram_gb >= 16.0):
+    # Turing T4 (14-18 GB) lacks native BF16: use FP16 + 4-bit QLoRA. Must precede the
+    # L4 >= 16 GB branch so a 16 GB T4 is not misclassified as a 24 GB L4.
+    if req in ("t4", "t4-16gb") or (req == "auto" and 14.0 <= vram_gb <= 18.0):
+        return GPUProfile(
+            name="t4-16gb",
+            gpu_name=gpu_name if gpu_name != "cpu" else "Tesla T4",
+            vram_gb=vram_gb or 16.0,
+            bf16=False,
+            load_in_4bit=True,
+            lora_r=32,
+            lora_alpha=64,
+            sft_max_seq_length=4096,
+            sft_batch_size=1,
+            sft_grad_accum=16,
+            rest_em_batch_size=2,
+            rest_em_k=4,
+            grpo_num_generations=4,
+            grpo_max_prompt_length=1024,
+            grpo_max_completion_length=1024,
+            grpo_batch_size=1,
+            grpo_grad_accum=16,
+            eval_batch_size=2,
+        )
+
+    # RTX 4060 8 GB (Ada sm_89: native BF16, 4-bit QLoRA, short 1536-token window).
+    if (
+        req in ("rtx4060", "rtx4060-8gb", "rtx-4060", "rtx-4060-8gb", "8gb")
+        or (req == "auto" and 7.0 <= vram_gb <= 11.0)
+    ):
+        rtx_bf16 = bool(bf16_override) if bf16_override is not None else (bf16_ok if req == "auto" else True)
+        return GPUProfile(
+            name="rtx4060-8gb",
+            gpu_name=gpu_name if gpu_name != "cpu" else "NVIDIA GeForce RTX 4060",
+            vram_gb=vram_gb or 8.0,
+            bf16=rtx_bf16,
+            load_in_4bit=True,
+            lora_r=16,
+            lora_alpha=32,
+            sft_max_seq_length=1536,
+            sft_batch_size=1,
+            sft_grad_accum=16,
+            rest_em_batch_size=1,
+            rest_em_k=4,
+            grpo_num_generations=2,
+            grpo_max_prompt_length=1024,
+            grpo_max_completion_length=512,
+            grpo_batch_size=1,
+            grpo_grad_accum=8,
+            eval_batch_size=1,
+        )
+
+    if req in ("l4", "l4-24", "l4-24gb") or (req == "auto" and vram_gb >= 16.0):
         return GPUProfile(
             name="l4-24gb",
             gpu_name=gpu_name if gpu_name != "cpu" else "L4-24GB",

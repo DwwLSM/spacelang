@@ -45,6 +45,7 @@ from training.common import (  # noqa: E402
     has_think_leak,
     iter_jsonl,
     load_jsonl,
+    resolve_load_in_4bit,
     resolve_qwen35_language_target_modules,
     unwrap_text_tokenizer,
     write_json_atomic,
@@ -617,6 +618,7 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
 
     eff_seq = args.max_seq_length or profile.sft_max_seq_length
     eff_k = args.k_samples or profile.rest_em_k
+    load_4bit = bool(getattr(args, "load_in_4bit_resolved", profile.load_in_4bit))
     max_prompt_cap = resolve_max_prompt_tokens(args.max_prompt_tokens, profile=profile)
     # Never let prompt + completion exceed model max_seq_length.
     max_prompt_cap = min(max_prompt_cap, max(512, eff_seq - args.max_new_tokens))
@@ -625,8 +627,8 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=model_src,
         max_seq_length=eff_seq,
-        dtype=torch.bfloat16 if profile.bf16 else None,
-        load_in_4bit=False,
+        dtype=torch.bfloat16 if profile.bf16 else (torch.float16 if load_4bit else None),
+        load_in_4bit=load_4bit,
     )
     FastLanguageModel.for_inference(model)
     tokenizer = unwrap_text_tokenizer(tokenizer)
@@ -861,6 +863,8 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         "mode": "rest-em",
         "round": args.round,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "load_in_4bit": load_4bit,
+        "gpu_profile": profile.to_dict(),
         "prompts_loaded": len(tasks),
         "prompts_filtered_over_max_prompt_tokens": filter_stats["filtered_over_max_prompt_tokens"],
         "max_prompt_tokens": max_prompt_cap,
@@ -896,6 +900,8 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
             "5e-5",
             "--gpu-profile",
             args.gpu_profile,
+            "--load-in-4bit",
+            "true" if load_4bit else "false",
         ]
         if args.val_file is not None and args.val_file.is_file():
             cmd.extend(["--val-file", str(args.val_file)])
@@ -920,6 +926,7 @@ def _build_grpo_config(
     max_prompt_length: int,
     max_completion_length: int,
     seed: int,
+    report_to: str = "none",
 ) -> Any:
     """Construct `trl.GRPOConfig` with DAPO / Dr. GRPO length-debiased stability defaults."""
     params = inspect.signature(GRPOConfig.__init__).parameters
@@ -943,7 +950,7 @@ def _build_grpo_config(
         "loss_type": "dr_grpo",
         "scale_rewards": False,
         "seed": seed,
-        "report_to": "none",
+        "report_to": report_to,
     }
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     if not has_var_kw:
@@ -973,13 +980,14 @@ def _run_online_grpo(args: argparse.Namespace, profile: Any) -> int:
     eff_prompt_len = args.max_prompt_length or profile.grpo_max_prompt_length
     eff_comp_len = args.max_completion_length or profile.grpo_max_completion_length
     eff_seq = max(eff_prompt_len + eff_comp_len, args.max_seq_length or profile.sft_max_seq_length)
+    load_4bit = bool(getattr(args, "load_in_4bit_resolved", profile.load_in_4bit))
 
     model_src = str(args.adapter) if args.adapter else args.model
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=model_src,
         max_seq_length=eff_seq,
-        dtype=torch.bfloat16 if profile.bf16 else None,
-        load_in_4bit=False,
+        dtype=torch.bfloat16 if profile.bf16 else (torch.float16 if load_4bit else None),
+        load_in_4bit=load_4bit,
     )
     tokenizer = unwrap_text_tokenizer(tokenizer)
     tokenizer.padding_side = "left"
@@ -1044,6 +1052,7 @@ def _run_online_grpo(args: argparse.Namespace, profile: Any) -> int:
         max_prompt_length=eff_prompt_len,
         max_completion_length=eff_comp_len,
         seed=args.seed,
+        report_to=args.report_to,
     )
 
     trainer_kwargs: dict[str, Any] = {
@@ -1077,13 +1086,15 @@ def _run_online_grpo(args: argparse.Namespace, profile: Any) -> int:
         "num_prompts": len(tasks),
         "num_generations": eff_num_gen,
         "max_steps": args.max_steps,
+        "load_in_4bit": load_4bit,
+        "gpu_profile": profile.to_dict(),
     }
     write_json_atomic(args.output_dir / "grpo_summary.json", summary)
     print(json.dumps(summary, indent=2))
     return 0
 
 
-def _run_dry_run(mode: str, profile: Any) -> int:
+def _run_dry_run(mode: str, profile: Any, *, load_in_4bit: bool | None = None) -> int:
     """Exercise the real C++20 verifier reward channels on CPU with zero GPU imports."""
     ref_ver = verify_python_program("def sq(x):\n    return x * x\nprint(sq(9))\n", include_spasm=True)
     assert ref_ver.ok and ref_ver.spasm
@@ -1115,6 +1126,7 @@ def _run_dry_run(mode: str, profile: Any) -> int:
                 "mode": mode,
                 "verifier_engine": active_vm_engine(),
                 "gpu_profile": profile.to_dict(),
+                "load_in_4bit": profile.load_in_4bit if load_in_4bit is None else bool(load_in_4bit),
                 "reward_channels": {
                     "equivalence": scored["equivalence"],
                     "format_no_think": scored["format_no_think"],
@@ -1141,7 +1153,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--gpu-profile",
         default="auto",
-        choices=("auto", "l4", "a100", "a100-40", "a100-80", "g4", "g4-96", "cpu"),
+        choices=(
+            "auto",
+            "l4",
+            "l4-24gb",
+            "a100",
+            "a100-40",
+            "a100-40gb",
+            "a100-80",
+            "a100-80gb",
+            "g4",
+            "g4-96",
+            "g4-96gb",
+            "t4",
+            "t4-16gb",
+            "rtx4060",
+            "rtx4060-8gb",
+            "8gb",
+            "cpu",
+        ),
+    )
+    parser.add_argument(
+        "--load-in-4bit",
+        default="auto",
+        choices=("auto", "true", "false"),
+        help="4-bit QLoRA base quantization: auto = active GPU profile",
+    )
+    parser.add_argument(
+        "--report-to",
+        default="none",
+        choices=("none", "wandb", "tensorboard"),
+        help="Optional external tracker pass-through for online GRPO (default: none)",
     )
     parser.add_argument("--max-prompts", type=int, default=2000)
     parser.add_argument("--max-seq-length", type=int, default=0)
@@ -1181,8 +1223,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     profile = detect_gpu_profile(args.gpu_profile)
+    args.load_in_4bit_resolved = resolve_load_in_4bit(args.load_in_4bit, profile)
     if args.dry_run:
-        return _run_dry_run(args.mode, profile)
+        return _run_dry_run(args.mode, profile, load_in_4bit=args.load_in_4bit_resolved)
     if args.mode == "rest-em":
         return _run_rest_em(args, profile)
     return _run_online_grpo(args, profile)
