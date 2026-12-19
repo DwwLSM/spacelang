@@ -64,6 +64,8 @@ def test_build_pages_creates_portable_subpath_safe_bundle_and_cname(tmp_path):
     assert 'id="ai-loader-button"' in index_html
     assert 'id="ai-loader-dialog"' in index_html
     assert 'id="llm-settings-button"' in index_html
+    assert '>LLM settings</button>' in index_html
+    assert 'id="llm-local-ai-provision"' in index_html
     assert '>Load AI</button>' in index_html
 
     # Config JSON preserves custom HF override cleanly.
@@ -160,7 +162,8 @@ def test_asgi_server_includes_unified_ai_loader_and_serves_ai_prompts():
             assert '<meta name="opt-sp-runtime" content="server">' in body, path
             assert body.count('id="ai-loader-button"') == 1, path
             assert body.count('id="ai-loader-dialog"') == 1, path
-            assert 'id="llm-settings-button"' in body and ">Load AI</button>" in body, path
+            assert 'id="llm-settings-button"' in body and ">LLM settings</button>" in body, path
+            assert 'id="llm-local-ai-provision"' in body and ">Load AI</button>" in body, path
             assert 'id="opt-sp-config"' in body, path
 
         with urlopen(f"{url}/ai-prompts.json", timeout=5) as resp:

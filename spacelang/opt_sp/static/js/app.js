@@ -1097,8 +1097,9 @@ if (page === "editor") {
   const llmDialog = document.querySelector("#llm-settings");
   const llmSettings = initLLMSettings({
     dialog: llmDialog,
-    openers: [],
+    openers: [llmButton],
     aiProvider,
+    onOpenAILoader: () => aiLoaderUI.open(),
   });
   openLLMSettings = () => llmSettings.open();
   const syncButton = document.querySelector("#py-sync-button");
@@ -1715,17 +1716,15 @@ const homeMenuLink = document.querySelector("#home-menu-link");
 if (homeMenuLink) homeMenuLink.hidden = page === "home";
 
 const llmMenuButton = document.querySelector("#llm-settings-button");
-if (llmMenuButton) {
-  llmMenuButton.hidden = false;
-  llmMenuButton.addEventListener("click", () => aiLoaderUI.open());
-}
+if (llmMenuButton) llmMenuButton.hidden = false;
 const llmMenuDialog = document.querySelector("#llm-settings");
 // The studio already wired this dialog for its sync engine.
-if (page !== "studio" && llmMenuDialog) {
+if (page !== "studio" && llmMenuButton && llmMenuDialog) {
   const settingsApi = initLLMSettings({
     dialog: llmMenuDialog,
-    openers: [],
+    openers: [llmMenuButton],
     aiProvider,
+    onOpenAILoader: () => aiLoaderUI.open(),
   });
   openLLMSettings = () => settingsApi.open();
 }
