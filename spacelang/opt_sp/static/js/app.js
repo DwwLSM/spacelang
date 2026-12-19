@@ -1097,7 +1097,7 @@ if (page === "editor") {
   const llmDialog = document.querySelector("#llm-settings");
   const llmSettings = initLLMSettings({
     dialog: llmDialog,
-    openers: [llmButton],
+    openers: [],
     aiProvider,
   });
   openLLMSettings = () => llmSettings.open();
@@ -1715,13 +1715,16 @@ const homeMenuLink = document.querySelector("#home-menu-link");
 if (homeMenuLink) homeMenuLink.hidden = page === "home";
 
 const llmMenuButton = document.querySelector("#llm-settings-button");
-if (llmMenuButton) llmMenuButton.hidden = false;
+if (llmMenuButton) {
+  llmMenuButton.hidden = false;
+  llmMenuButton.addEventListener("click", () => aiLoaderUI.open());
+}
 const llmMenuDialog = document.querySelector("#llm-settings");
 // The studio already wired this dialog for its sync engine.
-if (page !== "studio" && llmMenuButton && llmMenuDialog) {
+if (page !== "studio" && llmMenuDialog) {
   const settingsApi = initLLMSettings({
     dialog: llmMenuDialog,
-    openers: [llmMenuButton],
+    openers: [],
     aiProvider,
   });
   openLLMSettings = () => settingsApi.open();
