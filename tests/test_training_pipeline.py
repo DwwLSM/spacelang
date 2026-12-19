@@ -16,6 +16,8 @@ from typing import Any, Mapping, Sequence
 
 import pytest
 
+from conftest import asgi_request
+
 pytest.importorskip("training")
 from training import (  # noqa: E402
     build_dataset,
@@ -2140,8 +2142,6 @@ def test_run03_deploy_dry_run_orchestration(
 
 
 def test_monitor_server_endpoints_fault_tolerant(tmp_path: Path) -> None:
-    from starlette.testclient import TestClient
-
     run_dir = tmp_path / "run03"
     (run_dir / "sft").mkdir(parents=True)
     (run_dir / "logs").mkdir(parents=True)
@@ -2261,21 +2261,21 @@ def test_monitor_server_endpoints_fault_tolerant(tmp_path: Path) -> None:
     logs = monitor_server.tail_logs(run_dir, limit=10)
     assert any(e["text"] == "line two" for e in logs["lines"])
 
-    # Starlette JSON endpoints + dashboard HTML.
-    client = TestClient(monitor_server.create_app(run_dir=run_dir))
-    home = client.get("/")
-    assert home.status_code == 200 and "SpaceLang Run 03 Monitor" in home.text
-    health = client.get("/__monitor/health")
-    assert health.status_code == 200 and health.json()["ok"] is True
-    st_resp = client.get("/api/status")
-    assert st_resp.status_code == 200 and st_resp.json()["stage"] == "sft"
-    tel_resp = client.get("/api/telemetry")
-    assert tel_resp.status_code == 200 and len(tel_resp.json()["records"]) == 2
-    eval_resp = client.get("/api/evals")
-    assert eval_resp.status_code == 200 and eval_resp.json()["reports"][0]["verdict"] == "BLESSED"
-    logs_resp = client.get("/api/logs")
-    assert logs_resp.status_code == 200
-    assert any(x["text"] == "line two" for x in logs_resp.json()["lines"])
+    # ASGI JSON endpoints + dashboard HTML via zero-dependency in-process asgi_request().
+    app = monitor_server.create_app(run_dir=run_dir)
+    status_code, _, body = asgi_request(app, "GET", "/")
+    assert status_code == 200 and "SpaceLang Run 03 Monitor" in body.decode("utf-8")
+    status_code, _, body = asgi_request(app, "GET", "/__monitor/health")
+    assert status_code == 200 and json.loads(body)["ok"] is True
+    status_code, _, body = asgi_request(app, "GET", "/api/status")
+    assert status_code == 200 and json.loads(body)["stage"] == "sft"
+    status_code, _, body = asgi_request(app, "GET", "/api/telemetry")
+    assert status_code == 200 and len(json.loads(body)["records"]) == 2
+    status_code, _, body = asgi_request(app, "GET", "/api/evals")
+    assert status_code == 200 and json.loads(body)["reports"][0]["verdict"] == "BLESSED"
+    status_code, _, body = asgi_request(app, "GET", "/api/logs")
+    assert status_code == 200
+    assert any(x["text"] == "line two" for x in json.loads(body)["lines"])
 
     # Runs-root discovery + ?run= switcher selection.
     other = tmp_path / "run04"
@@ -2284,15 +2284,17 @@ def test_monitor_server_endpoints_fault_tolerant(tmp_path: Path) -> None:
     (other / "sft" / "telemetry.jsonl").write_text(
         json.dumps({"step": 1, "loss": 1.0}) + "\n", encoding="utf-8"
     )
-    root_client = TestClient(monitor_server.create_app(runs_root=tmp_path))
-    runs_resp = root_client.get("/api/runs")
-    assert runs_resp.status_code == 200
-    names = {item["name"] for item in runs_resp.json()["runs"]}
+    root_app = monitor_server.create_app(runs_root=tmp_path)
+    status_code, _, body = asgi_request(root_app, "GET", "/api/runs")
+    assert status_code == 200
+    names = {item["name"] for item in json.loads(body)["runs"]}
     assert {"run03", "run04"} <= names
-    selected_resp = root_client.get("/api/status", params={"run": "run04"})
-    assert selected_resp.status_code == 200
-    assert selected_resp.json()["run"] == "run04" and selected_resp.json()["status"] == "completed"
-    assert root_client.get("/api/status", params={"run": "does-not-exist"}).status_code == 404
+    status_code, _, body = asgi_request(root_app, "GET", "/api/status?run=run04")
+    assert status_code == 200
+    selected = json.loads(body)
+    assert selected["run"] == "run04" and selected["status"] == "completed"
+    status_code, _, _ = asgi_request(root_app, "GET", "/api/status?run=does-not-exist")
+    assert status_code == 404
 
 
 def test_followup_fresh_baseline_export_and_baseline_argument(
