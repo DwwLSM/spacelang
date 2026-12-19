@@ -790,3 +790,709 @@ def test_cli_local_ai_flags_forward_in_background_mode(monkeypatch) -> None:
     assert flags[flags.index("--local-ai-bin") + 1] == "/usr/local/bin/llama-server"
     assert flags[flags.index("--local-ai-idle-timeout") + 1] == "300.0"
     assert flags[flags.index("--local-ai-ctx-size") + 1] == "4096"
+
+
+# ------------------------------------------------------------------ One-Click Provisioning Tests
+
+
+def test_provisioner_host_platform_detection_and_release_selection() -> None:
+    from spacelang.opt_sp import local_llm_provisioner as prov
+
+    mac_arm = prov.detect_host_platform(system_override="darwin", machine_override="arm64")
+    assert (mac_arm.os_family, mac_arm.arch, mac_arm.accelerator) == ("darwin", "arm64", "metal")
+    assert "-bin-macos-arm64.tar.gz" in mac_arm.asset_suffixes
+
+    mac_x64 = prov.detect_host_platform(system_override="darwin", machine_override="x86_64")
+    assert (mac_x64.os_family, mac_x64.arch, mac_x64.accelerator) == ("darwin", "x86_64", "cpu")
+
+    win_vk = prov.detect_host_platform(system_override="win32", machine_override="AMD64", has_vulkan_override=True)
+    assert (win_vk.os_family, win_vk.arch, win_vk.accelerator, win_vk.binary_name) == (
+        "windows",
+        "x86_64",
+        "vulkan",
+        "llama-server.exe",
+    )
+    assert win_vk.asset_suffixes[0] == "-bin-win-vulkan-x64.zip"
+
+    win_cpu = prov.detect_host_platform(system_override="win32", machine_override="AMD64", has_vulkan_override=False)
+    assert win_cpu.accelerator == "cpu" and win_cpu.asset_suffixes[0] == "-bin-win-cpu-x64.zip"
+
+    lin_vk = prov.detect_host_platform(system_override="linux", machine_override="x86_64", has_vulkan_override=True)
+    assert lin_vk.accelerator == "vulkan" and lin_vk.asset_suffixes[0] == "-bin-ubuntu-vulkan-x64.tar.gz"
+
+    lin_cpu = prov.detect_host_platform(system_override="linux", machine_override="x86_64", has_vulkan_override=False)
+    assert lin_cpu.accelerator == "cpu" and lin_cpu.asset_suffixes[0] == "-bin-ubuntu-x64.tar.gz"
+
+    with pytest.raises(prov.ProvisionError) as exc_info:
+        prov.detect_host_platform(system_override="freebsd", machine_override="x86_64")
+    assert exc_info.value.code == "unsupported_platform"
+
+    # Reject ancient llama.cpp builds older than Qwen3.5 support (b7973).
+    with pytest.raises(prov.ProvisionError) as old_exc:
+        prov._select_release_asset({"tag_name": "b5000", "assets": []}, mac_arm)
+    assert old_exc.value.code == "unsupported_platform"
+
+    # Verify asset selection picks Vulkan over CPU when available and captures SHA-256 digest.
+    fake_sha = "a" * 64
+    rel = {
+        "tag_name": "b8550",
+        "assets": [
+            {
+                "name": "llama-b8550-bin-win-cpu-x64.zip",
+                "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b8550/llama-b8550-bin-win-cpu-x64.zip",
+                "size": 1000,
+                "digest": f"sha256:{'b' * 64}",
+            },
+            {
+                "name": "llama-b8550-bin-win-vulkan-x64.zip",
+                "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b8550/llama-b8550-bin-win-vulkan-x64.zip",
+                "size": 2000,
+                "digest": f"sha256:{fake_sha}",
+            },
+        ],
+    }
+    chosen = prov._select_release_asset(rel, win_vk)
+    assert chosen.asset_name == "llama-b8550-bin-win-vulkan-x64.zip"
+    assert chosen.sha256 == fake_sha and chosen.size == 2000
+
+    # Regression: GitHub /releases?per_page=15 skips metadata-only semver releases (v1.2.0 with
+    # only nightly-tag.txt), drafts, old builds (< b7973), and incomplete CI builds to pick b13435.
+    releases_list = [
+        {
+            "tag_name": "v1.2.0",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "nightly-tag.txt",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/v1.2.0/nightly-tag.txt",
+                    "size": 12,
+                }
+            ],
+        },
+        {
+            "tag_name": "b13436",
+            "draft": True,
+            "assets": [
+                {
+                    "name": "llama-b13436-bin-win-vulkan-x64.zip",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13436/llama-b13436-bin-win-vulkan-x64.zip",
+                    "size": 2500,
+                }
+            ],
+        },
+        {
+            "tag_name": "b13435",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "llama-b13435-bin-win-vulkan-x64.zip",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-win-vulkan-x64.zip",
+                    "size": 3000,
+                    "digest": f"sha256:{'c' * 64}",
+                },
+                {
+                    "name": "llama-b13435-bin-macos-arm64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-macos-arm64.tar.gz",
+                    "size": 2800,
+                    "digest": f"sha256:{'d' * 64}",
+                },
+            ],
+        },
+        {
+            "tag_name": "b13433",
+            "draft": False,
+            "assets": [
+                {
+                    "name": "llama-b13433-bin-win-vulkan-x64.zip",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13433/llama-b13433-bin-win-vulkan-x64.zip",
+                    "size": 2900,
+                }
+            ],
+        },
+    ]
+    picked_win = prov._select_asset_from_releases(releases_list, win_vk)
+    assert picked_win.tag == "b13435"
+    assert picked_win.asset_name == "llama-b13435-bin-win-vulkan-x64.zip"
+    assert picked_win.sha256 == "c" * 64
+
+    picked_mac = prov._select_asset_from_releases(releases_list, mac_arm)
+    assert picked_mac.tag == "b13435"
+    assert picked_mac.asset_name == "llama-b13435-bin-macos-arm64.tar.gz"
+    assert picked_mac.sha256 == "d" * 64
+
+    # HF tree GGUF discovery: prefers branded SpaceLang-Qwen3.5-4B.Q4_K_M.gguf (root over
+    # subfolders, lexicographically newest subfolder), while cleanly falling back to legacy
+    # Qwen3.5-4B.Q4_K_M.gguf / Q4_K_M uploads when no SpaceLang-branded file is present yet.
+    assert prov.DEFAULT_HF_MODEL_FILENAME == "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
+    tree_subfolders = [
+        {"type": "file", "path": "run01/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 100, "oid": "1" * 64}},
+        {"type": "file", "path": "run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 200, "oid": "2" * 64}},
+        {"type": "file", "path": "run03/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 300, "oid": "3" * 64}},
+    ]
+    picked_base = prov._select_gguf_from_tree(
+        tree_subfolders,
+        repo=prov.DEFAULT_HF_MODEL_REPO,
+        preferred_filename=prov.DEFAULT_HF_MODEL_FILENAME,
+    )
+    assert picked_base.filename == "run03/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
+    assert picked_base.sha256 == "3" * 64
+
+    # Fallback pool: compatible with current run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf uploads.
+    tree_fallback = [
+        {"type": "file", "path": "run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 200, "oid": "2" * 64}},
+        {"type": "file", "path": "run03/spacelang-qwen3.5-4b-q4_k_m.gguf", "lfs": {"size": 300, "oid": "3" * 64}},
+    ]
+    picked_fb = prov._select_gguf_from_tree(
+        tree_fallback,
+        repo=prov.DEFAULT_HF_MODEL_REPO,
+        preferred_filename=prov.DEFAULT_HF_MODEL_FILENAME,
+    )
+    assert picked_fb.filename == "run03/spacelang-qwen3.5-4b-q4_k_m.gguf"
+
+    # Root file still takes priority over versioned subfolders when present.
+    tree_with_root = [
+        *tree_subfolders,
+        {"type": "file", "path": "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", "lfs": {"size": 400, "oid": "4" * 64}},
+    ]
+    picked_root = prov._select_gguf_from_tree(
+        tree_with_root,
+        repo=prov.DEFAULT_HF_MODEL_REPO,
+        preferred_filename=prov.DEFAULT_HF_MODEL_FILENAME,
+    )
+    assert picked_root.filename == "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf"
+
+    # Explicit subfolder pin selects that exact subfolder even if a newer one exists.
+    picked_exact = prov._select_gguf_from_tree(
+        tree_subfolders,
+        repo=prov.DEFAULT_HF_MODEL_REPO,
+        preferred_filename="run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf",
+    )
+    assert picked_exact.filename == "run02_1_preview/Qwen3.5-4B.Q4_K_M.gguf"
+
+
+def test_provisioner_archive_extraction_preserves_libs_and_blocks_traversal(tmp_path: Path) -> None:
+    import io
+    import tarfile
+    import zipfile
+    from spacelang.opt_sp import local_llm_provisioner as prov
+
+    # 1. Multi-file Windows zip preserves sibling DLLs next to llama-server.exe.
+    good_zip = tmp_path / "llama-b8550-bin-win-vulkan-x64.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("llama-server.exe", b"MZ-mock-binary")
+        zf.writestr("ggml.dll", b"MZ-ggml")
+        zf.writestr("llama.dll", b"MZ-llama")
+    extracted_win = prov.extract_llama_archive(
+        good_zip, tmp_path / "bin_win", binary_name="llama-server.exe"
+    )
+    assert extracted_win == tmp_path / "bin_win" / "llama-server.exe"
+    assert (tmp_path / "bin_win" / "ggml.dll").is_file()
+    assert (tmp_path / "bin_win" / "llama.dll").is_file()
+
+    # 2. Multi-file tar.gz preserves nested shared libs next to llama-server.
+    good_tar = tmp_path / "llama-b8550-bin-ubuntu-x64.tar.gz"
+    with tarfile.open(good_tar, "w:gz") as tf:
+        for rel_name, payload in (("build/bin/llama-server", b"#!/bin/sh\n"), ("build/bin/libggml.so", b"ELF")):
+            ti = tarfile.TarInfo(rel_name)
+            ti.size = len(payload)
+            ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(payload))
+    extracted_lin = prov.extract_llama_archive(
+        good_tar, tmp_path / "bin_lin", binary_name="llama-server"
+    )
+    assert extracted_lin.name == "llama-server" and extracted_lin.is_file()
+    assert (extracted_lin.parent / "libggml.so").is_file()
+
+    # 3. Zip-slip traversal rejected.
+    bad_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../escape.txt", b"pwn")
+    with pytest.raises(prov.ProvisionError) as z_exc:
+        prov.extract_llama_archive(bad_zip, tmp_path / "out_z", binary_name="llama-server.exe")
+    assert z_exc.value.code == "archive_error"
+
+    # 4. Tar symlink rejected.
+    bad_tar = tmp_path / "evil.tar.gz"
+    with tarfile.open(bad_tar, "w:gz") as tf:
+        sym = tarfile.TarInfo("llama-server")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "/bin/sh"
+        tf.addfile(sym)
+    with pytest.raises(prov.ProvisionError) as t_exc:
+        prov.extract_llama_archive(bad_tar, tmp_path / "out_t", binary_name="llama-server")
+    assert t_exc.value.code == "archive_error"
+
+
+def test_provisioner_resumable_download_redirect_auth_strip_and_integrity(tmp_path: Path) -> None:
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import socketserver
+    from threading import Event, Thread
+    from spacelang.opt_sp import local_llm_provisioner as prov
+
+    # 1. URL allowlist enforcement.
+    prov.validate_download_url("https://huggingface.co/dawenwenL/spacelang-qwen3.5-4b-gguf/resolve/main/a.gguf")
+    prov.validate_download_url("https://cdn-lfs-us-1.hf.co/obj/abc")
+    prov.validate_download_url("https://objects.githubusercontent.com/github-production-release-asset/1")
+    with pytest.raises(prov.ProvisionError):
+        prov.validate_download_url("http://huggingface.co/insecure.gguf")
+    with pytest.raises(prov.ProvisionError):
+        prov.validate_download_url("https://evil.example/model.gguf")
+
+    payload = b"GGUF" + (b"0123456789abcdef" * 8192)  # ~131 KiB
+    payload_sha = hashlib.sha256(payload).hexdigest()
+    recorded_auth: dict[str, str | None] = {}
+    recorded_ranges: list[str | None] = []
+
+    class _FastServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+        def server_bind(self) -> None:
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = self.server_address[0]
+            self.server_port = self.server_address[1]
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            del fmt, args
+
+        def do_GET(self) -> None:
+            if self.path == "/private":
+                self.send_response(401)
+                self.end_headers()
+                return
+            if self.path == "/hf-redirect":
+                recorded_auth["origin"] = self.headers.get("Authorization")
+                port = self.server.server_port
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{port}/cdn-model")
+                self.end_headers()
+                return
+            if self.path == "/cdn-model":
+                recorded_auth["cdn"] = self.headers.get("Authorization")
+                rng = self.headers.get("Range")
+                recorded_ranges.append(rng)
+                if rng and rng.startswith("bytes="):
+                    start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                    chunk = payload[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{len(payload)-1}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == "/bad-magic":
+                bad = b"NOTG" + b"x" * 64
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(bad)))
+                self.end_headers()
+                self.wfile.write(bad)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = _FastServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_port
+    th = Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 2. Cross-origin redirect strips Authorization (127.0.0.1 -> localhost) + Range resume from .part.
+        dest = tmp_path / "Qwen3.5-4B.Q4_K_M.gguf"
+        part = dest.with_name(dest.name + ".part")
+        half = len(payload) // 2
+        part.write_bytes(payload[:half])
+
+        got = prov.download_file_resumable(
+            f"http://127.0.0.1:{port}/hf-redirect",
+            dest,
+            expected_size=len(payload),
+            expected_sha256=payload_sha,
+            require_gguf_magic=True,
+            token="secret-hf-tok",
+            auth_hosts=frozenset({"127.0.0.1"}),
+            min_free_buffer_bytes=0,
+            allow_loopback_http=True,
+        )
+        assert got == dest and dest.read_bytes() == payload
+        assert not part.exists()
+        assert recorded_auth["origin"] == "Bearer secret-hf-tok"
+        assert recorded_auth["cdn"] is None
+        assert recorded_ranges[-1] == f"bytes={half}-"
+
+        # 3. Bad SHA-256 and bad GGUF magic reject cleanly and delete corrupt .part.
+        bad_sha_dest = tmp_path / "bad_sha.gguf"
+        with pytest.raises(prov.ProvisionError) as sha_exc:
+            prov.download_file_resumable(
+                f"http://127.0.0.1:{port}/cdn-model",
+                bad_sha_dest,
+                expected_sha256="0" * 64,
+                require_gguf_magic=True,
+                min_free_buffer_bytes=0,
+                allow_loopback_http=True,
+            )
+        assert sha_exc.value.code == "integrity_error"
+        assert not bad_sha_dest.exists()
+        assert not bad_sha_dest.with_name(bad_sha_dest.name + ".part").exists()
+
+        bad_magic_dest = tmp_path / "bad_magic.gguf"
+        with pytest.raises(prov.ProvisionError) as mag_exc:
+            prov.download_file_resumable(
+                f"http://127.0.0.1:{port}/bad-magic",
+                bad_magic_dest,
+                require_gguf_magic=True,
+                min_free_buffer_bytes=0,
+                allow_loopback_http=True,
+            )
+        assert mag_exc.value.code == "integrity_error"
+
+        # 4. 401 returns actionable auth_required error mentioning HF_TOKEN.
+        with pytest.raises(prov.ProvisionError) as auth_exc:
+            prov.download_file_resumable(
+                f"http://127.0.0.1:{port}/private",
+                tmp_path / "priv.gguf",
+                min_free_buffer_bytes=0,
+                allow_loopback_http=True,
+            )
+        assert auth_exc.value.code == "auth_required"
+        assert "HF_TOKEN" in auth_exc.value.message
+
+        # 5. Cancellation mid-download leaves .part intact for seamless resume.
+        cancel_ev = Event()
+        cancel_dest = tmp_path / "cancelled.gguf"
+
+        def _cancel_on_first_chunk(dl: int, _tot: int | None, _spd: float) -> None:
+            if dl > 0:
+                cancel_ev.set()
+
+        with pytest.raises(prov.ProvisionCancelled):
+            prov.download_file_resumable(
+                f"http://127.0.0.1:{port}/cdn-model",
+                cancel_dest,
+                cancel_event=cancel_ev,
+                progress_cb=_cancel_on_first_chunk,
+                min_free_buffer_bytes=0,
+                allow_loopback_http=True,
+            )
+        assert not cancel_dest.exists()
+        assert cancel_dest.with_name(cancel_dest.name + ".part").is_file()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_local_ai_provision_state_machine_cancel_error_and_security(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from threading import Event
+    from spacelang.opt_sp import local_llm_provisioner as prov
+
+    mock_cfg, log_path = _make_mock_local_config(tmp_path)
+    monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
+    monkeypatch.setenv("MOCK_LLAMA_MODE", "normal")
+    monkeypatch.setenv("MOCK_LLAMA_LOADING_POLLS", "0")
+
+    unconfigured = local_llm.LocalAIConfig(
+        enabled=False,
+        model_path=None,
+        binary_path=None,
+        ctx_size=8192,
+        startup_timeout=10.0,
+        _launcher_prefix=(sys.executable,),
+    )
+
+    gate_bin = Event()
+    gate_model = Event()
+    seen_phases: list[str] = []
+    mode_box = {"mode": "happy"}
+
+    def _fake_provision(**kwargs: Any) -> prov.ProvisionResult:
+        cb = kwargs.get("progress_cb")
+        cancel_ev: Event = kwargs["cancel_event"]
+        if mode_box["mode"] == "auth_error":
+            raise prov.ProvisionError("auth_required", "Access denied (HTTP 401). Set HF_TOKEN.")
+        if cb:
+            cb("downloading_binary", {"bytes_downloaded": 5 * 1024 * 1024, "total_bytes": 10 * 1024 * 1024, "percent": 50.0, "speed_mbps": 12.5, "detail": "Downloading llama-server..."})
+        seen_phases.append("downloading_binary")
+        while not gate_bin.is_set():
+            if cancel_ev.is_set():
+                raise prov.ProvisionCancelled()
+            time.sleep(0.02)
+        if cancel_ev.is_set():
+            raise prov.ProvisionCancelled()
+
+        if cb:
+            cb("downloading_model", {"bytes_downloaded": 100 * 1024 * 1024, "total_bytes": 200 * 1024 * 1024, "percent": 50.0, "speed_mbps": 25.0, "detail": "Downloading Qwen3.5-4B.Q4_K_M.gguf..."})
+        seen_phases.append("downloading_model")
+        while not gate_model.is_set():
+            if cancel_ev.is_set():
+                raise prov.ProvisionCancelled()
+            time.sleep(0.02)
+        if cancel_ev.is_set():
+            raise prov.ProvisionCancelled()
+
+        cfg_path = prov.save_trusted_local_config(
+            model_path=mock_cfg.model_path,
+            binary_path=mock_cfg.binary_path,
+            config_path=tmp_path / "local_ai.json",
+        )
+        return prov.ProvisionResult(
+            binary_path=mock_cfg.binary_path,
+            model_path=mock_cfg.model_path,
+            config_path=cfg_path,
+            release_tag="b8550",
+            model_repo=prov.DEFAULT_HF_MODEL_REPO,
+            model_file="Qwen3.5-4B.Q4_K_M.gguf",
+            binary_reused=False,
+            model_reused=False,
+        )
+
+    httpd, url = opt_sp_server.server(
+        port=0,
+        open_browser=False,
+        blocking=False,
+        _stop_token="prov-ctrl-token",
+        allowed_hosts=["studio.example.com"],
+        llm=LLMConfig(base_url="https://api.example/v1", api_key=None, model="remote"),
+        _local_ai_config=unconfigured,
+        _local_ai_provision_fn=_fake_provision,
+    )
+    try:
+        # 1. Security: missing token / wrong token / reverse-proxied host all rejected with 403.
+        c_no_tok, _ = _http_json(url, "POST", "/api/local-ai/provision")
+        assert c_no_tok == 403
+        c_bad_tok, _ = _http_json(
+            url, "POST", "/api/local-ai/provision", headers={"Authorization": "Bearer wrong"}
+        )
+        assert c_bad_tok == 403
+        proxy_headers = {
+            "Host": "studio.example.com",
+            "Origin": "https://studio.example.com",
+        }
+        c_proxy, _ = _http_json(
+            url,
+            "POST",
+            "/api/local-ai/provision",
+            headers={**proxy_headers, "Authorization": "Bearer prov-ctrl-token"},
+        )
+        assert c_proxy == 403
+        c_remote_st, remote_st = _http_json(
+            url, "GET", "/api/llm-status", headers=proxy_headers
+        )
+        assert c_remote_st == 200
+        assert remote_st["local_ai"]["can_provision"] is False
+        assert remote_st["local_ai"]["reason"] == "local_only"
+
+        # 2. Auth error surfaces actionable error_code + message via /api/llm-status.
+        mode_box["mode"] = "auth_error"
+        c_err, _ = _http_json(
+            url, "POST", "/api/local-ai/provision", headers={"Authorization": "Bearer prov-ctrl-token"}
+        )
+        assert c_err in (202, 502)
+        err_st = _wait_local_ai_state(url, {"error"}, timeout=5.0, httpd=httpd, log_path=log_path)
+        assert err_st["local_ai"]["error_code"] == "auth_required"
+        assert "HF_TOKEN" in (err_st["local_ai"]["error"] or "")
+
+        # 3. Cancel mid-download cleanly returns to unavailable without crashing.
+        mode_box["mode"] = "happy"
+        gate_bin.clear()
+        gate_model.clear()
+        c_p1, b_p1 = _http_json(
+            url, "POST", "/api/local-ai/provision", headers={"Authorization": "Bearer prov-ctrl-token"}
+        )
+        assert c_p1 == 202 and b_p1["ok"] is True
+        dl_st = _wait_local_ai_state(url, {"downloading_binary"}, timeout=5.0, httpd=httpd, log_path=log_path)
+        assert dl_st["local_ai"]["provisioning"]["active"] is True
+
+        c_can, b_can = _http_json(
+            url, "POST", "/api/local-ai/provision/cancel", headers={"Authorization": "Bearer prov-ctrl-token"}
+        )
+        assert c_can == 200 and b_can["local_ai"]["state"] == "unavailable"
+        assert b_can["local_ai"]["provisioning"] is None
+
+        # 4. Full happy path: unavailable -> downloading_binary -> downloading_model -> starting -> ready.
+        c_p2, _ = _http_json(
+            url, "POST", "/api/local-ai/provision", headers={"Authorization": "Bearer prov-ctrl-token"}
+        )
+        assert c_p2 == 202
+        _wait_local_ai_state(url, {"downloading_binary"}, timeout=5.0, httpd=httpd, log_path=log_path)
+        gate_bin.set()
+        m_st = _wait_local_ai_state(url, {"downloading_model"}, timeout=5.0, httpd=httpd, log_path=log_path)
+        assert m_st["local_ai"]["provisioning"]["percent"] == 50.0
+        assert m_st["local_ai"]["provisioning"]["speed_mbps"] == 25.0
+        gate_model.set()
+
+        ready_st = _wait_local_ai_state(url, {"ready"}, timeout=15.0, httpd=httpd, log_path=log_path)
+        assert ready_st["local_ai"]["state"] == "ready"
+        assert ready_st["local_ai"]["configured"] is True
+        assert ready_st["key_source"] == "local_ai"
+        assert (tmp_path / "local_ai.json").is_file()
+        # Dedicated owner thread must remain alive for the lifetime of llama-server
+        # (critical for Linux PR_SET_PDEATHSIG which tracks spawning TID, not PID).
+        assert httpd._ctx.local_ai._owner_thread is not None
+        assert httpd._ctx.local_ai._owner_thread.is_alive()
+
+        # 5. Explicit manual CLI overrides still take precedence over provisioned local_ai.json.
+        manual_model = tmp_path / "manual_override.gguf"
+        manual_model.write_bytes(b"GGUF-manual")
+        resolved = local_llm.resolve_local_ai_config(
+            model_path=manual_model,
+            config_path=tmp_path / "local_ai.json",
+        )
+        assert resolved.model_path == manual_model
+    finally:
+        gate_bin.set()
+        gate_model.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_cli_setup_local_ai_flag_runs_provisioner_and_exits(tmp_path: Path, monkeypatch, capsys) -> None:
+    from spacelang.opt_sp import local_llm_provisioner as prov
+
+    called: dict[str, Any] = {}
+
+    def _fake_prov(**kwargs: Any) -> prov.ProvisionResult:
+        called.update(kwargs)
+        cb = kwargs.get("progress_cb")
+        if cb:
+            cb("downloading_model", {"bytes_downloaded": 1024 * 1024, "total_bytes": 2 * 1024 * 1024, "percent": 50.0, "speed_mbps": 10.0, "detail": "Downloading..."})
+        return prov.ProvisionResult(
+            binary_path=tmp_path / "llama-server",
+            model_path=tmp_path / "Qwen3.5-4B.Q4_K_M.gguf",
+            config_path=tmp_path / "local_ai.json",
+            release_tag="b8550",
+            model_repo=prov.DEFAULT_HF_MODEL_REPO,
+            model_file="Qwen3.5-4B.Q4_K_M.gguf",
+            binary_reused=False,
+            model_reused=False,
+        )
+
+    monkeypatch.setattr(prov, "provision_local_ai", _fake_prov)
+    monkeypatch.setattr(sys, "argv", ["spacelang-opt-sp", "--setup-local-ai"])
+    opt_sp_server._cli()
+    out = capsys.readouterr().out
+    assert "Local 4B AI ready:" in out
+    assert str(tmp_path / "llama-server") in out
+    assert "progress_cb" in called
+
+
+def test_local_ai_one_click_ui_bridge_provisioning_transitions_in_node() -> None:
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    bridge_uri = (Path(__file__).resolve().parents[1] / "spacelang" / "opt_sp" / "static" / "js" / "llm-bridge.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{
+  describeError,
+  formatLocalAIProvisionProgress,
+  isProvisioningState,
+  waitForLocalAIReady,
+}} from {json.dumps(bridge_uri)};
+
+assert.equal(isProvisioningState("downloading_binary"), true);
+assert.equal(isProvisioningState("downloading_model"), true);
+assert.equal(isProvisioningState("starting"), false);
+
+const prog = formatLocalAIProvisionProgress({{
+  state: "downloading_model",
+  provisioning: {{
+    active: true,
+    phase: "downloading_model",
+    bytes_downloaded: 1024 * 1024 * 500,
+    total_bytes: 1024 * 1024 * 1000,
+    percent: 50.0,
+    speed_mbps: 18.4,
+    detail: "Downloading model...",
+  }},
+}});
+assert.equal(prog.active, true);
+assert.equal(prog.percent, 50.0);
+assert.ok(prog.meta.includes("50.0%"));
+assert.ok(prog.meta.includes("18.4 MB/s"));
+
+// Multi-minute downloads (> 90s) must NOT trip the 90s startup timeout, and transition cleanly to ready.
+const states = [
+  {{ state: "downloading_binary", configured: false, provisioning: {{ active: true, percent: 40 }} }},
+  {{ state: "downloading_model", configured: false, provisioning: {{ active: true, percent: 80 }} }},
+  {{ state: "starting", configured: true, provisioning: null }},
+  {{ state: "ready", configured: true, port: 43210, provisioning: null }},
+];
+let idx = 0;
+let fakeNow = 0;
+const seen = [];
+const res = await waitForLocalAIReady({{
+  fetchStatus: async () => ({{ local_ai: states[Math.min(idx++, states.length - 1)] }}),
+  timeoutMs: 90_000,
+  intervalMs: 1,
+  now: () => fakeNow,
+  sleep: async () => {{ fakeNow += 120_000; return true; }},
+  onProgress: (info) => seen.push(info.local_ai.state),
+}});
+assert.equal(res.ok, true);
+assert.deepEqual(seen, ["downloading_binary", "downloading_model", "starting", "ready"]);
+
+// Hanging in `starting` beyond timeoutMs DOES time out.
+let hangNow = 0;
+const hangRes = await waitForLocalAIReady({{
+  fetchStatus: async () => ({{ local_ai: {{ state: "starting", configured: true }} }}),
+  timeoutMs: 5_000,
+  intervalMs: 1,
+  now: () => hangNow,
+  sleep: async () => {{ hangNow += 6_000; return true; }},
+}});
+assert.equal(hangRes.ok, false);
+assert.equal(hangRes.error, "local_ai_failed");
+
+// Actionable error messages preserved in describeError.
+assert.ok(describeError({{ error: "auth_required", message: "Set HF_TOKEN" }}).includes("HF_TOKEN"));
+assert.ok(describeError({{ error: "insufficient_disk_space", message: "Need 3.2 GB" }}).includes("3.2 GB"));
+console.log("UI_PROVISION_OK");
+"""
+    proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "UI_PROVISION_OK" in proc.stdout
+
+
+def test_local_ai_ephemeral_caller_thread_exit_keeps_sidecar_alive(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Regression for Linux PR_SET_PDEATHSIG (-15): starting from a short-lived thread must not kill child."""
+    cfg, log_path = _make_mock_local_config(tmp_path)
+    monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path))
+    monkeypatch.setenv("MOCK_LLAMA_MODE", "normal")
+    monkeypatch.setenv("MOCK_LLAMA_LOADING_POLLS", "0")
+
+    mgr = local_llm.LocalAIManager(cfg)
+    try:
+        # Start from an ephemeral worker thread that immediately exits (like provision/anyio worker).
+        caller = threading.Thread(target=mgr.start_async)
+        caller.start()
+        caller.join(timeout=5.0)
+        assert not caller.is_alive()
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and mgr.status_dict()["state"] == "starting":
+            time.sleep(0.05)
+
+        st = mgr.status_dict()
+        assert st["state"] == "ready", st
+        assert mgr._owner_thread is not None and mgr._owner_thread.is_alive()
+        assert mgr._proc is not None and mgr._proc.poll() is None
+    finally:
+        owner = mgr._owner_thread
+        mgr.stop()
+        if owner is not None:
+            owner.join(timeout=2.0)
+            assert not owner.is_alive()

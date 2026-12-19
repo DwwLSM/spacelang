@@ -1260,16 +1260,44 @@ button:disabled { opacity: .4; cursor: not-allowed; box-shadow: none; }
   color: var(--muted);
 }
 .llm-local-ai-state[data-state="ready"] { color: #9be9a8; border-color: #2ea04366; }
-.llm-local-ai-state[data-state="starting"] { color: #79c0ff; border-color: #388bfd66; }
+.llm-local-ai-state[data-state="starting"],
+.llm-local-ai-state[data-state="downloading_binary"],
+.llm-local-ai-state[data-state="downloading_model"] { color: #79c0ff; border-color: #388bfd66; }
 .llm-local-ai-state[data-state="error"] { color: #ffb3b3; border-color: #f8514966; }
+.llm-local-ai-progress {
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+  margin-top: .4rem;
+}
+.llm-local-ai-progress progress {
+  width: 100%;
+  height: 7px;
+  accent-color: #388bfd;
+}
+.llm-local-ai-progress-meta {
+  font-size: .68rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 .llm-local-ai-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: .4rem;
   margin-top: .45rem;
 }
 .llm-local-ai-actions button {
   padding: .2rem .55rem;
   font-size: .72rem;
+}
+.llm-local-ai-primary {
+  background: #1f6feb;
+  border-color: #388bfd;
+  color: #ffffff;
+  font-weight: 600;
+}
+.llm-local-ai-primary:hover:not(:disabled) {
+  background: #2f81f7;
 }
 .llm-option-row {
   display: flex;

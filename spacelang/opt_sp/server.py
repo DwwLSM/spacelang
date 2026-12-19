@@ -783,8 +783,11 @@ def _create_asgi_app(
             "idle_timeout": None,
             "port": None,
             "error": None,
+            "error_code": None,
             "stderr_tail": [],
             "starter_model": DEFAULT_STARTER_MODEL,
+            "can_provision": False,
+            "provisioning": None,
         }
 
     def llm_error_resp(error: LLMError) -> Any:
@@ -1267,6 +1270,42 @@ def _create_asgi_app(
         status_obj = await anyio.to_thread.run_sync(ctx.local_ai.stop)
         return json_resp({"ok": True, "local_ai": status_obj})
 
+    async def ep_local_ai_provision(request: Any) -> Any:
+        if not authorized_control(request):
+            return json_resp({"ok": False, "error": "Server control is not authorized."}, 403)
+        if ctx.local_ai is None:
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": "local_ai_unavailable",
+                    "message": "Local 4B AI manager is unavailable on this server.",
+                    "local_ai": local_ai_public_status(True),
+                },
+                400,
+            )
+        # Never accept paths, model URLs, or CLI overrides from HTTP request bodies.
+        status_obj = await anyio.to_thread.run_sync(ctx.local_ai.start_provision_async)
+        if status_obj["state"] == "error":
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": status_obj.get("error_code") or "local_ai_provision_failed",
+                    "message": status_obj.get("error") or "Local 4B AI setup failed.",
+                    "local_ai": status_obj,
+                },
+                502,
+            )
+        code = 200 if status_obj["state"] == "ready" else 202
+        return json_resp({"ok": True, "local_ai": status_obj}, code)
+
+    async def ep_local_ai_provision_cancel(request: Any) -> Any:
+        if not authorized_control(request):
+            return json_resp({"ok": False, "error": "Server control is not authorized."}, 403)
+        if ctx.local_ai is None:
+            return json_resp({"ok": True, "local_ai": local_ai_public_status(True)})
+        status_obj = await anyio.to_thread.run_sync(ctx.local_ai.cancel_provision)
+        return json_resp({"ok": True, "local_ai": status_obj})
+
     async def ep_llm_test(request: Any) -> Any:
         err_local = local_only_error(request)
         if err_local is not None:
@@ -1598,6 +1637,8 @@ def _create_asgi_app(
         Route("/api/llm-test", ep_llm_test, methods=["POST"]),
         Route("/api/local-ai/start", ep_local_ai_start, methods=["POST"]),
         Route("/api/local-ai/stop", ep_local_ai_stop, methods=["POST"]),
+        Route("/api/local-ai/provision", ep_local_ai_provision, methods=["POST"]),
+        Route("/api/local-ai/provision/cancel", ep_local_ai_provision_cancel, methods=["POST"]),
         Route("/api/refine-py", ep_refine_py, methods=["POST"]),
         Route("/api/chat", ep_chat, methods=["POST"]),
         Route("/api/chat-stream", ep_chat_stream, methods=["POST"]),
@@ -1686,6 +1727,7 @@ def server(
     local_ai_idle_timeout: float | None = None,
     local_ai_ctx_size: int | None = None,
     _local_ai_config: LocalAIConfig | None = None,
+    _local_ai_provision_fn: Any = None,
 ) -> tuple[_ASGIHandle, str] | None:
     deps = _require_asgi_deps()
     uvicorn = deps["uvicorn"]
@@ -1732,7 +1774,7 @@ def server(
             ctx_size=local_ai_ctx_size,
             idle_timeout=local_ai_idle_timeout,
         )
-    local_ai_manager = LocalAIManager(local_ai_cfg)
+    local_ai_manager = LocalAIManager(local_ai_cfg, _provision_fn=_local_ai_provision_fn)
 
     sock = _bind_listening_socket(bind_host, port)
     bound_port = int(sock.getsockname()[1])
@@ -2139,7 +2181,55 @@ def _cli() -> None:
         type=int,
         help="Context window size passed to llama-server --ctx-size (default: 8192).",
     )
+    parser.add_argument(
+        "--setup-local-ai",
+        action="store_true",
+        help="Download llama-server and the default SpaceLang 4B GGUF model, persist local_ai.json, and exit (unless --local-ai is also set).",
+    )
     args = parser.parse_args()
+
+    if args.setup_local_ai:
+        from .local_llm_provisioner import ProvisionError, provision_local_ai
+
+        last_printed = {"phase": "", "pct": -1}
+
+        def _cli_progress(phase: str, info: dict[str, Any]) -> None:
+            pct = info.get("percent")
+            pct_i = int(pct) if pct is not None else -1
+            if phase != last_printed["phase"] or (pct_i >= 0 and abs(pct_i - last_printed["pct"]) >= 5) or pct_i == 100:
+                last_printed["phase"] = phase
+                last_printed["pct"] = pct_i
+                dl_mb = (info.get("bytes_downloaded") or 0) / (1024 * 1024)
+                tot = info.get("total_bytes")
+                spd = info.get("speed_mbps") or 0.0
+                if tot:
+                    tot_mb = tot / (1024 * 1024)
+                    print(
+                        f"[local-ai] {phase}: {pct:.1f}% ({dl_mb:.1f}/{tot_mb:.1f} MB, {spd:.1f} MB/s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    print(f"[local-ai] {phase}: {info.get('detail') or '...'}", file=sys.stderr, flush=True)
+
+        try:
+            res = provision_local_ai(
+                existing_model_path=Path(args.local_ai_model).expanduser() if args.local_ai_model else None,
+                existing_binary_path=Path(args.local_ai_bin).expanduser() if args.local_ai_bin else None,
+                progress_cb=_cli_progress,
+            )
+        except ProvisionError as exc:
+            print(f"Local 4B AI setup failed ({exc.code}): {exc.message}", file=sys.stderr)
+            raise SystemExit(2) from None
+        print(
+            f"Local 4B AI ready:\n"
+            f"  llama-server: {res.binary_path}\n"
+            f"  model:        {res.model_path}\n"
+            f"  config:       {res.config_path}",
+            flush=True,
+        )
+        if not args.local_ai:
+            return
 
     llm_overrides: dict[str, object] = {}
     if args.llm_base_url:
