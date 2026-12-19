@@ -33,5 +33,8 @@ native/examples/*.sp
 # local scratch output from manual checks
 .artifacts/
 
+# Run 03 CLI/training outputs (datasets, checkpoints, weights, logs)
+runs/
+
 # pytest scratch directories it could not clean up in this sandbox
 pytest-cache-files-*/

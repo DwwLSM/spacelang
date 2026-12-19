@@ -83,6 +83,7 @@ sdist.exclude = [
   "benchmarks/**",
   "docs/**",
   "tests/cpp/**",
+  "training/**",
   "native/*.exe",
   "native/spvm",
   "native/compiler",
