@@ -1,8 +1,9 @@
 """Two-stage gated GGUF exporter, live `llama-server` verifier, and private HF uploader.
 
 Release Pipeline (Never publishes an unverified or regressed model):
-  1. Stage 1 BF16 Gate (`--require-blessed`, default True): verifies `--eval-report`
-     recorded `verdict == "BLESSED"` before merging or quantizing.
+  1. Stage 1 BF16 Gate (`--require-blessed`, explicit strict mode): verifies `--eval-report`
+     recorded `verdict == "BLESSED"` before merging or quantizing. Fresh runs without
+     a prior baseline export without this flag and seed `blessed_baseline.json`.
   2. LoRA Merge & `Q4_K_M` GGUF Export: merges the language-backbone LoRA into the
      base `Qwen3.5-4B` weights and exports a quantized `.gguf` via Unsloth
      (`save_pretrained_gguf`) or an explicit `--llama-cpp-dir` toolchain.
@@ -359,8 +360,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--require-blessed",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Require Stage 1 & Stage 2 BLESSED verdicts before publishing (default: True)",
+        default=False,
+        help="Strictly require Stage 1 & Stage 2 BLESSED verdicts before publishing (default: False; pass --require-blessed for strict releases)",
     )
     parser.add_argument("--skip-gguf-eval", action="store_true", help="Skip Stage 2 live llama-server eval (debug only)")
     parser.add_argument("--drive-release-dir", type=Path, default=None, help="Destination release dir on Google Drive")

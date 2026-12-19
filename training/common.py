@@ -11,7 +11,9 @@ import ast
 from collections import defaultdict
 import ctypes
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -942,6 +944,204 @@ class NearDedupIndex:
         return len(self._shingles)
 
 
+
+
+# ------------------------------------------------------------------ Adaptive Runtime / Workspace Helpers
+
+
+def _colab_module_available() -> bool:
+    if "google.colab" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("google.colab") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def detect_environment_kind(env: Mapping[str, str] | None = None) -> str:
+    """Classify the runtime as `colab`, `kaggle`, `jupyterhub`, or `local`."""
+    env_map = os.environ if env is None else env
+    if env_map.get("COLAB_RELEASE_TAG") or _colab_module_available():
+        return "colab"
+    if env_map.get("KAGGLE_KERNEL_RUN_TYPE"):
+        return "kaggle"
+    if env_map.get("JUPYTERHUB_SERVICE_PREFIX") or env_map.get("JUPYTERHUB_USER"):
+        return "jupyterhub"
+    return "local"
+
+
+def _looks_like_spacelang_repo(path: Path) -> bool:
+    try:
+        return (path / "training" / "train_sft.py").is_file() and (path / "spacelang" / "ir.py").is_file()
+    except OSError:
+        return False
+
+
+def find_existing_repo_root(cwd: Path | str | None = None) -> Path | None:
+    """Walk cwd + parents (and cwd/`spacelang`) for an existing SpaceLang checkout."""
+    start = Path(cwd) if cwd is not None else Path.cwd()
+    try:
+        start = start.expanduser().resolve()
+    except OSError:
+        start = start.expanduser()
+    candidates = [start, *start.parents, start / "spacelang"]
+    for candidate in candidates:
+        if _looks_like_spacelang_repo(candidate):
+            return candidate
+    return None
+
+
+def _work_root_beside_notebooks(repo_target: Path) -> Path:
+    training_dir = repo_target / "training"
+    if training_dir.is_dir():
+        writable = os.access(training_dir, os.W_OK)
+    else:
+        parent = repo_target.parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        writable = os.access(parent, os.W_OK)
+    if writable:
+        return repo_target / "training" / "runs"
+    return Path.home() / "spacelang-training"
+
+
+def detect_runtime_environment(
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Environment-adaptive repo root, clone target, and persistent workspace root.
+
+    Works identically in Google Colab (Drive or no Drive), Kaggle, University
+    JupyterHub/JupyterLab, headless Linux SSH servers, and local Windows/Linux PCs.
+    `SPACELANG_WORK_ROOT` overrides the persistent workspace root.
+    """
+    env_map = os.environ if env is None else env
+    base = Path(cwd) if cwd is not None else Path.cwd()
+    try:
+        base = base.expanduser().resolve()
+    except OSError:
+        base = base.expanduser()
+    kind = detect_environment_kind(env_map)
+    existing = find_existing_repo_root(base)
+
+    if kind == "colab":
+        clone_target = Path("/content/spacelang")
+    elif kind == "kaggle":
+        clone_target = Path("/kaggle/working/spacelang")
+    else:
+        clone_target = base / "spacelang"
+    repo_root = existing if existing is not None else clone_target
+
+    override = str(env_map.get("SPACELANG_WORK_ROOT") or "").strip()
+    drive_mounted = False
+    drive_root: Path | None = None
+    source = "env_override"
+    if override:
+        work_root = Path(override).expanduser()
+    elif kind == "colab":
+        drive_env = str(env_map.get("SPACELANG_DRIVE_ROOT") or "").strip()
+        drive_root = Path(drive_env).expanduser() if drive_env else Path("/content/drive/MyDrive")
+        drive_mounted = drive_root.is_dir()
+        if drive_mounted:
+            work_root = drive_root / "spacelang-training"
+            source = "colab_drive"
+        else:
+            work_root = _work_root_beside_notebooks(repo_root)
+            source = "beside_notebooks"
+    elif kind == "kaggle":
+        work_root = Path("/kaggle/working/spacelang-training")
+        source = "kaggle"
+    else:
+        work_root = _work_root_beside_notebooks(repo_root)
+        source = "beside_notebooks" if work_root == (repo_root / "training" / "runs") else "home_fallback"
+
+    return {
+        "kind": kind,
+        "runtime": kind,
+        "environment": kind,
+        "is_colab": kind == "colab",
+        "is_kaggle": kind == "kaggle",
+        "is_jupyterhub": kind == "jupyterhub",
+        "is_local": kind == "local",
+        "cwd": str(base),
+        "repo_root": str(repo_root),
+        "repo_dir": str(repo_root),
+        "repo_path": str(repo_root),
+        "existing_repo_root": str(existing) if existing is not None else None,
+        "repo_exists": existing is not None,
+        "is_existing_repo": existing is not None,
+        "needs_clone": existing is None,
+        "clone_needed": existing is None,
+        "should_clone": existing is None,
+        "clone_dir": str(clone_target),
+        "clone_target": str(clone_target),
+        "target_repo_dir": str(clone_target),
+        "work_root": str(work_root),
+        "workspace_root": str(work_root),
+        "work_root_source": source,
+        "drive_mounted": drive_mounted,
+        "colab_drive_root": str(drive_root) if (kind == "colab" and drive_root is not None) else None,
+    }
+
+
+def training_run_paths(work_root: Path | str, run_name: str = "run03") -> dict[str, Path]:
+    """Unified shared Run 03 layout used by both notebooks and `run03_deploy.py`.
+
+    <work_root>/<run_name>/data_cache/{dataset,aot_pretokenized,custom_qa}
+    <work_root>/<run_name>/{sft,rest_em,eval,export,logs,run_status.json,blessed_baseline.json}
+    """
+    run_dir = Path(work_root) / run_name
+    data_cache = run_dir / "data_cache"
+    dataset_dir = data_cache / "dataset"
+    aot_dir = data_cache / "aot_pretokenized"
+    return {
+        "work_root": Path(work_root),
+        "run_name": run_name,
+        "run_dir": run_dir,
+        "data_cache": data_cache,
+        "data_cache_dir": data_cache,
+        "dataset_dir": dataset_dir,
+        "dataset": dataset_dir,
+        "aot_root": aot_dir,
+        "aot_pretokenized": aot_dir,
+        "pretok_dir": aot_dir,
+        "pretokenized_dir": aot_dir,
+        "custom_qa_dir": data_cache / "custom_qa",
+        "collected": data_cache / "collected_python.jsonl",
+        "replay": data_cache / "replay_python.jsonl",
+        "synthetic": data_cache / "synthetic_tasks.jsonl",
+        "qa": data_cache / "spacelang_qa.jsonl",
+        "train_file": dataset_dir / "train.jsonl",
+        "val_file": dataset_dir / "val.jsonl",
+        "manifest": dataset_dir / "dataset_manifest.json",
+        "sft_dir": run_dir / "sft",
+        "rest_em_dir": run_dir / "rest_em",
+        "eval_dir": run_dir / "eval",
+        "export_dir": run_dir / "export",
+        "logs_dir": run_dir / "logs",
+        "status": run_dir / "run_status.json",
+        "status_path": run_dir / "run_status.json",
+        "baseline": run_dir / "blessed_baseline.json",
+        "baseline_path": run_dir / "blessed_baseline.json",
+        "gguf": run_dir / "export" / "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf",
+        "gguf_path": run_dir / "export" / "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf",
+    }
+
+
+def detect_monitor_access_info(
+    host: str,
+    port: int,
+    env: Mapping[str, str] | None = None,
+    *,
+    user: str | None = None,
+    server: str | None = None,
+) -> dict[str, Any]:
+    """Alias for `training.monitor_server.detect_monitor_access_info` (lazy import avoids cycles)."""
+    from training.monitor_server import detect_monitor_access_info as _impl
+
+    return _impl(host, port, env=dict(env) if env is not None else None, user=user, server=server)
+
+
 # ------------------------------------------------------------------ Atomic JSON / JSONL I/O
 
 
@@ -1002,3 +1202,91 @@ def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def update_run_status(
+    run_dir: Path | str,
+    stage: str,
+    status: str,
+    *,
+    hardware_profile: Mapping[str, Any] | None = None,
+    load_in_4bit: bool | None = None,
+    artifacts: Mapping[str, Any] | None = None,
+    active_command: Sequence[str] | None = None,
+    active_pid: int | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically update <run_dir>/run_status.json (same schema as run03_deploy.py).
+
+    Used by notebooks so the monitor dashboard shows live stage badges identically
+    whether a run is driven by `run03_deploy.py` or by `colab_train.ipynb`.
+    """
+    run_path = Path(run_dir)
+    status_path = run_path / "run_status.json"
+    doc: dict[str, Any] = {}
+    if status_path.is_file():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                doc = loaded
+        except (OSError, ValueError):
+            doc = {}
+    now = datetime.now(timezone.utc).isoformat()
+    doc.setdefault("schema_version", 1)
+    doc["run_name"] = doc.get("run_name") or run_path.name
+    doc["work_dir"] = str(run_path.resolve())
+    doc.setdefault("started_at", now)
+    doc["updated_at"] = now
+    doc["current_stage"] = stage
+    doc["stage"] = stage
+    doc["status"] = status
+    if status == "running":
+        doc["finished_at"] = None
+    elif status in ("completed", "failed"):
+        doc["finished_at"] = now
+
+    if hardware_profile is not None:
+        hw = dict(hardware_profile)
+        doc["hardware_profile"] = hw
+        gp_name = hw.get("name")
+        if gp_name:
+            doc["gpu_profile"] = gp_name
+    if load_in_4bit is not None:
+        doc["load_in_4bit"] = bool(load_in_4bit)
+
+    existing_artifacts = doc.get("artifacts") if isinstance(doc.get("artifacts"), dict) else {}
+    if artifacts is not None:
+        for key, value in artifacts.items():
+            if value is not None:
+                existing_artifacts[key] = str(value) if isinstance(value, Path) else value
+    doc["artifacts"] = existing_artifacts
+    for artifact_key in ("telemetry_path", "eval_report_path", "gguf_path"):
+        if existing_artifacts.get(artifact_key) and not doc.get(artifact_key):
+            doc[artifact_key] = existing_artifacts[artifact_key]
+
+    doc["active_command"] = list(active_command) if active_command is not None else None
+    doc["active_pid"] = active_pid
+
+    stages = doc.get("stages") if isinstance(doc.get("stages"), dict) else {}
+    prev = stages.get(stage) if isinstance(stages.get(stage), dict) else {}
+    stage_doc = dict(prev)
+    stage_doc["status"] = status
+    stage_doc.setdefault("started_at", now)
+    if status == "running":
+        stage_doc["finished_at"] = None
+    elif status in ("completed", "failed"):
+        stage_doc["finished_at"] = now
+    if active_command is not None:
+        stage_doc["command"] = list(active_command)
+    if active_pid is not None:
+        stage_doc["pid"] = active_pid
+    stages[stage] = stage_doc
+    doc["stages"] = stages
+
+    if extra:
+        for key, value in extra.items():
+            if key not in ("stages", "artifacts", "updated_at"):
+                doc[key] = value
+    write_json_atomic(status_path, doc)
+    return doc
+

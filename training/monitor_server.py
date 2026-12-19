@@ -34,13 +34,17 @@ import asyncio
 from collections import deque
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import socket
 import sys
 from typing import Any
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
+
+from training.common import detect_runtime_environment  # noqa: E402
 
 SCORECARD_KEYS: tuple[str, ...] = (
     "spacelang_overall",
@@ -62,6 +66,71 @@ def _utc_mtime_iso(path: Path) -> str | None:
         return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
     except OSError:
         return None
+
+
+def detect_monitor_access_info(
+    host: str,
+    port: int,
+    env: dict[str, str] | None = None,
+    *,
+    user: str | None = None,
+    server: str | None = None,
+) -> dict[str, Any]:
+    """Return environment-appropriate ways to open the live monitor dashboard.
+
+    Supports Google Colab (kernel port proxy), University JupyterHub/JupyterLab
+    (`jupyter-server-proxy` relative URL when `JUPYTERHUB_SERVICE_PREFIX` is set),
+    and local / headless SSH servers (local URL + `ssh -L` tunnel).
+    """
+    env_map = dict(os.environ if env is None else env)
+    kind = detect_runtime_environment(env=env_map).get("kind", "local")
+    port_i = int(port)
+    host_str = str(host or "127.0.0.1")
+    url_host = "127.0.0.1" if host_str in ("0.0.0.0", "::", "localhost", "") else host_str
+    local_url = f"http://{url_host}:{port_i}"
+    ssh_user = user or env_map.get("USER") or env_map.get("USERNAME") or "<user>"
+    ssh_server = server or env_map.get("HOSTNAME") or socket.gethostname() or "<server>"
+    ssh_tunnel = f"ssh -L {port_i}:127.0.0.1:{port_i} {ssh_user}@{ssh_server}"
+    ssh_tunnel_template = f"ssh -L {port_i}:127.0.0.1:{port_i} <user>@<server>"
+
+    jupyterhub_proxy_url: str | None = None
+    prefix = str(env_map.get("JUPYTERHUB_SERVICE_PREFIX") or "").strip()
+    if prefix:
+        jupyterhub_proxy_url = prefix.rstrip("/") + f"/proxy/{port_i}/"
+
+    colab_proxy_expr: str | None = None
+    colab_proxy_js: str | None = None
+    if kind == "colab":
+        colab_proxy_expr = f"google.colab.kernel.proxyPort({port_i})"
+        colab_proxy_js = f"google.colab.output.eval_js('google.colab.kernel.proxyPort({port_i})')"
+
+    urls = [local_url]
+    if jupyterhub_proxy_url:
+        urls.append(jupyterhub_proxy_url)
+    instructions: list[str] = []
+    if kind == "colab" and colab_proxy_expr:
+        instructions.append(
+            "from google.colab import output; print(output.eval_js('" + colab_proxy_expr + "'))"
+        )
+    if jupyterhub_proxy_url:
+        instructions.append(f"Open the JupyterHub/jupyter-server-proxy URL: {jupyterhub_proxy_url}")
+    instructions.append(f"Local URL: {local_url}")
+    instructions.append(f"SSH tunnel: {ssh_tunnel}")
+
+    return {
+        "kind": kind,
+        "runtime": kind,
+        "host": host_str,
+        "port": port_i,
+        "local_url": local_url,
+        "ssh_tunnel": ssh_tunnel,
+        "ssh_tunnel_template": ssh_tunnel_template,
+        "jupyterhub_proxy_url": jupyterhub_proxy_url,
+        "colab_proxy_expr": colab_proxy_expr,
+        "colab_proxy_js": colab_proxy_js,
+        "urls": urls,
+        "instructions": instructions,
+    }
 
 
 def _safe_read_json(path: Path) -> dict[str, Any] | None:
@@ -829,7 +898,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     target = str(run_dir) if run_dir is not None else str(runs_root)
-    print(f"[monitor] Serving {target} at http://{args.host}:{args.port} (Ctrl+C to stop)", file=sys.stderr, flush=True)
+    access = detect_monitor_access_info(args.host, args.port)
+    print(f"[monitor] Serving {target} (Ctrl+C to stop)", file=sys.stderr, flush=True)
+    print(f"[monitor] Local URL: {access['local_url']}", file=sys.stderr, flush=True)
+    if access.get("jupyterhub_proxy_url"):
+        print(f"[monitor] JupyterHub proxy URL: {access['jupyterhub_proxy_url']}", file=sys.stderr, flush=True)
+    if access.get("colab_proxy_expr"):
+        print(f"[monitor] Colab proxy: {access['colab_proxy_js']}", file=sys.stderr, flush=True)
+    print(f"[monitor] SSH tunnel: {access['ssh_tunnel']}", file=sys.stderr, flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
     return 0
 

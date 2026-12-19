@@ -52,6 +52,7 @@ from training.common import (  # noqa: E402
     resolve_load_in_4bit,
     write_json_atomic,
 )
+from training.monitor_server import detect_monitor_access_info  # noqa: E402
 from training.pretokenize import AOT_MANIFEST_FILENAME  # noqa: E402
 
 TRAINING_DIR = Path(__file__).resolve().parent
@@ -93,29 +94,63 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def work_paths(work_dir: Path) -> dict[str, Path]:
+def work_paths(work_dir: Path, baseline_path: Path | None = None) -> dict[str, Path]:
+    """Unified shared Run 03 layout (aligned with common.training_run_paths()).
+
+    <work_dir>/data_cache/{dataset,aot_pretokenized,custom_qa}
+    <work_dir>/{sft,rest_em,eval,export,logs,run_status.json,blessed_baseline.json}
+    """
     work_dir = Path(work_dir)
-    data_dir = work_dir / "data"
+    data_cache = work_dir / "data_cache"
+    dataset_dir = data_cache / "dataset"
+    baseline = Path(baseline_path) if baseline_path is not None else work_dir / "blessed_baseline.json"
     return {
         "work_dir": work_dir,
-        "data_dir": data_dir,
-        "collected": data_dir / "collected_python.jsonl",
-        "replay": data_dir / "replay_python.jsonl",
-        "synthetic": data_dir / "synthetic_tasks.jsonl",
-        "qa": data_dir / "spacelang_qa.jsonl",
-        "dataset_dir": work_dir / "dataset",
-        "train_file": work_dir / "dataset" / "train.jsonl",
-        "val_file": work_dir / "dataset" / "val.jsonl",
-        "pretok_dir": work_dir / "aot_pretokenized",
+        "data_cache": data_cache,
+        "data_cache_dir": data_cache,
+        "data_dir": data_cache,
+        "custom_qa_dir": data_cache / "custom_qa",
+        "collected": data_cache / "collected_python.jsonl",
+        "replay": data_cache / "replay_python.jsonl",
+        "synthetic": data_cache / "synthetic_tasks.jsonl",
+        "qa": data_cache / "spacelang_qa.jsonl",
+        "dataset_dir": dataset_dir,
+        "train_file": dataset_dir / "train.jsonl",
+        "val_file": dataset_dir / "val.jsonl",
+        "pretok_dir": data_cache / "aot_pretokenized",
         "sft_dir": work_dir / "sft",
         "rest_em_dir": work_dir / "rest_em",
         "eval_dir": work_dir / "eval",
         "export_dir": work_dir / "export",
         "logs_dir": work_dir / "logs",
         "status": work_dir / "run_status.json",
-        "baseline": work_dir / "blessed_baseline.json",
+        "status_path": work_dir / "run_status.json",
+        "baseline": baseline,
+        "baseline_path": baseline,
         "gguf": work_dir / "export" / RUN03_GGUF_FILENAME,
+        "gguf_path": work_dir / "export" / RUN03_GGUF_FILENAME,
     }
+
+
+def export_requires_blessed(stage1_verdict: str | None) -> bool:
+    """Strict Stage 1/2 gating is enabled only when the selected report is BLESSED."""
+    return str(stage1_verdict or "").strip().upper() == "BLESSED"
+
+
+def _read_eval_report_verdict(report_path: Path | str | None) -> str | None:
+    if report_path is None:
+        return None
+    path = Path(report_path)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    verdict = data.get("verdict")
+    return str(verdict) if verdict is not None else None
 
 
 def profile_cli_name(profile: GPUProfile) -> str:
@@ -167,10 +202,12 @@ def build_commands(
     seed: int = 2026,
     golden: Path = GOLDEN_EVAL_PATH,
     load_in_4bit_spec: str = "auto",
+    baseline_path: Path | None = None,
+    stage1_verdict: str | None = None,
 ) -> dict[str, list[list[str]]]:
     """Return {stage: [argv, ...]} for the full Run 03 workflow (pure, CPU-testable)."""
     py = sys.executable
-    p = work_paths(work_dir)
+    p = work_paths(work_dir, baseline_path)
     workers_n = int(workers) if workers and workers > 0 else min(8, os.cpu_count() or 2)
     custom_qa = discover_custom_qa(custom_qa_dir)
     profile_name = profile_cli_name(profile)
@@ -294,7 +331,8 @@ def build_commands(
     if post_rl_adapter != sft_adapter:
         eval_cmds.append(_eval_cmd(sft_adapter, p["eval_dir"] / "eval_report_sft.json"))
 
-    # ---- export (Stage 1 BLESSED report + Stage 2 quantized gate)
+    # ---- export (strict --require-blessed only when Stage 1 verdict is BLESSED;
+    # fresh BASELINE runs export once without it to seed blessed_baseline.json)
     export_cmd = [
         py, _script("export_gguf.py"),
         "--adapter", str(post_rl_adapter),
@@ -303,10 +341,11 @@ def build_commands(
         "--golden", str(golden),
         "--export-dir", str(p["export_dir"]),
         "--quant", RUN03_EXPORT_QUANT,
-        "--require-blessed",
         "--update-baseline",
         "--release-tag", Path(work_dir).name,
     ]
+    if export_requires_blessed(stage1_verdict):
+        export_cmd.append("--require-blessed")
     if push_hf:
         export_cmd.extend(["--push-hf", push_hf])
 
@@ -326,21 +365,10 @@ def monitor_endpoints(
     *,
     user: str | None = None,
     server: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Local URL + ready-to-paste SSH tunnel command for remote university servers."""
-    url_host = "127.0.0.1" if host in ("0.0.0.0", "::", "localhost", "") else host
-    local_url = f"http://{url_host}:{int(port)}"
-    template = f"ssh -L {int(port)}:127.0.0.1:{int(port)} <user>@<server>"
-    ssh_user = user or os.environ.get("USER") or os.environ.get("USERNAME") or "<user>"
-    ssh_server = server or os.environ.get("HOSTNAME") or socket.gethostname() or "<server>"
-    tunnel = f"ssh -L {int(port)}:127.0.0.1:{int(port)} {ssh_user}@{ssh_server}"
-    return {
-        "host": host,
-        "port": int(port),
-        "local_url": local_url,
-        "ssh_tunnel": tunnel,
-        "ssh_tunnel_template": template,
-    }
+    """Environment-adaptive monitor URLs (Colab proxy, JupyterHub proxy, local URL + SSH tunnel)."""
+    return detect_monitor_access_info(host, port, env=env, user=user, server=server)
 
 
 def _check_python_and_cuda() -> dict[str, Any]:
@@ -486,8 +514,9 @@ def _build_status(
     profile: GPUProfile,
     load_in_4bit: bool,
     resume: bool,
+    baseline_path: Path | None = None,
 ) -> dict[str, Any]:
-    p = work_paths(work_dir)
+    p = work_paths(work_dir, baseline_path)
     now = _utc_now_iso()
     previous: dict[str, Any] = {}
     if resume and p["status"].is_file():
@@ -502,12 +531,16 @@ def _build_status(
     artifacts = {
         **artifacts,
         "work_dir": str(p["work_dir"].resolve()),
+        "data_cache": str(p["data_cache"]),
         "dataset_dir": str(p["dataset_dir"]),
         "pretokenized_dir": str(p["pretok_dir"]),
+        "custom_qa_dir": str(p["custom_qa_dir"]),
         "telemetry_path": str(p["sft_dir"] / "telemetry.jsonl"),
         "eval_dir": str(p["eval_dir"]),
         "export_dir": str(p["export_dir"]),
         "log_dir": str(p["logs_dir"]),
+        "baseline_path": str(p["baseline"]),
+        "gguf_path": str(p["gguf"]),
     }
     return {
         "schema_version": 1,
@@ -630,7 +663,8 @@ def _stop_process(proc: subprocess.Popen[Any] | None) -> None:
 
 def run_pipeline(args: argparse.Namespace) -> int:
     work_dir: Path = Path(args.work_dir)
-    p = work_paths(work_dir)
+    baseline_override = Path(args.baseline) if getattr(args, "baseline", None) is not None else None
+    p = work_paths(work_dir, baseline_override)
     profile = detect_gpu_profile(args.gpu_profile)
     load4 = resolve_load_in_4bit(args.load_in_4bit, profile)
     selected_stages = list(STAGES) if args.stage == "all" else [args.stage]
@@ -652,9 +686,16 @@ def run_pipeline(args: argparse.Namespace) -> int:
         sft_max_steps=args.max_steps,
         seed=args.seed,
         load_in_4bit_spec=args.load_in_4bit,
+        baseline_path=baseline_override,
     )
 
-    status = _build_status(work_dir=work_dir, profile=profile, load_in_4bit=load4, resume=args.resume)
+    status = _build_status(
+        work_dir=work_dir,
+        profile=profile,
+        load_in_4bit=load4,
+        resume=args.resume,
+        baseline_path=baseline_override,
+    )
     monitor_info = monitor_endpoints(args.monitor_host, args.monitor_port) if args.monitor else None
     if monitor_info is not None:
         status["monitor_url"] = monitor_info["local_url"]
@@ -691,6 +732,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 monitor_info["start_error"] = str(exc)
                 print(f"[run03] Warning: monitor failed to start: {exc}", file=sys.stderr, flush=True)
             print(f"[run03] Monitor: {monitor_info['local_url']}", flush=True)
+            if monitor_info.get("jupyterhub_proxy_url"):
+                print(f"[run03] JupyterHub proxy URL: {monitor_info['jupyterhub_proxy_url']}", flush=True)
+            if monitor_info.get("colab_proxy_expr"):
+                print(f"[run03] Colab proxy: {monitor_info['colab_proxy_js']}", flush=True)
             print(f"[run03] SSH tunnel (from your laptop): {monitor_info['ssh_tunnel']}", flush=True)
             print(f"[run03] SSH tunnel template: {monitor_info['ssh_tunnel_template']}", flush=True)
 
@@ -784,6 +829,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     cmd[cmd.index("--adapter") + 1] = str(adapter)
                 if report:
                     cmd[cmd.index("--eval-report") + 1] = str(report)
+                stage1_verdict = _read_eval_report_verdict(report)
+                strict_gate = export_requires_blessed(stage1_verdict)
+                cmd = [token for token in cmd if token not in ("--require-blessed", "--no-require-blessed")]
+                if strict_gate:
+                    cmd.append("--require-blessed")
+                else:
+                    print(
+                        f"[run03] Stage 1 verdict is {stage1_verdict!r}; exporting without --require-blessed "
+                        "(fresh baseline export seeds blessed_baseline.json).",
+                        flush=True,
+                    )
+                status["stage1_verdict"] = stage1_verdict
                 log_path = p["logs_dir"] / "export.log"
                 stage_doc["log"] = str(log_path)
 
@@ -871,10 +928,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
 def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
     work_dir: Path = Path(args.work_dir)
+    baseline_override = Path(args.baseline) if getattr(args, "baseline", None) is not None else None
     profile = detect_gpu_profile(args.gpu_profile)
     load4 = resolve_load_in_4bit(args.load_in_4bit, profile)
     selected_stages = list(STAGES) if args.stage == "all" else [args.stage]
-    p = work_paths(work_dir)
+    p = work_paths(work_dir, baseline_override)
+    stage1_verdict_preview = _read_eval_report_verdict(p["eval_dir"] / "eval_report.json")
     all_commands = build_commands(
         work_dir=work_dir,
         profile=profile,
@@ -893,6 +952,8 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         sft_max_steps=args.max_steps,
         seed=args.seed,
         load_in_4bit_spec=args.load_in_4bit,
+        baseline_path=baseline_override,
+        stage1_verdict=stage1_verdict_preview,
     )
     plan: dict[str, Any] = {
         "dry_run": "ok",
@@ -901,6 +962,10 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         "stage_order": list(STAGES),
         "work_dir": str(work_dir.resolve()),
         "status_path": str(p["status"].resolve()),
+        "baseline_path": str(p["baseline"]),
+        "baseline_argument": str(args.baseline) if getattr(args, "baseline", None) is not None else None,
+        "stage1_verdict_preview": stage1_verdict_preview,
+        "export_requires_blessed": export_requires_blessed(stage1_verdict_preview),
         "awaiting_artifacts": {
             "dataset_dir": str(p["dataset_dir"]),
             "pretokenized_dir": str(p["pretok_dir"]),
@@ -941,6 +1006,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage", choices=("all",) + STAGES, default="all")
     parser.add_argument("--work-dir", type=Path, default=Path("runs/run03"))
     parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Optional existing blessed_baseline.json from a prior run (default: <work_dir>/blessed_baseline.json)",
+    )
+    parser.add_argument(
         "--custom-qa-dir",
         type=Path,
         default=None,
@@ -974,8 +1045,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # Subprocesses run from REPO_ROOT; resolve user paths up front so relative paths are stable.
     args.work_dir = Path(args.work_dir).expanduser().resolve()
+    if args.baseline is not None:
+        args.baseline = Path(args.baseline).expanduser().resolve()
     if args.custom_qa_dir is not None:
         args.custom_qa_dir = Path(args.custom_qa_dir).expanduser().resolve()
+    else:
+        default_custom_qa = Path(args.work_dir) / "data_cache" / "custom_qa"
+        if default_custom_qa.is_dir():
+            args.custom_qa_dir = default_custom_qa
     if args.dry_run:
         plan = build_dry_run_plan(args)
         print(json.dumps(plan, indent=2))

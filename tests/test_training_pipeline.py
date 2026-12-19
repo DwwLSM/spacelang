@@ -2097,7 +2097,8 @@ def test_run03_deploy_dry_run_orchestration(
     export_cmd = cmds["export"][0]
     assert export_cmd[export_cmd.index("--quant") + 1] == "Q4_K_M"
     assert export_cmd[export_cmd.index("--push-hf") + 1] == "dawenwenL/test-gguf"
-    assert "--require-blessed" in export_cmd
+    # Fresh work dir has no BLESSED Stage 1 report yet -> export must not require --require-blessed.
+    assert "--require-blessed" not in export_cmd
 
     mon = plan["monitor"]
     assert mon["local_url"] == "http://127.0.0.1:8765"
@@ -2292,3 +2293,330 @@ def test_monitor_server_endpoints_fault_tolerant(tmp_path: Path) -> None:
     assert selected_resp.status_code == 200
     assert selected_resp.json()["run"] == "run04" and selected_resp.json()["status"] == "completed"
     assert root_client.get("/api/status", params={"run": "does-not-exist"}).status_code == 404
+
+
+def test_followup_fresh_baseline_export_and_baseline_argument(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run03_deploy.export_requires_blessed("BASELINE") is False
+    assert run03_deploy.export_requires_blessed(None) is False
+    assert run03_deploy.export_requires_blessed("REJECTED") is False
+    assert run03_deploy.export_requires_blessed("BLESSED") is True
+    assert run03_deploy.export_requires_blessed("blessed") is True
+
+    work = tmp_path / "run03"
+    # Fresh deployment (no eval report yet): omit --require-blessed.
+    rc = run03_deploy.main(["--dry-run", "--stage", "export", "--work-dir", str(work)])
+    assert rc == 0
+    plan_fresh = json.loads(capsys.readouterr().out)
+    assert plan_fresh["baseline_path"] == str(work / "blessed_baseline.json")
+    assert plan_fresh["export_requires_blessed"] is False
+    assert "--require-blessed" not in plan_fresh["commands"]["export"][0]
+
+    # Stage 1 verdict BASELINE (fresh baseline) -> export without --require-blessed.
+    eval_dir = work / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "eval_report.json").write_text(
+        json.dumps({"verdict": "BASELINE", "stage": "baseline"}), encoding="utf-8"
+    )
+    rc = run03_deploy.main(["--dry-run", "--stage", "export", "--work-dir", str(work)])
+    assert rc == 0
+    plan_base = json.loads(capsys.readouterr().out)
+    assert plan_base["stage1_verdict_preview"] == "BASELINE"
+    assert "--require-blessed" not in plan_base["commands"]["export"][0]
+
+    # Stage 1 verdict BLESSED -> keep strict --require-blessed.
+    (eval_dir / "eval_report.json").write_text(
+        json.dumps({"verdict": "BLESSED", "stage": "bf16"}), encoding="utf-8"
+    )
+    rc = run03_deploy.main(["--dry-run", "--stage", "export", "--work-dir", str(work)])
+    assert rc == 0
+    plan_blessed = json.loads(capsys.readouterr().out)
+    assert plan_blessed["stage1_verdict_preview"] == "BLESSED"
+    assert "--require-blessed" in plan_blessed["commands"]["export"][0]
+
+    # Custom --baseline propagates into eval and export commands + plan metadata.
+    custom_baseline = tmp_path / "prior_runs" / "blessed_baseline.json"
+    rc = run03_deploy.main(
+        [
+            "--dry-run",
+            "--stage",
+            "eval",
+            "--work-dir",
+            str(work),
+            "--baseline",
+            str(custom_baseline),
+        ]
+    )
+    assert rc == 0
+    plan_custom_eval = json.loads(capsys.readouterr().out)
+    assert plan_custom_eval["baseline_path"] == str(custom_baseline.resolve())
+    for eval_cmd in plan_custom_eval["commands"]["eval"]:
+        assert eval_cmd[eval_cmd.index("--baseline") + 1] == str(custom_baseline.resolve())
+
+    rc = run03_deploy.main(
+        [
+            "--dry-run",
+            "--stage",
+            "all",
+            "--work-dir",
+            str(work),
+            "--baseline",
+            str(custom_baseline),
+        ]
+    )
+    assert rc == 0
+    plan_custom = json.loads(capsys.readouterr().out)
+    export_cmd = plan_custom["commands"]["export"][0]
+    assert export_cmd[export_cmd.index("--baseline") + 1] == str(custom_baseline.resolve())
+    assert str(work / "blessed_baseline.json") not in export_cmd
+    assert plan_custom["baseline_argument"] == str(custom_baseline.resolve())
+
+    # build_commands() is pure and honors verdict + baseline directly.
+    profile = common.detect_gpu_profile("t4-16gb")
+    cmds_base = run03_deploy.build_commands(
+        work_dir=work, profile=profile, baseline_path=custom_baseline, stage1_verdict="BASELINE"
+    )
+    assert "--require-blessed" not in cmds_base["export"][0]
+    assert cmds_base["export"][0][cmds_base["export"][0].index("--baseline") + 1] == str(custom_baseline)
+    cmds_blessed = run03_deploy.build_commands(
+        work_dir=work, profile=profile, baseline_path=custom_baseline, stage1_verdict="BLESSED"
+    )
+    assert "--require-blessed" in cmds_blessed["export"][0]
+
+    # export_gguf.py remains strict when --require-blessed is explicitly requested, but
+    # default (non-strict) initial export accepts a freshly captured BASELINE report.
+    report = tmp_path / "stage1_baseline_report.json"
+    report.write_text(json.dumps({"verdict": "BASELINE"}), encoding="utf-8")
+    export_dir = tmp_path / "gguf_out"
+    rc_default = export_gguf.main(
+        ["--dry-run", "--eval-report", str(report), "--export-dir", str(export_dir)]
+    )
+    assert rc_default == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] == "ok"
+    assert payload["stage1_gate"]["ok"] is False
+    rc_strict = export_gguf.main(
+        ["--dry-run", "--require-blessed", "--eval-report", str(report), "--export-dir", str(export_dir)]
+    )
+    assert rc_strict == 2
+    _ = capsys.readouterr()
+
+
+def _make_fake_repo(root: Path) -> Path:
+    (root / "training").mkdir(parents=True)
+    (root / "training" / "train_sft.py").write_text("# fake\n", encoding="utf-8")
+    (root / "spacelang").mkdir(parents=True)
+    (root / "spacelang" / "ir.py").write_text("# fake\n", encoding="utf-8")
+    return root
+
+
+def test_followup_detect_runtime_environment_and_workspace_alignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_fake_repo(tmp_path / "repo")
+
+    # Local environment, cwd inside a subdirectory of an existing checkout -> reuse repo root.
+    local = common.detect_runtime_environment(cwd=repo / "training", env={})
+    assert local["kind"] == "local" and local["runtime"] == "local"
+    assert local["is_local"] is True and local["is_colab"] is False
+    assert local["repo_exists"] is True and local["needs_clone"] is False
+    assert Path(local["repo_root"]) == repo
+    assert Path(local["existing_repo_root"]) == repo
+    assert Path(local["work_root"]) == repo / "training" / "runs"
+    assert "/content" not in json.dumps(local)
+
+    # Existing checkout found via cwd / "spacelang".
+    workspace = tmp_path / "workspace"
+    nested_repo = _make_fake_repo(workspace / "spacelang")
+    via_subdir = common.detect_runtime_environment(cwd=workspace, env={})
+    assert Path(via_subdir["repo_root"]) == nested_repo
+    assert Path(via_subdir["work_root"]) == nested_repo / "training" / "runs"
+
+    # University JupyterHub / JupyterLab: no Drive, workspace beside the notebooks.
+    hub_env = {"JUPYTERHUB_SERVICE_PREFIX": "/user/alice/", "JUPYTERHUB_USER": "alice"}
+    hub = common.detect_runtime_environment(cwd=repo, env=hub_env)
+    assert hub["kind"] == "jupyterhub" and hub["is_jupyterhub"] is True
+    assert Path(hub["work_root"]) == repo / "training" / "runs"
+    assert "/content" not in json.dumps(hub)
+
+    # Kaggle: clone target + persistent workspace under /kaggle/working.
+    kaggle_cwd = tmp_path / "kaggle_cwd"
+    kaggle_cwd.mkdir()
+    kaggle = common.detect_runtime_environment(cwd=kaggle_cwd, env={"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
+    assert kaggle["kind"] == "kaggle" and kaggle["needs_clone"] is True
+    assert Path(kaggle["clone_dir"]) == Path("/kaggle/working/spacelang")
+    assert Path(kaggle["work_root"]) == Path("/kaggle/working/spacelang-training")
+
+    # Colab without Drive mounted -> workspace beside notebooks (no hardcoded /content paths).
+    colab_no_drive_env = {
+        "COLAB_RELEASE_TAG": "2026.12",
+        "SPACELANG_DRIVE_ROOT": str(tmp_path / "no_drive" / "MyDrive"),
+    }
+    colab_no_drive = common.detect_runtime_environment(cwd=repo, env=colab_no_drive_env)
+    assert colab_no_drive["kind"] == "colab" and colab_no_drive["drive_mounted"] is False
+    assert Path(colab_no_drive["work_root"]) == repo / "training" / "runs"
+    assert "/content" not in json.dumps(colab_no_drive)
+
+    # Colab with Drive mounted -> Drive-persisted workspace.
+    drive_root = tmp_path / "drive" / "MyDrive"
+    (drive_root / "spacelang-training").mkdir(parents=True)
+    colab_drive = common.detect_runtime_environment(
+        cwd=repo, env={"COLAB_RELEASE_TAG": "2026.12", "SPACELANG_DRIVE_ROOT": str(drive_root)}
+    )
+    assert colab_drive["kind"] == "colab" and colab_drive["drive_mounted"] is True
+    assert Path(colab_drive["work_root"]) == drive_root / "spacelang-training"
+
+    # SPACELANG_WORK_ROOT overrides every environment.
+    override = tmp_path / "shared_work_root"
+    overridden = common.detect_runtime_environment(
+        cwd=repo, env={"SPACELANG_WORK_ROOT": str(override), "JUPYTERHUB_USER": "alice"}
+    )
+    assert Path(overridden["work_root"]) == override
+
+    # Read-only <repo_root>/training falls back to ~/spacelang-training.
+    real_access = common.os.access
+    monkeypatch.setattr(common.os, "access", lambda path, mode: False)
+    read_only = common.detect_runtime_environment(cwd=repo, env={})
+    monkeypatch.setattr(common.os, "access", real_access)
+    assert Path(read_only["work_root"]) == Path.home() / "spacelang-training"
+
+    # Stage A / Stage B / run03_deploy share one layout.
+    ws = common.training_run_paths(tmp_path / "work_root", "run03")
+    rp = run03_deploy.work_paths(ws["run_dir"])
+    assert Path(ws["run_dir"]) == tmp_path / "work_root" / "run03"
+    assert Path(ws["dataset_dir"]) == rp["dataset_dir"] == rp["data_cache"] / "dataset"
+    assert Path(ws["aot_root"]) == rp["pretok_dir"] == rp["data_cache"] / "aot_pretokenized"
+    assert Path(ws["custom_qa_dir"]) == rp["custom_qa_dir"] == rp["data_cache"] / "custom_qa"
+    assert Path(ws["sft_dir"]) == rp["sft_dir"]
+    assert Path(ws["rest_em_dir"]) == rp["rest_em_dir"]
+    assert Path(ws["eval_dir"]) == rp["eval_dir"]
+    assert Path(ws["export_dir"]) == rp["export_dir"]
+    assert Path(ws["logs_dir"]) == rp["logs_dir"]
+    assert Path(ws["status"]) == rp["status"] == Path(ws["run_dir"]) / "run_status.json"
+    assert Path(ws["baseline"]) == rp["baseline"] == Path(ws["run_dir"]) / "blessed_baseline.json"
+    assert Path(ws["gguf"]) == rp["gguf"]
+
+    # update_run_status() writes the same schema consumed by monitor_server.
+    run_dir = tmp_path / "nb_run"
+    common.update_run_status(
+        run_dir,
+        "sft",
+        "running",
+        hardware_profile={"name": "t4-16gb", "bf16": False, "load_in_4bit": True},
+        load_in_4bit=True,
+        artifacts={"telemetry_path": str(run_dir / "sft" / "telemetry.jsonl")},
+        active_command=["python", "training/train_sft.py"],
+        active_pid=4321,
+    )
+    doc = json.loads((run_dir / "run_status.json").read_text(encoding="utf-8"))
+    assert doc["status"] == "running" and doc["current_stage"] == "sft"
+    assert doc["hardware_profile"]["name"] == "t4-16gb" and doc["load_in_4bit"] is True
+    assert doc["active_pid"] == 4321 and doc["stages"]["sft"]["status"] == "running"
+    common.update_run_status(run_dir, "sft", "completed")
+    doc2 = json.loads((run_dir / "run_status.json").read_text(encoding="utf-8"))
+    assert doc2["status"] == "completed" and doc2["active_pid"] is None
+    assert doc2["stages"]["sft"]["status"] == "completed" and doc2["stages"]["sft"]["finished_at"]
+
+
+def test_followup_detect_monitor_access_info() -> None:
+    hub = monitor_server.detect_monitor_access_info(
+        "0.0.0.0", 8765, env={"JUPYTERHUB_SERVICE_PREFIX": "/user/alice/", "JUPYTERHUB_USER": "alice"}
+    )
+    assert hub["kind"] == "jupyterhub"
+    assert hub["local_url"] == "http://127.0.0.1:8765"
+    assert hub["jupyterhub_proxy_url"] == "/user/alice/proxy/8765/"
+    assert "ssh -L 8765:127.0.0.1:8765" in hub["ssh_tunnel"]
+    assert hub["colab_proxy_expr"] is None
+    assert "/user/alice/proxy/8765/" in hub["urls"]
+
+    hub_no_slash = monitor_server.detect_monitor_access_info(
+        "127.0.0.1", 9000, env={"JUPYTERHUB_SERVICE_PREFIX": "/user/bob"}
+    )
+    assert hub_no_slash["jupyterhub_proxy_url"] == "/user/bob/proxy/9000/"
+
+    colab = monitor_server.detect_monitor_access_info(
+        "0.0.0.0", 8765, env={"COLAB_RELEASE_TAG": "2026.12"}
+    )
+    assert colab["kind"] == "colab"
+    assert colab["colab_proxy_expr"] == "google.colab.kernel.proxyPort(8765)"
+    assert "eval_js" in colab["colab_proxy_js"] and "proxyPort(8765)" in colab["colab_proxy_js"]
+    assert colab["jupyterhub_proxy_url"] is None
+    assert any("google.colab.kernel.proxyPort(8765)" in line for line in colab["instructions"])
+
+    local = monitor_server.detect_monitor_access_info("0.0.0.0", 8765, env={})
+    assert local["kind"] == "local"
+    assert local["local_url"] == "http://127.0.0.1:8765"
+    assert local["jupyterhub_proxy_url"] is None and local["colab_proxy_expr"] is None
+    assert local["ssh_tunnel_template"] == "ssh -L 8765:127.0.0.1:8765 <user>@<server>"
+    assert "ssh -L 8765:127.0.0.1:8765" in local["ssh_tunnel"]
+    custom_host = monitor_server.detect_monitor_access_info("192.168.1.5", 8766, env={})
+    assert custom_host["local_url"] == "http://192.168.1.5:8766"
+
+    # run03_deploy re-exports the same adaptive helper through monitor_endpoints().
+    assert run03_deploy.detect_monitor_access_info is monitor_server.detect_monitor_access_info
+    via_deploy = run03_deploy.monitor_endpoints(
+        "127.0.0.1", 8765, env={"JUPYTERHUB_SERVICE_PREFIX": "/user/alice/"}
+    )
+    assert via_deploy["jupyterhub_proxy_url"] == "/user/alice/proxy/8765/"
+
+
+def _lines_guarded_by_colab(source: str) -> list[tuple[int, str]]:
+    """Return (line_no, line) for /content literals not inside an `if IN_COLAB:` branch."""
+    lines = source.splitlines()
+    offenders: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        if "/content" not in line:
+            continue
+        target_indent = len(line) - len(line.lstrip())
+        guarded = False
+        for j in range(idx - 1, -1, -1):
+            prev = lines[j]
+            if not prev.strip():
+                continue
+            ind = len(prev) - len(prev.lstrip())
+            if ind < target_indent:
+                if prev.lstrip().startswith("if IN_COLAB"):
+                    guarded = True
+                    break
+                target_indent = ind
+                if ind == 0 and prev.lstrip().startswith(("def ", "class ")):
+                    break
+        if not guarded:
+            offenders.append((idx + 1, line))
+    return offenders
+
+
+def test_followup_notebooks_are_environment_adaptive() -> None:
+    nb_dir = Path(__file__).resolve().parents[1] / "training"
+    dataprep_src = ""
+    train_src = ""
+    for name, slot in (("colab_dataprep_cpu.ipynb", "dp"), ("colab_train.ipynb", "tr")):
+        nb = json.loads((nb_dir / name).read_text(encoding="utf-8"))
+        assert nb.get("nbformat") == 4
+        code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+        assert code_cells
+        for code in code_cells:
+            import ast
+
+            ast.parse(code, filename=name)
+            assert not _lines_guarded_by_colab(code), f"{name}: /content used outside if IN_COLAB branch"
+        joined = "\n".join(code_cells)
+        assert "detect_runtime_environment" in joined
+        assert "training_run_paths" in joined
+        assert "update_run_status" in joined
+        if slot == "dp":
+            dataprep_src = joined
+        else:
+            train_src = joined
+
+    # Stage A and Stage B both resolve the same shared layout keys from training_run_paths.
+    for key in ('"dataset_dir"', '"aot_root"', '"custom_qa_dir"'):
+        assert key in dataprep_src and key in train_src
+    for key in ('"sft_dir"', '"rest_em_dir"', '"eval_dir"', '"export_dir"', '"baseline"'):
+        assert key in train_src
+    assert "detect_monitor_access_info" in train_src
+    assert "jupyterhub_proxy_url" in train_src and "colab_proxy_expr" in train_src
+    assert "stage1_verdict" in train_src and "--require-blessed" in train_src
+    assert "--no-require-blessed" not in train_src
+    assert "HF_TOKEN" in dataprep_src and "HF_TOKEN" in train_src

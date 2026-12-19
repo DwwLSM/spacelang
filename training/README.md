@@ -31,7 +31,26 @@ This directory is isolated from SpaceLang's core runtime and PyPI package (`pypr
 
 ## Run 03 Quick Starts
 
-### A. University T4 / Linux Server (one command after `git clone`)
+Both notebooks and `run03_deploy.py` are **environment-adaptive**: they reuse an existing checkout,
+pick the right persistent workspace root, and print the right monitor access URL automatically.
+
+| Runtime | Existing checkout | Workspace root (`<work_root>`) | Monitor access |
+|---|---|---|---|
+| Google Colab (Drive mounted) | reused, else `/content/spacelang` | Drive `spacelang-training/` | `google.colab.kernel.proxyPort(8765)` |
+| Colab without Drive | reused, else `/content/spacelang` | `<repo_root>/training/runs` | Colab proxy + local URL |
+| University JupyterHub / JupyterLab (T4) | walked from cwd/parents, else `./spacelang` | `<repo_root>/training/runs` (visible beside notebooks) | `<JUPYTERHUB_SERVICE_PREFIX>proxy/8765/` + local + SSH tunnel |
+| Kaggle notebook | walked from cwd/parents, else `/kaggle/working/spacelang` | `/kaggle/working/spacelang-training` | local URL + SSH tunnel |
+| Headless Linux SSH / local PC | walked from cwd/parents, else `./spacelang` | `<repo_root>/training/runs` (or read-only fallback `~/spacelang-training`) | `http://127.0.0.1:8765` + `ssh -L` tunnel |
+
+`SPACELANG_WORK_ROOT=/custom/path` overrides `<work_root>` everywhere. Shared layout for Stage A,
+Stage B, and the CLI:
+
+```text
+<work_root>/<RUN_NAME>/data_cache/{dataset,aot_pretokenized,custom_qa,*.jsonl}
+<work_root>/<RUN_NAME>/{sft,rest_em,eval,export,logs,run_status.json,blessed_baseline.json}
+```
+
+### A. Headless Linux SSH Server (one command after `git clone`)
 
 ```bash
 git clone --branch feat/training-pipeline https://github.com/DwwLSM/spacelang.git
@@ -42,14 +61,24 @@ cd spacelang
 bash scripts/run03.sh --work-dir runs/run03 --install-deps --monitor
 ```
 
-Resume interrupted runs, drop in custom QA files from a directory, and optionally push the blessed GGUF:
+Resume interrupted runs, drop in custom QA files, reuse a prior baseline, and optionally push the GGUF:
 
 ```bash
 bash scripts/run03.sh --work-dir runs/run03 --resume --monitor \
-  --custom-qa-dir /data/custom_qa --push-hf dawenwenL/spacelang-qwen3.5-4b-gguf
+  --custom-qa-dir /data/custom_qa \
+  --baseline /data/prev_run/blessed_baseline.json \
+  --push-hf dawenwenL/spacelang-qwen3.5-4b-gguf
 ```
 
 - `--custom-qa-dir <dir>` auto-globs `*.jsonl` and passes them via `build_dataset.py --qa-inputs`.
+- `--baseline <path>` optionally points to an existing baseline from an earlier run (default:
+  `<work_dir>/blessed_baseline.json`). `eval_gate.py` evaluates against it and records
+  `verdict: "BLESSED"` when the candidate beats it.
+- **Fresh-run export:** if the selected Stage 1 report verdict is `"BASELINE"` (no prior baseline),
+  the orchestrator omits `--require-blessed` so the first `SpaceLang-Qwen3.5-4B.Q4_K_M.gguf` exports
+  cleanly and seeds `blessed_baseline.json`; once `"BLESSED"`, `--require-blessed` stays enabled for
+  strict regression gating. `export_gguf.py --require-blessed` remains strict (`"BLESSED"` only)
+  when explicitly requested (CI/release gating).
 - Monitor URL: `http://127.0.0.1:8765`; from your laptop create the tunnel it prints:
   `ssh -L 8765:127.0.0.1:8765 <user>@<server>`
 - Dry-run the exact stage commands without touching GPU/network:
@@ -60,15 +89,47 @@ bash scripts/run03.sh --work-dir runs/run03 --resume --monitor \
   `pi * ((1 + sqrt(5)) / 2) / 6 * 1e-4` (~`8.4720e-5`), AOT Arrow cache via
   `--pretokenized-dir` (`--aot-schedule on` on >= 24 GB, `off` on <= 16 GB), ReST^EM with
   `--resume-rollouts --run-sft`, export `--quant Q4_K_M`.
-- If `<work_dir>/blessed_baseline.json` exists, it is used for Stage 1/2 gating; after a blessed
-  export it is updated. On the first run without a baseline the gate still enforces hygiene
-  checks (think-leak rate, canaries).
 
-### B. Local RTX 4060 (8 GB) — Smoke Test & Lightweight LoRA
+### B. University JupyterHub / JupyterLab (T4 GPU notebook)
+
+1. Open the repo's `training/colab_dataprep_cpu.ipynb` on a CPU notebook (or the same T4 notebook
+   server) and run all cells. It detects JupyterHub, **reuses the existing checkout**, and writes
+   under `<repo_root>/training/runs/run03/` so files are visible beside the notebooks in the file
+   browser (no Google Drive required).
+2. Open `training/colab_train.ipynb` on the T4 runtime and run all cells. It reads the same
+   `training/runs/run03/data_cache/dataset` + `aot_pretokenized` (auto-selects `t4-16gb`:
+   4-bit QLoRA, FP16, seq 4096), updates `run_status.json` at every stage, and launches the optional
+   monitor cell printing the **jupyter-server-proxy** URL `<JUPYTERHUB_SERVICE_PREFIX>proxy/8765/`
+   alongside the local URL and SSH tunnel.
+3. If `jupyter-server-proxy` is unavailable, use the printed local URL via SSH tunnel, or set
+   `SPACELANG_WORK_ROOT` to a shared path if multiple notebook servers should share artifacts.
+
+> Stop any Jupyter kernel monitor cell after training (restart the kernel or terminate
+> `monitor_proc`) when finished. `run_status.json` makes the dashboard show the same stage badges
+> for notebook runs and CLI runs.
+
+### C. Google Colab Two-Stage Workflow (CPU -> T4 / L4 / A100)
+
+1. **Stage A — `training/colab_dataprep_cpu.ipynb`** on a **free Colab CPU runtime** (0 GPU units):
+   detects Colab + Drive, reuses/clones the repo, collects/synthesizes data, runs `gen_qa.py`,
+   optionally ingests `<run_dir>/data_cache/custom_qa/*.jsonl` via `--qa-inputs`, builds the
+   `38,24,18,14,6` dataset, and runs `pretokenize.py` into Drive-persisted Arrow caches
+   (`max4096` and `max8192`). It updates `run_status.json`/logs as stages run.
+2. **Stage B — `training/colab_train.ipynb`** on a **T4 / L4 / A100 GPU runtime**:
+   mounts Drive, picks the shared workspace (Drive if mounted, else `training/runs`), auto-detects
+   `t4-16gb` / `l4-24gb` / `a100-40gb`, runs Run 03 SFT (LR = `pi * phi / 6 * 1e-4`) +
+   ReST^EM + gated `SpaceLang-Qwen3.5-4B.Q4_K_M.gguf` export with conditional
+   `--require-blessed`, and has an optional monitor cell that prints the Colab port-proxy URL via
+   `detect_monitor_access_info()`.
+3. Set `AUTO_DISCONNECT_AT_END = True` in Stage B's config cell for unattended overnight runs so
+   Colab releases the GPU immediately after finishing.
+
+### D. Local RTX 4060 (8 GB) — Smoke Test & Lightweight LoRA
 
 `--gpu-profile auto` selects `rtx4060-8gb` (4-bit QLoRA, BF16 on Ada, `max_seq_length=1536`,
 micro-batch 1 x grad-accum 16, `lora_r=16`, `lora_alpha=32`, ReST^EM batch 1, eval batch 1).
-A reduced-scale smoke run:
+On local Windows/Linux the notebooks use `<repo_root>/training/runs/run03/` (visible beside the
+notebooks). A reduced-scale smoke run:
 
 ```bash
 python training/run03_deploy.py --gpu-profile rtx4060-8gb \
@@ -86,28 +147,13 @@ python training/run03_deploy.py --stage sft --gpu-profile rtx4060-8gb \
 > The 8 GB card is intended for smoke tests / lightweight LoRA training. GGUF merge loads the base
 > model in 16-bit for a clean merge, so run the final export on a T4/L4/Colab (or any >= 16 GB GPU).
 
-### C. Google Colab Two-Stage Workflow (CPU -> GPU)
-
-1. **Stage A — `training/colab_dataprep_cpu.ipynb`** on a **free Colab CPU runtime** (0 GPU units):
-   collects/synthesizes data, runs `gen_qa.py`, optionally ingests Drive `custom_qa/*.jsonl` via
-   `--qa-inputs`, builds the `38,24,18,14,6` dataset, and runs `pretokenize.py` into
-   Drive-persisted Arrow caches (`max4096` and `max8192`).
-2. **Stage B — `training/colab_train.ipynb`** on a **T4 / L4 / A100 GPU runtime**:
-   mounts the Drive dataset + matching Arrow cache, auto-detects
-   `t4-16gb` / `l4-24gb` / `a100-40gb`, runs Run 03 SFT (LR = `pi * phi / 6 * 1e-4`) +
-   ReST^EM + gated `SpaceLang-Qwen3.5-4B.Q4_K_M.gguf` export, with an optional cell that launches
-   `monitor_server.py` and prints the Colab port-proxy URL.
-
-> Set `AUTO_DISCONNECT_AT_END = True` in Stage B's config cell for unattended overnight runs so
-> Colab releases the GPU immediately after finishing.
-
 ---
 
 ## Directory Layout
 
 | File | Purpose |
 |---|---|
-| `common.py` | Hardware profiles (`t4-16gb`, `rtx4060-8gb`, `l4-24gb`, `a100-40/80gb`, `g4-96gb`, `cpu`), `resolve_load_in_4bit`, Qwen3.5 language-only LoRA resolver, `enable_thinking=False` template helper, hashes, MinHash dedup |
+| `common.py` | Hardware profiles (`t4-16gb`, `rtx4060-8gb`, `l4-24gb`, `a100-40/80gb`, `g4-96gb`, `cpu`), `resolve_load_in_4bit`, `detect_runtime_environment()` / `training_run_paths()` / `update_run_status()` (adaptive repo root + shared workspace + live status), Qwen3.5 language-only LoRA resolver, `enable_thinking=False` template helper, hashes, MinHash dedup |
 | `collect_python.py` | Streaming HF / `--local-dir` Python collector + `pyfront` normalizer + C++20 verification + replay/chat_replay modes |
 | `gen_synthetic.py` | Deterministic SpaceLang AST synthesizer + semantic/forbidden mutator emitting `llm_proxy` multi-task conversations |
 | `gen_qa.py` | Grounded `spacelang_qa` generator: Tier A `doc_qa` (ISA/docs, protected from dilution) + Tier B `context_qa_*` over collected programs (prompt budget capped for 4096-token SFT) |
@@ -117,11 +163,11 @@ python training/run03_deploy.py --stage sft --gpu-profile rtx4060-8gb \
 | `train_grpo.py` | Post-SFT refinement: `--mode rest-em` (length-bucketed, OOM-recoverable, resumable rollouts + optional `--run-sft`) and `--mode grpo` (online Dr. GRPO); both honor `--load-in-4bit` |
 | `eval_gate.py` | TFX-style Blessing Gate (`--backend unsloth\|hf\|openai\|mock`), weights unchanged for Run 01/Run 2.1 comparability |
 | `export_gguf.py` | Two-stage gated `Q4_K_M` GGUF exporter: 16-bit LoRA merge (BF16 or 4-bit QLoRA adapters), live `llama-server` Stage 2 verification, Drive + private HF publisher, canonical `SpaceLang-Qwen3.5-4B.Q4_K_M.gguf` |
-| `run03_deploy.py` | One-click resumable Run 03 orchestrator (`--stage`, `--resume`, `--dry-run`, `--bootstrap`, `--install-deps`, `--custom-qa-dir`, `--monitor`, `--push-hf`); writes `run_status.json` |
-| `monitor_server.py` | Standalone Starlette/Uvicorn live training dashboard: `/`, `/api/status`, `/api/telemetry`, `/api/evals`, `/api/logs`, `/api/runs`, `/api/stream` (SSE); `--run-dir` or `--runs-root` |
+| `run03_deploy.py` | One-click resumable Run 03 orchestrator (`--stage`, `--resume`, `--dry-run`, `--bootstrap`, `--install-deps`, `--custom-qa-dir`, `--baseline`, `--monitor`, `--push-hf`); writes `run_status.json`; exports with `--require-blessed` only when Stage 1 verdict is `BLESSED` (fresh `BASELINE` exports seed `blessed_baseline.json`) |
+| `monitor_server.py` | Standalone Starlette/Uvicorn live training dashboard: `/`, `/api/status`, `/api/telemetry`, `/api/evals`, `/api/logs`, `/api/runs`, `/api/stream` (SSE); `--run-dir` or `--runs-root`; `detect_monitor_access_info()` for Colab proxy / JupyterHub proxy / local + SSH |
 | `../scripts/run03.sh` | Thin Linux launcher: `bash scripts/run03.sh --work-dir runs/run03 --monitor` |
-| `colab_dataprep_cpu.ipynb` | Colab CPU Stage A: collect/synthesize/QA/build dataset + CPU AOT Arrow cache on Drive |
-| `colab_train.ipynb` | Colab GPU Stage B: Run 03 SFT + ReST^EM + gated GGUF export + optional monitor cell |
+| `colab_dataprep_cpu.ipynb` | Environment-adaptive Stage A (Colab CPU / JupyterHub / Kaggle / local): collect/synthesize/QA/build dataset + CPU AOT Arrow cache in the shared workspace |
+| `colab_train.ipynb` | Environment-adaptive Stage B GPU: Run 03 SFT + ReST^EM + conditional-gate GGUF export + optional adaptive monitor cell; updates `run_status.json` live |
 | `verifier.py` | Process-isolated C++20 `SafeCppVM` batch verifier & shaped reward scorer (`--smoke`) |
 | `eval_golden.jsonl` | 136 curated, verifier-checked held-out tasks (120 original + 16 `spacelang_qa_canary`) |
 | `requirements.txt` | Pinned Colab GPU stack + monitor (`starlette`, `uvicorn`) |
@@ -213,8 +259,9 @@ python training/monitor_server.py --runs-root runs --host 0.0.0.0 --port 8765
 ```
 
 From a local laptop browse `http://127.0.0.1:8765`; on a remote university server use
-`ssh -L 8765:127.0.0.1:8765 <user>@<server>` and open the same local URL. On Colab start inside
-the notebook and open the printed `google.colab.kernel.proxyPort(8765)` URL.
+`ssh -L 8765:127.0.0.1:8765 <user>@<server>` and open the same local URL. On JupyterHub the monitor
+prints the `jupyter-server-proxy` URL `<JUPYTERHUB_SERVICE_PREFIX>proxy/8765/`. On Colab start
+inside the notebook and open the printed `google.colab.kernel.proxyPort(8765)` URL.
 
 Endpoints: `/api/status` (stage, status, step/ETA, GPU profile + precision, artifact paths),
 `/api/telemetry` (Loss / LR / grad-norm / tokens-per-sec / VRAM series), `/api/evals`
@@ -229,16 +276,14 @@ Endpoints: `/api/status` (stage, status, step/ETA, GPU profile + precision, arti
 - **Git (`training/`)**: code, `requirements.txt`, `.gitignore`, `eval_golden.jsonl`, notebooks,
   `README.md`, and `scripts/run03.sh` only. Never commit datasets, checkpoints, `.gguf` weights, or
   API tokens.
-- **Run work directory (`runs/run03/` or Drive `runs/run03/`)**:
-  - `data/` — resumable raw JSONL (`collected_python.jsonl`, `replay_python.jsonl`, `synthetic_tasks.jsonl`, `spacelang_qa.jsonl`)
-  - `dataset/` — built `train.jsonl` / `val.jsonl` / `dataset_manifest.json`
-  - `aot_pretokenized/` — Arrow cache + `aot_manifest.json`
+- **Shared run directory** — CLI default `runs/run03/` (ignored by root `.gitignore`); notebooks
+  non-Colab default `<repo_root>/training/runs/run03/`; Colab Drive default
+  `spacelang-training/run03/`; Kaggle `/kaggle/working/spacelang-training/run03/`:
+  - `data_cache/` — resumable raw JSONL (`collected_python.jsonl`, `replay_python.jsonl`, `synthetic_tasks.jsonl`, `spacelang_qa.jsonl`) + `dataset/` (`train.jsonl`, `val.jsonl`, `dataset_manifest.json`) + `aot_pretokenized/` (Arrow cache + `aot_manifest.json`) + `custom_qa/` (drop-in `*.jsonl`)
   - `sft/` — LoRA checkpoints, `train_config.json`, `telemetry.jsonl`, `final_adapter/`
   - `rest_em/` — rollout checkpoints, `rest_em_round1.jsonl`, `sft_after_rest_em_r1/`
   - `eval/` — Stage 1 `eval_report*.json`; `export/` — blessed GGUF + `release_manifest.json`
-  - `logs/` — per-stage logs + `monitor.log`; `run_status.json` — unified live status
-- **Google Drive (`/content/drive/MyDrive/spacelang-training/`)**: `run03/data_cache/` (Colab CPU
-  dataset + Arrow cache) and `runs/run03/` (GPU outputs).
+  - `logs/` — per-stage logs + `monitor.log`; `run_status.json` — unified live status; `blessed_baseline.json` — champion baseline
 - **Hugging Face Hub (Private by default)**:
   - Model releases: `dawenwenL/spacelang-qwen3.5-4b-gguf` (`private=True`)
   - Cached datasets: `dawenwenL/spacelang-qwen3.5-4b-dataset` (`private=True`)
