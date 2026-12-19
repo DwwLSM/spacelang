@@ -53,7 +53,7 @@ from spacelang.ir import OP
 from spacelang.pyfront import compile_py
 from spacelang.vm_py import Cell, VM
 from spacelang.vm_trace import TracedVM, _MAX_HEAP_OBJECTS
-from spacelang.web_bridge import trace_program, convert, annotate
+from spacelang.web_bridge import trace_program, convert, annotate, verify_py
 
 _SESSION = None
 _SESSION_SEQ = 0
@@ -350,6 +350,11 @@ def _sp_worker_annotate(spasm):
     res = annotate(spasm)
     res.setdefault("fallback_reason", None)
     return json.dumps(res)
+
+def _sp_worker_verify_py(py_src, spasm_src, mode):
+    eff_mode = mode if mode in ("behavioral", "exact") else "behavioral"
+    res = verify_py(py_src, spasm_src, mode=eff_mode, engine="py")
+    return json.dumps(res)
 `);
       return py;
     })().catch((err) => {
@@ -407,6 +412,9 @@ self.addEventListener("message", async (event) => {
     } else if (cmd === "annotate") {
       fn = py.globals.get("_sp_worker_annotate");
       args = [msg.spasm ?? ""];
+    } else if (cmd === "verify_py") {
+      fn = py.globals.get("_sp_worker_verify_py");
+      args = [msg.py ?? "", msg.spasm ?? "", msg.mode ?? "behavioral"];
     } else {
       throw new Error(`Unknown Pyodide worker command: ${cmd}`);
     }

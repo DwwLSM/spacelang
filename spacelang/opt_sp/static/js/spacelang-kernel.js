@@ -6,6 +6,8 @@
  * environments without WebAssembly assets.
  */
 
+import { isStaticMode } from "./runtime-env.js";
+
 export const DEFAULT_RUN_MAX_STEPS = 1_618_033_988;
 export const DEFAULT_TRACE_MAX_STEPS = 3_141_592;
 export const DEFAULT_PYODIDE_TRACE_MAX_STEPS = 314_159;
@@ -94,6 +96,9 @@ let activeEngine = "wasm";
  * hosted statically without a backend.
  */
 async function compilePyFast(source) {
+  if (serverCompilePyAvailable === null && isStaticMode()) {
+    serverCompilePyAvailable = false;
+  }
   if (serverCompilePyAvailable !== false) {
     try {
       const response = await fetch("api/compile-py", {
@@ -428,5 +433,29 @@ export const kernel = {
    */
   async annotate(spasm) {
     return runWithFallback("annotate", { spasm });
+  },
+
+  /**
+   * Verify a candidate Python mirror against target `.spasm` inside the lazy
+   * Pyodide worker (reusing `spacelang.web_bridge.verify_py` — exact + behavioral).
+   */
+  async verifyPy(py, spasm, { mode = "behavioral" } = {}) {
+    const reply = await pyodideWorker.request({
+      cmd: "verify_py",
+      py: String(py ?? ""),
+      spasm: String(spasm ?? ""),
+      mode: mode === "exact" ? "exact" : "behavioral",
+    });
+    if (reply.aborted) {
+      return { ok: false, error: "cancelled", detail: reply.error || "Verification cancelled." };
+    }
+    if (!reply.ok || !reply.result) {
+      return {
+        ok: false,
+        error: "not_verifiable",
+        detail: reply.error || "Browser verification failed.",
+      };
+    }
+    return reply.result;
   },
 };

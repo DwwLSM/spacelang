@@ -16,9 +16,11 @@ import {
   startLocalAI,
 } from "./llm-bridge.js";
 import { initLLMSettings, llmHeaders } from "./llm-settings.js";
+import { getControlToken, isStaticMode, pageHref } from "./runtime-env.js";
 import { createWorkspaceSaver, loadWorkspace } from "./workspace.js";
 
 const page = document.body.dataset.page;
+const staticRuntime = isStaticMode();
 
 /**
  * Read a JSON reply, but name the real problem when the body is not JSON.
@@ -42,9 +44,10 @@ async function readJsonResponse(response) {
 
 const stopServerButton = document.querySelector("#stop-server-button");
 if (stopServerButton) {
-  const controlToken = document.querySelector(
-    'meta[name="opt-sp-control-token"]',
-  )?.content;
+  const controlToken = getControlToken();
+  if (staticRuntime) {
+    stopServerButton.hidden = true;
+  } else {
   const stopServer = async () => {
     if (!controlToken) {
       stopServerButton.disabled = true;
@@ -86,6 +89,7 @@ if (stopServerButton) {
       event.preventDefault();
       stopServer();
     });
+  }
   }
 }
 
@@ -180,6 +184,15 @@ if (page === "editor") {
    * button therefore reads "Overwrite" or "New file" instead of going dead.
    */
   function updateFileActions() {
+    if (staticRuntime) {
+      const canLocalSave = Boolean(localFileHandle) || (Boolean(localFileName) && typeof window.showSaveFilePicker === "function");
+      overwriteButton.hidden = !canLocalSave;
+      overwriteButton.disabled = !canLocalSave;
+      overwriteButton.textContent = "Overwrite";
+      overwriteButton.title = "Overwrite the opened local file";
+      overwriteButton.setAttribute("aria-label", overwriteButton.title);
+      return;
+    }
     const unsaved = !currentFileName();
     const title = unsaved
       ? "Write these contents to a new file in the project folder"
@@ -338,7 +351,15 @@ if (page === "editor") {
     if (projectFilePath) closeProjectFileBrowser();
   });
   projectFileSearch.addEventListener("input", renderProjectFileOptions);
-  loadProjectFileList();
+  if (staticRuntime) {
+    const picker = document.querySelector(".project-file-picker");
+    if (picker) picker.hidden = true;
+    const newFileOpenBtn = document.querySelector("#new-file-open");
+    if (newFileOpenBtn) newFileOpenBtn.hidden = true;
+    projectFileStatus.textContent = "Static playground — use Open / Download for local files.";
+  } else {
+    loadProjectFileList();
+  }
 
   openLocalFileButton.addEventListener("click", async () => {
     if (typeof window.showOpenFilePicker !== "function") {
@@ -1042,7 +1063,7 @@ if (page === "editor") {
   function carryToEditor(pane) {
     const text = paneText(pane);
     if (text.trim()) writeHandout(modeByPane[pane], text, "editor");
-    location.href = "/editor";
+    location.href = pageHref("editor");
   }
 
   for (const link of document.querySelectorAll(".back-link")) {
@@ -1073,9 +1094,7 @@ if (page === "editor") {
   const localAiPromptEl = document.querySelector("#py-local-ai-prompt");
   const rejectedDetails = document.querySelector("#py-rejected-details");
   const rejectedCode = document.querySelector("#py-rejected-code");
-  const studioControlToken = document.querySelector(
-    'meta[name="opt-sp-control-token"]',
-  )?.content || "";
+  const studioControlToken = getControlToken();
   let syncing = false;
   let syncController = null;
   let syncSeq = 0;

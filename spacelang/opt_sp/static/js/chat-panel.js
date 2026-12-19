@@ -14,13 +14,14 @@
 import { writeHandout } from "./handout.js";
 import { describeError } from "./llm-bridge.js";
 import { llmHeaders } from "./llm-settings.js";
+import { pageHref } from "./runtime-env.js";
 
 const HISTORY_LIMIT = 40;
 const SEND_HISTORY = 12;
 
 const FENCE = /```([^\n]*)\n?([\s\S]*?)```/g;
 const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g;
-const SAFE_HREF = /^(?:\/(?:docs|editor|studio|visualizer|visualize|tutorial)(?:[?#][^\s)]*)?|https?:\/\/[^\s)]+)$/i;
+const SAFE_HREF = /^(?:(?:\.\/|\/)(?:docs|editor|studio|visualizer|visualize|tutorial)(?:\.html)?(?:[?#][^\s)]*)?|https?:\/\/[^\s)]+)$/i;
 
 function appendInline(target, text) {
   if (!text) return;
@@ -220,7 +221,7 @@ function renderRich(target, text, { onApplyCode = null } = {}) {
             applyBtn.textContent = "Open in Editor";
             applyBtn.addEventListener("click", () => {
               writeHandout(mode, body, "editor");
-              location.href = "/editor";
+              location.href = pageHref("editor");
             });
           }
           actions.append(applyBtn);

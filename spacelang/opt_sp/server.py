@@ -29,7 +29,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import ProxyHandler, Request as UrllibRequest, build_opener
 import webbrowser
 
-from . import markdown_doc
+from . import _pages, markdown_doc
 from ._locate import static_dir
 from .. import web_bridge
 from ..llm_client import LLMError, StreamCancelHandle
@@ -101,28 +101,7 @@ _LLM_STATUS = {
     "empty_completion": 502,
     "upstream_error": 502,
 }
-_PAGES = {
-    "/": "home.html",
-    "/home": "home.html",
-    "/home.html": "home.html",
-    "/editor": "editor.html",
-    "/editor.html": "editor.html",
-    "/index.html": "editor.html",
-    "/visualizer": "visualize.html",
-    "/visualize": "visualize.html",
-    "/visualize.html": "visualize.html",
-    "/studio": "studio.html",
-    "/studio.html": "studio.html",
-    "/docs": "docs.html",
-    "/docs.html": "docs.html",
-    "/tutorial": "tutorial.html",
-    "/tutorial.html": "tutorial.html",
-}
-_INCLUDE_RE = re.compile(
-    r"[ \t]*<!-- #include (partials/[A-Za-z0-9_\-/]+\.html) -->[ \t]*\r?\n?"
-)
-_PARTIAL_RE = re.compile(r"partials/[A-Za-z0-9_\-/]+\.html")
-_DOC_PLACEHOLDER_RE = re.compile(r"\{\{doc_(?:body|toc)\}\}")
+_PAGES = _pages.PAGES
 _FORWARDED_HEADERS = (
     "X-Forwarded-For",
     "Forwarded",
@@ -133,35 +112,24 @@ _FORWARDED_HEADERS = (
     "True-Client-IP",
     "Via",
 )
-_MAX_INCLUDE_PASSES = 2
-_BACK_LINK = '<a class="back-link" href="/editor">\u2190 Back to editor</a>'
-_NO_BACK_LINK = frozenset({"editor.html", "home.html"})
-_PAGE_TITLES = {
-    "home.html": "SpaceLang",
-    "docs.html": "SpaceLang \u00b7 Documentation",
-    "tutorial.html": "SpaceLang \u00b7 Tutorial",
-}
-_DEFAULT_PAGE_TITLE = "OPT_SP \u2014 SpaceLang Visual Debugger"
-_DOCUMENTED_PAGES = frozenset({"docs.html"})
-_DOCUMENT = "documentation.md"
-_DOCUMENT_MISSING = (
-    "<h1>Documentation is unavailable</h1>"
-    "<p>This page renders <code>documentation.md</code>, which this installation "
-    "does not ship. From a checkout, run <code>python tools/build_static.py</code> "
-    "to bake a copy into the served static files.</p>"
-)
-_DOCUMENT_CACHE: tuple[tuple[str, int, int], tuple[str, str]] | None = None
-_PAGE_CACHE_LOCK = Lock()
-_PAGE_CACHE: dict[tuple[str, str], tuple[tuple[tuple[str, int, int], ...], str]] = {}
+_BACK_LINK = _pages.BACK_LINK_SERVER
+_NO_BACK_LINK = _pages.NO_BACK_LINK
+_PAGE_TITLES = _pages.PAGE_TITLES
+_DEFAULT_PAGE_TITLE = _pages.DEFAULT_PAGE_TITLE
+_DOCUMENTED_PAGES = _pages.DOCUMENTED_PAGES
+_DOCUMENT = _pages.DOCUMENT_FILENAME
+_DOCUMENT_MISSING = _pages.DOCUMENT_MISSING
+_PAGE_CACHE_LOCK = _pages.PAGE_CACHE_LOCK
+_PAGE_CACHE = _pages.PAGE_CACHE
 
 _CSP_HTML = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob:; "
+    "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "font-src 'self' data:; "
-    "connect-src 'self' data: blob:; "
-    "worker-src 'self' blob:; "
+    "connect-src 'self' data: blob: https://cdn.jsdelivr.net https://huggingface.co https://*.hf.co https://*.huggingface.co; "
+    "worker-src 'self' blob: https://cdn.jsdelivr.net; "
     "object-src 'none'; "
     "base-uri 'none'; "
     "form-action 'self'; "
@@ -206,116 +174,21 @@ def _require_asgi_deps() -> dict[str, Any]:
 
 
 def _document_path() -> Path | None:
-    """Return the Markdown file behind ``/docs``, if this installation has one.
-
-    A checkout keeps the document at the repository root. An installed wheel
-    cannot ship the root file, so ``tools/build_static.py`` copies it next to
-    the static pages; prefer the checkout copy so an edit never serves a stale
-    build.
-    """
-    candidates = (
-        Path(__file__).resolve().parents[2] / _DOCUMENT,
-        Path(static_dir()) / _DOCUMENT,
-    )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+    """Return the Markdown file behind ``/docs``, if this installation has one."""
+    return _pages.document_path(Path(static_dir()))
 
 
 def _render_documentation() -> tuple[str, str]:
-    """Render ``documentation.md`` to ``(body, table of contents)``.
-
-    The result is cached against the file's modification time: the page is
-    re-read only when the document changes, so browsing costs one render.
-    """
-    global _DOCUMENT_CACHE
-
-    path = _document_path()
-    if path is None:
-        return _DOCUMENT_MISSING, ""
-    try:
-        st = path.stat()
-        key = (str(path), st.st_mtime_ns, st.st_size)
-        if _DOCUMENT_CACHE is not None and _DOCUMENT_CACHE[0] == key:
-            return _DOCUMENT_CACHE[1]
-        source = path.read_text(encoding="utf-8")
-    except OSError:
-        return _DOCUMENT_MISSING, ""
-
-    body, toc = markdown_doc.render_document(source)
-    rendered = (body, markdown_doc.render_toc(toc))
-    _DOCUMENT_CACHE = (key, rendered)
-    return rendered
-
-
-def _read_partial_with_stat(
-    root: Path,
-    relative: str,
-    deps: list[tuple[str, int, int]],
-) -> str:
-    if not _PARTIAL_RE.fullmatch(relative):
-        return ""
-    resolved_root = root.resolve()
-    path = (root / relative).resolve()
-    if not path.is_relative_to(resolved_root) or not path.is_file():
-        return ""
-    try:
-        st = path.stat()
-        content = path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    deps.append((str(path), st.st_mtime_ns, st.st_size))
-    return content
+    """Render ``documentation.md`` to ``(body, table of contents)``."""
+    return _pages.render_documentation(
+        Path(static_dir()),
+        doc_path_resolver=_document_path,
+    )
 
 
 def _load_page_template(root: Path, filename: str) -> str:
-    """Expand static HTML includes with mtime-based invalidation.
-
-    Leaves ``__OPT_SP_CONTROL_TOKEN__`` and ``{{doc_*}}`` placeholders intact
-    so per-request authorization tokens and dynamic docs never leak across
-    cached responses.
-    """
-    cache_key = (str(root), filename)
-    with _PAGE_CACHE_LOCK:
-        cached = _PAGE_CACHE.get(cache_key)
-    if cached is not None:
-        dep_stats, cached_text = cached
-        fresh = True
-        for dep_path, old_mtime_ns, old_size in dep_stats:
-            try:
-                st = os.stat(dep_path)
-            except OSError:
-                fresh = False
-                break
-            if st.st_mtime_ns != old_mtime_ns or st.st_size != old_size:
-                fresh = False
-                break
-        if fresh:
-            return cached_text
-
-    page_path = root / filename
-    st = page_path.stat()
-    deps: list[tuple[str, int, int]] = [(str(page_path), st.st_mtime_ns, st.st_size)]
-    text = page_path.read_text(encoding="utf-8")
-    # Includes first: {{back_link}} lives inside partials/app-header.html.
-    for _ in range(_MAX_INCLUDE_PASSES):
-        text, replaced = _INCLUDE_RE.subn(
-            lambda match: _read_partial_with_stat(root, match.group(1), deps),
-            text,
-        )
-        if not replaced:
-            break
-    back_link = "" if filename in _NO_BACK_LINK else _BACK_LINK
-    text = text.replace("{{back_link}}", back_link)
-    text = text.replace(
-        "{{page_title}}",
-        html.escape(_PAGE_TITLES.get(filename, _DEFAULT_PAGE_TITLE)),
-    )
-    dep_tuple = tuple(dict.fromkeys(deps))
-    with _PAGE_CACHE_LOCK:
-        _PAGE_CACHE[cache_key] = (dep_tuple, text)
-    return text
+    """Expand static HTML includes with mtime-based invalidation."""
+    return _pages.load_page_template(root, filename, runtime_mode="server")
 
 
 def _render_page(
@@ -325,15 +198,14 @@ def _render_page(
     direct_local: bool,
 ) -> bytes:
     """Render a controlled HTML page with per-request token injection."""
-    root = Path(static_dir())
-    text = _load_page_template(root, filename)
-    control_token = (stop_token or "") if direct_local else ""
-    text = text.replace("__OPT_SP_CONTROL_TOKEN__", control_token)
-    if filename in _DOCUMENTED_PAGES:
-        body, toc = _render_documentation()
-        doc_slots = {"{{doc_body}}": body, "{{doc_toc}}": toc}
-        text = _DOC_PLACEHOLDER_RE.sub(lambda match: doc_slots[match.group(0)], text)
-    return text.encode("utf-8")
+    return _pages.render_page(
+        Path(static_dir()),
+        filename,
+        stop_token=stop_token,
+        direct_local=direct_local,
+        runtime_mode="server",
+        doc_renderer=_render_documentation,
+    )
 
 
 def _normalize_host_header(raw_host: str) -> tuple[str, int | None] | None:
@@ -1605,6 +1477,20 @@ def _create_asgi_app(
         if resolved.is_dir():
             return PlainTextResponse("Directory listing is disabled.", status_code=403)
         if not resolved.is_file():
+            if len(parts) == 1 and parts[0].casefold() == "ai-prompts.json":
+                payload_bytes = await anyio.to_thread.run_sync(
+                    _pages.export_ai_prompts_json_bytes
+                )
+                return Response(
+                    content=payload_bytes,
+                    status_code=200,
+                    media_type="application/json; charset=utf-8",
+                    headers={"Cache-Control": "no-cache"},
+                )
+            if len(parts) == 1 and parts[0].casefold() == "documentation.md":
+                doc_file = _document_path()
+                if doc_file is not None and doc_file.is_file():
+                    return FileResponse(doc_file, media_type="text/markdown; charset=utf-8")
             return PlainTextResponse("Not Found", status_code=404)
         return FileResponse(resolved, media_type=_guess_static_mime(resolved))
 
