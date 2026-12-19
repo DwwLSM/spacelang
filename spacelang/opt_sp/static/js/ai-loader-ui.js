@@ -31,7 +31,10 @@ export function initAILoaderUI({
   const browserRec = dialog?.querySelector("#ai-browser-recommended");
   const browserState = dialog?.querySelector("#ai-browser-state");
   const browserReadiness = dialog?.querySelector("#ai-browser-readiness");
+  const browserBackend = dialog?.querySelector("#ai-browser-backend");
   const browserModel = dialog?.querySelector("#ai-browser-model");
+  const browserDiagnostics = dialog?.querySelector("#ai-browser-diagnostics");
+  const browserDiagnosticsLog = dialog?.querySelector("#ai-browser-diagnostics-log");
   const browserProgWrap = dialog?.querySelector("#ai-browser-progress-wrap");
   const browserProg = dialog?.querySelector("#ai-browser-progress");
   const browserProgMeta = dialog?.querySelector("#ai-browser-progress-meta");
@@ -77,10 +80,30 @@ export function initAILoaderUI({
       label = Number.isFinite(pct) ? `AI \u00b7 ${Math.round(pct)}%` : "Loading AI\u2026";
       statusAttr = "loading";
     } else if (snap.status === "ready") {
-      if (snap.activeMode === "browser") label = "AI: Browser";
-      else if (snap.activeMode === "custom") label = "AI: Custom";
-      else if (snap.activeMode === "server") label = "AI: Server";
-      statusAttr = "ready";
+      if (snap.activeMode === "browser") {
+        const bMode = snap.browserBackend?.backend;
+        if (bMode === "cpu") {
+          label = "AI: Browser (CPU)";
+          statusAttr = "warn";
+        } else if (bMode === "hybrid") {
+          label = "AI: Browser (Hybrid)";
+          statusAttr = "ready";
+        } else if (bMode === "webgpu") {
+          label = "AI: WebGPU";
+          statusAttr = "ready";
+        } else {
+          label = "AI: Browser";
+          statusAttr = "ready";
+        }
+      } else if (snap.activeMode === "custom") {
+        label = "AI: Custom";
+        statusAttr = "ready";
+      } else if (snap.activeMode === "server") {
+        label = "AI: Server";
+        statusAttr = "ready";
+      } else {
+        statusAttr = "ready";
+      }
     } else if (snap.status === "error") {
       label = "AI: Error";
       statusAttr = "error";
@@ -88,8 +111,11 @@ export function initAILoaderUI({
     if (triggerLabel) triggerLabel.textContent = label;
     trigger.dataset.aiState = statusAttr;
     trigger.dataset.aiMode = snap.activeMode;
+    const backendDetail = snap.activeMode === "browser" && snap.browserBackend?.summary
+      ? ` · ${snap.browserBackend.summary}`
+      : "";
     trigger.title = snap.modelLabel
-      ? `${label} (${snap.modelLabel}) — click to switch or unload`
+      ? `${label} (${snap.modelLabel}${backendDetail}) — click to switch or unload`
       : "Load or switch SpaceLang AI (Browser WebGPU or Server)";
   };
 
@@ -132,11 +158,20 @@ export function initAILoaderUI({
     const bLoading = bActive && (snap.status === "downloading" || snap.status === "loading");
     const bReady = bActive && snap.status === "ready";
 
+    const activeBackend = snap.browserBackend;
     if (browserCard) browserCard.dataset.active = String(bReady || bLoading);
     if (browserState) {
       if (bReady) {
-        browserState.textContent = "ready";
-        browserState.dataset.state = "ready";
+        if (activeBackend?.backend === "cpu") {
+          browserState.textContent = activeBackend.silentCpuFallback ? "cpu fallback" : "cpu";
+          browserState.dataset.state = "error";
+        } else if (activeBackend?.backend === "hybrid") {
+          browserState.textContent = "hybrid gpu";
+          browserState.dataset.state = "starting";
+        } else {
+          browserState.textContent = "webgpu ready";
+          browserState.dataset.state = "ready";
+        }
       } else if (bLoading) {
         browserState.textContent = snap.status === "downloading" ? "downloading" : "loading";
         browserState.dataset.state = "downloading_model";
@@ -154,10 +189,46 @@ export function initAILoaderUI({
         browserReadiness.textContent = "Checking WebGPU availability and browser cache\u2026";
       } else {
         const gpuText = webgpu?.detail || "WebGPU status unknown.";
+        const warnText = Array.isArray(webgpu?.warnings) && webgpu.warnings.length
+          ? ` ${webgpu.warnings[0]}`
+          : "";
         const cacheText = cache.cached
           ? `Cached locally (${formatGib(cache.sizeBytes)}) — fast reload.`
           : `First-time download ${estSize} (cached locally in browser afterwards).`;
-        browserReadiness.textContent = `${gpuText} ${cacheText}`;
+        browserReadiness.textContent = `${gpuText}${warnText} ${cacheText}`;
+      }
+    }
+
+    if (browserBackend) {
+      if (bReady && activeBackend?.summary) {
+        const isWarn = activeBackend.backend === "cpu" || activeBackend.silentCpuFallback || Boolean(activeBackend.warnings?.length);
+        const warnSuffix = activeBackend.warnings?.length
+          ? ` — ${activeBackend.warnings[0]}`
+          : "";
+        const serverHint = activeBackend.backend === "cpu"
+          ? " For full GPU/multi-core speed, use Chrome/Edge with hardware WebGPU or run local `spacelang-opt-sp` Server AI."
+          : "";
+        browserBackend.hidden = false;
+        browserBackend.dataset.kind = isWarn ? "warn" : "ok";
+        browserBackend.textContent = `Active: ${activeBackend.summary}${warnSuffix}${serverHint}`;
+      } else {
+        browserBackend.hidden = true;
+        browserBackend.textContent = "";
+      }
+    }
+
+    if (browserDiagnostics && browserDiagnosticsLog) {
+      const diagLines = Array.isArray(snap.diagnostics) ? snap.diagnostics : [];
+      const showDiag = diagLines.length > 0 && (bReady || snap.status === "error");
+      browserDiagnostics.hidden = !showDiag;
+      if (showDiag) {
+        browserDiagnosticsLog.textContent = diagLines.join("\n");
+        if (snap.status === "error" || activeBackend?.silentCpuFallback) {
+          browserDiagnostics.open = true;
+        }
+      } else {
+        browserDiagnosticsLog.textContent = "";
+        browserDiagnostics.open = false;
       }
     }
 

@@ -18,7 +18,12 @@
         <span id="ai-browser-state" class="llm-local-ai-state" data-state="stopped">idle</span>
       </div>
       <p id="ai-browser-readiness" class="ai-mode-card-meta">Checking WebGPU &amp; local cache…</p>
+      <p id="ai-browser-backend" class="ai-browser-backend" hidden></p>
       <p id="ai-browser-model" class="llm-hint"></p>
+      <details id="ai-browser-diagnostics" class="ai-diagnostics" hidden>
+        <summary>Backend diagnostics</summary>
+        <pre id="ai-browser-diagnostics-log"></pre>
+      </details>
       <div id="ai-browser-progress-wrap" class="llm-local-ai-progress" hidden>
         <progress id="ai-browser-progress" max="100" value="0"></progress>
         <span id="ai-browser-progress-meta" class="llm-local-ai-progress-meta"></span>

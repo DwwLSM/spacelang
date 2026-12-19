@@ -4,20 +4,50 @@
  * Loads the exact same SpaceLang `.gguf` checkpoint hosted on Hugging Face Hub
  * (`dawenwenL/spacelang-qwen3.5-4b-gguf`) used by the local `llama-server`
  * sidecar — strictly on explicit user confirmation, with resumable OPFS
- * caching, real-time download progress, streaming token output, `AbortSignal`
- * cancellation, and clean `exit()` memory unload.
+ * caching, real-time download progress, native `llama.cpp`/`ggml-webgpu`
+ * diagnostics capture, verified GPU offload reporting, adaptive memory-safe
+ * load profiles, strict cancellation vs. runtime-crash separation, and clean
+ * dead-worker teardown/reset.
  */
 
 import { DEFAULT_RUNTIME_CONFIG } from "./runtime-env.js";
 
 const HF_ORIGIN = "https://huggingface.co";
 const MIN_CACHED_GGUF_BYTES = 1024 * 1024;
+const ONE_MIB = 1024 * 1024;
+const ONE_GIB = 1024 * ONE_MIB;
+const MIN_EMBED_BINDING_BYTES = 512 * ONE_MIB;
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+const NATIVE_ERROR_LINE_RE =
+  /(?:ggml_webgpu:\s*(?:failed to get|device lost|device error|.*timed out|parameter arena exhausted)|failed to allocate|unable to allocate|out of memory|ggml_assert|cannot allocate|model does not fit|conversation does not fit|too large to process)/i;
+
+const FATAL_RUNTIME_MSG_RE =
+  /(?:\(abort\)|\baborted\s*\(|wllama has crashed|wllama worker failed|worker failed|device lost|exit\(\d+\)|memory access out of bounds|out of memory|failed to allocate|parameter arena exhausted)/i;
+
+const RETRYABLE_LOAD_MSG_RE =
+  /(?:\(abort\)|\baborted\s*\(|out of memory|\boom\b|device lost|device error|failed to allocate|unable to allocate|parameter arena|failed to load model|model does not fit|storage buffer|maxbuffersize|maxstoragebuffer|webgpu|memory access out of bounds|wllama has crashed|worker failed)/i;
 
 function encodeUriPath(path) {
   return String(path)
     .split("/")
     .map((seg) => encodeURIComponent(seg))
     .join("/");
+}
+
+function stripAnsi(text) {
+  return String(text ?? "").replace(ANSI_ESCAPE_RE, "");
+}
+
+function formatLogArg(arg) {
+  if (typeof arg === "string") return arg;
+  if (arg instanceof Error) return arg.message || String(arg);
+  if (arg == null) return "";
+  try {
+    return JSON.stringify(arg);
+  } catch {
+    return String(arg);
+  }
 }
 
 /**
@@ -126,7 +156,7 @@ export async function resolveHuggingFaceModel({
       }
     }
   } catch (err) {
-    if (err?.name === "AbortError") throw err;
+    if (isUserCancellation(err, signal)) throw err;
     // Offline or API error: fall back to direct filename URL so OPFS cache works offline.
   }
 
@@ -145,52 +175,144 @@ export async function resolveHuggingFaceModel({
 }
 
 /**
- * Inspect browser WebGPU capability without allocating GPU memory or downloading
- * runtime assets.
+ * Inspect browser WebGPU capability, adapter features (`shader-f16`,
+ * `subgroups`), buffer limits, software-fallback status, and JSPI/isolation
+ * readiness without allocating GPU memory or downloading runtime assets.
  */
-export async function probeWebGPU(nav = globalThis.navigator) {
-  const isolated = Boolean(globalThis.crossOriginIsolated);
+export async function probeWebGPU(nav = globalThis.navigator, env = globalThis) {
+  const isolated = Boolean(env?.crossOriginIsolated);
+  const hasJspi = Boolean(env?.WebAssembly?.Suspending);
+  const isFirefox = /Firefox\//i.test(String(nav?.userAgent || ""));
+
   if (!nav || !nav.gpu || typeof nav.gpu.requestAdapter !== "function") {
     return {
       supported: false,
       tier: "unavailable",
       maxBufferSize: 0,
+      maxStorageBufferBindingSize: 0,
+      shaderF16: false,
+      subgroups: false,
+      isFallbackAdapter: false,
+      isFirefox,
+      hasJspi,
       adapterLabel: "",
       crossOriginIsolated: isolated,
+      warnings: [],
       detail: "WebGPU is unavailable in this browser (use Chrome/Edge desktop or Server AI).",
     };
   }
 
   try {
-    const adapter = await nav.gpu.requestAdapter({ powerPreference: "high-performance" });
+    let adapter = await nav.gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) {
+      adapter = await nav.gpu.requestAdapter();
+    }
     if (!adapter) {
       return {
         supported: false,
         tier: "unavailable",
         maxBufferSize: 0,
+        maxStorageBufferBindingSize: 0,
+        shaderF16: false,
+        subgroups: false,
+        isFallbackAdapter: false,
+        isFirefox,
+        hasJspi,
         adapterLabel: "",
         crossOriginIsolated: isolated,
+        warnings: [],
         detail: "No WebGPU adapter found on this device.",
       };
     }
+
     const maxBufferSize = Number(adapter.limits?.maxBufferSize || 0);
-    const info = adapter.info || {};
+    const maxStorageBufferBindingSize = Number(adapter.limits?.maxStorageBufferBindingSize || 0);
+    const hasFeature = typeof adapter.features?.has === "function"
+      ? (name) => Boolean(adapter.features.has(name))
+      : null;
+    const shaderF16 = hasFeature ? hasFeature("shader-f16") : null;
+    const subgroups = hasFeature ? hasFeature("subgroups") : null;
+
+    let info = adapter.info || null;
+    if ((!info || (!info.description && !info.device && !info.vendor)) && typeof adapter.requestAdapterInfo === "function") {
+      try {
+        info = await adapter.requestAdapterInfo();
+      } catch {
+        info = info || {};
+      }
+    }
+    info = info || {};
+
     const labelParts = [info.description || info.device, info.vendor || info.architecture]
       .map((s) => String(s || "").trim())
       .filter(Boolean);
     const adapterLabel = labelParts.join(" · ");
-    const lowMem = maxBufferSize > 0 && maxBufferSize < 512 * 1024 * 1024;
-    const tier = lowMem ? "low_vram" : "webgpu";
-    const limitMb = maxBufferSize ? `${Math.round(maxBufferSize / (1024 * 1024))} MB max buffer` : "";
-    const detail = lowMem
-      ? `WebGPU available (${[adapterLabel, limitMb].filter(Boolean).join(", ")}), but memory limits may be tight for a 4B model.`
-      : `WebGPU ready${adapterLabel ? ` (${adapterLabel})` : ""}.`;
+    const isFallbackAdapter = Boolean(
+      adapter.isFallbackAdapter
+      || info.isFallbackAdapter
+      || /swiftshader|llvmpipe|microsoft basic render|software/i.test(adapterLabel),
+    );
+
+    const warnings = [];
+    const lowBuffer = maxBufferSize > 0 && maxBufferSize < ONE_GIB;
+    const lowBinding = maxStorageBufferBindingSize > 0 && maxStorageBufferBindingSize < MIN_EMBED_BINDING_BYTES;
+
+    if (isFallbackAdapter) {
+      warnings.push("Software WebGPU adapter detected (runs on CPU; inference will be slow).");
+    }
+    if (shaderF16 === false) {
+      warnings.push("Adapter lacks shader-f16 (uses slower FP32 WebGPU kernels).");
+    }
+    if (lowBinding) {
+      warnings.push(
+        `maxStorageBufferBindingSize is ${Math.round(maxStorageBufferBindingSize / ONE_MIB)} MB (< 512 MB); keeping token embeddings on CPU.`,
+      );
+    }
+    if (lowBuffer) {
+      warnings.push(
+        `maxBufferSize is ${Math.round(maxBufferSize / ONE_MIB)} MB (< 1024 MB); using memory-safe context.`,
+      );
+    }
+    if (isFirefox) {
+      warnings.push("Firefox WebGPU has higher sync overhead; Chrome/Edge desktop or local Server AI is faster.");
+    }
+    if (!hasJspi) {
+      warnings.push("WebAssembly JSPI unavailable; compatibility Wasm fallback may reduce speed.");
+    }
+
+    let tier = "webgpu";
+    if (isFallbackAdapter) tier = "software";
+    else if (lowBuffer || lowBinding || shaderF16 === false) tier = "low_vram";
+
+    const caps = [];
+    if (adapterLabel) caps.push(adapterLabel);
+    if (shaderF16 === true) caps.push("shader-f16");
+    else if (shaderF16 === false) caps.push("no shader-f16");
+    if (lowBuffer) caps.push(`${Math.round(maxBufferSize / ONE_MIB)} MB max buffer`);
+    else if (lowBinding) caps.push(`${Math.round(maxStorageBufferBindingSize / ONE_MIB)} MB max binding`);
+
+    let detail;
+    if (tier === "software") {
+      detail = `Software WebGPU adapter (${caps.join(", ") || "CPU renderer"}) — performance will be slow; prefer Chrome/Edge with hardware GPU or local Server AI.`;
+    } else if (tier === "low_vram") {
+      detail = `WebGPU available (${caps.join(", ")}) — will use memory-safe GPU settings for the 4B model.`;
+    } else {
+      detail = `WebGPU ready${caps.length ? ` (${caps.join(", ")})` : ""}.`;
+    }
+
     return {
       supported: true,
       tier,
       maxBufferSize,
+      maxStorageBufferBindingSize,
+      shaderF16,
+      subgroups,
+      isFallbackAdapter,
+      isFirefox,
+      hasJspi,
       adapterLabel,
       crossOriginIsolated: isolated,
+      warnings,
       detail,
     };
   } catch (err) {
@@ -198,8 +320,15 @@ export async function probeWebGPU(nav = globalThis.navigator) {
       supported: false,
       tier: "unavailable",
       maxBufferSize: 0,
+      maxStorageBufferBindingSize: 0,
+      shaderF16: false,
+      subgroups: false,
+      isFallbackAdapter: false,
+      isFirefox,
+      hasJspi,
       adapterLabel: "",
       crossOriginIsolated: isolated,
+      warnings: [],
       detail: `WebGPU probe failed (${err?.message || String(err)}).`,
     };
   }
@@ -258,34 +387,496 @@ export async function probeOpfsCache({
   }
 }
 
-function isAbortLike(error) {
-  if (!error) return false;
+/**
+ * Distinguish genuine user cancellations (`AbortSignal` / `AbortError` /
+ * `WllamaAbortError`) from native runtime crashes (`WllamaRuntimeError` with
+ * `name === "RuntimeError"` or Emscripten `(ABORT)` / `Aborted(...)`).
+ */
+export function isUserCancellation(error, signal = null) {
+  if (signal?.aborted) return true;
+  if (!error || typeof error !== "object") return false;
   const name = String(error.name || "");
-  const msg = String(error.message || "").toLowerCase();
-  return name === "AbortError" || name === "WllamaAbortError" || msg.includes("aborted");
+  if (name === "RuntimeError" || name === "WllamaRuntimeError") return false;
+  const msg = String(error.message || "");
+  if (/\(abort\)|\baborted\s*\(|wllama has crashed|exit\(\d+\)/i.test(msg)) {
+    return false;
+  }
+  return name === "AbortError" || name === "WllamaAbortError";
 }
 
-function classifyBrowserError(error) {
-  if (isAbortLike(error)) {
-    return { code: "cancelled", message: "Cancelled." };
+/**
+ * Determine whether an error indicates that the underlying Wasm/WebGPU worker
+ * has crashed or been terminated and must be discarded and recreated.
+ */
+export function isFatalRuntimeError(error, nativeLogs = []) {
+  if (!error) return false;
+  const name = typeof error === "object" ? String(error.name || "") : "";
+  const type = typeof error === "object" ? String(error.type || "") : "";
+  const msg = typeof error === "object" ? String(error.message || "") : String(error);
+  if (name === "RuntimeError" || name === "WllamaRuntimeError" || type === "model_not_loaded") {
+    return true;
   }
-  const msg = String(error?.message || error || "Browser AI failed.");
-  const lower = msg.toLowerCase();
-  if (lower.includes("out of memory") || lower.includes("oom") || lower.includes("device lost") || lower.includes("allocation")) {
+  if (FATAL_RUNTIME_MSG_RE.test(msg)) return true;
+  const logText = (Array.isArray(nativeLogs) ? nativeLogs : []).join("\n");
+  if (/ggml_webgpu:\s*device lost|ggml_assert|parameter arena exhausted/i.test(logText)) {
+    return true;
+  }
+  return false;
+}
+
+function isRetryableLoadFailure(error, { signal = null, nativeLogs = [] } = {}) {
+  if (isUserCancellation(error, signal)) return false;
+  const name = typeof error === "object" ? String(error.name || "") : "";
+  const type = typeof error === "object" ? String(error.type || "") : "";
+  const msg = typeof error === "object" ? String(error.message || "") : String(error);
+  if (type === "version_mismatch") return false;
+  if (/failed to fetch|networkerror|http\s*40[134]|not found|cors|quotaexceeded/i.test(msg)) {
+    return false;
+  }
+  if (name === "RuntimeError" || name === "WllamaRuntimeError" || type === "load_error") {
+    return true;
+  }
+  if (RETRYABLE_LOAD_MSG_RE.test(msg)) return true;
+  const logText = (Array.isArray(nativeLogs) ? nativeLogs : []).join("\n");
+  return RETRYABLE_LOAD_MSG_RE.test(logText);
+}
+
+/**
+ * Bounded ring buffer and incremental parser for `llama.cpp` / `ggml-webgpu` /
+ * `wllama` native logs. Remember that `@wllama/wllama@4.1.0` routes `@@INFO@@`
+ * C++ logs to `logger.debug()`, so capturing all four levels is required to
+ * observe WebGPU adapter selection and GPU layer offload counts.
+ */
+export function createNativeLogTracker({ maxLines = 120, forwardConsole = globalThis.console } = {}) {
+  const entries = [];
+  let totalCount = 0;
+  let gpuDevice = "";
+  let offloadedLayers = null;
+  let totalLayers = null;
+  let compatMode = false;
+  let multithread = null;
+  let pthreadPoolSize = null;
+  let webgpuInitFailed = false;
+  const modelBuffers = Object.create(null);
+  const kvBuffers = Object.create(null);
+  const rsBuffers = Object.create(null);
+  const computeBuffers = Object.create(null);
+  const layerDevices = Object.create(null);
+  const errorEntries = [];
+
+  function parseAdapterInfo(raw) {
+    const fields = Object.create(null);
+    for (const part of raw.split("|")) {
+      const idx = part.indexOf(":");
+      if (idx === -1) continue;
+      const key = part.slice(0, idx).trim().toLowerCase();
+      const val = part.slice(idx + 1).trim();
+      if (key && val && val !== "(null)") fields[key] = val;
+    }
+    const primary = fields.device_desc || fields.name || "";
+    const vendor = fields.vendor || fields.architecture || "";
+    if (primary && vendor && !primary.toLowerCase().includes(vendor.toLowerCase())) {
+      return `${primary} · ${vendor}`;
+    }
+    return primary || vendor || raw.trim();
+  }
+
+  function ingestLine(level, rawLine) {
+    const text = stripAnsi(rawLine).trim();
+    if (!text) return;
+    totalCount += 1;
+    const entry = { seq: totalCount, level, text };
+    entries.push(entry);
+    if (entries.length > maxLines) entries.shift();
+
+    const adapterMatch = text.match(/ggml_webgpu:\s*adapter_info:\s*(.+)$/i);
+    if (adapterMatch) {
+      gpuDevice = parseAdapterInfo(adapterMatch[1]);
+    }
+
+    const offloadMatch = text.match(/offloaded\s+(\d+)\s*\/\s*(\d+)\s+layers\s+to\s+GPU/i);
+    if (offloadMatch) {
+      offloadedLayers = Number(offloadMatch[1]);
+      totalLayers = Number(offloadMatch[2]);
+    }
+
+    const layerDevMatch = text.match(/load_tensors:\s*layer\s+\d+\s+assigned\s+to\s+device\s+([^\s,]+)/i);
+    if (layerDevMatch) {
+      const dev = layerDevMatch[1];
+      layerDevices[dev] = (layerDevices[dev] || 0) + 1;
+    }
+
+    const modelBufMatch = text.match(/:\s*([A-Za-z0-9_.-]+)\s+model\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+    if (modelBufMatch) {
+      modelBuffers[modelBufMatch[1]] = Number(modelBufMatch[2]);
+    }
+
+    const kvBufMatch = text.match(/:\s*([A-Za-z0-9_.-]+)\s+KV\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+    if (kvBufMatch) {
+      kvBuffers[kvBufMatch[1]] = Number(kvBufMatch[2]);
+    }
+
+    const rsBufMatch = text.match(/:\s*([A-Za-z0-9_.-]+)\s+RS\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+    if (rsBufMatch) {
+      rsBuffers[rsBufMatch[1]] = Number(rsBufMatch[2]);
+    }
+
+    const compBufMatch = text.match(/:\s*([A-Za-z0-9_.-]+)\s+compute\s+buffer\s+size\s*=\s*([\d.]+)\s*MiB/i);
+    if (compBufMatch) {
+      computeBuffers[compBufMatch[1]] = Number(compBufMatch[2]);
+    }
+
+    if (/compatibility mode is activated/i.test(text)) {
+      compatMode = true;
+    }
+
+    const mtMatch = text.match(/Multithread enabled:\s*(true|false)(?:,\s*pthreadPoolSize:\s*(\d+))?/i);
+    if (mtMatch) {
+      multithread = mtMatch[1].toLowerCase() === "true";
+      if (mtMatch[2] != null) pthreadPoolSize = Number(mtMatch[2]);
+    }
+
+    if (/ggml_webgpu:\s*failed to get\s+(?:an adapter|a device)/i.test(text)) {
+      webgpuInitFailed = true;
+    }
+
+    if (level === "error" || NATIVE_ERROR_LINE_RE.test(text)) {
+      errorEntries.push(entry);
+      if (errorEntries.length > 24) errorEntries.shift();
+    }
+  }
+
+  function record(level, args) {
+    const joined = args.map(formatLogArg).filter(Boolean).join(" ");
+    if (!joined) return;
+    for (const line of joined.split(/\r?\n/)) {
+      ingestLine(level, line);
+    }
+    if (forwardConsole) {
+      if (level === "error" && typeof forwardConsole.error === "function") {
+        forwardConsole.error("[wllama]", ...args);
+      } else if (level === "warn" && typeof forwardConsole.warn === "function") {
+        forwardConsole.warn("[wllama]", ...args);
+      }
+    }
+  }
+
+  function sumMatching(map, re) {
+    let total = 0;
+    for (const [key, val] of Object.entries(map)) {
+      if (re.test(key) && Number.isFinite(val)) total += val;
+    }
+    return Math.round(total * 10) / 10;
+  }
+
+  function getRecentLines(limit = 12) {
+    return entries.slice(-Math.max(1, limit)).map((e) => `[${e.level}] ${e.text}`);
+  }
+
+  function getFailureHint(afterSeq = 0) {
+    const candidates = errorEntries.filter((e) => e.seq > afterSeq);
+    const pool = candidates.length ? candidates : errorEntries;
+    const preferred = [...pool].reverse().find((e) => NATIVE_ERROR_LINE_RE.test(e.text));
+    if (preferred) return preferred.text;
+    if (pool.length) return pool[pool.length - 1].text;
+    const recent = entries.filter((e) => e.seq > afterSeq);
+    return recent.length ? recent[recent.length - 1].text : "";
+  }
+
+  function summarizeBackend({
+    requestedGpu = true,
+    webgpuProbe = null,
+    isMultithread = null,
+    numThreads = null,
+    ctxSize = DEFAULT_RUNTIME_CONFIG.browserAi.ctxSize,
+    nGpuLayersRequested = requestedGpu ? 999 : 0,
+    tokenEmbdOnGpu = true,
+    profileLabel = "",
+  } = {}) {
+    const webgpuModelMiB = sumMatching(modelBuffers, /webgpu|gpu/i);
+    const cpuModelMiB = sumMatching(modelBuffers, /^cpu/i);
+    const kvMiB = sumMatching(kvBuffers, /.*/);
+    const rsMiB = sumMatching(rsBuffers, /.*/);
+    const computeMiB = sumMatching(computeBuffers, /.*/);
+
+    let gpuLayerCount = offloadedLayers;
+    let totalLayerCount = totalLayers;
+    if (gpuLayerCount === null && Object.keys(layerDevices).length > 0) {
+      let gpuHits = 0;
+      let allHits = 0;
+      for (const [dev, count] of Object.entries(layerDevices)) {
+        allHits += count;
+        if (/webgpu|gpu/i.test(dev)) gpuHits += count;
+      }
+      if (allHits > 0) {
+        gpuLayerCount = gpuHits;
+        totalLayerCount = allHits;
+      }
+    }
+
+    const verified =
+      gpuLayerCount !== null
+      || webgpuModelMiB > 0
+      || cpuModelMiB > 0
+      || webgpuInitFailed
+      || Boolean(gpuDevice);
+
+    let backend;
+    if (!requestedGpu || nGpuLayersRequested === 0 || webgpuInitFailed) {
+      backend = "cpu";
+    } else if (gpuLayerCount !== null) {
+      if (gpuLayerCount <= 0) backend = "cpu";
+      else if (totalLayerCount && gpuLayerCount < totalLayerCount) backend = "hybrid";
+      else backend = "webgpu";
+    } else if (webgpuModelMiB > 0 && cpuModelMiB > 0) {
+      backend = "hybrid";
+    } else if (webgpuModelMiB > 0) {
+      backend = "webgpu";
+    } else if (cpuModelMiB > 0) {
+      backend = "cpu";
+    } else {
+      backend = requestedGpu ? "webgpu" : "cpu";
+    }
+
+    const silentCpuFallback = Boolean(requestedGpu && nGpuLayersRequested > 0 && backend === "cpu");
+    const effectiveMultithread = isMultithread !== null
+      ? Boolean(isMultithread)
+      : Boolean(multithread);
+    const effectiveThreads = Number.isFinite(numThreads) && numThreads > 0
+      ? Number(numThreads)
+      : (effectiveMultithread && pthreadPoolSize ? pthreadPoolSize : 1);
+    const resolvedDevice = gpuDevice || (backend !== "cpu" ? (webgpuProbe?.adapterLabel || "") : "");
+
+    const warnings = [];
+    if (silentCpuFallback) {
+      const reason = getFailureHint(0);
+      warnings.push(
+        `WebGPU did not offload layers — fell back to ${effectiveThreads}-thread Wasm CPU`
+        + `${reason ? ` (${reason})` : ""}.`,
+      );
+    } else if (backend === "cpu" && effectiveThreads <= 1) {
+      warnings.push("Running on single-threaded Wasm CPU (static GitHub Pages has no COOP/COEP SharedArrayBuffer).");
+    } else if (backend === "hybrid" && gpuLayerCount !== null && totalLayerCount) {
+      warnings.push(
+        `Partial GPU offload (${gpuLayerCount}/${totalLayerCount} layers on WebGPU; remaining layers run on ${effectiveThreads}-thread CPU).`,
+      );
+    }
+    if (compatMode) {
+      warnings.push("Wllama compatibility Wasm mode is active (slower than native JSPI/WebGPU).");
+    }
+    if (webgpuProbe?.isFallbackAdapter && backend !== "cpu") {
+      warnings.push("Active WebGPU adapter is a software renderer (CPU-backed).");
+    }
+
+    const summaryParts = [];
+    if (backend === "webgpu") {
+      summaryParts.push("WebGPU");
+      if (gpuLayerCount !== null && totalLayerCount) {
+        summaryParts.push(`${gpuLayerCount}/${totalLayerCount} GPU layers`);
+      } else if (!verified) {
+        summaryParts.push("unverified offload");
+      }
+    } else if (backend === "hybrid") {
+      summaryParts.push("WebGPU + CPU hybrid");
+      if (gpuLayerCount !== null && totalLayerCount) {
+        summaryParts.push(`${gpuLayerCount}/${totalLayerCount} GPU layers`);
+      }
+    } else {
+      summaryParts.push(silentCpuFallback ? "CPU fallback" : "Wasm CPU");
+      if (gpuLayerCount !== null && totalLayerCount) {
+        summaryParts.push(`${gpuLayerCount}/${totalLayerCount} GPU layers`);
+      }
+      summaryParts.push(effectiveThreads > 1 ? `${effectiveThreads} threads` : "1 thread");
+    }
+    if (resolvedDevice) summaryParts.push(resolvedDevice);
+    if (ctxSize) summaryParts.push(`ctx ${ctxSize}`);
+    if (webgpuProbe?.shaderF16 === true && backend !== "cpu") summaryParts.push("shader-f16");
+    if (backend !== "cpu" && tokenEmbdOnGpu === false) summaryParts.push("CPU embeddings");
+
+    return {
+      backend,
+      verified,
+      requestedGpu: Boolean(requestedGpu),
+      silentCpuFallback,
+      offloadedLayers: gpuLayerCount,
+      totalLayers: totalLayerCount,
+      gpuDevice: resolvedDevice,
+      webgpuModelMiB,
+      cpuModelMiB,
+      kvMiB,
+      rsMiB,
+      computeMiB,
+      multithread: effectiveMultithread,
+      threads: effectiveThreads,
+      compatMode,
+      ctxSize,
+      tokenEmbdOnGpu: Boolean(tokenEmbdOnGpu),
+      profileLabel: profileLabel || "",
+      shaderF16: webgpuProbe?.shaderF16 ?? null,
+      webgpuInitFailed,
+      warnings,
+      summary: summaryParts.join(" · "),
+    };
+  }
+
+  return {
+    logger: {
+      debug: (...args) => record("debug", args),
+      log: (...args) => record("log", args),
+      warn: (...args) => record("warn", args),
+      error: (...args) => record("error", args),
+    },
+    getTotalCount: () => totalCount,
+    getRecentLines,
+    getFailureHint,
+    summarizeBackend,
+  };
+}
+
+/**
+ * Build an ordered load-parameter ladder for single-user browser execution.
+ *
+ * Key Qwen3.5-4B WebGPU stability optimizations:
+ * - Always pass `n_parallel: 1` (overrides wllama's default `4`, which would
+ *   allocate 4× GatedDeltaNet recurrent-state slots and checkpoints).
+ * - Keep `n_batch` / `n_ubatch` moderate (`512/256` or `256/128`) so prompt
+ *   prefill fits comfortably within WebGPU scratch limits and Windows 2s TDR.
+ * - Offload `token_embd` (248K vocab) to CPU when `maxStorageBufferBindingSize`
+ *   < 512 MB or on OOM retry, then step down to partial GPU offload if needed.
+ */
+export function buildLoadProfiles({
+  requestedGpu = true,
+  webgpu = null,
+  cfgCtxSize = DEFAULT_RUNTIME_CONFIG.browserAi.ctxSize,
+} = {}) {
+  const capCtx = Math.max(1024, Math.min(8192, Number(cfgCtxSize) || DEFAULT_RUNTIME_CONFIG.browserAi.ctxSize));
+
+  if (!requestedGpu) {
+    return [
+      {
+        label: "Wasm CPU",
+        n_ctx: Math.min(capCtx, 2048),
+        n_gpu_layers: 0,
+        n_parallel: 1,
+        n_batch: 256,
+        n_ubatch: 128,
+        n_ctx_checkpoints: 0,
+        token_embd_on_gpu: false,
+      },
+    ];
+  }
+
+  const maxBuf = Number(webgpu?.maxBufferSize || 0);
+  const maxBind = Number(webgpu?.maxStorageBufferBindingSize || 0);
+  const generousGpu =
+    !webgpu?.isFallbackAdapter
+    && webgpu?.shaderF16 !== false
+    && (maxBuf === 0 || maxBuf >= ONE_GIB)
+    && (maxBind === 0 || maxBind >= MIN_EMBED_BINDING_BYTES);
+
+  const profiles = [];
+  if (generousGpu) {
+    profiles.push({
+      label: "WebGPU (full offload)",
+      n_ctx: Math.min(capCtx, 4096),
+      n_gpu_layers: 999,
+      n_parallel: 1,
+      n_batch: 512,
+      n_ubatch: 256,
+      n_ctx_checkpoints: 1,
+      token_embd_on_gpu: true,
+    });
+  }
+  profiles.push({
+    label: "WebGPU (memory-safe, CPU embeddings)",
+    n_ctx: Math.min(capCtx, 3072),
+    n_gpu_layers: 999,
+    n_parallel: 1,
+    n_batch: 256,
+    n_ubatch: 128,
+    n_ctx_checkpoints: 0,
+    token_embd_on_gpu: false,
+  });
+  profiles.push({
+    label: "WebGPU hybrid (partial GPU offload)",
+    n_ctx: Math.min(capCtx, 2048),
+    n_gpu_layers: 20,
+    n_parallel: 1,
+    n_batch: 256,
+    n_ubatch: 128,
+    n_ctx_checkpoints: 0,
+    token_embd_on_gpu: false,
+  });
+  return profiles;
+}
+
+export function classifyBrowserError(
+  error,
+  { signal = null, nativeLogs = [], failureHint = "" } = {},
+) {
+  if (isUserCancellation(error, signal)) {
+    return { code: "cancelled", message: "Cancelled.", fatal: false, diagnostics: [] };
+  }
+
+  const rawMsg = String(error?.message || error || "Browser AI failed.").trim();
+  const diagnostics = Array.isArray(nativeLogs) ? nativeLogs.slice(-12) : [];
+  const hint = String(failureHint || "").trim();
+  const isVagueCrash = /^(?:\(abort\)\s*)?(?:aborted\s*\(?\)?|exit\(\d+\)|unknown error.*|wllama runtime aborted|wllama has crashed.*)$/i.test(rawMsg);
+  const detail = hint && !rawMsg.toLowerCase().includes(hint.toLowerCase())
+    ? (isVagueCrash ? `${rawMsg} — ${hint}` : `${rawMsg} (${hint})`)
+    : rawMsg;
+
+  const combinedLower = `${rawMsg}\n${hint}\n${diagnostics.join("\n")}`.toLowerCase();
+  const fatal = isFatalRuntimeError(error, diagnostics);
+
+  if (
+    combinedLower.includes("out of memory")
+    || /\boom\b/.test(combinedLower)
+    || combinedLower.includes("device lost")
+    || combinedLower.includes("failed to allocate")
+    || combinedLower.includes("unable to allocate")
+    || combinedLower.includes("parameter arena exhausted")
+    || combinedLower.includes("memory access out of bounds")
+  ) {
     return {
       code: "browser_ai_oom",
-      message: `Browser GPU/RAM memory limit reached while running the 4B model (${msg}). Try unloading other tabs or switching to Server AI.`,
+      fatal,
+      diagnostics,
+      message:
+        `Browser GPU/RAM memory or WebGPU device limit reached while running the 4B model (${detail}). `
+        + (fatal ? "The browser AI worker was reset — reload with fewer tabs or switch to Server AI." : "Try unloading other tabs or switching to Server AI."),
     };
   }
-  if (lower.includes("webgpu") || lower.includes("shader") || lower.includes("adapter")) {
+
+  if (
+    combinedLower.includes("failed to get an adapter")
+    || combinedLower.includes("failed to get a device")
+    || combinedLower.includes("webgpu")
+    || combinedLower.includes("shader")
+    || combinedLower.includes("adapter")
+  ) {
     return {
       code: "webgpu_unavailable",
-      message: `WebGPU acceleration error (${msg}).`,
+      fatal,
+      diagnostics,
+      message: `WebGPU acceleration error (${detail}).${fatal ? " The browser AI worker was reset." : ""}`,
     };
   }
+
+  if (fatal) {
+    return {
+      code: "browser_ai_crashed",
+      fatal: true,
+      diagnostics,
+      message: `Browser AI runtime crashed (${detail}). The worker has been reset — click Load AI to reload or switch to Server AI.`,
+    };
+  }
+
   return {
     code: "browser_ai_failed",
-    message: msg,
+    fatal: false,
+    diagnostics,
+    message: detail,
   };
 }
 
@@ -295,10 +886,15 @@ export function createBrowserAIEngine({
   fetchImpl = globalThis.fetch,
   nav = globalThis.navigator,
   storage = globalThis.navigator?.storage,
+  env = globalThis,
+  onFatalError = null,
 } = {}) {
   let wllama = null;
   let loadedModel = null;
   let loadedWithWebGPU = false;
+  let backendSummary = null;
+  let activeLogTracker = null;
+  let lastDiagnostics = [];
   let loadController = null;
 
   const getRuntimeConfig = (override = {}) => ({
@@ -307,10 +903,29 @@ export function createBrowserAIEngine({
     ...(override || {}),
   });
 
+  async function resetDeadInstance(preservedLogs = []) {
+    const current = wllama;
+    wllama = null;
+    loadedModel = null;
+    loadedWithWebGPU = false;
+    backendSummary = null;
+    activeLogTracker = null;
+    if (preservedLogs.length) {
+      lastDiagnostics = preservedLogs.slice(-20);
+    }
+    if (current && typeof current.exit === "function") {
+      try {
+        await current.exit();
+      } catch {
+        // Ignore teardown errors on an already-terminated worker.
+      }
+    }
+  }
+
   async function probe(override = {}, { signal } = {}) {
     const cfg = getRuntimeConfig(override);
     const [webgpu, resolved] = await Promise.all([
-      probeWebGPU(nav),
+      probeWebGPU(nav, env),
       resolveHuggingFaceModel({
         repo: cfg.hfRepo,
         file: cfg.hfFile,
@@ -327,6 +942,8 @@ export function createBrowserAIEngine({
       loaded: Boolean(wllama && loadedModel),
       loadedModel,
       loadedWithWebGPU,
+      backend: backendSummary,
+      diagnostics: activeLogTracker ? activeLogTracker.getRecentLines(20) : lastDiagnostics,
     };
   }
 
@@ -337,7 +954,7 @@ export function createBrowserAIEngine({
     signal = null,
   } = {}) {
     const cfg = getRuntimeConfig(override);
-    const webgpu = await probeWebGPU(nav);
+    const webgpu = await probeWebGPU(nav, env);
     if (!webgpu.supported && !allowCpuFallback) {
       const err = new Error(webgpu.detail || "WebGPU is unavailable in this browser.");
       err.code = "webgpu_unavailable";
@@ -355,6 +972,7 @@ export function createBrowserAIEngine({
       else signal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
+    let latestTracker = null;
     try {
       onProgress({
         phase: "resolving",
@@ -397,85 +1015,169 @@ export function createBrowserAIEngine({
         throw new Error("Could not load Wllama WebGPU runtime module.");
       }
 
-      const instance = new WllamaCtor(
-        { default: `${cdnBase}/wasm/wllama.wasm` },
-        {
-          allowOffline: true,
-          suppressNativeLog: true,
-        },
-      );
-      if (typeof instance.setCompat === "function" && cfg.compatWasm) {
-        instance.setCompat({ wasm: cfg.compatWasm });
-      }
+      const wantGpu = Boolean(webgpu.supported);
+      const profiles = buildLoadProfiles({
+        requestedGpu: wantGpu,
+        webgpu,
+        cfgCtxSize: Number(cfg.ctxSize) || DEFAULT_RUNTIME_CONFIG.browserAi.ctxSize,
+      });
 
-      const useGpu = Boolean(webgpu.supported && (typeof instance.isSupportWebGPU !== "function" || instance.isSupportWebGPU()));
       const startedAt = Date.now();
       let lastLoaded = 0;
+      let loadedInstance = null;
+      let chosenProfile = null;
+      let chosenTracker = null;
 
-      onProgress({
-        phase: "downloading",
-        percent: 0,
-        bytesDownloaded: 0,
-        totalBytes: resolved.sizeBytes || cfg.estimatedBytes,
-        speedMbps: 0,
-        detail: `Downloading ${resolved.filename} (cached locally in browser)\u2026`,
-      });
+      for (let idx = 0; idx < profiles.length; idx += 1) {
+        const profile = profiles[idx];
+        const tracker = createNativeLogTracker({ maxLines: 120 });
+        latestTracker = tracker;
 
-      await instance.loadModelFromUrl(resolved.url, {
-        n_ctx: Number(cfg.ctxSize) || DEFAULT_RUNTIME_CONFIG.browserAi.ctxSize,
-        n_gpu_layers: useGpu ? 999 : 0,
-        jinja: true,
-        useCache: true,
-        signal: controller.signal,
-        progressCallback: ({ loaded = 0, total = 0 } = {}) => {
-          if (controller.signal.aborted) return;
-          const totalBytes = total || resolved.sizeBytes || cfg.estimatedBytes || 0;
-          const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
-          const speedMbps = loaded > 0 ? (loaded / (1024 * 1024)) / elapsedSec : 0;
-          const percent = totalBytes > 0 ? Math.min(100, (loaded / totalBytes) * 100) : null;
-          lastLoaded = loaded;
-          const doneDownload = totalBytes > 0 && loaded >= totalBytes;
-          onProgress({
-            phase: doneDownload ? "initializing" : "downloading",
-            percent,
-            bytesDownloaded: loaded,
-            totalBytes,
-            speedMbps,
-            detail: doneDownload
-              ? `Initializing ${resolved.filename} on ${useGpu ? "WebGPU" : "Wasm CPU"}\u2026`
-              : `Fetching ${resolved.filename}\u2026`,
-          });
-        },
-      });
-
-      if (controller.signal.aborted) {
-        try {
-          await instance.exit();
-        } catch {
-          // Ignore exit failures on aborted load.
+        const instance = new WllamaCtor(
+          { default: `${cdnBase}/wasm/wllama.wasm` },
+          {
+            allowOffline: true,
+            suppressNativeLog: false,
+            logger: tracker.logger,
+          },
+        );
+        if (typeof instance.setCompat === "function" && cfg.compatWasm) {
+          instance.setCompat({ wasm: cfg.compatWasm });
         }
-        const abortErr = new Error("Model load cancelled.");
-        abortErr.name = "AbortError";
-        throw abortErr;
+
+        const canUseGpu = Boolean(
+          wantGpu
+          && profile.n_gpu_layers > 0
+          && (typeof instance.isSupportWebGPU !== "function" || instance.isSupportWebGPU()),
+        );
+        const effectiveGpuLayers = canUseGpu ? profile.n_gpu_layers : 0;
+
+        onProgress({
+          phase: idx === 0 ? "downloading" : "initializing",
+          percent: idx === 0 ? 0 : null,
+          bytesDownloaded: lastLoaded,
+          totalBytes: resolved.sizeBytes || cfg.estimatedBytes,
+          speedMbps: 0,
+          detail: idx === 0
+            ? `Downloading ${resolved.filename} (cached locally in browser)\u2026`
+            : `Retrying ${resolved.filename} with ${profile.label} (ctx ${profile.n_ctx})\u2026`,
+        });
+
+        try {
+          await instance.loadModelFromUrl(resolved.url, {
+            n_ctx: profile.n_ctx,
+            n_gpu_layers: effectiveGpuLayers,
+            n_parallel: profile.n_parallel,
+            n_batch: profile.n_batch,
+            n_ubatch: profile.n_ubatch,
+            n_ctx_checkpoints: profile.n_ctx_checkpoints,
+            token_embd_on_gpu: effectiveGpuLayers > 0 ? profile.token_embd_on_gpu : false,
+            log_level: 2,
+            jinja: true,
+            useCache: true,
+            signal: controller.signal,
+            progressCallback: ({ loaded = 0, total = 0 } = {}) => {
+              if (controller.signal.aborted) return;
+              const totalBytes = total || resolved.sizeBytes || cfg.estimatedBytes || 0;
+              const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+              const speedMbps = loaded > 0 ? (loaded / ONE_MIB) / elapsedSec : 0;
+              const percent = totalBytes > 0 ? Math.min(100, (loaded / totalBytes) * 100) : null;
+              lastLoaded = loaded;
+              const doneDownload = totalBytes > 0 && loaded >= totalBytes;
+              onProgress({
+                phase: doneDownload ? "initializing" : "downloading",
+                percent,
+                bytesDownloaded: loaded,
+                totalBytes,
+                speedMbps,
+                detail: doneDownload
+                  ? `Initializing ${resolved.filename} (${profile.label}, ctx ${profile.n_ctx})\u2026`
+                  : `Fetching ${resolved.filename}\u2026`,
+              });
+            },
+          });
+
+          if (controller.signal.aborted) {
+            try {
+              await instance.exit();
+            } catch {
+              // Ignore exit failures on aborted load.
+            }
+            const abortErr = new Error("Model load cancelled.");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+
+          loadedInstance = instance;
+          chosenProfile = { ...profile, n_gpu_layers: effectiveGpuLayers };
+          chosenTracker = tracker;
+          break;
+        } catch (attemptErr) {
+          try {
+            await instance.exit();
+          } catch {
+            // Ignore cleanup errors on failed load attempt.
+          }
+          const recentLogs = tracker.getRecentLines(15);
+          const hasNext = idx + 1 < profiles.length;
+          if (hasNext && isRetryableLoadFailure(attemptErr, { signal: controller.signal, nativeLogs: recentLogs })) {
+            continue;
+          }
+          throw attemptErr;
+        }
       }
 
-      wllama = instance;
+      const isMultithread = typeof loadedInstance.isMultithread === "function"
+        ? Boolean(loadedInstance.isMultithread())
+        : null;
+      const numThreads = typeof loadedInstance.getNumThreads === "function"
+        ? Number(loadedInstance.getNumThreads())
+        : null;
+
+      const summary = chosenTracker.summarizeBackend({
+        requestedGpu: Boolean(wantGpu && chosenProfile.n_gpu_layers > 0),
+        webgpuProbe: webgpu,
+        isMultithread,
+        numThreads,
+        ctxSize: chosenProfile.n_ctx,
+        nGpuLayersRequested: chosenProfile.n_gpu_layers,
+        tokenEmbdOnGpu: chosenProfile.token_embd_on_gpu,
+        profileLabel: chosenProfile.label,
+      });
+
+      wllama = loadedInstance;
+      activeLogTracker = chosenTracker;
+      backendSummary = summary;
+      lastDiagnostics = chosenTracker.getRecentLines(20);
+      loadedWithWebGPU = summary.backend === "webgpu" || summary.backend === "hybrid";
       loadedModel = {
         ...resolved,
         label: resolved.filename,
-        ctxSize: Number(cfg.ctxSize) || DEFAULT_RUNTIME_CONFIG.browserAi.ctxSize,
+        ctxSize: chosenProfile.n_ctx,
         bytesDownloaded: lastLoaded || resolved.sizeBytes,
+        profileLabel: chosenProfile.label,
+        backend: summary,
       };
-      loadedWithWebGPU = useGpu;
       return {
         ok: true,
         model: loadedModel,
-        webgpu: useGpu,
+        webgpu: loadedWithWebGPU,
+        backend: summary,
+        diagnostics: lastDiagnostics,
       };
     } catch (error) {
-      const classified = classifyBrowserError(error);
+      const recentLogs = latestTracker ? latestTracker.getRecentLines(15) : [];
+      const failureHint = latestTracker ? latestTracker.getFailureHint(0) : "";
+      if (recentLogs.length) lastDiagnostics = recentLogs;
+      const classified = classifyBrowserError(error, {
+        signal: controller.signal,
+        nativeLogs: recentLogs,
+        failureHint,
+      });
       const err = new Error(classified.message);
       err.code = classified.code;
+      err.fatal = classified.fatal;
+      err.diagnostics = classified.diagnostics;
       if (classified.code === "cancelled") err.name = "AbortError";
       throw err;
     } finally {
@@ -497,6 +1199,8 @@ export function createBrowserAIEngine({
     wllama = null;
     loadedModel = null;
     loadedWithWebGPU = false;
+    backendSummary = null;
+    activeLogTracker = null;
     if (current && typeof current.exit === "function") {
       try {
         await current.exit();
@@ -523,10 +1227,30 @@ export function createBrowserAIEngine({
       return { ok: false, aborted: true, text: "", truncated: false, usage: null };
     }
 
+    const proxyBroken = Boolean(wllama.proxy?.exited || wllama.proxy?.failure)
+      || (typeof wllama.isModelLoaded === "function" && !wllama.isModelLoaded());
+    if (proxyBroken) {
+      const recentLogs = activeLogTracker ? activeLogTracker.getRecentLines(15) : lastDiagnostics;
+      const failureHint = activeLogTracker ? activeLogTracker.getFailureHint(0) : "";
+      const priorErr = wllama.proxy?.failure || new Error("Browser AI worker exited unexpectedly.");
+      await resetDeadInstance(recentLogs);
+      const classified = classifyBrowserError(priorErr, {
+        nativeLogs: recentLogs,
+        failureHint,
+      });
+      const err = new Error(classified.message);
+      err.code = classified.code === "browser_ai_failed" ? "browser_ai_crashed" : classified.code;
+      err.fatal = true;
+      err.diagnostics = classified.diagnostics;
+      onFatalError?.(err);
+      throw err;
+    }
+
     let text = "";
     let truncated = false;
     let usage = null;
     let sawCallbackChunk = false;
+    const logStartSeq = activeLogTracker ? activeLogTracker.getTotalCount() : 0;
 
     const handleChunk = (chunk) => {
       if (!chunk || typeof chunk !== "object") return;
@@ -576,6 +1300,9 @@ export function createBrowserAIEngine({
       if (signal?.aborted) {
         return { ok: false, aborted: true, text, truncated, usage };
       }
+      if (activeLogTracker) {
+        lastDiagnostics = activeLogTracker.getRecentLines(20);
+      }
       return {
         ok: true,
         aborted: false,
@@ -585,12 +1312,36 @@ export function createBrowserAIEngine({
         model: loadedModel.label,
       };
     } catch (error) {
-      if (signal?.aborted || isAbortLike(error)) {
+      if (isUserCancellation(error, signal)) {
         return { ok: false, aborted: true, text, truncated, usage };
       }
-      const classified = classifyBrowserError(error);
+      const recentLogs = activeLogTracker ? activeLogTracker.getRecentLines(15) : lastDiagnostics;
+      const failureHint = activeLogTracker ? activeLogTracker.getFailureHint(logStartSeq) : "";
+      const workerDead =
+        isFatalRuntimeError(error, recentLogs)
+        || Boolean(wllama?.proxy?.exited || wllama?.proxy?.failure)
+        || (typeof wllama?.isModelLoaded === "function" && !wllama.isModelLoaded());
+
+      if (workerDead) {
+        await resetDeadInstance(recentLogs);
+      } else if (recentLogs.length) {
+        lastDiagnostics = recentLogs;
+      }
+
+      const classified = classifyBrowserError(error, {
+        signal,
+        nativeLogs: recentLogs,
+        failureHint,
+      });
       const err = new Error(classified.message);
-      err.code = classified.code;
+      err.code = workerDead && classified.code === "browser_ai_failed"
+        ? "browser_ai_crashed"
+        : classified.code;
+      err.fatal = Boolean(workerDead || classified.fatal);
+      err.diagnostics = classified.diagnostics;
+      if (err.fatal) {
+        onFatalError?.(err);
+      }
       throw err;
     }
   }
@@ -604,5 +1355,7 @@ export function createBrowserAIEngine({
     isLoaded: () => Boolean(wllama && loadedModel),
     getLoadedModel: () => loadedModel,
     isWebGPU: () => loadedWithWebGPU,
+    getBackendSummary: () => backendSummary,
+    getDiagnostics: () => (activeLogTracker ? activeLogTracker.getRecentLines(20) : lastDiagnostics),
   };
 }

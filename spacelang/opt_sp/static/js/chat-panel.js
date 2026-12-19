@@ -402,10 +402,20 @@ export function initChatPanel({
     persist();
   }
 
-  function appendError(text, { showLoadAI = false } = {}) {
+  function appendError(text, { showLoadAI = false, diagnostics = null } = {}) {
     // Render errors in the DOM without storing them in `messages` or
     // `localStorage`, so a transient failure never bricks subsequent turns.
     const node = messageNode({ role: "error", content: text });
+    if (Array.isArray(diagnostics) && diagnostics.length > 0) {
+      const details = document.createElement("details");
+      details.className = "chat-error-diagnostics";
+      const summary = document.createElement("summary");
+      summary.textContent = "Native runtime log";
+      const pre = document.createElement("pre");
+      pre.textContent = diagnostics.slice(-10).join("\n");
+      details.append(summary, pre);
+      node.append(details);
+    }
     if (showLoadAI && typeof onOpenAILoader === "function") {
       const wrap = document.createElement("div");
       wrap.className = "chat-error-actions";
@@ -513,7 +523,7 @@ export function initChatPanel({
         streamNode?.remove();
         return;
       }
-      if (error?.name === "AbortError") {
+      if (error?.name === "AbortError" && !error?.fatal) {
         if (streamNode && streamedText.trim()) {
           renderRich(streamNode, streamedText, { onApplyCode });
           messages = [...messages, { role: "assistant", content: streamedText }].slice(-HISTORY_LIMIT);
@@ -525,8 +535,15 @@ export function initChatPanel({
       } else {
         if (streamNode && !streamedText.trim()) streamNode.remove();
         const errText = error?.message || String(error);
-        const showLoadAI = error?.code === "browser_ai_not_loaded" || error?.code === "no_key";
-        appendError(errText, { showLoadAI });
+        const showLoadAI = Boolean(
+          error?.fatal
+          || error?.code === "browser_ai_not_loaded"
+          || error?.code === "browser_ai_crashed"
+          || error?.code === "browser_ai_oom"
+          || error?.code === "webgpu_unavailable"
+          || error?.code === "no_key",
+        );
+        appendError(errText, { showLoadAI, diagnostics: error?.diagnostics });
         setStatus("");
       }
     } finally {
