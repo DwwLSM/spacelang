@@ -8,11 +8,12 @@ import { takeHandout, writeHandout } from "./handout.js";
 import { SyncEngine, stripAnnotations } from "./sync-engine.js";
 import { initStudioLayout } from "./studio-layout.js";
 import { TracePanel } from "./trace-panel.js";
+import { initAILoaderUI } from "./ai-loader-ui.js";
+import { getAIProvider } from "./ai-provider.js";
 import {
   createLocalAIPromptController,
   describeError,
   fetchLlmStatus,
-  refinePy,
   startLocalAI,
 } from "./llm-bridge.js";
 import { initLLMSettings, llmHeaders } from "./llm-settings.js";
@@ -21,6 +22,13 @@ import { createWorkspaceSaver, loadWorkspace } from "./workspace.js";
 
 const page = document.body.dataset.page;
 const staticRuntime = isStaticMode();
+const aiProvider = getAIProvider();
+let openLLMSettings = () => {};
+const aiLoaderUI = initAILoaderUI({
+  provider: aiProvider,
+  onOpenAdvanced: () => openLLMSettings(),
+});
+window.addEventListener("pagehide", () => aiProvider.dispose());
 
 /**
  * Read a JSON reply, but name the real problem when the body is not JSON.
@@ -1087,7 +1095,12 @@ if (page === "editor") {
   const llmButton = document.querySelector("#llm-settings-button");
   if (llmButton) llmButton.hidden = false;
   const llmDialog = document.querySelector("#llm-settings");
-  const llmSettings = initLLMSettings({ dialog: llmDialog, openers: [llmButton] });
+  const llmSettings = initLLMSettings({
+    dialog: llmDialog,
+    openers: [llmButton],
+    aiProvider,
+  });
+  openLLMSettings = () => llmSettings.open();
   const syncButton = document.querySelector("#py-sync-button");
   const syncCancelButton = document.querySelector("#py-sync-cancel");
   const syncStatus = document.querySelector("#py-sync-status");
@@ -1183,15 +1196,20 @@ if (page === "editor") {
     updateSyncButton();
     setSyncStatus("asking the model\u2026");
     try {
-      const result = await refinePy({
+      const result = await aiProvider.refinePy({
         py,
         spasm,
-        headers: llmHeaders(llmSettings.get()),
         signal: syncController.signal,
+        onStatus: (msg) => {
+          if (seq === syncSeq && msg) setSyncStatus(msg);
+        },
       });
       if (seq !== syncSeq) return;
       if (!result.ok) {
         setSyncStatus(describeError(result), result.error !== "cancelled");
+        if (result.error === "browser_ai_not_loaded" || result.error === "no_key") {
+          aiLoaderUI.open();
+        }
         if (result.rejected_py) setRejectedCandidate(result.rejected_py);
         return;
       }
@@ -1278,10 +1296,15 @@ if (page === "editor") {
       }
       addButton("Open LLM Settings", () => llmSettings.open());
       addButton("Not now", () => localAiPrompt?.dismiss());
+    } else if (staticRuntime || view.reason === "static_mode") {
+      text.textContent = "No AI loaded yet \u2014 load Browser WebGPU AI or connect a local endpoint to sync Python.";
+      addButton("Load AI", () => aiLoaderUI.open(), { primary: true });
+      addButton("Not now", () => localAiPrompt?.dismiss());
     } else {
-      const starter = view.starterModel || "Qwen3.5-4B (Q4_K_M GGUF)";
-      text.textContent = `No AI configured yet. Open LLM Settings to configure a remote endpoint or local ${starter} sidecar.`;
-      addButton("Open LLM Settings", () => llmSettings.open(), { primary: true });
+      const starter = view.starterModel || "SpaceLang-Qwen3.5-4B (Q4_K_M GGUF)";
+      text.textContent = `No AI active yet. Click Load AI to start Browser WebGPU or local ${starter}.`;
+      addButton("Load AI", () => aiLoaderUI.open(), { primary: true });
+      addButton("LLM Settings", () => llmSettings.open());
       addButton("Not now", () => localAiPrompt?.dismiss());
     }
 
@@ -1293,7 +1316,19 @@ if (page === "editor") {
     getHeaders: () => llmHeaders(llmSettings.get()),
     hasControlToken: () => Boolean(studioControlToken),
     isSyncing: () => syncing,
-    fetchStatus: fetchLlmStatus,
+    fetchStatus: async (headers, opts) => {
+      const execMode = aiProvider.resolveExecutionMode();
+      if (execMode === "browser" || execMode === "custom") {
+        return { key_present: true };
+      }
+      if (staticRuntime) {
+        return {
+          key_present: false,
+          local_ai: { configured: false, reason: "static_mode" },
+        };
+      }
+      return fetchLlmStatus(headers, opts);
+    },
     startSidecar: ({ signal } = {}) => startLocalAI(studioControlToken, { signal }),
     onRender: renderLocalAiPrompt,
     onStartSync: () => syncPy(),
@@ -1684,7 +1719,12 @@ if (llmMenuButton) llmMenuButton.hidden = false;
 const llmMenuDialog = document.querySelector("#llm-settings");
 // The studio already wired this dialog for its sync engine.
 if (page !== "studio" && llmMenuButton && llmMenuDialog) {
-  initLLMSettings({ dialog: llmMenuDialog, openers: [llmMenuButton] });
+  const settingsApi = initLLMSettings({
+    dialog: llmMenuDialog,
+    openers: [llmMenuButton],
+    aiProvider,
+  });
+  openLLMSettings = () => settingsApi.open();
 }
 
 const settingsButton = document.querySelector("#settings-button");
@@ -1742,6 +1782,8 @@ if (chatPanel) {
         drawer: page !== "home",
         getContext: getChatContext,
         onApplyCode: applyChatCode,
+        aiProvider,
+        onOpenAILoader: () => aiLoaderUI.open(),
       })
     )
     .catch((error) => console.error("Assistant failed to load:", error));

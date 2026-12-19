@@ -1,0 +1,84 @@
+<dialog id="ai-loader-dialog" class="app-dialog ai-loader-dialog" aria-labelledby="ai-loader-title">
+  <div class="ai-loader-head">
+    <h2 id="ai-loader-title">Load AI</h2>
+    <span id="ai-loader-env-pill" class="ai-env-pill"></span>
+  </div>
+  <p id="ai-loader-subtitle" class="app-dialog-hint">
+    Choose where SpaceLang AI runs. Weights are fetched only when you click Load.
+  </p>
+  <p id="ai-loader-error" class="app-dialog-error" role="alert" hidden></p>
+
+  <div id="ai-mode-cards" class="ai-mode-cards">
+    <section id="ai-card-browser" class="ai-mode-card" data-mode="browser">
+      <div class="ai-mode-card-head">
+        <div class="ai-mode-card-title-wrap">
+          <span class="ai-mode-card-title">Browser AI (WebGPU)</span>
+          <span id="ai-browser-recommended" class="ai-recommended-badge" hidden>Recommended</span>
+        </div>
+        <span id="ai-browser-state" class="llm-local-ai-state" data-state="stopped">idle</span>
+      </div>
+      <p id="ai-browser-readiness" class="ai-mode-card-meta">Checking WebGPU &amp; local cache…</p>
+      <p id="ai-browser-model" class="llm-hint"></p>
+      <div id="ai-browser-progress-wrap" class="llm-local-ai-progress" hidden>
+        <progress id="ai-browser-progress" max="100" value="0"></progress>
+        <span id="ai-browser-progress-meta" class="llm-local-ai-progress-meta"></span>
+      </div>
+      <div class="ai-mode-card-actions">
+        <button id="ai-browser-load" type="button" class="llm-local-ai-primary">Load in Browser (~2.5 GB)</button>
+        <button id="ai-browser-load-cpu" type="button" hidden>Load on CPU (Slow)</button>
+        <button id="ai-browser-cancel" type="button" hidden>Cancel</button>
+        <button id="ai-browser-unload" type="button" hidden>Unload</button>
+      </div>
+    </section>
+
+    <section id="ai-card-server" class="ai-mode-card" data-mode="server">
+      <div class="ai-mode-card-head">
+        <div class="ai-mode-card-title-wrap">
+          <span class="ai-mode-card-title">Server AI</span>
+          <span id="ai-server-recommended" class="ai-recommended-badge" hidden>Recommended</span>
+        </div>
+        <span id="ai-server-state" class="llm-local-ai-state" data-state="stopped">idle</span>
+      </div>
+      <p id="ai-server-readiness" class="ai-mode-card-meta">Checking local OPT_SP server…</p>
+      <div id="ai-server-progress-wrap" class="llm-local-ai-progress" hidden>
+        <progress id="ai-server-progress" max="100" value="0"></progress>
+        <span id="ai-server-progress-meta" class="llm-local-ai-progress-meta"></span>
+      </div>
+      <div id="ai-server-actions" class="ai-mode-card-actions">
+        <button id="ai-server-activate" type="button" class="llm-local-ai-primary">Use Server AI</button>
+        <button id="ai-server-provision" type="button" class="llm-local-ai-primary" hidden>One-Click Setup Local 4B AI</button>
+        <button id="ai-server-stop" type="button" hidden>Stop</button>
+      </div>
+
+      <details id="ai-custom-endpoint-details" class="ai-custom-endpoint" hidden>
+        <summary>Connect custom local endpoint…</summary>
+        <p class="llm-hint">
+          Connect a CORS-enabled local OpenAI-compatible server (for example <code>llama-server --port 8080</code>).
+        </p>
+        <label class="llm-field">
+          <span>Base URL</span>
+          <input id="ai-custom-base-url" type="url" spellcheck="false" placeholder="http://127.0.0.1:8080/v1">
+        </label>
+        <label class="llm-field">
+          <span>Model</span>
+          <input id="ai-custom-model" type="text" spellcheck="false" placeholder="SpaceLang-Qwen3.5-4B">
+        </label>
+        <label class="llm-field">
+          <span>API key</span>
+          <input id="ai-custom-key" type="password" spellcheck="false" placeholder="optional (session only)">
+        </label>
+        <div class="ai-mode-card-actions">
+          <button id="ai-custom-connect" type="button">Connect endpoint</button>
+          <button id="ai-custom-disconnect" type="button" hidden>Disconnect</button>
+        </div>
+      </details>
+    </section>
+  </div>
+
+  <div class="ai-loader-footer">
+    <button id="ai-loader-advanced" type="button" class="ai-loader-link-btn">Advanced LLM settings…</button>
+    <form method="dialog">
+      <button value="close">Close</button>
+    </form>
+  </div>
+</dialog>

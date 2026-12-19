@@ -18,6 +18,7 @@ import {
   testLlmConnection,
   waitForLocalAIReady,
 } from "./llm-bridge.js";
+import { getControlToken, isStaticMode } from "./runtime-env.js";
 
 const KEY = "opt-sp-llm";
 const SECRET_KEY = "opt-sp-llm-key";
@@ -142,13 +143,15 @@ export function llmHeaders(settings = loadLLMSettings()) {
  * the dialog for runtime decisions breaks after a reload, when no radio is
  * checked yet.
  */
-export function initLLMSettings({ dialog, openers = [] }) {
+export function initLLMSettings({ dialog, openers = [], aiProvider = null }) {
   if (!dialog) return { get: loadLLMSettings, read: loadLLMSettings, open: () => {} };
   const baseUrl = dialog.querySelector("#llm-base-url");
   const model = dialog.querySelector("#llm-model");
   const key = dialog.querySelector("#llm-key");
   const maxRepairs = dialog.querySelector("#llm-max-repairs");
   const disableThinking = dialog.querySelector("#llm-disable-thinking");
+  const browserHfRepo = dialog.querySelector("#llm-browser-hf-repo");
+  const browserHfFile = dialog.querySelector("#llm-browser-hf-file");
   const statusBanner = dialog.querySelector("#llm-server-status");
   const localAiBox = dialog.querySelector("#llm-local-ai-box");
   const localAiState = dialog.querySelector("#llm-local-ai-state");
@@ -166,9 +169,8 @@ export function initLLMSettings({ dialog, openers = [] }) {
   const testResult = dialog.querySelector("#llm-test-result");
   const save = dialog.querySelector("#llm-save");
   const clear = dialog.querySelector("#llm-clear");
-  const controlToken = document.querySelector(
-    'meta[name="opt-sp-control-token"]',
-  )?.content || "";
+  const controlToken = getControlToken();
+  const staticMode = isStaticMode();
   let localAiPollController = null;
 
   const abortLocalAiPoll = () => {
@@ -274,6 +276,11 @@ export function initLLMSettings({ dialog, openers = [] }) {
     for (const radio of dialog.querySelectorAll("input[name='llm-verify-mode']")) {
       radio.checked = radio.value === settings.verify_mode;
     }
+    if (aiProvider) {
+      const prefs = aiProvider.getState().prefs;
+      if (browserHfRepo) browserHfRepo.value = prefs.hfRepo || "";
+      if (browserHfFile) browserHfFile.value = prefs.hfFile || "";
+    }
   };
 
   const read = () => {
@@ -294,6 +301,20 @@ export function initLLMSettings({ dialog, openers = [] }) {
 
   const refreshStatus = async () => {
     if (!statusBanner) return;
+    if (staticMode) {
+      const snap = aiProvider?.getState?.();
+      if (snap?.status === "ready") {
+        statusBanner.textContent = `Active (${snap.activeMode}): ${snap.modelLabel}`;
+        statusBanner.dataset.state = "ok";
+      } else {
+        statusBanner.textContent = "Static playground mode — click Load AI in the header for Browser WebGPU or a custom local endpoint.";
+        statusBanner.dataset.state = "";
+      }
+      renderLocalAi(null);
+      if (testButton) testButton.hidden = true;
+      return;
+    }
+    if (testButton) testButton.hidden = false;
     statusBanner.textContent = "Checking active configuration\u2026";
     statusBanner.dataset.state = "";
     const info = await fetchLlmStatus(llmHeaders(read()));
@@ -380,6 +401,12 @@ export function initLLMSettings({ dialog, openers = [] }) {
 
   save?.addEventListener("click", () => {
     saveLLMSettings(read());
+    if (aiProvider && (browserHfRepo || browserHfFile)) {
+      const patch = {};
+      if (browserHfRepo && browserHfRepo.value.trim()) patch.hfRepo = browserHfRepo.value.trim();
+      if (browserHfFile && browserHfFile.value.trim()) patch.hfFile = browserHfFile.value.trim();
+      if (Object.keys(patch).length) aiProvider.updatePrefs(patch);
+    }
     dialog.close?.();
   });
 
