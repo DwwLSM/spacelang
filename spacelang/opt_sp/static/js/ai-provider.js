@@ -411,16 +411,11 @@ export function createAIProvider({
   localStorageImpl = globalThis.localStorage,
   sessionStorageImpl = globalThis.sessionStorage,
 } = {}) {
-  const engine = browserEngine ?? createBrowserAIEngine({
-    config: runtimeConfig.browserAi,
-    fetchImpl,
-  });
-
+  let engine;
   const prefs = loadAIPrefs(runtimeConfig, {
     local: localStorageImpl,
     session: sessionStorageImpl,
   });
-
   const listeners = new Set();
   let serverPollController = null;
 
@@ -432,6 +427,8 @@ export function createAIProvider({
     modelLabel: "",
     error: null,
     progress: null,
+    browserBackend: null,
+    diagnostics: [],
     prefs: { ...prefs },
     readiness: {
       probed: false,
@@ -450,11 +447,33 @@ export function createAIProvider({
     },
   };
 
+  function handleBrowserFatalCrash(error) {
+    if (state.activeMode === "browser" || !engine.isLoaded()) {
+      if (state.activeMode === "browser") state.activeMode = "none";
+      state.status = "error";
+      state.progress = null;
+      state.error = error?.message || String(error);
+      state.browserBackend = null;
+      state.diagnostics = Array.isArray(error?.diagnostics) && error.diagnostics.length
+        ? error.diagnostics.slice(-20)
+        : (typeof engine.getDiagnostics === "function" ? engine.getDiagnostics() : []);
+      emit();
+    }
+  }
+
+  engine = browserEngine ?? createBrowserAIEngine({
+    config: runtimeConfig.browserAi,
+    fetchImpl,
+    onFatalError: handleBrowserFatalCrash,
+  });
+
   function snapshot() {
     return {
       ...state,
       prefs: { ...state.prefs },
       progress: state.progress ? { ...state.progress } : null,
+      browserBackend: state.browserBackend ? { ...state.browserBackend } : null,
+      diagnostics: Array.isArray(state.diagnostics) ? [...state.diagnostics] : [],
       readiness: {
         probed: state.readiness.probed,
         browser: { ...state.readiness.browser },
@@ -590,6 +609,8 @@ export function createAIProvider({
     state.activeMode = "browser";
     state.status = "downloading";
     state.error = null;
+    state.browserBackend = null;
+    state.diagnostics = [];
     state.modelLabel = hfFile || runtimeConfig.browserAi?.modelLabel || "SpaceLang-Qwen3.5-4B";
     state.progress = {
       percent: 0,
@@ -626,23 +647,34 @@ export function createAIProvider({
       state.error = null;
       state.progress = null;
       state.modelLabel = res.model?.label || "SpaceLang-Qwen3.5-4B";
+      state.browserBackend = res.backend ?? engine.getBackendSummary?.() ?? null;
+      state.diagnostics = Array.isArray(res.diagnostics)
+        ? res.diagnostics.slice(-20)
+        : (engine.getDiagnostics?.() ?? []);
       state.readiness.browser.cache = {
         cached: true,
         sizeBytes: res.model?.sizeBytes || res.model?.bytesDownloaded || 0,
       };
       emit();
-      return { ok: true, model: res.model, webgpu: res.webgpu };
+      return { ok: true, model: res.model, webgpu: res.webgpu, backend: state.browserBackend };
     } catch (error) {
       const cancelled = error?.name === "AbortError" || error?.code === "cancelled";
       state.activeMode = "none";
       state.status = cancelled ? "idle" : "error";
       state.progress = null;
+      state.browserBackend = null;
       state.error = cancelled ? null : (error?.message || String(error));
+      state.diagnostics = cancelled
+        ? []
+        : (Array.isArray(error?.diagnostics) && error.diagnostics.length
+          ? error.diagnostics.slice(-20)
+          : (engine.getDiagnostics?.() ?? []));
       emit();
       return {
         ok: false,
         error: cancelled ? "cancelled" : (error?.code || "browser_ai_failed"),
         message: error?.message || String(error),
+        diagnostics: state.diagnostics,
       };
     }
   }
@@ -660,6 +692,8 @@ export function createAIProvider({
 
   async function unloadBrowserAI() {
     await engine.unload();
+    state.browserBackend = null;
+    state.diagnostics = [];
     if (state.activeMode === "browser") {
       state.activeMode = "none";
       state.status = "idle";
@@ -861,6 +895,15 @@ export function createAIProvider({
       });
     }
 
+    const loadedCtx = execMode === "browser"
+      ? (Number(engine.getLoadedModel?.()?.ctxSize) || runtimeConfig.browserAi?.ctxSize || 4096)
+      : 4096;
+    const browserDocChars = loadedCtx <= 2048 ? 800 : (loadedCtx <= 3072 ? 1200 : 1800);
+    const browserHistory = execMode === "browser" && Array.isArray(messages)
+      ? messages.slice(-(loadedCtx <= 2048 ? 6 : 8))
+      : messages;
+    const browserMaxTokens = loadedCtx <= 2048 ? 768 : 1024;
+
     const settings = getSettings();
     const [bundle, docMarkdown] = await Promise.all([
       loadPromptBundle({ fetchImpl }),
@@ -868,33 +911,41 @@ export function createAIProvider({
     ]);
     const promptMessages = buildChatMessages(bundle, {
       page,
-      messages,
+      messages: browserHistory,
       context,
       docMarkdown,
-      maxDocChars: execMode === "browser" ? 2600 : 4500,
+      maxDocChars: execMode === "browser" ? browserDocChars : 4500,
     });
 
-    const gen = execMode === "browser"
-      ? await engine.chatStream({
-        messages: promptMessages,
-        temperature: 0.2,
-        maxTokens: 1024,
-        disableThinking: Boolean(settings?.disable_thinking ?? true),
-        signal,
-        onDelta,
-      })
-      : await streamOpenAICompatibleChat({
-        baseUrl: state.prefs.customBaseUrl,
-        model: state.prefs.customModel,
-        apiKey: state.prefs.customApiKey,
-        messages: promptMessages,
-        temperature: 0.2,
-        maxTokens: 1536,
-        disableThinking: Boolean(settings?.disable_thinking ?? true),
-        signal,
-        onDelta,
-        fetchImpl,
-      });
+    let gen;
+    try {
+      gen = execMode === "browser"
+        ? await engine.chatStream({
+          messages: promptMessages,
+          temperature: 0.2,
+          maxTokens: browserMaxTokens,
+          disableThinking: Boolean(settings?.disable_thinking ?? true),
+          signal,
+          onDelta,
+        })
+        : await streamOpenAICompatibleChat({
+          baseUrl: state.prefs.customBaseUrl,
+          model: state.prefs.customModel,
+          apiKey: state.prefs.customApiKey,
+          messages: promptMessages,
+          temperature: 0.2,
+          maxTokens: 1536,
+          disableThinking: Boolean(settings?.disable_thinking ?? true),
+          signal,
+          onDelta,
+          fetchImpl,
+        });
+    } catch (error) {
+      if (execMode === "browser" && (error?.fatal || !engine.isLoaded())) {
+        handleBrowserFatalCrash(error);
+      }
+      throw error;
+    }
 
     if (gen.aborted) {
       return { ok: false, aborted: true, text: gen.text, truncated: gen.truncated };
@@ -1013,13 +1064,16 @@ export function createAIProvider({
           : `repairing mirror (attempt ${attempt}/${1 + maxRepairs})\u2026`,
       );
 
+      const loadedCtx = execMode === "browser"
+        ? (Number(engine.getLoadedModel?.()?.ctxSize) || runtimeConfig.browserAi?.ctxSize || 4096)
+        : 4096;
       let gen;
       try {
         gen = execMode === "browser"
           ? await engine.chatStream({
             messages: conversation,
             temperature: 0.2,
-            maxTokens: 1536,
+            maxTokens: loadedCtx <= 2048 ? 1024 : 1536,
             disableThinking,
             signal,
           })
@@ -1035,13 +1089,17 @@ export function createAIProvider({
             fetchImpl,
           });
       } catch (error) {
-        if (signal?.aborted || error?.name === "AbortError") {
+        if (signal?.aborted || (error?.name === "AbortError" && !error?.fatal)) {
           return { ok: false, error: "cancelled" };
+        }
+        if (execMode === "browser" && (error?.fatal || !engine.isLoaded())) {
+          handleBrowserFatalCrash(error);
         }
         return {
           ok: false,
           error: error?.code || "browser_ai_failed",
           message: error?.message || String(error),
+          diagnostics: error?.diagnostics,
         };
       }
 

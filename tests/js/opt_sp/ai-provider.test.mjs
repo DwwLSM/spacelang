@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildLoadProfiles,
   createBrowserAIEngine,
+  createNativeLogTracker,
+  isUserCancellation,
+  probeWebGPU,
   selectGgufFromTree,
 } from "../../../spacelang/opt_sp/static/js/browser-ai-engine.js";
 import { createAIProvider } from "../../../spacelang/opt_sp/static/js/ai-provider.js";
@@ -355,4 +359,270 @@ test("createBrowserAIEngine reports unavailable WebGPU cleanly before importing 
     (err) => err?.code === "webgpu_unavailable",
   );
   assert.equal(imported, false);
+});
+
+test("isUserCancellation separates genuine AbortError from WllamaRuntimeError and Emscripten Aborted", () => {
+  const userAbort = new Error("Operation aborted");
+  userAbort.name = "AbortError";
+  assert.equal(isUserCancellation(userAbort), true);
+
+  const ac = new AbortController();
+  ac.abort();
+  assert.equal(isUserCancellation(new Error("anything"), ac.signal), true);
+
+  const runtimeAbort = new Error("(ABORT) Aborted(OOM)");
+  runtimeAbort.name = "RuntimeError";
+  assert.equal(isUserCancellation(runtimeAbort), false);
+
+  const bareEmscriptenAbort = new Error("Aborted(Assertion failed)");
+  assert.equal(isUserCancellation(bareEmscriptenAbort), false);
+
+  const crashed = new Error("wllama has crashed, please reload the module");
+  assert.equal(isUserCancellation(crashed), false);
+});
+
+test("probeWebGPU requests high-performance adapter and checks shader-f16, buffer limits, and software fallback", async () => {
+  const requestedOpts = [];
+  const healthyNav = {
+    userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+    gpu: {
+      requestAdapter: async (opts) => {
+        requestedOpts.push(opts);
+        return {
+          info: { description: "NVIDIA RTX 4070", vendor: "nvidia" },
+          features: new Set(["shader-f16", "subgroups"]),
+          limits: {
+            maxBufferSize: 2 * 1024 * 1024 * 1024,
+            maxStorageBufferBindingSize: 1024 * 1024 * 1024,
+          },
+        };
+      },
+    },
+  };
+  const healthy = await probeWebGPU(healthyNav, { WebAssembly: { Suspending: () => {} }, crossOriginIsolated: false });
+  assert.deepEqual(requestedOpts[0], { powerPreference: "high-performance" });
+  assert.equal(healthy.supported, true);
+  assert.equal(healthy.tier, "webgpu");
+  assert.equal(healthy.shaderF16, true);
+  assert.equal(healthy.subgroups, true);
+  assert.match(healthy.detail, /shader-f16/);
+
+  const tightNav = {
+    userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+    gpu: {
+      requestAdapter: async () => ({
+        info: { description: "Intel Iris Xe", vendor: "intel" },
+        features: new Set([]),
+        limits: {
+          maxBufferSize: 512 * 1024 * 1024,
+          maxStorageBufferBindingSize: 128 * 1024 * 1024,
+        },
+      }),
+    },
+  };
+  const tight = await probeWebGPU(tightNav, { WebAssembly: { Suspending: () => {} } });
+  assert.equal(tight.tier, "low_vram");
+  assert.equal(tight.shaderF16, false);
+  assert.ok(tight.warnings.some((w) => /shader-f16/i.test(w)));
+  assert.ok(tight.warnings.some((w) => /maxStorageBufferBindingSize/i.test(w)));
+  const tightProfiles = buildLoadProfiles({ requestedGpu: true, webgpu: tight, cfgCtxSize: 4096 });
+  assert.equal(tightProfiles[0].token_embd_on_gpu, false);
+  assert.equal(tightProfiles[0].n_parallel, 1);
+  assert.equal(tightProfiles[0].n_ctx, 3072);
+
+  const swNav = {
+    userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+    gpu: {
+      requestAdapter: async () => ({
+        isFallbackAdapter: true,
+        info: { description: "Google SwiftShader", vendor: "google" },
+        features: new Set([]),
+        limits: { maxBufferSize: 256 * 1024 * 1024, maxStorageBufferBindingSize: 128 * 1024 * 1024 },
+      }),
+    },
+  };
+  const sw = await probeWebGPU(swNav, { WebAssembly: { Suspending: () => {} } });
+  assert.equal(sw.tier, "software");
+  assert.equal(sw.isFallbackAdapter, true);
+});
+
+test("createNativeLogTracker parses WebGPU full offload, hybrid offload, and silent CPU fallback", () => {
+  const full = createNativeLogTracker({ forwardConsole: null });
+  full.logger.debug("ggml_webgpu: adapter_info: vendor_id: 4318 | vendor: nvidia | architecture: ampere | device_id: 1 | name: RTX | device_desc: NVIDIA RTX 4070");
+  full.logger.debug("load_tensors: offloaded 33/33 layers to GPU");
+  full.logger.debug("load_tensors:       WebGPU model buffer size =  2480.50 MiB");
+  full.logger.debug("llama_kv_cache:     WebGPU KV buffer size =    64.00 MiB");
+  const fullSum = full.summarizeBackend({ requestedGpu: true, ctxSize: 4096, numThreads: 1 });
+  assert.equal(fullSum.backend, "webgpu");
+  assert.equal(fullSum.verified, true);
+  assert.equal(fullSum.silentCpuFallback, false);
+  assert.equal(fullSum.offloadedLayers, 33);
+  assert.equal(fullSum.totalLayers, 33);
+  assert.match(fullSum.gpuDevice, /NVIDIA RTX 4070/);
+  assert.match(fullSum.summary, /33\/33 GPU layers/);
+
+  const hybrid = createNativeLogTracker({ forwardConsole: null });
+  hybrid.logger.debug("load_tensors: offloaded 20/33 layers to GPU");
+  const hybridSum = hybrid.summarizeBackend({ requestedGpu: true, ctxSize: 2048, numThreads: 1 });
+  assert.equal(hybridSum.backend, "hybrid");
+  assert.equal(hybridSum.silentCpuFallback, false);
+
+  const fallback = createNativeLogTracker({ forwardConsole: null });
+  fallback.logger.error("ggml_webgpu: Failed to get a device: adapter lost");
+  fallback.logger.debug("load_tensors: offloaded 0/33 layers to GPU");
+  fallback.logger.debug("load_tensors:          CPU model buffer size =  2685.00 MiB");
+  const fbSum = fallback.summarizeBackend({ requestedGpu: true, ctxSize: 2048, numThreads: 1 });
+  assert.equal(fbSum.backend, "cpu");
+  assert.equal(fbSum.silentCpuFallback, true);
+  assert.equal(fbSum.webgpuInitFailed, true);
+  assert.ok(fbSum.warnings.some((w) => /fell back/i.test(w)));
+});
+
+test("WllamaRuntimeError crash during chatStream surfaces real diagnostics and resets dead worker", async () => {
+  const loadCalls = [];
+  let exitCalls = 0;
+
+  class MockWllama {
+    constructor(_paths, cfg) {
+      this.cfg = cfg;
+      this.proxy = { exited: false, failure: null };
+    }
+    isSupportWebGPU() { return true; }
+    isMultithread() { return false; }
+    getNumThreads() { return 1; }
+    isModelLoaded() { return !this.proxy.exited; }
+    async loadModelFromUrl(_url, params) {
+      loadCalls.push({ params, suppressNativeLog: this.cfg.suppressNativeLog });
+      // First attempt simulates WebGPU OOM so fallback retry is also verified.
+      if (loadCalls.length === 1) {
+        this.cfg.logger.error("ggml_webgpu: failed to allocate compute buffers");
+        const oom = new Error("(ABORT) Aborted(OOM)");
+        oom.name = "RuntimeError";
+        throw oom;
+      }
+      this.cfg.logger.debug("ggml_webgpu: adapter_info: vendor: nvidia | device_desc: Test RTX");
+      this.cfg.logger.debug("load_tensors: offloaded 33/33 layers to GPU");
+      this.cfg.logger.debug("load_tensors: WebGPU model buffer size = 2500.00 MiB");
+    }
+    async createChatCompletion(opts) {
+      if (opts.abortSignal?.aborted) {
+        const ab = new Error("Operation aborted");
+        ab.name = "AbortError";
+        throw ab;
+      }
+      this.cfg.logger.error("ggml_webgpu: Device lost! Reason: 1, Message: GPU watchdog timeout");
+      const crash = new Error("(ABORT) Aborted()");
+      crash.name = "RuntimeError";
+      this.proxy.failure = crash;
+      throw crash;
+    }
+    async exit() {
+      exitCalls += 1;
+      this.proxy.exited = true;
+    }
+  }
+
+  const healthyNav = {
+    userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+    gpu: {
+      requestAdapter: async () => ({
+        info: { description: "Test RTX", vendor: "nvidia" },
+        features: new Set(["shader-f16"]),
+        limits: {
+          maxBufferSize: 2 * 1024 * 1024 * 1024,
+          maxStorageBufferBindingSize: 1024 * 1024 * 1024,
+        },
+      }),
+    },
+  };
+
+  let fatalObserved = null;
+  const engine = createBrowserAIEngine({
+    nav: healthyNav,
+    env: { WebAssembly: { Suspending: () => {} }, crossOriginIsolated: false },
+    importWllama: async () => ({ Wllama: MockWllama }),
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+    onFatalError: (err) => { fatalObserved = err; },
+  });
+
+  const provider = createAIProvider({
+    staticMode: true,
+    browserEngine: engine,
+    fetchImpl: async () => ({ ok: false, status: 404, text: async () => "", json: async () => ({}) }),
+    localStorageImpl: makeMemoryStorage(),
+    sessionStorageImpl: makeMemoryStorage(),
+  });
+
+  const loadRes = await provider.loadBrowserAI();
+  assert.equal(loadRes.ok, true);
+  assert.equal(loadCalls.length, 2);
+  assert.equal(loadCalls[0].suppressNativeLog, false);
+  assert.equal(loadCalls[0].params.n_parallel, 1);
+  assert.equal(loadCalls[0].params.n_ctx, 4096);
+  assert.equal(loadCalls[0].params.token_embd_on_gpu, true);
+  // Second profile stepped down safely after OOM retry.
+  assert.equal(loadCalls[1].params.n_parallel, 1);
+  assert.equal(loadCalls[1].params.n_ctx, 3072);
+  assert.equal(loadCalls[1].params.token_embd_on_gpu, false);
+  assert.equal(loadCalls[1].params.n_ubatch, 128);
+  assert.equal(loadCalls[1].params.n_ctx_checkpoints, 0);
+  assert.equal(provider.getState().browserBackend?.backend, "webgpu");
+  assert.equal(provider.getState().browserBackend?.offloadedLayers, 33);
+
+  // Submitting a prompt that triggers a fatal WllamaRuntimeError must NOT look like user abort.
+  await assert.rejects(
+    () => provider.streamChat({ page: "studio", messages: [{ role: "user", content: "hi" }] }),
+    (err) => {
+      assert.equal(err.code, "browser_ai_oom");
+      assert.equal(err.fatal, true);
+      assert.match(err.message, /Device lost!/i);
+      assert.ok(Array.isArray(err.diagnostics) && err.diagnostics.some((l) => /Device lost!/i.test(l)));
+      return true;
+    },
+  );
+  assert.ok(fatalObserved !== null);
+  assert.equal(engine.isLoaded(), false);
+  assert.ok(exitCalls >= 2);
+  assert.equal(provider.getState().activeMode, "none");
+  assert.equal(provider.getState().status, "error");
+  assert.match(provider.getState().error, /Device lost!/i);
+  assert.ok(provider.getState().diagnostics.some((l) => /Device lost!/i.test(l)));
+});
+
+test("silent CPU fallback inside wllama sets isWebGPU() to false and reports cpu backend honestly", async () => {
+  class CpuFallbackWllama {
+    constructor(_paths, cfg) { this.cfg = cfg; }
+    isSupportWebGPU() { return true; }
+    isMultithread() { return false; }
+    getNumThreads() { return 1; }
+    async loadModelFromUrl() {
+      this.cfg.logger.error("ggml_webgpu: Failed to get a device: GPU blocked");
+      this.cfg.logger.debug("load_tensors: offloaded 0/33 layers to GPU");
+      this.cfg.logger.debug("load_tensors: CPU model buffer size = 2685.00 MiB");
+    }
+    async exit() {}
+  }
+
+  const engine = createBrowserAIEngine({
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+      gpu: {
+        requestAdapter: async () => ({
+          info: { description: "GPU" },
+          features: new Set(["shader-f16"]),
+          limits: { maxBufferSize: 2 * 1024 * 1024 * 1024, maxStorageBufferBindingSize: 1024 * 1024 * 1024 },
+        }),
+      },
+    },
+    env: { WebAssembly: { Suspending: () => {} } },
+    importWllama: async () => ({ Wllama: CpuFallbackWllama }),
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+  });
+
+  const res = await engine.load();
+  assert.equal(res.ok, true);
+  assert.equal(res.webgpu, false);
+  assert.equal(engine.isWebGPU(), false);
+  assert.equal(res.backend.backend, "cpu");
+  assert.equal(res.backend.silentCpuFallback, true);
 });
