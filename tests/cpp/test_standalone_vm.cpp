@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstdio>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -492,6 +494,128 @@ TEST(StandaloneVMTest, ContainerNanEqualityAndMembershipParity) {
     sp::detail::vm_call_method(l_rem, "remove", {nan_v}, 100);
     EXPECT_EQ(sp::length_of(l_rem), 1u);
     EXPECT_EQ(sp::as_i64(sp::index_get(l_rem, sp::Value::from_int(0))), 7);
+}
+
+TEST(StandaloneVMTest, HostIoBoundaryCliArgsAndStrFormat) {
+    // 1. Default VmConfig is strictly sandboxed: open() and sys.argv are disabled.
+    const std::string open_asm =
+        "PUSH_STR \"nonexistent_sandbox_probe.txt\"\n"
+        "PUSH_STR \"r\"\n"
+        "CALL_BUILTIN 10 2\n"
+        "HALT\n";
+    const std::string sandbox_open = sp::vm_run_json(open_asm, "asm");
+    EXPECT_NE(sandbox_open.find("\"ok\":false"), std::string::npos);
+    EXPECT_NE(sandbox_open.find("disabled"), std::string::npos);
+
+    const std::string sys_argv_asm =
+        ".name argv=0\n"
+        "IMPORT 4\n"
+        "GET_ATTR argv\n"
+        "HALT\n";
+    const std::string sandbox_argv = sp::vm_run_json(sys_argv_asm, "asm");
+    EXPECT_NE(sandbox_argv.find("\"ok\":false"), std::string::npos);
+    EXPECT_NE(sandbox_argv.find("argv"), std::string::npos);
+
+    // 2. Trusted CLI config enables open(), __file__, __argv__, sys.argv, and global_is_nonzero().
+    const auto tmp_file = std::filesystem::temp_directory_path() / "spacelang_wave3a_io_test.txt";
+    std::string escaped_path;
+    for (char ch : tmp_file.string()) {
+        if (ch == '\\' || ch == '"') escaped_path.push_back('\\');
+        escaped_path.push_back(ch);
+    }
+    const std::string cli_asm =
+        ".name write=0\n"
+        ".name close=1\n"
+        ".name read=2\n"
+        ".name f=3\n"
+        ".name argv=4\n"
+        ".name __file__=5\n"
+        ".name __argv__=6\n"
+        ".name BAD=7\n"
+        ".name out=8\n"
+        "PUSH_STR \"" + escaped_path + "\"\n"
+        "PUSH_STR \"w\"\n"
+        "CALL_BUILTIN 10 2\n"
+        "STORE_GLOBAL f\n"
+        "LOAD_GLOBAL f\n"
+        "PUSH_STR \"wave3a-ok\"\n"
+        "CALL_METHOD write 1\n"
+        "STACK 3\n"
+        "LOAD_GLOBAL f\n"
+        "CALL_METHOD close 0\n"
+        "STACK 3\n"
+        "PUSH_STR \"" + escaped_path + "\"\n"
+        "PUSH_STR \"r\"\n"
+        "CALL_BUILTIN 10 2\n"
+        "STORE_GLOBAL f\n"
+        "LOAD_GLOBAL f\n"
+        "CALL_METHOD read 0\n"
+        "STORE_GLOBAL out\n"
+        "LOAD_GLOBAL f\n"
+        "CALL_METHOD close 0\n"
+        "STACK 3\n"
+        "PUSH_INT 1\n"
+        "STORE_GLOBAL BAD\n"
+        "IMPORT 4\n"
+        "GET_ATTR argv\n"
+        "LOAD_GLOBAL __argv__\n"
+        "OP 14\n"
+        "HALT\n";
+    {
+        sp::RuntimeGuard guard;
+        sp::IrProgram prog = sp::assemble_spasm(cli_asm);
+        sp::StandaloneVM vm(prog, sp::VmConfig::cli_trusted());
+        vm.set_program_arguments("demo.sp", {"arg1", "arg2"});
+        std::string captured;
+        sp::StdoutCaptureGuard io(&captured);
+        const sp::Value same_argv = vm.run_fast(&captured);
+        EXPECT_TRUE(sp::truthy(same_argv));
+        EXPECT_TRUE(vm.global_is_nonzero("BAD"));
+        EXPECT_FALSE(vm.global_is_nonzero("MISSING"));
+        // Verify file round-trip content via globals_list.
+        bool saw_out = false;
+        for (const auto& kv : vm.globals_list) {
+            if (kv.first == "out") {
+                EXPECT_EQ(sp::format_value(kv.second, false), "wave3a-ok");
+                saw_out = true;
+            }
+        }
+        EXPECT_TRUE(saw_out);
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmp_file, ec);
+
+    // 3. str.format() supports {}, {0}, {!r}, {{}}, and rejects malformed specs cleanly.
+    const sp::Value fmt_direct = sp::detail::vm_call_method(
+        sp::make_str("{{k}}={} {!r}"),
+        "format",
+        {sp::Value::from_int(42), sp::make_str("hi")},
+        1024
+    );
+    EXPECT_EQ(sp::format_value(fmt_direct, false), "{k}=42 'hi'");
+
+    const std::string fmt_ok =
+        ".name format=0\n"
+        "PUSH_STR \"{{k}}={} {!r}\"\n"
+        "PUSH_INT 42\n"
+        "PUSH_STR \"hi\"\n"
+        "CALL_METHOD format 2\n"
+        "CALL_BUILTIN 0 1\n"
+        "STACK 3\n"
+        "HALT\n";
+    const std::string fmt_res = sp::vm_run_json(fmt_ok, "asm");
+    EXPECT_NE(fmt_res.find("\"ok\":true"), std::string::npos);
+    EXPECT_NE(fmt_res.find("{k}=42 'hi'"), std::string::npos);
+
+    const std::string fmt_bad =
+        ".name format=0\n"
+        "PUSH_STR \"{!\"\n"
+        "PUSH_INT 1\n"
+        "CALL_METHOD format 1\n"
+        "HALT\n";
+    const std::string fmt_bad_res = sp::vm_run_json(fmt_bad, "asm");
+    EXPECT_NE(fmt_bad_res.find("\"ok\":false"), std::string::npos);
+    EXPECT_NE(fmt_bad_res.find("bad format()"), std::string::npos);
 }
 
 }  // namespace
