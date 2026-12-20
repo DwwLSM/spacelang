@@ -14,7 +14,7 @@ import pytest
 from spacelang.cli_tools import EXIT_FAIL, EXIT_LIMIT, EXIT_OK, EXIT_PARSE, EXIT_USAGE
 from spacelang.main import main
 from spacelang.pyfront import compile_py
-from spacelang.vm_trace import TracedVM
+from spacelang.vm_trace import SafeTracedVM
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,8 +34,13 @@ def _run_cli_json(argv: list[str], *, stdin_text: str | None = None) -> tuple[in
 
 
 def test_traced_vm_max_steps_truncates_infinite_loop() -> None:
+    import spacelang.vm_trace as vm_trace_mod
+
+    assert vm_trace_mod.__all__ == ["SafeTracedVM"]
+    assert not hasattr(vm_trace_mod, "TracedVM")
+
     prog = compile_py("x = 0\nwhile True:\n    x += 1\n")
-    vm = TracedVM(prog, max_steps=15, include_heap=False)
+    vm = SafeTracedVM(prog, max_steps=15, include_heap=False)
     vm.run()
     assert vm.truncated is True
     assert len(vm.get_trace()) == 15

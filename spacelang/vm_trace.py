@@ -170,7 +170,9 @@ class _TracedMixin:
         return self.trace
 
 
-class TracedVM(_TracedMixin, VM):
+class _UnsafeTracedVM(_TracedMixin, VM):
+    """Internal-only unsandboxed traced VM for ``spacelang trace --allow-unsafe``."""
+
     def __init__(
         self,
         program,
@@ -263,4 +265,4 @@ class SafeTracedVM(_TracedMixin, SafeVM):
         return self._sandbox_env.stdout()
 
 
-__all__ = ["SafeTracedVM", "TracedVM"]
+__all__ = ["SafeTracedVM"]

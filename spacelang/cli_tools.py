@@ -34,7 +34,7 @@ from .lexer import tokenize
 from .parser import parse
 from .peephole import optimize
 from .pyfront import compile_py
-from .vm_trace import SafeTracedVM, TracedVM
+from .vm_trace import SafeTracedVM, _UnsafeTracedVM
 from .web_bridge import annotate, convert, verify_programs
 
 SCHEMA_VERSION = 1
@@ -376,7 +376,7 @@ def run_trace(args: argparse.Namespace) -> int:
 
     allow_unsafe = bool(getattr(args, "allow_unsafe", False))
     if allow_unsafe:
-        vm: TracedVM | SafeTracedVM = TracedVM(
+        vm: _UnsafeTracedVM | SafeTracedVM = _UnsafeTracedVM(
             program,
             max_steps=args.max_steps,
             include_heap=not args.compact,

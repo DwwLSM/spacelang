@@ -159,6 +159,38 @@ def test_trace_program_still_works():
     assert result["ok"] is True
 
 
+def test_trace_program_enforces_sandbox_and_rejects_unsafe_imports(capsys):
+    import inspect
+
+    sig = inspect.signature(trace_program)
+    assert "allow_unsafe" not in sig.parameters
+    assert "unsafe" not in sig.parameters
+
+    res = trace_program("import os\nprint(os.name)\n", is_asm=False, max_steps=1000)
+    captured = capsys.readouterr()
+    assert res["ok"] is False
+    assert res["trace"] == []
+    assert res["truncated"] is False
+    assert "SandboxAbort" in (res["error"] or "")
+    assert "unsafe_operation" in (res["error"] or "")
+    assert captured.out == ""
+
+    # Runaway sequence allocation and integer bit-width bombs also abort cleanly.
+    res_seq = trace_program("xs = [0] * 500000\n", is_asm=False, max_steps=1000)
+    assert res_seq["ok"] is False
+    assert "resource_limit" in (res_seq["error"] or "")
+
+    res_int = trace_program("x = 1 << 50000\n", is_asm=False, max_steps=1000)
+    assert res_int["ok"] is False
+    assert "resource_limit" in (res_int["error"] or "")
+
+    # Valid safe programs still trace identically.
+    ok_res = trace_program("xs = [1, 2]\nxs.append(3)\nprint(xs)\n", is_asm=False, max_steps=1000)
+    assert ok_res["ok"] is True
+    assert ok_res["truncated"] is False
+    assert ok_res["trace"][-1]["output"] == "[1, 2, 3]\n"
+
+
 @pytest.mark.parametrize("kind", ["py", "spasm", "sp"])
 def test_every_source_kind_is_accepted(kind):
     source = {"py": PY_SOURCE, "spasm": _asm(), "sp": convert(PY_SOURCE, "py")["texts"]["sp"]}[kind]

@@ -823,7 +823,7 @@ def test_native_vm_sparse_high_func_and_name_ids_fallback():
 
 
 def test_traced_vm_snapshots_slotted_cell_and_closure():
-    from spacelang.vm_trace import TracedVM
+    from spacelang.vm_trace import SafeTracedVM
 
     program = compile_py(
         "def make_adder(x):\n"
@@ -833,7 +833,7 @@ def test_traced_vm_snapshots_slotted_cell_and_closure():
         "f = make_adder(7)\n"
         "ans = f(5)\n"
     )
-    vm = TracedVM(program)
+    vm = SafeTracedVM(program)
     vm.run()
     assert vm.globals_["ans"] == 12
     heap_types = {obj["type"] for step in vm.trace for obj in step["heap"].values()}
