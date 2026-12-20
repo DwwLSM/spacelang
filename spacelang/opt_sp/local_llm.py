@@ -31,6 +31,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -115,26 +116,39 @@ def _load_trusted_local_config(path: Path | None = None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+_MIN_CACHED_LLAMA_BUILD = 7973
+_CACHED_LLAMA_DIR_RE = re.compile(r"^llama-cpp-b(\d+)$", re.IGNORECASE)
+
+
 def _find_llama_server_binary() -> Path | None:
     names = ("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server",)
     for name in names:
         found = shutil.which(name)
         if found:
             return Path(found)
-    # Fallback to user-scoped SpaceLang cache (`~/.spacelang/bin/llama-cpp-*/`).
+    # Fallback to user-scoped SpaceLang cache (`~/.spacelang/bin/llama-cpp-b<num>/`),
+    # enforcing `>= b7973` (required for Qwen3.5) and rejecting symlinks.
     cache_env = os.environ.get("SPACELANG_CACHE_DIR", "").strip()
     cache_bin = (Path(cache_env).expanduser() if cache_env else (Path.home() / ".spacelang")) / "bin"
     if cache_bin.is_dir():
         try:
-            dirs = sorted(
-                (d for d in cache_bin.iterdir() if d.is_dir() and d.name.startswith("llama-cpp-")),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for d in dirs:
+            eligible: list[tuple[int, float, Path]] = []
+            for d in cache_bin.iterdir():
+                if d.is_symlink() or not d.is_dir():
+                    continue
+                m = _CACHED_LLAMA_DIR_RE.match(d.name)
+                if not m:
+                    continue
+                build_num = int(m.group(1))
+                if build_num < _MIN_CACHED_LLAMA_BUILD:
+                    continue
+                eligible.append((build_num, d.stat().st_mtime, d))
+            eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _, _, d in eligible:
+                d_resolved = d.resolve()
                 for name in names:
                     for hit in d.rglob(name):
-                        if hit.is_file():
+                        if not hit.is_symlink() and hit.is_file() and hit.resolve().is_relative_to(d_resolved):
                             return hit
         except OSError:
             pass
