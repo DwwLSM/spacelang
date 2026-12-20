@@ -835,3 +835,18 @@ def test_jit_inplace_augassign_aliasing_and_unboxed_scalars(jit_cache_dir):
     assert "sp::binop(" not in cpp_src
 
 
+@pytest.mark.slow
+@_NEED_CXX
+def test_jit_comprehension_lambda_capture(jit_cache_dir):
+    cache = jit_cache_dir
+
+    @jit(lazy=False, cache_dir=cache)
+    def comp_lambdas(base: int):
+        fs_late = [lambda: base + x for x in range(3)]
+        fs_early = [lambda x=x: base + x for x in range(3)]
+        return ([g() for g in fs_late], [g() for g in fs_early])
+
+    assert comp_lambdas(10) == ([12, 12, 12], [10, 11, 12])
+
+
+

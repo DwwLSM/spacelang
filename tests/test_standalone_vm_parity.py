@@ -275,6 +275,33 @@ fv /= 2.0
 print(n, fv)
 """,
     ),
+    (
+        "comprehension_lambda_capture",
+        """
+def f_late():
+    fs = [lambda: x for x in range(3)]
+    return [g() for g in fs]
+
+def f_early():
+    fs = [lambda x=x: x for x in range(3)]
+    return [g() for g in fs]
+
+def f_nested_and_loop(base):
+    groups = []
+    for k in range(2):
+        groups.append([lambda: base + x for x in range(k + 2)])
+    grid = [[lambda: (i, j) for j in range(i + 1)] for i in range(3)]
+    return (
+        [[g() for g in grp] for grp in groups],
+        [[g() for g in row] for row in grid],
+    )
+
+top_fs = [lambda: x for x in range(3)]
+d = {k: (lambda: k + 1) for k in range(3)}
+print(f_late(), f_early(), [g() for g in top_fs], [d[0](), d[1](), d[2]()])
+print(f_nested_and_loop(10))
+""",
+    ),
 ]
 
 
