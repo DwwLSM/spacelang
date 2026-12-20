@@ -581,39 +581,43 @@ inline void add_ref(Obj* p) noexcept {
     }
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#define SP_TLS_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define SP_TLS_HIDDEN
+#endif
+
+SP_TLS_HIDDEN inline std::vector<Obj*>*& deferred_release_queue() noexcept {
+    static thread_local std::vector<Obj*>* active = nullptr;
+    return active;
+}
+
 inline void release_obj(Obj* p) noexcept {
     if (p == nullptr || --p->rc != 0) {
         return;
     }
-    // Iterative deferred-destruction worklist prevents C-stack overflow on deep acyclic chains.
-    struct DeferredQueue {
-        std::vector<Obj*> pending;
-        bool draining = false;
-        bool alive = true;
-        ~DeferredQueue() { alive = false; }
-    };
-    static thread_local DeferredQueue dq;
-    if (!dq.alive) {
-        delete p;
-        return;
-    }
-    if (dq.draining) {
+    // Stack-rooted iterative worklist with a trivial POD TLS pointer:
+    // prevents C-stack overflow on deep acyclic chains with zero non-trivial
+    // thread_local destructors (safe across thread teardown on all platforms).
+    std::vector<Obj*>*& active = deferred_release_queue();
+    if (active != nullptr) {
         try {
-            dq.pending.push_back(p);
+            active->push_back(p);
             return;
         } catch (...) {
             delete p;
             return;
         }
     }
-    dq.draining = true;
+    std::vector<Obj*> local_pending;
+    active = &local_pending;
     delete p;
-    while (!dq.pending.empty()) {
-        Obj* next = dq.pending.back();
-        dq.pending.pop_back();
+    while (!local_pending.empty()) {
+        Obj* next = local_pending.back();
+        local_pending.pop_back();
         delete next;
     }
-    dq.draining = false;
+    active = nullptr;
 }
 
 template <typename T>
@@ -692,14 +696,22 @@ Rc<T> make_rc(Args&&... args) {
 
 struct CycleObj;
 
-inline CycleObj*& cycle_list_head() noexcept {
-    static CycleObj* head = nullptr;
-    return head;
+struct CycleTlsState {
+    CycleObj* head = nullptr;
+    std::size_t live_count = 0;
+};
+
+SP_TLS_HIDDEN inline CycleTlsState& cycle_tls_state() noexcept {
+    static thread_local CycleTlsState state{};
+    return state;
 }
 
-inline std::size_t& cycle_live_count() noexcept {
-    static std::size_t count = 0;
-    return count;
+SP_TLS_HIDDEN inline CycleObj*& cycle_list_head() noexcept {
+    return cycle_tls_state().head;
+}
+
+SP_TLS_HIDDEN inline std::size_t& cycle_live_count() noexcept {
+    return cycle_tls_state().live_count;
 }
 
 struct CycleObj : Obj {

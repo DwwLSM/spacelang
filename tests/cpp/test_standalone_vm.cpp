@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "sp_standalone_vm.hpp"
@@ -251,6 +253,188 @@ TEST(StandaloneVMTest, StreamingTraceSessionDeterminismCyclesAndPiLimit) {
     const std::string limit_run = sp::vm_run_json(inf_asm, "asm", 75);
     EXPECT_NE(limit_run.find("\"ok\":false"), std::string::npos);
     EXPECT_NE(limit_run.find("\"steps\":75"), std::string::npos);
+}
+
+TEST(StandaloneVMTest, ConcurrentMultiThreadedCyclicWorkloads) {
+    // Cyclic list + cyclic dict created and torn down concurrently across threads;
+    // thread-local cycle tracking guarantees zero races, leaks, or cross-thread UAF.
+    const std::string cyclic_asm =
+        ".name xs=0\n"
+        ".name dm=1\n"
+        ".name i=2\n"
+        "BUILD_LIST 0\n"
+        "STORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\n"
+        "CALL_METHOD append 1\n"
+        "STACK 3\n"
+        "BUILD_DICT 0\n"
+        "STORE_GLOBAL dm\n"
+        "LOAD_GLOBAL xs\n"
+        "LOAD_GLOBAL dm\n"
+        "PUSH_STR \"self\"\n"
+        "STORE_INDEX\n"
+        "PUSH_INT 0\n"
+        "STORE_GLOBAL i\n"
+        ".label loop\n"
+        "LOAD_GLOBAL i\n"
+        "PUSH_INT 12\n"
+        "OP 7\n"
+        "JZ done\n"
+        "LOAD_GLOBAL xs\n"
+        "LOAD_GLOBAL i\n"
+        "CALL_METHOD append 1\n"
+        "STACK 3\n"
+        "LOAD_GLOBAL i\n"
+        "PUSH_INT 1\n"
+        "OP 23\n"
+        "STORE_GLOBAL i\n"
+        "JMP loop\n"
+        ".label done\n"
+        "LOAD_GLOBAL xs\n"
+        "CALL_BUILTIN 2 1\n"
+        "CALL_BUILTIN 0 1\n"
+        "STACK 3\n"
+        "HALT\n";
+
+    constexpr int kThreads = 6;
+    constexpr int kIters = 15;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int tid = 0; tid < kThreads; ++tid) {
+        workers.emplace_back([&, tid]() {
+            for (int iter = 0; iter < kIters; ++iter) {
+                const std::string run_res = sp::vm_run_json(cyclic_asm, "asm", 5000);
+                if (run_res.find("\"ok\":true") == std::string::npos
+                    || run_res.find("\"output\":\"13\\n\"") == std::string::npos) {
+                    failures.fetch_add(1);
+                }
+                if (sp::cycle_live_count() != 0) {
+                    failures.fetch_add(1);
+                }
+                if ((iter + tid) % 3 == 0) {
+                    const std::string tr_res = sp::vm_trace_json(cyclic_asm, "asm", 500);
+                    if (tr_res.find("\"ok\":true") == std::string::npos
+                        || tr_res.find("\"output\":\"13\\n\"") == std::string::npos) {
+                        failures.fetch_add(1);
+                    }
+                    if (sp::cycle_live_count() != 0) {
+                        failures.fetch_add(1);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(sp::cycle_live_count(), 0U);
+}
+
+TEST(StandaloneVMTest, PreAllocationMaxSeqLenAndBoundMethodCeiling) {
+    auto run_with_limit = [](const std::string& asm_src, std::size_t max_seq) -> sp::VmRunResult {
+        sp::RuntimeGuard guard;
+        sp::VmConfig cfg;
+        cfg.max_steps = 10000;
+        cfg.max_seq_len = max_seq;
+        sp::BigIntLimitsGuard bi_guard(cfg.max_int_bits, cfg.max_str_digits);
+        std::string out_buf;
+        sp::StdoutCaptureGuard io_guard(&out_buf, cfg.max_output_chars);
+        sp::IrProgram prog = sp::assemble_spasm(asm_src);
+        sp::StandaloneVM vm(prog, cfg);
+        sp::VmRunResult res;
+        try {
+            res.return_value = vm.run_fast(&out_buf);
+            res.steps = vm.steps;
+            res.ok = true;
+            res.output = std::move(out_buf);
+        } catch (const sp::Error& err) {
+            res.ok = false;
+            res.error = err.what();
+        }
+        return res;
+    };
+
+    // 1. lst.extend(lst) exceeds max_seq_len=6 (4 + 4 = 8 > 6)
+    const std::string extend_self =
+        ".name xs=0\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nPUSH_INT 4\nBUILD_LIST 4\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nLOAD_GLOBAL xs\nCALL_METHOD extend 1\nSTACK 3\nHALT\n";
+    auto r_ext = run_with_limit(extend_self, 6);
+    EXPECT_FALSE(r_ext.ok);
+    EXPECT_NE(r_ext.error.find("resource_limit"), std::string::npos);
+
+    // 2. lst.insert(0, 99) at max_seq_len=4 rejects before inserting
+    const std::string insert_over =
+        ".name xs=0\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nPUSH_INT 4\nBUILD_LIST 4\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nPUSH_INT 0\nPUSH_INT 99\nCALL_METHOD insert 2\nSTACK 3\nHALT\n";
+    auto r_ins = run_with_limit(insert_over, 4);
+    EXPECT_FALSE(r_ins.ok);
+    EXPECT_NE(r_ins.error.find("resource_limit"), std::string::npos);
+
+    // 3. d.update(d2) rejects before adding keys past max_seq_len=3
+    const std::string dict_upd_over =
+        ".name d1=0\n.name d2=1\n"
+        "PUSH_INT 1\nPUSH_INT 10\nPUSH_INT 2\nPUSH_INT 20\nBUILD_DICT 2\nSTORE_GLOBAL d1\n"
+        "PUSH_INT 3\nPUSH_INT 30\nPUSH_INT 4\nPUSH_INT 40\nBUILD_DICT 2\nSTORE_GLOBAL d2\n"
+        "LOAD_GLOBAL d1\nLOAD_GLOBAL d2\nCALL_METHOD update 1\nSTACK 3\nHALT\n";
+    auto r_du = run_with_limit(dict_upd_over, 3);
+    EXPECT_FALSE(r_du.ok);
+    EXPECT_NE(r_du.error.find("resource_limit"), std::string::npos);
+
+    // 4. LIST_EXTEND, DICT_MERGE, DICT_UPDATE all enforce pre-allocation max_seq_len
+    const std::string list_extend_op =
+        ".name xs=0\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nBUILD_LIST 3\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nLOAD_GLOBAL xs\nLIST_EXTEND\nHALT\n";
+    auto r_le = run_with_limit(list_extend_op, 4);
+    EXPECT_FALSE(r_le.ok);
+    EXPECT_NE(r_le.error.find("resource_limit"), std::string::npos);
+
+    const std::string dict_merge_op =
+        "PUSH_STR \"a\"\nPUSH_INT 1\nPUSH_STR \"b\"\nPUSH_INT 2\nBUILD_DICT 2\n"
+        "PUSH_STR \"c\"\nPUSH_INT 3\nPUSH_STR \"d\"\nPUSH_INT 4\nBUILD_DICT 2\n"
+        "DICT_MERGE\nHALT\n";
+    auto r_dm = run_with_limit(dict_merge_op, 3);
+    EXPECT_FALSE(r_dm.ok);
+    EXPECT_NE(r_dm.error.find("resource_limit"), std::string::npos);
+
+    const std::string dict_update_op =
+        "PUSH_INT 1\nPUSH_INT 1\nPUSH_INT 2\nPUSH_INT 2\nBUILD_DICT 2\n"
+        "PUSH_INT 3\nPUSH_INT 3\nPUSH_INT 4\nPUSH_INT 4\nBUILD_DICT 2\n"
+        "DICT_UPDATE\nHALT\n";
+    auto r_duo = run_with_limit(dict_update_op, 3);
+    EXPECT_FALSE(r_duo.ok);
+    EXPECT_NE(r_duo.error.find("resource_limit"), std::string::npos);
+
+    // 5. Bound-method trampoline propagates custom VmConfig::max_seq_len (both GET_ATTR and getattr)
+    const std::string bound_append =
+        ".name xs=0\n.name f=1\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nBUILD_LIST 3\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nGET_ATTR append\nSTORE_GLOBAL f\n"
+        "LOAD_GLOBAL f\nPUSH_INT 4\nCALL_OBJ 1\nSTACK 3\nHALT\n";
+    auto r_ba = run_with_limit(bound_append, 3);
+    EXPECT_FALSE(r_ba.ok);
+    EXPECT_NE(r_ba.error.find("resource_limit"), std::string::npos);
+
+    const std::string getattr_append =
+        ".name xs=0\n.name f=1\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nBUILD_LIST 3\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nPUSH_STR \"append\"\nCALL_BUILTIN 11 2\nSTORE_GLOBAL f\n"
+        "LOAD_GLOBAL f\nPUSH_INT 4\nCALL_OBJ 1\nSTACK 3\nHALT\n";
+    auto r_ga = run_with_limit(getattr_append, 3);
+    EXPECT_FALSE(r_ga.ok);
+    EXPECT_NE(r_ga.error.find("resource_limit"), std::string::npos);
+
+    // 6. In-place list *= 1000000000 rejects before allocating
+    const std::string imul_bomb =
+        ".name xs=0\n"
+        "PUSH_INT 1\nBUILD_LIST 1\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nPUSH_INT 1000000000\nOP 25\nSTORE_GLOBAL xs\nHALT\n";
+    auto r_imul = run_with_limit(imul_bomb, 8);
+    EXPECT_FALSE(r_imul.ok);
+    EXPECT_NE(r_imul.error.find("resource_limit"), std::string::npos);
 }
 
 }  // namespace
