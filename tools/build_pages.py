@@ -94,11 +94,11 @@ def build_pages(
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
 
-    # Copy runtime static directories (skipping server-side `partials/`).
+    # Copy runtime static directories (skipping server-side `partials/` and Node ESM `package.json`).
     for dirname in ASSET_DIRS:
         src = STATIC / dirname
         if src.is_dir():
-            shutil.copytree(src, out / dirname)
+            shutil.copytree(src, out / dirname, ignore=shutil.ignore_patterns("package.json"))
 
     for filename in ASSET_FILES:
         src = STATIC / filename
@@ -200,6 +200,8 @@ def check_pages(output_dir: Path, *, require_wasm: bool = True, require_pyodide:
 
     if (out / "partials").exists():
         errors.append("Raw server partials/ directory must not be shipped in static pages bundle.")
+    if any(out.rglob("package.json")):
+        errors.append("Node ESM package.json marker must not be shipped in static pages bundle.")
 
     for _, out_name in _pages.STATIC_PAGE_SPECS:
         page_path = out / out_name
