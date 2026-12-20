@@ -240,13 +240,13 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
         if (method == "count") {
             if (args.size() != 1) throw Error(ErrorKind::TypeError, "tuple.count() takes exactly 1 argument");
             std::int64_t n = 0;
-            for (const auto& x : items) if (values_equal(x, args[0])) ++n;
+            for (const auto& x : items) if (values_equal(x, args[0], 1)) ++n;
             return Value::from_int(n);
         }
         if (method == "index") {
             if (args.empty()) throw Error(ErrorKind::TypeError, "tuple.index() takes at least 1 argument");
             for (std::size_t i = 0; i < items.size(); ++i) {
-                if (values_equal(items[i], args[0])) return Value::from_int(static_cast<std::int64_t>(i));
+                if (values_equal(items[i], args[0], 1)) return Value::from_int(static_cast<std::int64_t>(i));
             }
             throw Error(ErrorKind::ValueError, "tuple.index(x): x not in tuple");
         }
@@ -257,7 +257,7 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
         if (method == "remove") {
             if (args.size() != 1) throw Error(ErrorKind::TypeError, "list.remove() takes exactly 1 argument");
             for (auto it = items.begin(); it != items.end(); ++it) {
-                if (values_equal(*it, args[0])) {
+                if (values_equal(*it, args[0], 1)) {
                     items.erase(it);
                     return Value::nil();
                 }

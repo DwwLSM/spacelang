@@ -302,6 +302,20 @@ print(f_late(), f_early(), [g() for g in top_fs], [d[0](), d[1](), d[2]()])
 print(f_nested_and_loop(10))
 """,
     ),
+    (
+        "nan_container_parity",
+        """
+x = float("nan")
+print(x == x, x != x)
+print([x] == [x], [x] != [x], (x,) == (x,), {"a": x} == {"a": x})
+print({x} == {x}, {x: 1} == {x: 1}, [[x], (x,)] == [[x], (x,)])
+print(x in [x], x in (x,), x in {x}, x not in {x}, x in {x: 1}, (x,) in {(x,)})
+print([x].count(x), [x].index(x), (x,).count(x), (x,).index(x))
+lst = [x, 42]
+lst.remove(x)
+print(lst)
+""",
+    ),
 ]
 
 

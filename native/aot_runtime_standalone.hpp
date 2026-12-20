@@ -1314,6 +1314,9 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
     }
     if (is_number(left) && is_number(right)) {
         if (left.tag == Tag::Float && right.tag == Tag::Float) {
+            if (depth > 0 && std::isnan(left.num.f) && std::isnan(right.num.f)) {
+                return true;
+            }
             return left.num.f == right.num.f;
         }
         if (left.tag == Tag::Float) {
@@ -1359,7 +1362,9 @@ inline bool values_equal(const Value& left, const Value& right, int depth = 0) {
         case Tag::Bool: return left.num.b == right.num.b;
         case Tag::Int: return left.num.i == right.num.i;
         case Tag::BigInt: return as_bigint(left) == as_bigint(right);
-        case Tag::Float: return left.num.f == right.num.f;
+        case Tag::Float:
+            return (depth > 0 && std::isnan(left.num.f) && std::isnan(right.num.f))
+                || left.num.f == right.num.f;
         case Tag::Str: return as_str(left).text == as_str(right).text;
         case Tag::List:
         case Tag::Tuple: {
@@ -2541,10 +2546,10 @@ inline Value binop(
                 found = as_str(right).text.find(as_str(left).text) != std::string::npos;
                 break;
             case Tag::List:
-                for (const auto& x : as_list(right).items) if (values_equal(x, left)) { found = true; break; }
+                for (const auto& x : as_list(right).items) if (values_equal(x, left, 1)) { found = true; break; }
                 break;
             case Tag::Tuple:
-                for (const auto& x : as_tuple(right).items) if (values_equal(x, left)) { found = true; break; }
+                for (const auto& x : as_tuple(right).items) if (values_equal(x, left, 1)) { found = true; break; }
                 break;
             case Tag::Dict:
                 found = dict_find(as_dict(right), left) != nullptr;
@@ -3784,13 +3789,13 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         if (method == "count") {
             if (args.size() != 1) throw Error("list.count() takes 1 argument");
             std::int64_t n = 0;
-            for (const auto& x : items) if (values_equal(x, args[0])) ++n;
+            for (const auto& x : items) if (values_equal(x, args[0], 1)) ++n;
             return Value::from_int(n);
         }
         if (method == "index") {
             if (args.empty()) throw Error("list.index() takes at least 1 argument");
             for (std::size_t i = 0; i < items.size(); ++i) {
-                if (values_equal(items[i], args[0])) return Value::from_int(static_cast<std::int64_t>(i));
+                if (values_equal(items[i], args[0], 1)) return Value::from_int(static_cast<std::int64_t>(i));
             }
             throw Error("value is not in list");
         }

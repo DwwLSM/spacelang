@@ -437,4 +437,61 @@ TEST(StandaloneVMTest, PreAllocationMaxSeqLenAndBoundMethodCeiling) {
     EXPECT_NE(r_imul.error.find("resource_limit"), std::string::npos);
 }
 
+TEST(StandaloneVMTest, ContainerNanEqualityAndMembershipParity) {
+    sp::RuntimeGuard guard;
+    const sp::Value nan_v = sp::Value::from_float(std::numeric_limits<double>::quiet_NaN());
+
+    // Direct scalar NaN comparison stays strictly IEEE-754.
+    EXPECT_FALSE(sp::truthy(sp::binop(6, nan_v, nan_v)));  // nan == nan -> False
+    EXPECT_TRUE(sp::truthy(sp::binop(9, nan_v, nan_v)));   // nan != nan -> True
+
+    // Container equality treats unboxed NaN elements as equal across List/Tuple/Set/Dict.
+    const sp::Value l1 = sp::make_list({nan_v});
+    const sp::Value l2 = sp::make_list({nan_v});
+    EXPECT_TRUE(sp::truthy(sp::binop(6, l1, l2)));
+    EXPECT_FALSE(sp::truthy(sp::binop(9, l1, l2)));
+
+    const sp::Value t1 = sp::make_tuple({nan_v});
+    const sp::Value t2 = sp::make_tuple({nan_v});
+    EXPECT_TRUE(sp::truthy(sp::binop(6, t1, t2)));
+
+    const sp::Value d1 = sp::make_dict();
+    sp::dict_set_val(d1, sp::make_str("a"), nan_v);
+    const sp::Value d2 = sp::make_dict();
+    sp::dict_set_val(d2, sp::make_str("a"), nan_v);
+    EXPECT_TRUE(sp::truthy(sp::binop(6, d1, d2)));
+
+    const sp::Value dk1 = sp::make_dict();
+    sp::dict_set_val(dk1, nan_v, sp::Value::from_int(1));
+    const sp::Value dk2 = sp::make_dict();
+    sp::dict_set_val(dk2, nan_v, sp::Value::from_int(1));
+    EXPECT_TRUE(sp::truthy(sp::binop(6, dk1, dk2)));
+
+    const sp::Value s1 = sp::make_set_from({nan_v});
+    const sp::Value s2 = sp::make_set_from({nan_v});
+    EXPECT_TRUE(sp::truthy(sp::binop(6, s1, s2)));
+
+    // Membership (`in` / `not in`) and search methods agree with container equality.
+    EXPECT_TRUE(sp::truthy(sp::binop(12, nan_v, l1)));
+    EXPECT_FALSE(sp::truthy(sp::binop(13, nan_v, l1)));
+    EXPECT_TRUE(sp::truthy(sp::binop(12, nan_v, t1)));
+    EXPECT_TRUE(sp::truthy(sp::binop(12, nan_v, s1)));
+    EXPECT_FALSE(sp::truthy(sp::binop(13, nan_v, s1)));
+    EXPECT_TRUE(sp::truthy(sp::binop(12, nan_v, dk1)));
+    EXPECT_FALSE(sp::truthy(sp::binop(13, nan_v, dk1)));
+
+    const sp::Value st = sp::make_set_from({t1});
+    EXPECT_TRUE(sp::truthy(sp::binop(12, t2, st)));
+
+    EXPECT_EQ(sp::as_i64(sp::call_method(l1, "count", {nan_v})), 1);
+    EXPECT_EQ(sp::as_i64(sp::call_method(l1, "index", {nan_v})), 0);
+    EXPECT_EQ(sp::as_i64(sp::detail::vm_call_method(t1, "count", {nan_v}, 100)), 1);
+    EXPECT_EQ(sp::as_i64(sp::detail::vm_call_method(t1, "index", {nan_v}, 100)), 0);
+
+    sp::Value l_rem = sp::make_list({nan_v, sp::Value::from_int(7)});
+    sp::detail::vm_call_method(l_rem, "remove", {nan_v}, 100);
+    EXPECT_EQ(sp::length_of(l_rem), 1u);
+    EXPECT_EQ(sp::as_i64(sp::index_get(l_rem, sp::Value::from_int(0))), 7);
+}
+
 }  // namespace
