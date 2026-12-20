@@ -2,8 +2,7 @@
  * Lazy off-main-thread Pyodide worker for SpaceLang fallback paths:
  * - Static-hosted `.py` compilation when no local `/api/compile-py` server exists
  * - Legacy v0 `.sp` / `.spasm` programs (`compat_v0.py`)
- * - Python-only modules (`import re`, `import os`)
- * - Fallback when Wasm VM assets are absent or unsupported
+ * - Sandboxed fallback when Wasm VM assets are absent or unsupported
  *
  * Implements the exact same on-demand `trace_open` / `trace_step` / `trace_close`
  * session protocol as `wasm-worker.js` with O(1) main-thread memory and
@@ -44,15 +43,15 @@ async function getPyodide() {
       py.runPython(`
 import json, random, sys
 from collections import deque
-from contextlib import redirect_stdout
-from io import StringIO
 sys.path.insert(0, "/spacelang_pkg")
 from spacelang.asm import assemble
 from spacelang.decoder import decode
+from spacelang.equivalence import SafeVM, SandboxConfig, SandboxEnv
+from spacelang.errors import SandboxAbort
 from spacelang.ir import OP
 from spacelang.pyfront import compile_py
-from spacelang.vm_py import Cell, VM
-from spacelang.vm_trace import TracedVM, _MAX_HEAP_OBJECTS
+from spacelang.vm_py import Cell
+from spacelang.vm_trace import SafeTracedVM, _MAX_HEAP_OBJECTS
 from spacelang.web_bridge import trace_program, convert, annotate, verify_py
 
 _SESSION = None
@@ -60,6 +59,11 @@ _SESSION_SEQ = 0
 _PY_BATCH_SIZE = 32
 _PY_CACHE_LIMIT = 512
 _PY_TRACE_CAP = 314159
+_PY_RUN_CAP = 1618033988
+
+def _make_worker_sandbox_config(max_steps):
+    eff = int(max_steps) if int(max_steps) > 0 else _PY_TRACE_CAP
+    return SandboxConfig(max_steps=eff, max_seconds=0.0)
 
 def _parse_for_mode(source, mode):
     if mode == "sp":
@@ -69,6 +73,8 @@ def _parse_for_mode(source, mode):
     return compile_py(source)
 
 def _fmt_exc(exc):
+    if isinstance(exc, SandboxAbort):
+        return str(exc)
     msg = str(exc).strip()
     name = type(exc).__name__
     return f"{name}: {msg}" if msg else name
@@ -76,11 +82,46 @@ def _fmt_exc(exc):
 class _StopReplay(BaseException):
     pass
 
-class _WindowTracedVM(TracedVM):
+class _CountLimit(BaseException):
+    pass
+
+class _SafeCountVM(SafeVM):
+    """Sandboxed counting-pass VM whose step count matches SafeTracedVM 1-to-1."""
+
+    def __init__(self, program, *, max_steps):
+        cfg = _make_worker_sandbox_config(max_steps + 1)
+        self._sandbox_env = SandboxEnv.create(config=cfg)
+        super().__init__(
+            program,
+            config=cfg,
+            max_steps=max_steps + 1,
+            builtin_overrides=self._sandbox_env.builtin_overrides,
+            import_override=self._sandbox_env.import_override,
+            format_validator=self._sandbox_env.format_validator,
+        )
+        self._count_limit = max_steps
+        self._steps_done = 0
+        self.truncated = False
+
+    def _before_step(self, instr):
+        if self._steps_done >= self._count_limit:
+            self.truncated = True
+            raise _CountLimit()
+        super()._before_step(instr)
+
+    def _after_step(self, instr, error=None):
+        super()._after_step(instr, error)
+        self._steps_done += 1
+
+    def get_output(self):
+        return self._sandbox_env.stdout()
+
+class _WindowTracedVM(SafeTracedVM):
     """Records only steps in [start_step, end_step] using canonical deterministic heap ref IDs."""
 
-    def __init__(self, program, *, start_step, end_step, max_steps):
-        super().__init__(program, max_steps=max_steps, include_heap=True)
+    def __init__(self, program, *, start_step, end_step, max_steps, config=None):
+        cfg = config if config is not None else _make_worker_sandbox_config(max_steps)
+        super().__init__(program, max_steps=max_steps, include_heap=True, config=cfg)
         self._win_start = start_step
         self._win_end = end_step
         self._recorded = {}
@@ -203,29 +244,33 @@ def _sp_worker_trace_open(source, mode, max_steps, rng_seed):
             "terminal_error": None, "error": _fmt_exc(exc), "fallback_reason": None,
         })
 
-    # Fast counting pass (no snapshot dicts) with deterministic RNG seed.
-    buf = StringIO()
-    vm = VM(prog)
-    steps = 0
-    truncated = False
+    # Fast sandboxed counting pass (no snapshot dicts) with deterministic RNG seed.
+    vm = _SafeCountVM(prog, max_steps=eff_max)
     terminal_error = None
-    class _CountLimit(BaseException):
-        pass
-    def _count_before(instr):
-        nonlocal steps, truncated
-        if steps >= eff_max:
-            truncated = True
-            raise _CountLimit()
-        steps += 1
-    vm._before_step = _count_before
     random.seed(eff_seed)
-    with redirect_stdout(buf):
-        try:
-            vm.run()
-        except (_CountLimit, SystemExit):
-            pass
-        except Exception as exc:
-            terminal_error = _fmt_exc(exc)
+    try:
+        vm.run()
+    except (_CountLimit, SystemExit):
+        pass
+    except (SandboxAbort, Exception) as exc:
+        terminal_error = _fmt_exc(exc)
+
+    steps = vm._steps_done
+    truncated = vm.truncated
+    output = vm.get_output()
+    if steps == 0 and terminal_error is not None:
+        return json.dumps({
+            "ok": False,
+            "session_id": 0,
+            "total_steps": 0,
+            "truncated": False,
+            "max_steps_cap": eff_max,
+            "first_step": None,
+            "output": output,
+            "terminal_error": terminal_error,
+            "error": terminal_error,
+            "fallback_reason": None,
+        })
 
     _SESSION_SEQ += 1
     sid = _SESSION_SEQ
@@ -240,7 +285,7 @@ def _sp_worker_trace_open(source, mode, max_steps, rng_seed):
         "max_steps": eff_max,
         "total_steps": steps,
         "truncated": truncated,
-        "output": buf.getvalue(),
+        "output": output,
         "terminal_error": terminal_error,
         "cache": cache,
         "last_step": 0,
@@ -252,7 +297,7 @@ def _sp_worker_trace_open(source, mode, max_steps, rng_seed):
         "truncated": truncated,
         "max_steps_cap": eff_max,
         "first_step": first_step,
-        "output": buf.getvalue(),
+        "output": output,
         "terminal_error": terminal_error,
         "error": None,
         "fallback_reason": None,
@@ -260,10 +305,11 @@ def _sp_worker_trace_open(source, mode, max_steps, rng_seed):
 
 def _replay_window(prog, rng_seed, max_steps, start_step, end_step, cache):
     random.seed(rng_seed)
-    tvm = _WindowTracedVM(prog, start_step=start_step, end_step=end_step, max_steps=max_steps)
+    cfg = _make_worker_sandbox_config(max_steps)
+    tvm = _WindowTracedVM(prog, start_step=start_step, end_step=end_step, max_steps=max_steps, config=cfg)
     try:
         tvm.run()
-    except (_StopReplay, SystemExit, Exception):
+    except (_StopReplay, SystemExit, SandboxAbort, Exception):
         pass
     if len(cache) + len(tvm._recorded) > _PY_CACHE_LIMIT:
         cache.clear()
@@ -300,24 +346,26 @@ def _sp_worker_trace_close():
     return json.dumps({"ok": True})
 
 def _sp_worker_run(source, mode, max_steps):
-    buf = StringIO()
-    steps = 0
+    eff_max = int(max_steps) if int(max_steps) > 0 else _PY_RUN_CAP
+    env = None
+    vm = None
     try:
         prog = _parse_for_mode(source, mode)
-        vm = VM(prog)
-        orig_before = vm._before_step
-        def _count_before(instr):
-            nonlocal steps
-            if max_steps > 0 and steps >= max_steps:
-                raise RuntimeError(f"StepLimitError: execution exceeded max_steps ({max_steps})")
-            steps += 1
-            orig_before(instr)
-        vm._before_step = _count_before
-        with redirect_stdout(buf):
-            ret = vm.run()
+        cfg = SandboxConfig(max_steps=eff_max, max_seconds=0.0)
+        env = SandboxEnv.create(config=cfg)
+        vm = SafeVM(
+            prog,
+            config=cfg,
+            max_steps=eff_max,
+            builtin_overrides=env.builtin_overrides,
+            import_override=env.import_override,
+            format_validator=env.format_validator,
+        )
+        ret = vm.run()
+        steps = min(vm._steps, eff_max)
         return json.dumps({
             "ok": True,
-            "output": buf.getvalue(),
+            "output": env.stdout(),
             "result": repr(ret),
             "result_type": type(ret).__name__,
             "steps": steps,
@@ -325,9 +373,10 @@ def _sp_worker_run(source, mode, max_steps):
             "fallback_reason": None,
         })
     except BaseException as exc:
+        steps = min(vm._steps, eff_max) if vm is not None else 0
         return json.dumps({
             "ok": False,
-            "output": buf.getvalue(),
+            "output": env.stdout() if env is not None else "",
             "result": None,
             "result_type": None,
             "steps": steps,

@@ -53,6 +53,7 @@ def test_build_pages_creates_portable_subpath_safe_bundle_and_cname(tmp_path):
     assert (out / ".nojekyll").is_file()
     assert (out / "CNAME").read_text(encoding="utf-8").strip() == "play.spacelang.dev"
     assert not (out / "partials").exists()
+    assert not (out / "js" / "package.json").exists()
 
     # index.html on GitHub Pages is the Home landing page with relative navigation.
     index_html = (out / "index.html").read_text(encoding="utf-8")
@@ -171,6 +172,13 @@ def test_asgi_server_includes_unified_ai_loader_and_serves_ai_prompts():
             prompts = json.loads(resp.read().decode("utf-8"))
         assert prompts["version"] == 1
         assert "PUSH_INT" in prompts["core_reference"]
+
+        from urllib.error import HTTPError
+        import pytest
+
+        with pytest.raises(HTTPError) as pkg_exc:
+            urlopen(f"{url}/js/package.json", timeout=5)
+        assert pkg_exc.value.code == 404
     finally:
         httpd.shutdown()
         httpd.server_close()

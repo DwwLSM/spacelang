@@ -896,6 +896,9 @@ export function createBrowserAIEngine({
   let activeLogTracker = null;
   let lastDiagnostics = [];
   let loadController = null;
+  let loadGen = 0;
+  let activeInstanceGen = 0;
+  let teardownPromise = Promise.resolve();
 
   const getRuntimeConfig = (override = {}) => ({
     ...DEFAULT_RUNTIME_CONFIG.browserAi,
@@ -903,23 +906,49 @@ export function createBrowserAIEngine({
     ...(override || {}),
   });
 
-  async function resetDeadInstance(preservedLogs = []) {
+  function enqueueExit(instance) {
+    if (!instance || typeof instance.exit !== "function") return teardownPromise;
+    const next = teardownPromise.then(async () => {
+      try {
+        await instance.exit();
+      } catch {
+        // Ignore teardown errors on an already-terminated worker.
+      }
+    });
+    teardownPromise = next.catch(() => {});
+    return next;
+  }
+
+  function detachCurrentInstance(preservedLogs = []) {
     const current = wllama;
     wllama = null;
     loadedModel = null;
     loadedWithWebGPU = false;
     backendSummary = null;
     activeLogTracker = null;
+    activeInstanceGen = 0;
     if (preservedLogs.length) {
       lastDiagnostics = preservedLogs.slice(-20);
     }
-    if (current && typeof current.exit === "function") {
-      try {
-        await current.exit();
-      } catch {
-        // Ignore teardown errors on an already-terminated worker.
-      }
+    return current;
+  }
+
+  async function resetDeadInstance(preservedLogs = [], expectedInstance = null) {
+    if (expectedInstance && wllama !== expectedInstance) {
+      return;
     }
+    const current = detachCurrentInstance(preservedLogs);
+    await enqueueExit(current);
+  }
+
+  function makeCancelledError(gen) {
+    const err = new Error("Model load cancelled.");
+    err.name = "AbortError";
+    err.code = "cancelled";
+    err.fatal = false;
+    err.diagnostics = [];
+    err.loadGen = gen;
+    return err;
   }
 
   async function probe(override = {}, { signal } = {}) {
@@ -953,17 +982,11 @@ export function createBrowserAIEngine({
     onProgress = () => {},
     signal = null,
   } = {}) {
-    const cfg = getRuntimeConfig(override);
-    const webgpu = await probeWebGPU(nav, env);
-    if (!webgpu.supported && !allowCpuFallback) {
-      const err = new Error(webgpu.detail || "WebGPU is unavailable in this browser.");
-      err.code = "webgpu_unavailable";
-      throw err;
+    const myGen = ++loadGen;
+    if (loadController) {
+      loadController.abort();
+      loadController = null;
     }
-
-    // Cancel and tear down any prior instance before loading a new checkpoint.
-    await unload();
-
     const controller = new AbortController();
     loadController = controller;
     const onExternalAbort = () => controller.abort();
@@ -972,9 +995,32 @@ export function createBrowserAIEngine({
       else signal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
+    const isStale = () => myGen !== loadGen || controller.signal.aborted;
+    const reportProgress = (payload) => {
+      if (!isStale()) onProgress(payload);
+    };
+
+    const cfg = getRuntimeConfig(override);
     let latestTracker = null;
     try {
-      onProgress({
+      if (isStale()) throw makeCancelledError(myGen);
+
+      const webgpu = await probeWebGPU(nav, env);
+      if (isStale()) throw makeCancelledError(myGen);
+
+      if (!webgpu.supported && !allowCpuFallback) {
+        const err = new Error(webgpu.detail || "WebGPU is unavailable in this browser.");
+        err.code = "webgpu_unavailable";
+        err.loadGen = myGen;
+        throw err;
+      }
+
+      // Detach and serialize teardown of any prior instance before loading a new checkpoint.
+      const priorInstance = detachCurrentInstance();
+      await enqueueExit(priorInstance);
+      if (isStale()) throw makeCancelledError(myGen);
+
+      reportProgress({
         phase: "resolving",
         percent: null,
         bytesDownloaded: 0,
@@ -989,14 +1035,9 @@ export function createBrowserAIEngine({
         fetchImpl,
         signal: controller.signal,
       });
+      if (isStale()) throw makeCancelledError(myGen);
 
-      if (controller.signal.aborted) {
-        const abortErr = new Error("Model load cancelled.");
-        abortErr.name = "AbortError";
-        throw abortErr;
-      }
-
-      onProgress({
+      reportProgress({
         phase: "runtime",
         percent: null,
         bytesDownloaded: 0,
@@ -1009,6 +1050,7 @@ export function createBrowserAIEngine({
       const mod = typeof importWllama === "function"
         ? await importWllama(cdnBase)
         : await import(`${cdnBase}/index.js`);
+      if (isStale()) throw makeCancelledError(myGen);
 
       const WllamaCtor = mod?.Wllama ?? mod?.default?.Wllama;
       if (typeof WllamaCtor !== "function") {
@@ -1029,6 +1071,7 @@ export function createBrowserAIEngine({
       let chosenTracker = null;
 
       for (let idx = 0; idx < profiles.length; idx += 1) {
+        if (isStale()) throw makeCancelledError(myGen);
         const profile = profiles[idx];
         const tracker = createNativeLogTracker({ maxLines: 120 });
         latestTracker = tracker;
@@ -1052,7 +1095,7 @@ export function createBrowserAIEngine({
         );
         const effectiveGpuLayers = canUseGpu ? profile.n_gpu_layers : 0;
 
-        onProgress({
+        reportProgress({
           phase: idx === 0 ? "downloading" : "initializing",
           percent: idx === 0 ? 0 : null,
           bytesDownloaded: lastLoaded,
@@ -1077,14 +1120,14 @@ export function createBrowserAIEngine({
             useCache: true,
             signal: controller.signal,
             progressCallback: ({ loaded = 0, total = 0 } = {}) => {
-              if (controller.signal.aborted) return;
+              if (isStale()) return;
               const totalBytes = total || resolved.sizeBytes || cfg.estimatedBytes || 0;
               const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
               const speedMbps = loaded > 0 ? (loaded / ONE_MIB) / elapsedSec : 0;
               const percent = totalBytes > 0 ? Math.min(100, (loaded / totalBytes) * 100) : null;
               lastLoaded = loaded;
               const doneDownload = totalBytes > 0 && loaded >= totalBytes;
-              onProgress({
+              reportProgress({
                 phase: doneDownload ? "initializing" : "downloading",
                 percent,
                 bytesDownloaded: loaded,
@@ -1097,15 +1140,9 @@ export function createBrowserAIEngine({
             },
           });
 
-          if (controller.signal.aborted) {
-            try {
-              await instance.exit();
-            } catch {
-              // Ignore exit failures on aborted load.
-            }
-            const abortErr = new Error("Model load cancelled.");
-            abortErr.name = "AbortError";
-            throw abortErr;
+          if (isStale()) {
+            await enqueueExit(instance);
+            throw makeCancelledError(myGen);
           }
 
           loadedInstance = instance;
@@ -1113,10 +1150,9 @@ export function createBrowserAIEngine({
           chosenTracker = tracker;
           break;
         } catch (attemptErr) {
-          try {
-            await instance.exit();
-          } catch {
-            // Ignore cleanup errors on failed load attempt.
+          await enqueueExit(instance);
+          if (isStale()) {
+            throw makeCancelledError(myGen);
           }
           const recentLogs = tracker.getRecentLines(15);
           const hasNext = idx + 1 < profiles.length;
@@ -1125,6 +1161,11 @@ export function createBrowserAIEngine({
           }
           throw attemptErr;
         }
+      }
+
+      if (isStale()) {
+        await enqueueExit(loadedInstance);
+        throw makeCancelledError(myGen);
       }
 
       const isMultithread = typeof loadedInstance.isMultithread === "function"
@@ -1146,6 +1187,7 @@ export function createBrowserAIEngine({
       });
 
       wllama = loadedInstance;
+      activeInstanceGen = myGen;
       activeLogTracker = chosenTracker;
       backendSummary = summary;
       lastDiagnostics = chosenTracker.getRecentLines(20);
@@ -1166,6 +1208,12 @@ export function createBrowserAIEngine({
         diagnostics: lastDiagnostics,
       };
     } catch (error) {
+      if (myGen !== loadGen) {
+        throw makeCancelledError(myGen);
+      }
+      if (error?.code === "webgpu_unavailable" && !latestTracker) {
+        throw error;
+      }
       const recentLogs = latestTracker ? latestTracker.getRecentLines(15) : [];
       const failureHint = latestTracker ? latestTracker.getFailureHint(0) : "";
       if (recentLogs.length) lastDiagnostics = recentLogs;
@@ -1178,6 +1226,7 @@ export function createBrowserAIEngine({
       err.code = classified.code;
       err.fatal = classified.fatal;
       err.diagnostics = classified.diagnostics;
+      err.loadGen = myGen;
       if (classified.code === "cancelled") err.name = "AbortError";
       throw err;
     } finally {
@@ -1187,6 +1236,7 @@ export function createBrowserAIEngine({
   }
 
   function cancelLoad() {
+    loadGen += 1;
     if (loadController) {
       loadController.abort();
       loadController = null;
@@ -1194,20 +1244,13 @@ export function createBrowserAIEngine({
   }
 
   async function unload() {
-    cancelLoad();
-    const current = wllama;
-    wllama = null;
-    loadedModel = null;
-    loadedWithWebGPU = false;
-    backendSummary = null;
-    activeLogTracker = null;
-    if (current && typeof current.exit === "function") {
-      try {
-        await current.exit();
-      } catch {
-        // Ignore teardown errors during unload.
-      }
+    loadGen += 1;
+    if (loadController) {
+      loadController.abort();
+      loadController = null;
     }
+    const current = detachCurrentInstance();
+    await enqueueExit(current);
   }
 
   async function chatStream({
@@ -1227,13 +1270,21 @@ export function createBrowserAIEngine({
       return { ok: false, aborted: true, text: "", truncated: false, usage: null };
     }
 
-    const proxyBroken = Boolean(wllama.proxy?.exited || wllama.proxy?.failure)
-      || (typeof wllama.isModelLoaded === "function" && !wllama.isModelLoaded());
+    const runInst = wllama;
+    const runModel = loadedModel;
+    const runTracker = activeLogTracker;
+    const runGen = activeInstanceGen;
+
+    const proxyBroken = Boolean(runInst.proxy?.exited || runInst.proxy?.failure)
+      || (typeof runInst.isModelLoaded === "function" && !runInst.isModelLoaded());
     if (proxyBroken) {
-      const recentLogs = activeLogTracker ? activeLogTracker.getRecentLines(15) : lastDiagnostics;
-      const failureHint = activeLogTracker ? activeLogTracker.getFailureHint(0) : "";
-      const priorErr = wllama.proxy?.failure || new Error("Browser AI worker exited unexpectedly.");
-      await resetDeadInstance(recentLogs);
+      const recentLogs = runTracker ? runTracker.getRecentLines(15) : lastDiagnostics;
+      const failureHint = runTracker ? runTracker.getFailureHint(0) : "";
+      const priorErr = runInst.proxy?.failure || new Error("Browser AI worker exited unexpectedly.");
+      const stillActive = wllama === runInst && activeInstanceGen === runGen;
+      if (stillActive) {
+        await resetDeadInstance(recentLogs, runInst);
+      }
       const classified = classifyBrowserError(priorErr, {
         nativeLogs: recentLogs,
         failureHint,
@@ -1242,7 +1293,10 @@ export function createBrowserAIEngine({
       err.code = classified.code === "browser_ai_failed" ? "browser_ai_crashed" : classified.code;
       err.fatal = true;
       err.diagnostics = classified.diagnostics;
-      onFatalError?.(err);
+      err.loadGen = runGen;
+      if (runGen === loadGen) {
+        onFatalError?.(err);
+      }
       throw err;
     }
 
@@ -1250,7 +1304,7 @@ export function createBrowserAIEngine({
     let truncated = false;
     let usage = null;
     let sawCallbackChunk = false;
-    const logStartSeq = activeLogTracker ? activeLogTracker.getTotalCount() : 0;
+    const logStartSeq = runTracker ? runTracker.getTotalCount() : 0;
 
     const handleChunk = (chunk) => {
       if (!chunk || typeof chunk !== "object") return;
@@ -1265,7 +1319,7 @@ export function createBrowserAIEngine({
     };
 
     try {
-      const result = await wllama.createChatCompletion({
+      const result = await runInst.createChatCompletion({
         messages,
         stream: true,
         temperature,
@@ -1300,8 +1354,8 @@ export function createBrowserAIEngine({
       if (signal?.aborted) {
         return { ok: false, aborted: true, text, truncated, usage };
       }
-      if (activeLogTracker) {
-        lastDiagnostics = activeLogTracker.getRecentLines(20);
+      if (runTracker && wllama === runInst) {
+        lastDiagnostics = runTracker.getRecentLines(20);
       }
       return {
         ok: true,
@@ -1309,22 +1363,23 @@ export function createBrowserAIEngine({
         text,
         truncated,
         usage,
-        model: loadedModel.label,
+        model: runModel.label,
       };
     } catch (error) {
       if (isUserCancellation(error, signal)) {
         return { ok: false, aborted: true, text, truncated, usage };
       }
-      const recentLogs = activeLogTracker ? activeLogTracker.getRecentLines(15) : lastDiagnostics;
-      const failureHint = activeLogTracker ? activeLogTracker.getFailureHint(logStartSeq) : "";
+      const recentLogs = runTracker ? runTracker.getRecentLines(15) : lastDiagnostics;
+      const failureHint = runTracker ? runTracker.getFailureHint(logStartSeq) : "";
       const workerDead =
         isFatalRuntimeError(error, recentLogs)
-        || Boolean(wllama?.proxy?.exited || wllama?.proxy?.failure)
-        || (typeof wllama?.isModelLoaded === "function" && !wllama.isModelLoaded());
+        || Boolean(runInst?.proxy?.exited || runInst?.proxy?.failure)
+        || (typeof runInst?.isModelLoaded === "function" && !runInst.isModelLoaded());
 
-      if (workerDead) {
-        await resetDeadInstance(recentLogs);
-      } else if (recentLogs.length) {
+      const stillActive = wllama === runInst && activeInstanceGen === runGen;
+      if (workerDead && stillActive) {
+        await resetDeadInstance(recentLogs, runInst);
+      } else if (stillActive && recentLogs.length) {
         lastDiagnostics = recentLogs;
       }
 
@@ -1339,7 +1394,8 @@ export function createBrowserAIEngine({
         : classified.code;
       err.fatal = Boolean(workerDead || classified.fatal);
       err.diagnostics = classified.diagnostics;
-      if (err.fatal) {
+      err.loadGen = runGen;
+      if (err.fatal && runGen === loadGen) {
         onFatalError?.(err);
       }
       throw err;

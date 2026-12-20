@@ -16,20 +16,23 @@ from .asm import assemble
 from .decoder import decode
 from .disasm import disassemble
 from .encoder import encode
-from .equivalence import verify_behavioral
-from .errors import EncodingError
+from .equivalence import SandboxConfig, verify_behavioral
+from .errors import EncodingError, SandboxAbort
 from .ir import NAME_ARG_OPS, OP
 from .peephole import optimize
 from .pyfront import compile_py
-from .vm_trace import TracedVM
+from .vm_trace import SafeTracedVM
 
 _SOURCE_KINDS = ("py", "spasm", "sp")
 VERIFY_MODES = ("behavioral", "exact")
 _STACK_NAME_OPS = frozenset({OP.CALL_BUILTIN_KW, OP.CALL_OBJ_KW, OP.MAKE_CLOSURE})
+_TRACE_MAX_SECONDS = 5.0
 
 
-def _format_error(exc: Exception) -> str:
+def _format_error(exc: BaseException) -> str:
     """Return a concise, path-free error summary instead of a raw Python traceback."""
+    if isinstance(exc, SandboxAbort):
+        return str(exc)
     msg = str(exc).strip()
     name = type(exc).__name__
     return f"{name}: {msg}" if msg else name
@@ -70,14 +73,21 @@ def trace_program(
     *,
     max_steps: int = 10_000,
 ) -> dict[str, Any]:
+    """Trace a SpaceLang program exclusively inside ``SafeTracedVM``."""
     try:
+        if max_steps < 0:
+            raise ValueError("max_steps must be non-negative")
         if is_sp:
             program = decode(source)
         elif is_asm:
             program = assemble(source)
         else:
             program = compile_py(source)
-        vm = TracedVM(program, max_steps=max_steps)
+        config = SandboxConfig(
+            max_steps=max(max_steps, 1),
+            max_seconds=_TRACE_MAX_SECONDS,
+        )
+        vm = SafeTracedVM(program, max_steps=max_steps, config=config)
         vm.run()
         return {
             "ok": True,
@@ -85,7 +95,7 @@ def trace_program(
             "truncated": vm.truncated,
             "error": None,
         }
-    except Exception as exc:
+    except (Exception, SandboxAbort) as exc:
         return {
             "ok": False,
             "trace": [],

@@ -1459,7 +1459,7 @@ def _create_asgi_app(
         parts = [part for part in norm.split("/") if part and part != "."]
         if any(part == ".." for part in parts):
             return PlainTextResponse("Forbidden", status_code=403)
-        if any(part.casefold() == "partials" for part in parts):
+        if any(part.casefold() in ("partials", "package.json") for part in parts):
             return PlainTextResponse("Not Found", status_code=404)
 
         static_root = Path(static_dir()).resolve()

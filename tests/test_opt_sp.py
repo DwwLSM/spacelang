@@ -1635,6 +1635,99 @@ def test_asgi_lazy_import_allows_core_without_starlette_uvicorn():
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+def test_pyodide_worker_runtime_enforces_sandbox_limits(capsys):
+    """Execute the Python runtime embedded in pyodide-worker.js directly under CPython."""
+    worker_src = (
+        Path(__file__).resolve().parents[1]
+        / "spacelang"
+        / "opt_sp"
+        / "static"
+        / "js"
+        / "pyodide-worker.js"
+    ).read_text(encoding="utf-8")
+    assert "class _WindowTracedVM(SafeTracedVM):" in worker_src
+    assert "SafeVM" in worker_src
+    assert "(TracedVM)" not in worker_src
+    assert "import TracedVM" not in worker_src
+    assert "VM(prog)" not in worker_src
+
+    match = re.search(r"py\.runPython\(`(.*?)`\);", worker_src, re.S)
+    assert match is not None
+    py_code = match.group(1)
+
+    ns: dict[str, object] = {}
+    orig_sys_path = list(sys.path)
+    try:
+        exec(compile(py_code, "pyodide-worker.js", "exec"), ns)
+
+        worker_run = ns["_sp_worker_run"]
+        worker_trace_open = ns["_sp_worker_trace_open"]
+        worker_trace_step = ns["_sp_worker_trace_step"]
+        worker_trace_close = ns["_sp_worker_trace_close"]
+        worker_trace = ns["_sp_worker_trace"]
+
+        try:
+            # 1. _sp_worker_run blocks unsafe imports, memory bombs, big ints, and enforces step caps.
+            r_os = json.loads(worker_run("import os\nprint(os.name)\n", "python", 1000))
+            assert r_os["ok"] is False
+            assert "unsafe_operation" in (r_os["error"] or "")
+            assert r_os["output"] == ""
+            assert capsys.readouterr().out == ""
+
+            r_seq = json.loads(worker_run("xs = [0] * 500000\n", "python", 1000))
+            assert r_seq["ok"] is False
+            assert "resource_limit" in (r_seq["error"] or "")
+
+            r_bits = json.loads(worker_run("n = 1 << 50000\n", "python", 1000))
+            assert r_bits["ok"] is False
+            assert "resource_limit" in (r_bits["error"] or "")
+
+            r_steps = json.loads(worker_run("while True:\n    x = 1\n", "python", 40))
+            assert r_steps["ok"] is False
+            assert "step_limit" in (r_steps["error"] or "")
+            assert r_steps["steps"] == 40
+
+            r_ok = json.loads(worker_run("import math\nprint(int(math.sqrt(36)))\n", "python", 1000))
+            assert r_ok["ok"] is True, r_ok
+            assert r_ok["output"] == "6\n"
+            assert r_ok["steps"] > 0
+
+            # 2. _sp_worker_trace_open & windowed replay enforce the same SandboxConfig limits.
+            t_os = json.loads(worker_trace_open("import os\nprint(os.name)\n", "python", 1000, 1234))
+            assert t_os["ok"] is False
+            assert "unsafe_operation" in (t_os["error"] or "")
+            assert t_os["output"] == ""
+
+            t_seq = json.loads(worker_trace_open("x = 1\nxs = [0] * 500000\n", "python", 1000, 1234))
+            assert t_seq["terminal_error"] is not None
+            assert "resource_limit" in t_seq["terminal_error"]
+
+            t_loop = json.loads(worker_trace_open("while True:\n    x = 1\n", "python", 25, 1234))
+            assert t_loop["ok"] is True
+            assert t_loop["truncated"] is True
+            assert t_loop["total_steps"] == 25
+
+            t_ok = json.loads(worker_trace_open("xs = [1, 2]\nxs.append(3)\nprint(xs)\n", "python", 1000, 1234))
+            assert t_ok["ok"] is True
+            assert t_ok["truncated"] is False
+            assert t_ok["output"] == "[1, 2, 3]\n"
+            assert t_ok["total_steps"] > 0
+            last_step = json.loads(worker_trace_step(t_ok["session_id"], t_ok["total_steps"] - 1))
+            assert last_step["ok"] is True
+            assert last_step["step"]["output"] == "[1, 2, 3]\n"
+            assert last_step["step"]["globals"]["xs"]["ref"] in last_step["step"]["heap"]
+
+            # 3. _sp_worker_trace delegates to sandboxed web_bridge.trace_program.
+            t_legacy = json.loads(worker_trace("import os\nprint(os.name)\n", "python", 1000))
+            assert t_legacy["ok"] is False
+            assert "unsafe_operation" in (t_legacy["error"] or "")
+        finally:
+            worker_trace_close()
+    finally:
+        sys.path[:] = orig_sys_path
+
+
+
 
 
 

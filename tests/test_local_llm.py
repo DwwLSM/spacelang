@@ -906,6 +906,7 @@ def test_provisioner_host_platform_detection_and_release_selection() -> None:
                     "name": "llama-b13433-bin-win-vulkan-x64.zip",
                     "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13433/llama-b13433-bin-win-vulkan-x64.zip",
                     "size": 2900,
+                    "digest": f"sha256:{'e' * 64}",
                 }
             ],
         },
@@ -1140,10 +1141,12 @@ def test_provisioner_resumable_download_redirect_auth_strip_and_integrity(tmp_pa
         assert not bad_sha_dest.with_name(bad_sha_dest.name + ".part").exists()
 
         bad_magic_dest = tmp_path / "bad_magic.gguf"
+        bad_magic_sha = hashlib.sha256(b"NOTG" + b"x" * 64).hexdigest()
         with pytest.raises(prov.ProvisionError) as mag_exc:
             prov.download_file_resumable(
                 f"http://127.0.0.1:{port}/bad-magic",
                 bad_magic_dest,
+                expected_sha256=bad_magic_sha,
                 require_gguf_magic=True,
                 min_free_buffer_bytes=0,
                 allow_loopback_http=True,
@@ -1155,6 +1158,7 @@ def test_provisioner_resumable_download_redirect_auth_strip_and_integrity(tmp_pa
             prov.download_file_resumable(
                 f"http://127.0.0.1:{port}/private",
                 tmp_path / "priv.gguf",
+                expected_sha256=payload_sha,
                 min_free_buffer_bytes=0,
                 allow_loopback_http=True,
             )
@@ -1173,6 +1177,7 @@ def test_provisioner_resumable_download_redirect_auth_strip_and_integrity(tmp_pa
             prov.download_file_resumable(
                 f"http://127.0.0.1:{port}/cdn-model",
                 cancel_dest,
+                expected_sha256=payload_sha,
                 cancel_event=cancel_ev,
                 progress_cb=_cancel_on_first_chunk,
                 min_free_buffer_bytes=0,
@@ -1180,6 +1185,276 @@ def test_provisioner_resumable_download_redirect_auth_strip_and_integrity(tmp_pa
             )
         assert not cancel_dest.exists()
         assert cancel_dest.with_name(cancel_dest.name + ".part").is_file()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_provisioner_supply_chain_traversal_fail_closed_and_verified_cache(tmp_path: Path) -> None:
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import io
+    import socketserver
+    from threading import Thread
+    import zipfile
+    from spacelang.opt_sp import local_llm_provisioner as prov
+
+    win_vk = prov.detect_host_platform(system_override="win32", machine_override="AMD64", has_vulkan_override=True)
+
+    # 1. Crafted release metadata with path-traversal asset_name is rejected before any file write/unlink.
+    sentinel_outside = tmp_path / "escape-bin-win-vulkan-x64.zip"
+    sentinel_outside.write_bytes(b"keep-me-intact")
+    crafted_release = {
+        "tag_name": "b13547",
+        "assets": [
+            {
+                "name": "llama-../../escape-bin-win-vulkan-x64.zip",
+                "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13547/x.zip",
+                "size": 123,
+                "digest": f"sha256:{'a' * 64}",
+            }
+        ],
+    }
+    with pytest.raises(prov.ProvisionError) as trav_exc:
+        prov._select_release_asset(crafted_release, win_vk)
+    assert trav_exc.value.code == "archive_error"
+    assert sentinel_outside.read_bytes() == b"keep-me-intact"
+
+    # Also reject traversal directly in _resolve_contained_path and HF model paths.
+    with pytest.raises(prov.ProvisionError) as cont_exc:
+        prov._resolve_contained_path(tmp_path / "downloads", "llama-../../escape.zip")
+    assert cont_exc.value.code == "archive_error"
+    with pytest.raises(prov.ProvisionError) as hf_trav_exc:
+        prov._select_gguf_from_tree(
+            [{"type": "file", "path": "../evil.gguf", "lfs": {"size": 100, "oid": "1" * 64}}],
+            repo="owner/repo",
+            preferred_filename=None,
+        )
+    assert hf_trav_exc.value.code == "archive_error"
+
+    # 2. Missing digest fails closed by default in release resolution and download_file_resumable.
+    no_digest_release = {
+        "tag_name": "b13547",
+        "assets": [
+            {
+                "name": "llama-b13547-bin-win-vulkan-x64.zip",
+                "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13547/llama-b13547-bin-win-vulkan-x64.zip",
+                "size": 100,
+            }
+        ],
+    }
+    with pytest.raises(prov.ProvisionError) as nod_exc:
+        prov._select_release_asset(no_digest_release, win_vk)
+    assert nod_exc.value.code == "integrity_error"
+    # Explicit opt-in still allows custom unsigned releases.
+    opt_in = prov._select_release_asset(no_digest_release, win_vk, require_sha256=False)
+    assert opt_in.sha256 is None
+
+    # Build a mock loopback GitHub + Hugging Face server to test full provision_local_ai end-to-end.
+    zip_buf = io.BytesIO()
+    bin_bytes = b"MZ-verified-llama-server-b13547"
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("llama-server.exe", bin_bytes)
+        zf.writestr("ggml.dll", b"MZ-ggml-lib")
+    zip_bytes = zip_buf.getvalue()
+    zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+
+    model_bytes = b"GGUF" + b"spacelang-4b-weights-payload" * 256
+    model_sha = hashlib.sha256(model_bytes).hexdigest()
+    hits = {"zip": 0, "model": 0}
+    mode = {"omit_bin_digest": False}
+
+    class _FastServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+        def server_bind(self) -> None:
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = self.server_address[0]
+            self.server_port = self.server_address[1]
+
+    class _ProvHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            del fmt, args
+
+        def do_GET(self) -> None:
+            port = self.server.server_port
+            if self.path.startswith("/repos/ggml-org/llama.cpp/releases"):
+                asset: dict[str, Any] = {
+                    "name": "llama-b13547-bin-win-vulkan-x64.zip",
+                    "browser_download_url": f"http://127.0.0.1:{port}/dl/llama-b13547-bin-win-vulkan-x64.zip",
+                    "size": len(zip_bytes),
+                }
+                if not mode["omit_bin_digest"]:
+                    asset["digest"] = f"sha256:{zip_sha}"
+                body = json.dumps([{"tag_name": "b13547", "draft": False, "assets": [asset]}]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/dl/llama-b13547-bin-win-vulkan-x64.zip":
+                hits["zip"] += 1
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(zip_bytes)))
+                # Even if the download endpoint sends a self-attested X-Linked-Etag,
+                # download_file_resumable must never trust it in place of metadata digest.
+                self.send_header("X-Linked-Etag", f'"{zip_sha}"')
+                self.end_headers()
+                self.wfile.write(zip_bytes)
+                return
+            if self.path.startswith("/api/models/dawenwenL/spacelang-qwen3.5-4b-gguf/tree/main"):
+                body = json.dumps(
+                    [
+                        {
+                            "type": "file",
+                            "path": "run03/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf",
+                            "lfs": {"size": len(model_bytes), "oid": model_sha},
+                        }
+                    ]
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/dawenwenL/spacelang-qwen3.5-4b-gguf/resolve/main/run03/SpaceLang-Qwen3.5-4B.Q4_K_M.gguf":
+                hits["model"] += 1
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(model_bytes)))
+                self.send_header("X-Linked-Etag", f'"{model_sha}"')
+                self.end_headers()
+                self.wfile.write(model_bytes)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = _FastServer(("127.0.0.1", 0), _ProvHandler)
+    port = srv.server_port
+    th = Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        cache_dir = tmp_path / "cache"
+        cfg_path = tmp_path / "local_ai.json"
+
+        # 3. Direct download without expected_sha256 fails closed even if X-Linked-Etag is present.
+        no_sha_dest = tmp_path / "unverified.zip"
+        with pytest.raises(prov.ProvisionError) as x_exc:
+            prov.download_file_resumable(
+                f"{base}/dl/llama-b13547-bin-win-vulkan-x64.zip",
+                no_sha_dest,
+                min_free_buffer_bytes=0,
+                allow_loopback_http=True,
+            )
+        assert x_exc.value.code == "integrity_error"
+        assert not no_sha_dest.exists()
+        assert hits["zip"] == 0
+
+        # 4. Provisioning against a release omitting digest fails closed and leaves no promoted binary.
+        mode["omit_bin_digest"] = True
+        with pytest.raises(prov.ProvisionError) as p_nod_exc:
+            prov.provision_local_ai(
+                cache_dir=cache_dir,
+                config_path=cfg_path,
+                host_platform=win_vk,
+                github_api_base=base,
+                hf_base_url=base,
+                min_free_buffer_bytes=0,
+                allow_loopback_http=True,
+                search_system_path=False,
+            )
+        assert p_nod_exc.value.code == "integrity_error"
+        assert not (cache_dir / "bin").exists()
+
+        # 5. Full verified provision succeeds and persists SHA-256 provenance to local_ai.json.
+        mode["omit_bin_digest"] = False
+        res1 = prov.provision_local_ai(
+            cache_dir=cache_dir,
+            config_path=cfg_path,
+            host_platform=win_vk,
+            github_api_base=base,
+            hf_base_url=base,
+            min_free_buffer_bytes=0,
+            allow_loopback_http=True,
+            search_system_path=False,
+        )
+        assert res1.binary_reused is False and res1.model_reused is False
+        assert hits == {"zip": 1, "model": 1}
+        saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved["provisioned_tag"] == "b13547"
+        assert saved["provisioned_binary_sha256"] == hashlib.sha256(bin_bytes).hexdigest()
+        assert saved["provisioned_archive_sha256"] == zip_sha
+        assert saved["provisioned_model_sha256"] == model_sha
+
+        # 6. Second run reuses both verified cached binary and verified cached GGUF without re-downloading.
+        res2 = prov.provision_local_ai(
+            cache_dir=cache_dir,
+            config_path=cfg_path,
+            host_platform=win_vk,
+            github_api_base=base,
+            hf_base_url=base,
+            min_free_buffer_bytes=0,
+            allow_loopback_http=True,
+            search_system_path=False,
+        )
+        assert res2.binary_reused is True and res2.model_reused is True
+        assert hits == {"zip": 1, "model": 1}
+
+        # 7. Tampering with cached binary (or cached GGUF keeping exact size & 'GGUF' magic) forces re-download.
+        res1.binary_path.write_bytes(b"MZ-TAMPERED-BINARY-PAYLOAD-0000")
+        tampered_model = bytearray(model_bytes)
+        tampered_model[-1] ^= 0xFF
+        res1.model_path.write_bytes(bytes(tampered_model))
+
+        res3 = prov.provision_local_ai(
+            existing_binary_path=res1.binary_path,
+            existing_model_path=res1.model_path,
+            cache_dir=cache_dir,
+            config_path=cfg_path,
+            host_platform=win_vk,
+            github_api_base=base,
+            hf_base_url=base,
+            min_free_buffer_bytes=0,
+            allow_loopback_http=True,
+            search_system_path=False,
+        )
+        assert res3.binary_reused is False and res3.model_reused is False
+        assert hits == {"zip": 2, "model": 2}
+        assert res3.binary_path.read_bytes() == bin_bytes
+        assert res3.model_path.read_bytes() == model_bytes
+
+        # 8. Cached binary older than MIN_QWEN35_LLAMA_BUILD (b5000) is never reused even if listed in config.
+        old_cache = tmp_path / "old_cache"
+        old_bin = old_cache / "bin" / "llama-cpp-b5000" / "llama-server.exe"
+        old_bin.parent.mkdir(parents=True)
+        old_bin.write_bytes(b"MZ-ancient")
+        assert prov.find_cached_llama_binary(old_cache, binary_name="llama-server.exe") is None
+        old_cfg = tmp_path / "old_local_ai.json"
+        prov.save_trusted_local_config(
+            model_path=res3.model_path,
+            binary_path=old_bin,
+            config_path=old_cfg,
+            extra_meta={
+                "provisioned_tag": "b5000",
+                "provisioned_binary_sha256": hashlib.sha256(b"MZ-ancient").hexdigest(),
+            },
+        )
+        res4 = prov.provision_local_ai(
+            existing_binary_path=old_bin,
+            cache_dir=old_cache,
+            config_path=old_cfg,
+            host_platform=win_vk,
+            github_api_base=base,
+            hf_base_url=base,
+            min_free_buffer_bytes=0,
+            allow_loopback_http=True,
+            search_system_path=False,
+        )
+        assert res4.binary_reused is False
+        assert res4.release_tag == "b13547"
+        assert hits["zip"] == 3
     finally:
         srv.shutdown()
         srv.server_close()
