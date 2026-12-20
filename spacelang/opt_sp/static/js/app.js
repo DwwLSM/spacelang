@@ -458,7 +458,7 @@ if (page === "editor") {
       } else if (example === "python") {
         applyExample("answer = 2 + 3\nprint(answer)", "python", "example.py");
       } else if (example === "fibonacci") {
-        const response = await fetch("/examples/fibonacci.sp");
+        const response = await fetch(new URL("../examples/fibonacci.sp", import.meta.url));
         if (!response.ok) {
           throw new Error(`Request failed (${response.status}).`);
         }

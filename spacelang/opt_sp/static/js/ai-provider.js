@@ -418,6 +418,8 @@ export function createAIProvider({
   });
   const listeners = new Set();
   let serverPollController = null;
+  let browserLoadGen = 0;
+  let activeBrowserGen = 0;
 
   const state = {
     staticMode: Boolean(staticMode),
@@ -447,24 +449,38 @@ export function createAIProvider({
     },
   };
 
-  function handleBrowserFatalCrash(error) {
-    if (state.activeMode === "browser" || !engine.isLoaded()) {
-      if (state.activeMode === "browser") state.activeMode = "none";
-      state.status = "error";
-      state.progress = null;
-      state.error = error?.message || String(error);
-      state.browserBackend = null;
-      state.diagnostics = Array.isArray(error?.diagnostics) && error.diagnostics.length
-        ? error.diagnostics.slice(-20)
-        : (typeof engine.getDiagnostics === "function" ? engine.getDiagnostics() : []);
-      emit();
+  function handleBrowserFatalCrash(error, expectedGen = null) {
+    const errGen = Number.isInteger(expectedGen)
+      ? expectedGen
+      : (Number.isInteger(error?.loadGen) ? error.loadGen : null);
+    if (errGen !== null && errGen !== browserLoadGen) {
+      return;
     }
+    if (state.activeMode !== "browser") {
+      return;
+    }
+    if (
+      (state.status === "downloading" || state.status === "loading")
+      && (errGen === null || errGen !== activeBrowserGen)
+    ) {
+      return;
+    }
+    activeBrowserGen = 0;
+    state.activeMode = "none";
+    state.status = "error";
+    state.progress = null;
+    state.error = error?.message || String(error);
+    state.browserBackend = null;
+    state.diagnostics = Array.isArray(error?.diagnostics) && error.diagnostics.length
+      ? error.diagnostics.slice(-20)
+      : (typeof engine.getDiagnostics === "function" ? engine.getDiagnostics() : []);
+    emit();
   }
 
   engine = browserEngine ?? createBrowserAIEngine({
     config: runtimeConfig.browserAi,
     fetchImpl,
-    onFatalError: handleBrowserFatalCrash,
+    onFatalError: (err) => handleBrowserFatalCrash(err, err?.loadGen ?? null),
   });
 
   function snapshot() {
@@ -521,7 +537,10 @@ export function createAIProvider({
       hasControlToken: Boolean(!staticMode && getControlTokenFn()),
     };
     const localAi = info?.local_ai ?? null;
-    if (info && !engine.isLoaded() && state.activeMode !== "custom") {
+    const browserActiveOrLoading =
+      state.activeMode === "browser"
+      && (state.status === "downloading" || state.status === "loading" || state.status === "ready");
+    if (info && !engine.isLoaded() && !browserActiveOrLoading && state.activeMode !== "custom") {
       if (info.key_present || localAi?.state === "ready") {
         state.activeMode = "server";
         state.status = "ready";
@@ -604,6 +623,8 @@ export function createAIProvider({
     hfFile = state.prefs.hfFile,
     allowCpuFallback = false,
   } = {}) {
+    const loadGen = ++browserLoadGen;
+    activeBrowserGen = 0;
     abortServerPoll();
     updatePrefs({ preferredMode: "browser", hfRepo, hfFile });
     state.activeMode = "browser";
@@ -625,6 +646,7 @@ export function createAIProvider({
         override: { hfRepo, hfFile },
         allowCpuFallback,
         onProgress: (p) => {
+          if (loadGen !== browserLoadGen) return;
           state.status = p.phase === "downloading" ? "downloading" : "loading";
           const dlMb = (Number(p.bytesDownloaded) || 0) / (1024 * 1024);
           const totMb = (Number(p.totalBytes) || 0) / (1024 * 1024);
@@ -642,6 +664,10 @@ export function createAIProvider({
           emit();
         },
       });
+      if (loadGen !== browserLoadGen) {
+        return { ok: false, error: "cancelled", message: "Cancelled." };
+      }
+      activeBrowserGen = loadGen;
       state.activeMode = "browser";
       state.status = "ready";
       state.error = null;
@@ -658,6 +684,10 @@ export function createAIProvider({
       emit();
       return { ok: true, model: res.model, webgpu: res.webgpu, backend: state.browserBackend };
     } catch (error) {
+      if (loadGen !== browserLoadGen) {
+        return { ok: false, error: "cancelled", message: "Cancelled." };
+      }
+      activeBrowserGen = 0;
       const cancelled = error?.name === "AbortError" || error?.code === "cancelled";
       state.activeMode = "none";
       state.status = cancelled ? "idle" : "error";
@@ -680,18 +710,25 @@ export function createAIProvider({
   }
 
   function cancelBrowserLoad() {
+    browserLoadGen += 1;
+    activeBrowserGen = 0;
     engine.cancelLoad();
     if (state.activeMode === "browser" && (state.status === "downloading" || state.status === "loading")) {
       state.activeMode = "none";
       state.status = "idle";
       state.progress = null;
+      state.browserBackend = null;
+      state.diagnostics = [];
       state.error = null;
       emit();
     }
   }
 
   async function unloadBrowserAI() {
+    const unloadGen = ++browserLoadGen;
+    activeBrowserGen = 0;
     await engine.unload();
+    if (unloadGen !== browserLoadGen) return;
     state.browserBackend = null;
     state.diagnostics = [];
     if (state.activeMode === "browser") {
@@ -718,8 +755,16 @@ export function createAIProvider({
         message: "Server AI requires running the local OPT_SP server (`spacelang-opt-sp`).",
       };
     }
-    if (engine.isLoaded()) {
+    if (engine.isLoaded() || state.activeMode === "browser") {
+      browserLoadGen += 1;
+      activeBrowserGen = 0;
       await engine.unload();
+      if (state.activeMode === "browser") {
+        state.activeMode = "none";
+        state.status = "idle";
+        state.progress = null;
+        state.browserBackend = null;
+      }
     }
     updatePrefs({ preferredMode: "server" });
     abortServerPoll();
@@ -837,7 +882,12 @@ export function createAIProvider({
   async function connectCustomEndpoint({ baseUrl, model, apiKey = "" } = {}) {
     const cleanUrl = normaliseOpenAIBaseUrl(baseUrl);
     const cleanModel = String(model || "").trim() || "SpaceLang-Qwen3.5-4B";
-    if (engine.isLoaded()) await engine.unload();
+    if (engine.isLoaded() || state.activeMode === "browser") {
+      browserLoadGen += 1;
+      activeBrowserGen = 0;
+      await engine.unload();
+    }
+    state.browserBackend = null;
     updatePrefs({
       preferredMode: "custom",
       customBaseUrl: cleanUrl,
@@ -917,6 +967,7 @@ export function createAIProvider({
       maxDocChars: execMode === "browser" ? browserDocChars : 4500,
     });
 
+    const callBrowserGen = execMode === "browser" ? browserLoadGen : null;
     let gen;
     try {
       gen = execMode === "browser"
@@ -942,7 +993,7 @@ export function createAIProvider({
         });
     } catch (error) {
       if (execMode === "browser" && (error?.fatal || !engine.isLoaded())) {
-        handleBrowserFatalCrash(error);
+        handleBrowserFatalCrash(error, callBrowserGen);
       }
       throw error;
     }
@@ -1067,6 +1118,7 @@ export function createAIProvider({
       const loadedCtx = execMode === "browser"
         ? (Number(engine.getLoadedModel?.()?.ctxSize) || runtimeConfig.browserAi?.ctxSize || 4096)
         : 4096;
+      const callBrowserGen = execMode === "browser" ? browserLoadGen : null;
       let gen;
       try {
         gen = execMode === "browser"
@@ -1093,7 +1145,7 @@ export function createAIProvider({
           return { ok: false, error: "cancelled" };
         }
         if (execMode === "browser" && (error?.fatal || !engine.isLoaded())) {
-          handleBrowserFatalCrash(error);
+          handleBrowserFatalCrash(error, callBrowserGen);
         }
         return {
           ok: false,
@@ -1194,6 +1246,8 @@ export function createAIProvider({
     streamChat,
     refinePy,
     dispose: () => {
+      browserLoadGen += 1;
+      activeBrowserGen = 0;
       abortServerPoll();
       engine.cancelLoad();
     },

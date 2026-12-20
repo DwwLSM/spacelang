@@ -22,6 +22,18 @@ const SEND_HISTORY = 12;
 const FENCE = /```([^\n]*)\n?([\s\S]*?)```/g;
 const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g;
 const SAFE_HREF = /^(?:(?:\.\/|\/)(?:docs|editor|studio|visualizer|visualize|tutorial)(?:\.html)?(?:[?#][^\s)]*)?|https?:\/\/[^\s)]+)$/i;
+const INTERNAL_HREF = /^(?:\.\/|\/)(docs|editor|studio|visualizer|visualize|tutorial)(?:\.html)?([?#][^\s)]*)?$/i;
+
+export function normalizeChatLinkHref(href, doc = globalThis.document) {
+  const raw = String(href || "").trim();
+  if (!SAFE_HREF.test(raw)) return null;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const match = raw.match(INTERNAL_HREF);
+  if (!match) return null;
+  const route = match[1].toLowerCase();
+  const suffix = match[2] || "";
+  return `${pageHref(route, doc)}${suffix}`;
+}
 
 function appendInline(target, text) {
   if (!text) return;
@@ -43,11 +55,12 @@ function appendInline(target, text) {
       const sep = token.indexOf("](");
       const label = token.slice(1, sep);
       const href = token.slice(sep + 2, -1);
-      if (SAFE_HREF.test(href)) {
+      const normalizedHref = normalizeChatLinkHref(href);
+      if (normalizedHref) {
         const link = document.createElement("a");
-        link.href = href;
+        link.href = normalizedHref;
         link.textContent = label;
-        if (/^https?:\/\//i.test(href)) {
+        if (/^https?:\/\//i.test(normalizedHref)) {
           link.target = "_blank";
           link.rel = "noopener noreferrer";
         }

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   buildLoadProfiles,
   createBrowserAIEngine,
@@ -9,6 +10,7 @@ import {
   selectGgufFromTree,
 } from "../../../spacelang/opt_sp/static/js/browser-ai-engine.js";
 import { createAIProvider } from "../../../spacelang/opt_sp/static/js/ai-provider.js";
+import { normalizeChatLinkHref } from "../../../spacelang/opt_sp/static/js/chat-panel.js";
 
 function makeMemoryStorage() {
   const map = new Map();
@@ -625,4 +627,297 @@ test("silent CPU fallback inside wllama sets isWebGPU() to false and reports cpu
   assert.equal(engine.isWebGPU(), false);
   assert.equal(res.backend.backend, "cpu");
   assert.equal(res.backend.silentCpuFallback, true);
+});
+
+test("normalizeChatLinkHref rewrites allowlisted routes for static subpaths and app.js avoids root-relative fibonacci fetch", () => {
+  const makeDoc = (mode) => ({
+    querySelector: (sel) => (sel === 'meta[name="opt-sp-runtime"]' ? { content: mode } : null),
+  });
+  const staticDoc = makeDoc("static");
+  const serverDoc = makeDoc("server");
+
+  assert.equal(normalizeChatLinkHref("/editor", staticDoc), "./editor.html");
+  assert.equal(normalizeChatLinkHref("/studio?tab=1", staticDoc), "./studio.html?tab=1");
+  assert.equal(normalizeChatLinkHref("/visualizer#step-4", staticDoc), "./visualize.html#step-4");
+  assert.equal(normalizeChatLinkHref("/docs#core-ir", staticDoc), "./docs.html#core-ir");
+  assert.equal(normalizeChatLinkHref("/tutorial", staticDoc), "./tutorial.html");
+  assert.equal(normalizeChatLinkHref("./docs.html#intro", staticDoc), "./docs.html#intro");
+
+  assert.equal(normalizeChatLinkHref("/studio#top", serverDoc), "/studio#top");
+  assert.equal(normalizeChatLinkHref("/visualizer", serverDoc), "/visualizer");
+  assert.equal(normalizeChatLinkHref("https://example.com/docs", staticDoc), "https://example.com/docs");
+  assert.equal(normalizeChatLinkHref("javascript:alert(1)", staticDoc), null);
+  assert.equal(normalizeChatLinkHref("/api/llm-status", staticDoc), null);
+
+  const appSource = readFileSync(
+    new URL("../../../spacelang/opt_sp/static/js/app.js", import.meta.url),
+    "utf-8",
+  );
+  assert.doesNotMatch(appSource, /fetch\(\s*["']\/examples\/fibonacci\.sp["']\s*\)/);
+  assert.match(appSource, /new URL\(\s*["']\.\.\/examples\/fibonacci\.sp["']\s*,\s*import\.meta\.url\s*\)/);
+});
+
+test("probeReadiness mid-download does not clobber activeMode='browser' or download progress", async () => {
+  let resolveLoad;
+  let loaded = false;
+  const fakeEngine = {
+    async probe() {
+      return {
+        webgpu: { supported: true, tier: "webgpu", detail: "WebGPU ready." },
+        resolved: { filename: "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", sizeBytes: 2_600_000_000 },
+        cache: { cached: false, sizeBytes: 0 },
+        estimatedBytes: 2_600_000_000,
+      };
+    },
+    async load({ onProgress }) {
+      onProgress({
+        phase: "downloading",
+        percent: 42,
+        bytesDownloaded: 1_092_000_000,
+        totalBytes: 2_600_000_000,
+        speedMbps: 30,
+        detail: "Fetching SpaceLang-Qwen3.5-4B.Q4_K_M.gguf…",
+      });
+      return await new Promise((resolve) => { resolveLoad = resolve; });
+    },
+    cancelLoad() {},
+    async unload() { loaded = false; },
+    isLoaded: () => loaded,
+    getBackendSummary: () => ({ backend: "webgpu", summary: "WebGPU · 33/33 GPU layers" }),
+    getDiagnostics: () => [],
+  };
+
+  const provider = createAIProvider({
+    staticMode: false,
+    browserEngine: fakeEngine,
+    fetchServerStatus: async () => ({
+      key_present: true,
+      model: "remote-model",
+      local_ai: { state: "ready", configured: true, model_name: "Local 4B" },
+    }),
+    localStorageImpl: makeMemoryStorage(),
+    sessionStorageImpl: makeMemoryStorage(),
+  });
+
+  const loadPromise = provider.loadBrowserAI();
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "downloading");
+  assert.equal(provider.getState().progress?.percent, 42);
+
+  await provider.probeReadiness();
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "downloading");
+  assert.equal(provider.getState().progress?.percent, 42);
+  assert.equal(provider.getState().readiness.server.reachable, true);
+
+  loaded = true;
+  resolveLoad({
+    ok: true,
+    model: { label: "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", sizeBytes: 2_600_000_000 },
+    webgpu: true,
+    backend: { backend: "webgpu", summary: "WebGPU · 33/33 GPU layers" },
+    diagnostics: ["[debug] offloaded 33/33 layers to GPU"],
+  });
+  const res = await loadPromise;
+  assert.equal(res.ok, true);
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "ready");
+});
+
+test("rapid loadBrowserAI -> cancelBrowserLoad -> loadBrowserAI ignores stale rejections and late fatal callbacks", async () => {
+  const attempts = [];
+  let loaded = false;
+  let capturedFatal = null;
+
+  const controlledEngine = {
+    async probe() {
+      return {
+        webgpu: { supported: true, tier: "webgpu", detail: "WebGPU ready." },
+        resolved: { filename: "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", sizeBytes: 2_600_000_000 },
+        cache: { cached: false, sizeBytes: 0 },
+        estimatedBytes: 2_600_000_000,
+      };
+    },
+    load({ onProgress }) {
+      const idx = attempts.length + 1;
+      return new Promise((resolve, reject) => {
+        attempts.push({ idx, resolve, reject, onProgress });
+        onProgress({
+          phase: "downloading",
+          percent: idx * 10,
+          bytesDownloaded: idx * 100_000_000,
+          totalBytes: 2_600_000_000,
+          speedMbps: 15,
+          detail: `Attempt ${idx} downloading…`,
+        });
+      });
+    },
+    cancelLoad() {},
+    async unload() { loaded = false; },
+    isLoaded: () => loaded,
+    getBackendSummary: () => ({ backend: "webgpu", summary: "WebGPU · attempt 2" }),
+    getDiagnostics: () => ["[debug] attempt 2 ok"],
+  };
+
+  const provider = createAIProvider({
+    staticMode: true,
+    browserEngine: controlledEngine,
+    localStorageImpl: makeMemoryStorage(),
+    sessionStorageImpl: makeMemoryStorage(),
+  });
+
+  const p1 = provider.loadBrowserAI();
+  assert.equal(attempts.length, 1);
+  provider.cancelBrowserLoad();
+  assert.equal(provider.getState().status, "idle");
+
+  const p2 = provider.loadBrowserAI();
+  assert.equal(attempts.length, 2);
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "downloading");
+  assert.equal(provider.getState().progress?.percent, 20);
+
+  // Stale progress and late rejection from attempt #1 must NOT clobber attempt #2.
+  attempts[0].onProgress({ phase: "downloading", percent: 99, detail: "stale" });
+  assert.equal(provider.getState().progress?.percent, 20);
+
+  const staleErr = new Error("late abort/crash from attempt 1");
+  staleErr.code = "browser_ai_crashed";
+  staleErr.fatal = true;
+  staleErr.loadGen = 1;
+  attempts[0].reject(staleErr);
+  const r1 = await p1;
+  assert.equal(r1.ok, false);
+  assert.equal(r1.error, "cancelled");
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "downloading");
+  assert.equal(provider.getState().progress?.percent, 20);
+  assert.equal(provider.getState().error, null);
+
+  // Complete attempt #2 and verify state is intact.
+  loaded = true;
+  attempts[1].resolve({
+    ok: true,
+    model: { label: "SpaceLang-Qwen3.5-4B.Q4_K_M.gguf", sizeBytes: 2_600_000_000 },
+    webgpu: true,
+    backend: { backend: "webgpu", summary: "WebGPU · attempt 2" },
+    diagnostics: ["[debug] attempt 2 ok"],
+  });
+  const r2 = await p2;
+  assert.equal(r2.ok, true);
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "ready");
+  assert.equal(provider.getState().browserBackend?.summary, "WebGPU · attempt 2");
+  assert.deepEqual(provider.getState().diagnostics, ["[debug] attempt 2 ok"]);
+
+  // Also test the real engine's onFatalError guard when a superseded attempt crashes late.
+  const realEngine = createBrowserAIEngine({
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+      gpu: {
+        requestAdapter: async () => ({
+          info: { description: "GPU" },
+          features: new Set(["shader-f16"]),
+          limits: { maxBufferSize: 2 * 1024 * 1024 * 1024, maxStorageBufferBindingSize: 1024 * 1024 * 1024 },
+        }),
+      },
+    },
+    env: { WebAssembly: { Suspending: () => {} } },
+    importWllama: async () => ({
+      Wllama: class {
+        constructor(_p, cfg) { this.cfg = cfg; }
+        isSupportWebGPU() { return true; }
+        async loadModelFromUrl() {
+          this.cfg.logger.debug("load_tensors: offloaded 33/33 layers to GPU");
+        }
+        async createChatCompletion() {
+          return await new Promise((_res, rej) => {
+            setTimeout(() => {
+              const e = new Error("(ABORT) stale worker crash");
+              e.name = "RuntimeError";
+              rej(e);
+            }, 25);
+          });
+        }
+        async exit() {}
+      },
+    }),
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+    onFatalError: (err) => { capturedFatal = err; },
+  });
+
+  await realEngine.load();
+  const chatP = realEngine.chatStream({ messages: [{ role: "user", content: "hi" }] }).catch((e) => e);
+  // Immediately start a newer load before the old chatStream fails.
+  await realEngine.load();
+  await chatP;
+  // Stale crash from gen 1 must NOT trigger onFatalError or wipe gen 2's live engine.
+  assert.equal(capturedFatal, null);
+  assert.equal(realEngine.isLoaded(), true);
+});
+
+test("concurrent browser-ai-engine load() calls exit stale workers and leave only the latest attempt loaded", async () => {
+  let adapterCall = 0;
+  let resolveAdapter1;
+  const instances = [];
+
+  class OverlapWllama {
+    constructor(_paths, cfg) {
+      this.id = instances.length + 1;
+      this.cfg = cfg;
+      this.exited = false;
+      this.loadedUrl = null;
+      instances.push(this);
+    }
+    isSupportWebGPU() { return true; }
+    async loadModelFromUrl(url) {
+      this.loadedUrl = url;
+      this.cfg.logger.debug(`load_tensors: offloaded 33/33 layers to GPU`);
+      if (this.id === 1) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+    }
+    async exit() {
+      this.exited = true;
+    }
+  }
+
+  const engine = createBrowserAIEngine({
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+      gpu: {
+        requestAdapter: async () => {
+          adapterCall += 1;
+          const adapter = {
+            info: { description: `GPU-${adapterCall}` },
+            features: new Set(["shader-f16"]),
+            limits: { maxBufferSize: 2 * 1024 * 1024 * 1024, maxStorageBufferBindingSize: 1024 * 1024 * 1024 },
+          };
+          if (adapterCall === 1) {
+            return await new Promise((resolve) => { resolveAdapter1 = () => resolve(adapter); });
+          }
+          return adapter;
+        },
+      },
+    },
+    env: { WebAssembly: { Suspending: () => {} } },
+    importWllama: async () => ({ Wllama: OverlapWllama }),
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+  });
+
+  // Start load #1 (paused inside probeWebGPU), then immediately start load #2.
+  const firstPromise = engine.load({ override: { hfFile: "first.gguf" } });
+  const secondPromise = engine.load({ override: { hfFile: "second.gguf" } });
+
+  const secondRes = await secondPromise;
+  assert.equal(secondRes.ok, true);
+  assert.equal(secondRes.model.filename, "second.gguf");
+
+  // Unblock load #1's stale probeWebGPU — it must cancel without touching load #2.
+  resolveAdapter1();
+  await assert.rejects(() => firstPromise, (err) => err.code === "cancelled" && err.name === "AbortError");
+  assert.equal(engine.isLoaded(), true);
+  assert.equal(engine.getLoadedModel()?.filename, "second.gguf");
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].exited, false);
 });
