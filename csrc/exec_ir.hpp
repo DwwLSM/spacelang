@@ -101,6 +101,18 @@ enum ExecOp : std::uint8_t {
     EXEC_BITAND,
     EXEC_BITOR,
     EXEC_BITXOR,
+    EXEC_IADD,
+    EXEC_ISUB,
+    EXEC_IMUL,
+    EXEC_ITRUEDIV,
+    EXEC_IFLOORDIV,
+    EXEC_IMOD,
+    EXEC_IPOW,
+    EXEC_ILSHIFT,
+    EXEC_IRSHIFT,
+    EXEC_IAND,
+    EXEC_IOR,
+    EXEC_IXOR,
     EXEC_OP_BAD,
     EXEC_UNARY_INVERT,
 
@@ -194,6 +206,18 @@ inline ExecOp binop_to_exec_op(std::int64_t op_id) noexcept {
         case 20: return EXEC_BITAND;
         case 21: return EXEC_BITOR;
         case 22: return EXEC_BITXOR;
+        case 23: return EXEC_IADD;
+        case 24: return EXEC_ISUB;
+        case 25: return EXEC_IMUL;
+        case 26: return EXEC_ITRUEDIV;
+        case 27: return EXEC_IFLOORDIV;
+        case 28: return EXEC_IMOD;
+        case 29: return EXEC_IPOW;
+        case 30: return EXEC_ILSHIFT;
+        case 31: return EXEC_IRSHIFT;
+        case 32: return EXEC_IAND;
+        case 33: return EXEC_IOR;
+        case 34: return EXEC_IXOR;
         default: return EXEC_OP_BAD;
     }
 }

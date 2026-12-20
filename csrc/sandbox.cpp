@@ -1246,7 +1246,7 @@ void check_sandbox_binary_op(
     std::size_t max_seq_len,
     std::uint64_t max_int_bits
 ) {
-    if (op == 17) {
+    if (op == 17 || op == 29) {
         if (is_unit_int(left)) {
             return;
         }
@@ -1270,7 +1270,7 @@ void check_sandbox_binary_op(
         }
         return;
     }
-    if (op == 3) {
+    if (op == 3 || op == 25) {
         Py_ssize_t seq_len = 0;
         std::uint64_t repeat = 0;
         bool overflowed_pos = false;
@@ -1299,7 +1299,20 @@ void check_sandbox_binary_op(
         }
         return;
     }
-    if (op == 1) {
+    if (op == 1 || op == 23) {
+        if (op == 23 && left.tag == Value::Tag::PYOBJ && PyList_Check(left.data.obj)
+            && right.tag == Value::Tag::PYOBJ) {
+            Py_ssize_t left_len = 0;
+            Py_ssize_t right_len = 0;
+            if (try_sized_len(left.data.obj, left_len, "sequence concatenation")
+                && try_sized_len(right.data.obj, right_len, "sequence concatenation")) {
+                if (static_cast<std::size_t>(left_len) > max_seq_len
+                    || static_cast<std::size_t>(right_len) > max_seq_len - static_cast<std::size_t>(left_len)) {
+                    throw SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit");
+                }
+            }
+            return;
+        }
         Py_ssize_t left_len = 0;
         Py_ssize_t right_len = 0;
         if (sequence_length(left, left_len) && sequence_length(right, right_len)) {
@@ -1309,7 +1322,7 @@ void check_sandbox_binary_op(
         }
         return;
     }
-    if (op == 5) {
+    if (op == 5 || op == 28) {
         if (left.tag == Value::Tag::PYOBJ
             && (PyUnicode_Check(left.data.obj) || PyBytes_Check(left.data.obj)
                 || PyByteArray_Check(left.data.obj))) {
@@ -1317,7 +1330,101 @@ void check_sandbox_binary_op(
         }
         return;
     }
-    if (op == 18) {
+    if (op == 21 || op == 33) {
+        if (left.tag == Value::Tag::PYOBJ && right.tag == Value::Tag::PYOBJ) {
+            PyObject* lo = left.data.obj;
+            PyObject* ro = right.data.obj;
+            if (PyDict_Check(lo) && PyDict_Check(ro)) {
+                const auto lsz = static_cast<std::size_t>(PyDict_Size(lo));
+                const auto rsz = static_cast<std::size_t>(PyDict_Size(ro));
+                if (rsz > max_seq_len || lsz > max_seq_len) {
+                    throw SandboxAbort("resource_limit", "dict size exceeds sandbox limit");
+                }
+                if (lsz + rsz > max_seq_len) {
+                    std::size_t new_keys = 0;
+                    Py_ssize_t pos = 0;
+                    PyObject* key = nullptr;
+                    PyObject* val = nullptr;
+                    while (PyDict_Next(ro, &pos, &key, &val)) {
+                        const int present = PyDict_Contains(lo, key);
+                        if (present < 0) {
+                            throw pybind11::error_already_set();
+                        }
+                        if (present == 0 && lsz + ++new_keys > max_seq_len) {
+                            throw SandboxAbort("resource_limit", "dict size exceeds sandbox limit");
+                        }
+                    }
+                }
+            } else if (PyAnySet_Check(lo) && PyAnySet_Check(ro)) {
+                const auto lsz = static_cast<std::size_t>(PySet_Size(lo));
+                const auto rsz = static_cast<std::size_t>(PySet_Size(ro));
+                if (rsz > max_seq_len || lsz > max_seq_len) {
+                    throw SandboxAbort("resource_limit", "set size exceeds sandbox limit");
+                }
+                if (lsz + rsz > max_seq_len) {
+                    auto it = pybind11::reinterpret_steal<pybind11::object>(PyObject_GetIter(ro));
+                    if (!it) {
+                        throw pybind11::error_already_set();
+                    }
+                    std::size_t new_items = 0;
+                    while (PyObject* item_raw = PyIter_Next(it.ptr())) {
+                        auto item = pybind11::reinterpret_steal<pybind11::object>(item_raw);
+                        const int present = PySet_Contains(lo, item.ptr());
+                        if (present < 0) {
+                            throw pybind11::error_already_set();
+                        }
+                        if (present == 0 && lsz + ++new_items > max_seq_len) {
+                            throw SandboxAbort("resource_limit", "set size exceeds sandbox limit");
+                        }
+                    }
+                    if (PyErr_Occurred()) {
+                        throw pybind11::error_already_set();
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (op == 22 || op == 34) {
+        if (left.tag == Value::Tag::PYOBJ && right.tag == Value::Tag::PYOBJ
+            && PyAnySet_Check(left.data.obj) && PyAnySet_Check(right.data.obj)) {
+            PyObject* lo = left.data.obj;
+            PyObject* ro = right.data.obj;
+            const auto lsz = static_cast<std::size_t>(PySet_Size(lo));
+            const auto rsz = static_cast<std::size_t>(PySet_Size(ro));
+            if (rsz > max_seq_len || lsz > max_seq_len) {
+                throw SandboxAbort("resource_limit", "set size exceeds sandbox limit");
+            }
+            if (lsz + rsz > max_seq_len) {
+                auto it = pybind11::reinterpret_steal<pybind11::object>(PyObject_GetIter(ro));
+                if (!it) {
+                    throw pybind11::error_already_set();
+                }
+                std::size_t added = 0;
+                std::size_t removed = 0;
+                while (PyObject* item_raw = PyIter_Next(it.ptr())) {
+                    auto item = pybind11::reinterpret_steal<pybind11::object>(item_raw);
+                    const int present = PySet_Contains(lo, item.ptr());
+                    if (present < 0) {
+                        throw pybind11::error_already_set();
+                    }
+                    if (present == 0) {
+                        ++added;
+                    } else {
+                        ++removed;
+                    }
+                }
+                if (PyErr_Occurred()) {
+                    throw pybind11::error_already_set();
+                }
+                if (lsz - removed + added > max_seq_len) {
+                    throw SandboxAbort("resource_limit", "set size exceeds sandbox limit");
+                }
+            }
+        }
+        return;
+    }
+    if (op == 18 || op == 30) {
         std::uint64_t left_bits = 0;
         std::uint64_t shift = 0;
         bool overflowed_pos = false;

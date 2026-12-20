@@ -455,7 +455,7 @@ this single Core IR by `spacelang/compat_v0.py`.
 | 3 | `STORE_LOCAL` | `slot` | Pop and store a local variable (updating cell if cellified). |
 | 4 | `LOAD_GLOBAL` | `name_id` | Push a global value. |
 | 5 | `STORE_GLOBAL` | `name_id` | Pop and store a global value. |
-| 6 | `OP` | `operation_id` | Apply a binary operation (`BinOp`, `1..22`) to the top two values. |
+| 6 | `OP` | `operation_id` | Apply a binary operation (`BinOp`, `1..34`) to the top two values. |
 | 7 | `CALL_USER` | `func_id, nargs` | Call a 0-based user function defined by `DEF` with positional arguments. |
 | 8 | `CALL_BUILTIN` | `builtin_id, nargs` | Call a builtin (`BuiltinID`, `0..30`) with positional arguments. |
 | 9 | `CALL_METHOD` | `name_id, nargs` | Call a named method on a receiver. |
@@ -535,8 +535,20 @@ The left operand is popped before the right operand is applied as shown.
 | 18 | Bitwise left shift (`left << right`) |
 | 19 | Bitwise right shift (`left >> right`) |
 | 20 | Bitwise AND / set intersection (`left & right`) |
-| 21 | Bitwise OR / set union (`left \| right`) |
+| 21 | Bitwise OR / dict or set union (`left \| right`) |
 | 22 | Bitwise XOR / set symmetric difference (`left ^ right`) |
+| 23 | In-place addition / list extend (`left += right`) |
+| 24 | In-place subtraction / set difference (`left -= right`) |
+| 25 | In-place multiplication / list repeat (`left *= right`) |
+| 26 | In-place true division (`left /= right`) |
+| 27 | In-place floor division (`left //= right`) |
+| 28 | In-place modulo (`left %= right`) |
+| 29 | In-place exponentiation (`left **= right`) |
+| 30 | In-place bitwise left shift (`left <<= right`) |
+| 31 | In-place bitwise right shift (`left >>= right`) |
+| 32 | In-place bitwise AND / set intersection (`left &= right`) |
+| 33 | In-place bitwise OR / dict or set union (`left \|= right`) |
+| 34 | In-place bitwise XOR / set symmetric difference (`left ^= right`) |
 
 ### Stack operation IDs
 

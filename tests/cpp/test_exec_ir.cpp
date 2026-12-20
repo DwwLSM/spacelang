@@ -10,7 +10,7 @@ namespace {
 
 using namespace spacelang;
 
-TEST(ExecIrTest, BinopToExecOpCoversAll22Operators) {
+TEST(ExecIrTest, BinopToExecOpCoversAll34Operators) {
     EXPECT_EQ(binop_to_exec_op(1), EXEC_ADD);
     EXPECT_EQ(binop_to_exec_op(2), EXEC_SUB);
     EXPECT_EQ(binop_to_exec_op(3), EXEC_MUL);
@@ -33,13 +33,25 @@ TEST(ExecIrTest, BinopToExecOpCoversAll22Operators) {
     EXPECT_EQ(binop_to_exec_op(20), EXEC_BITAND);
     EXPECT_EQ(binop_to_exec_op(21), EXEC_BITOR);
     EXPECT_EQ(binop_to_exec_op(22), EXEC_BITXOR);
+    EXPECT_EQ(binop_to_exec_op(23), EXEC_IADD);
+    EXPECT_EQ(binop_to_exec_op(24), EXEC_ISUB);
+    EXPECT_EQ(binop_to_exec_op(25), EXEC_IMUL);
+    EXPECT_EQ(binop_to_exec_op(26), EXEC_ITRUEDIV);
+    EXPECT_EQ(binop_to_exec_op(27), EXEC_IFLOORDIV);
+    EXPECT_EQ(binop_to_exec_op(28), EXEC_IMOD);
+    EXPECT_EQ(binop_to_exec_op(29), EXEC_IPOW);
+    EXPECT_EQ(binop_to_exec_op(30), EXEC_ILSHIFT);
+    EXPECT_EQ(binop_to_exec_op(31), EXEC_IRSHIFT);
+    EXPECT_EQ(binop_to_exec_op(32), EXEC_IAND);
+    EXPECT_EQ(binop_to_exec_op(33), EXEC_IOR);
+    EXPECT_EQ(binop_to_exec_op(34), EXEC_IXOR);
 }
 
 TEST(ExecIrTest, BinopToExecOpInvalidIdsFallBackToBadOp) {
     EXPECT_EQ(binop_to_exec_op(-100), EXEC_OP_BAD);
     EXPECT_EQ(binop_to_exec_op(-1), EXEC_OP_BAD);
     EXPECT_EQ(binop_to_exec_op(0), EXEC_OP_BAD);
-    EXPECT_EQ(binop_to_exec_op(23), EXEC_OP_BAD);
+    EXPECT_EQ(binop_to_exec_op(35), EXEC_OP_BAD);
     EXPECT_EQ(binop_to_exec_op(999999), EXEC_OP_BAD);
 }
 
