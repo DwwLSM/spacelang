@@ -210,6 +210,71 @@ for i in hints.unroll(4):
 print(acc)
 """,
     ),
+    (
+        "inplace_augassign_aliasing",
+        """
+a = [1, 2]
+b = a
+a += [3]
+a += (4,)
+a += range(5, 7)
+print(a, b, a is b)
+
+c = [1, 2]
+d = c
+c *= 3
+print(c, d, c is d)
+
+e = [7, 8]
+f = e
+e *= 0
+print(e, f, e is f)
+
+sa = [1, 2]
+sb = sa
+sa += sa
+print(sa, sa is sb)
+
+dm = {"x": 1}
+dm_alias = dm
+dm |= {"y": 2}
+print(dm["x"], dm["y"], dm is dm_alias)
+du = {"a": 1} | {"b": 2, "a": 9}
+print(du["a"], du["b"])
+
+s = {1, 2}
+t = s
+s |= {3}
+s &= {2, 3}
+s -= {2}
+s ^= {4}
+print(3 in s, 4 in s, 2 in s, len(s), s is t)
+
+s2 = {1, 2}
+s2_a = s2
+s2 -= s2
+s3 = {1, 2}
+s3_a = s3
+s3 ^= s3
+print(len(s2), s2 is s2_a, len(s3), s3 is s3_a)
+
+n = 10
+n += 5
+n -= 3
+n *= 4
+n //= 3
+n %= 7
+n **= 3
+n <<= 2
+n >>= 1
+n &= 15
+n |= 16
+n ^= 3
+fv = 9.0
+fv /= 2.0
+print(n, fv)
+""",
+    ),
 ]
 
 

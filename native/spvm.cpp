@@ -1804,6 +1804,126 @@ Value VM::call_method(const std::string& method, Value receiver, std::vector<Val
 }
 
 Value VM::binary(int op, const Value& left, const Value& right) {
+    if (op >= 23 && op <= 34) {
+        const auto set_has = [](const std::vector<Value>& items, const Value& needle) {
+            for (const Value& existing : items) {
+                if (values_equal(existing, needle)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        switch (op) {
+            case 23:  // IADD
+                if (left.tag == Tag::List) {
+                    Value iter = make_iter(right);
+                    const auto& items_to_add = as_iter(iter).items;
+                    auto& dst = as_list(left).items;
+                    dst.insert(dst.end(), items_to_add.begin(), items_to_add.end());
+                    return left;
+                }
+                op = 1;
+                break;
+            case 24:  // ISUB
+                if (left.tag == Tag::Set && right.tag == Tag::Set) {
+                    auto& lhs = as_set(left).items;
+                    if (left.obj == right.obj) {
+                        lhs.clear();
+                        return left;
+                    }
+                    const auto& rhs = as_set(right).items;
+                    std::vector<Value> kept;
+                    for (const Value& item : lhs) {
+                        if (!set_has(rhs, item)) kept.push_back(item);
+                    }
+                    lhs.swap(kept);
+                    return left;
+                }
+                op = 2;
+                break;
+            case 25:  // IMUL
+                if (left.tag == Tag::List && (right.tag == Tag::Int || right.tag == Tag::Bool)) {
+                    const long long count = as_int(right);
+                    auto& items = as_list(left).items;
+                    if (count <= 0) {
+                        items.clear();
+                        return left;
+                    }
+                    if (count == 1 || items.empty()) {
+                        return left;
+                    }
+                    const std::vector<Value> base = items;
+                    items.reserve(base.size() * static_cast<std::size_t>(count));
+                    for (long long rep = 1; rep < count; ++rep) {
+                        items.insert(items.end(), base.begin(), base.end());
+                    }
+                    return left;
+                }
+                op = 3;
+                break;
+            case 26: op = 4; break;
+            case 27: op = 16; break;
+            case 28: op = 5; break;
+            case 29: op = 17; break;
+            case 30: op = 18; break;
+            case 31: op = 19; break;
+            case 32:  // IAND
+                if (left.tag == Tag::Set && right.tag == Tag::Set) {
+                    if (left.obj == right.obj) return left;
+                    auto& lhs = as_set(left).items;
+                    const auto& rhs = as_set(right).items;
+                    std::vector<Value> kept;
+                    for (const Value& item : lhs) {
+                        if (set_has(rhs, item)) kept.push_back(item);
+                    }
+                    lhs.swap(kept);
+                    return left;
+                }
+                op = 20;
+                break;
+            case 33:  // IOR
+                if (left.tag == Tag::Dict && right.tag == Tag::Dict) {
+                    if (left.obj == right.obj) return left;
+                    auto& dst = as_dict(left);
+                    for (const auto& entry : as_dict(right).items) {
+                        dict_set(dst, entry.first, entry.second);
+                    }
+                    return left;
+                }
+                if (left.tag == Tag::Set && right.tag == Tag::Set) {
+                    if (left.obj == right.obj) return left;
+                    auto& lhs = as_set(left).items;
+                    for (const Value& item : as_set(right).items) {
+                        if (!set_has(lhs, item)) lhs.push_back(item);
+                    }
+                    return left;
+                }
+                op = 21;
+                break;
+            case 34:  // IXOR
+                if (left.tag == Tag::Set && right.tag == Tag::Set) {
+                    auto& lhs = as_set(left).items;
+                    if (left.obj == right.obj) {
+                        lhs.clear();
+                        return left;
+                    }
+                    const auto& rhs = as_set(right).items;
+                    std::vector<Value> next;
+                    for (const Value& item : lhs) {
+                        if (!set_has(rhs, item)) next.push_back(item);
+                    }
+                    for (const Value& item : rhs) {
+                        if (!set_has(lhs, item)) next.push_back(item);
+                    }
+                    lhs.swap(next);
+                    return left;
+                }
+                op = 22;
+                break;
+            default:
+                break;
+        }
+    }
     if (op == 6) return make_bool(values_equal(left, right));
     if (op == 9) return make_bool(!values_equal(left, right));
     if (op == 7) return make_bool(compare_values(left, right) == PartialOrder::Less);
@@ -1876,6 +1996,17 @@ Value VM::binary(int op, const Value& left, const Value& right) {
         return make_bool(op == 14 ? identical : !identical);
     }
     if (op >= 18 && op <= 22) {
+        if (op == 21 && left.tag == Tag::Dict && right.tag == Tag::Dict) {
+            Value result = make_dict();
+            auto& out = as_dict(result);
+            for (const auto& entry : as_dict(left).items) {
+                dict_set(out, entry.first, entry.second);
+            }
+            for (const auto& entry : as_dict(right).items) {
+                dict_set(out, entry.first, entry.second);
+            }
+            return result;
+        }
         if (left.tag == Tag::Set && right.tag == Tag::Set && (op == 20 || op == 21 || op == 22)) {
             const auto contains = [](const std::vector<Value>& items, const Value& needle) {
                 for (const Value& existing : items) {

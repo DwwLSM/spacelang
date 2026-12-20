@@ -1901,6 +1901,51 @@ def test_pr1_round2_sandbox_parity_polish(engine: str) -> None:
             assert exc_c.value.code == "unsafe_operation", (engine, cell_src)
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_inplace_binop_preallocation_limits(engine):
+    from spacelang.equivalence import select_backend
+
+    backend = select_backend(engine)
+    cfg = SandboxConfig(
+        max_steps=50_000,
+        max_seq_len=64,
+        max_int_bits=128,
+        max_power_exp=64,
+        max_seconds=2.0,
+    )
+    cases = [
+        ("imul_list", "lst = [1]\nlst *= 10**9\n"),
+        ("imul_str", "s = 'a'\ns *= 10**9\n"),
+        ("iadd_list_self", "lst = [1] * 40\nlst += lst\n"),
+        ("iadd_list_range", "lst = [1]\nlst += range(10**9)\n"),
+        ("iadd_str", "s = 'a' * 40\ns += 'b' * 40\n"),
+        ("ipow_exp", "x = 2\nx **= 10**9\n"),
+        ("ipow_bits", "x = 1 << 50\nx **= 5\n"),
+        ("ilshift_bits", "x = 1\nx <<= 10**9\n"),
+        ("ior_dict", "d1 = {i: i for i in range(40)}\nd2 = {i + 40: i for i in range(40)}\nd1 |= d2\n"),
+        ("ior_set", "s1 = {i for i in range(40)}\ns2 = {i + 40 for i in range(40)}\ns1 |= s2\n"),
+        ("ixor_set", "s1 = {i for i in range(40)}\ns2 = {i + 40 for i in range(40)}\ns1 ^= s2\n"),
+    ]
+    for label, src in cases:
+        out = backend.run_toplevel(compile_py(src), config=cfg)
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, label, out)
+
+    # Safe in-place mutations within ceiling succeed and preserve aliasing.
+    ok_src = (
+        "a = [1, 2]\nb = a\na += [3]\na *= 2\n"
+        "d = {'x': 1}\ne = d\nd |= {'y': 2}\n"
+        "s = {1, 2}\nt = s\ns |= {3}\ns &= {2, 3}\ns -= {2}\ns ^= {4}\n"
+        "ok = (a is b) and (d is e) and (s is t)\n"
+    )
+    ok_out = backend.run_toplevel(compile_py(ok_src), config=cfg)
+    assert ok_out.ok is True, (engine, ok_out)
+    assert ok_out.globals_["ok"] is True
+    assert ok_out.globals_["a"] == [1, 2, 3, 1, 2, 3]
+    assert ok_out.globals_["d"] == {"x": 1, "y": 2}
+    assert ok_out.globals_["s"] == {3, 4}
+
+
+
 
 
 

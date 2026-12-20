@@ -54,7 +54,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-from ..ir import BinOp, BuiltinID, ModuleID
+from ..ir import BinOp, BuiltinID, INPLACE_BINOPS, INPLACE_TO_BINOP, ModuleID
 from .cfg_ir import BasicBlock, MidFunction, MidModule, MidOp, Operand, RangeLoopInfo, Reg, Slot
 
 
@@ -356,6 +356,20 @@ def _buf_loop_safety_reason(
                     target_op, key_op = mop.args
                     if op_type(target_op) == ValType.ANY or op_type(key_op) == ValType.ANY:
                         return "dynamic subscript inside loop may resize buffer"
+            elif mop.kind == "binop":
+                bop = int(mop.args[0])
+                if bop in INPLACE_BINOPS:
+                    lhs_op = mop.args[1]
+                    lhs_t = op_type(lhs_op)
+                    if not check_types or lhs_t not in (ValType.INT64, ValType.DOUBLE, ValType.BOOL):
+                        if (
+                            is_non_aliased_list
+                            and reg_from_local is not None
+                            and isinstance(lhs_op, Reg)
+                            and reg_from_local.get(lhs_op.index) not in (None, buf_slot)
+                        ):
+                            continue
+                        return "buffer may be resized via in-place binary op inside loop"
             elif mop.kind == "call_method":
                 if (bid, op_idx) in ft.intrinsic_calls:
                     continue
@@ -914,6 +928,10 @@ def _analyze_buf_loops_and_bce(
                 target_op, key_op = mop.args
                 if op_type(target_op) == ValType.ANY or op_type(key_op) == ValType.ANY:
                     return False
+            elif mop.kind == "binop":
+                bop = int(mop.args[0])
+                if bop in INPLACE_BINOPS and op_type(mop.args[1]) not in (ValType.INT64, ValType.DOUBLE, ValType.BOOL):
+                    return False
             elif mop.kind == "call_method" and (init_bid, idx) not in ft.intrinsic_calls:
                 recv_op, nid, _cargs = mop.args
                 mname = module.id_to_name.get(int(nid), "")
@@ -1190,7 +1208,8 @@ def infer_module_types(
     def infer_binop(binop_id: int, lt: ValType, rt: ValType, fn: MidFunction, rhs: Operand) -> ValType:
         if lt == ValType.UNINIT or rt == ValType.UNINIT:
             return ValType.UNINIT
-        if binop_id in (
+        eff_op = int(INPLACE_TO_BINOP.get(binop_id, binop_id))
+        if eff_op in (
             int(BinOp.EQ),
             int(BinOp.NE),
             int(BinOp.LT),
@@ -1203,7 +1222,7 @@ def infer_module_types(
             int(BinOp.IS_NOT),
         ):
             return ValType.BOOL
-        if binop_id == int(BinOp.TRUEDIV):
+        if eff_op == int(BinOp.TRUEDIV):
             if lt in (ValType.INT64, ValType.DOUBLE, ValType.BOOL) and rt in (ValType.INT64, ValType.DOUBLE, ValType.BOOL):
                 return ValType.DOUBLE
             return ValType.ANY
@@ -1213,21 +1232,21 @@ def infer_module_types(
                 if target == "pyext"
                 else (int(BinOp.ADD), int(BinOp.SUB), int(BinOp.MUL), int(BinOp.MOD), int(BinOp.FLOORDIV), int(BinOp.POW))
             )
-            if binop_id in float_ops:
+            if eff_op in float_ops:
                 return ValType.DOUBLE
             return ValType.ANY
         if (lt == ValType.DOUBLE and rt == ValType.INT64) or (lt == ValType.INT64 and rt == ValType.DOUBLE):
-            if binop_id in (int(BinOp.ADD), int(BinOp.SUB), int(BinOp.MUL)):
+            if eff_op in (int(BinOp.ADD), int(BinOp.SUB), int(BinOp.MUL)):
                 return ValType.DOUBLE
             return ValType.ANY
         if lt == ValType.INT64 and rt == ValType.INT64:
-            if binop_id in (int(BinOp.BITAND), int(BinOp.BITOR), int(BinOp.BITXOR), int(BinOp.RSHIFT)):
+            if eff_op in (int(BinOp.BITAND), int(BinOp.BITOR), int(BinOp.BITXOR), int(BinOp.RSHIFT)):
                 return ValType.INT64
-            if binop_id == int(BinOp.MOD):
+            if eff_op == int(BinOp.MOD):
                 return ValType.INT64 if allow_int else ValType.ANY
-            if binop_id in (int(BinOp.ADD), int(BinOp.SUB), int(BinOp.MUL), int(BinOp.FLOORDIV), int(BinOp.LSHIFT)):
+            if eff_op in (int(BinOp.ADD), int(BinOp.SUB), int(BinOp.MUL), int(BinOp.FLOORDIV), int(BinOp.LSHIFT)):
                 return ValType.INT64 if allow_int else ValType.ANY
-            if binop_id == int(BinOp.POW):
+            if eff_op == int(BinOp.POW):
                 if allow_int and isinstance(rhs, Reg) and rhs.index in fn.const_ints and fn.const_ints[rhs.index] >= 0:
                     return ValType.INT64
                 return ValType.ANY

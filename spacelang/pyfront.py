@@ -6,6 +6,7 @@ import textwrap
 
 from .errors import ParseError
 from .ir import (
+    AST_TO_BINOP,
     AUGASSIGN_AST_TO_BINOP,
     BinOp,
     BuiltinID,
@@ -711,7 +712,7 @@ class PyFront:
         if isinstance(node, ast.BinOp):
             self._compile_expr(node.left)
             self._compile_expr(node.right)
-            op = AUGASSIGN_AST_TO_BINOP.get(type(node.op))
+            op = AST_TO_BINOP.get(type(node.op))
             if op is None:
                 raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg=f"unsupported binary op: {type(node.op).__name__}")
             _emit(self.instrs, OP.OP, int(op), line=getattr(node, "lineno", 0))

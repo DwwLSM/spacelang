@@ -1609,13 +1609,13 @@ private:
                         const int op_id = static_cast<int>(ins.args[0]);
                         Value rhs = pop_val("rhs");
                         Value lhs = pop_val("lhs");
-                        if (op_id == 3) {
+                        if (op_id == 3 || op_id == 25) {
                             if ((lhs.tag == Tag::Str || lhs.tag == Tag::List || lhs.tag == Tag::Tuple) && is_int_like(rhs)) {
                                 check_seq_repeat_limit(lhs, rhs);
                             } else if ((rhs.tag == Tag::Str || rhs.tag == Tag::List || rhs.tag == Tag::Tuple) && is_int_like(lhs)) {
                                 check_seq_repeat_limit(rhs, lhs);
                             }
-                        } else if (op_id == 1) {
+                        } else if (op_id == 1 || op_id == 23) {
                             if (lhs.tag == Tag::Str && rhs.tag == Tag::Str
                                 && as_str(lhs).text.size() + as_str(rhs).text.size() > config.max_seq_len) {
                                 throw Error(ErrorKind::MemoryError, "resource_limit: string concatenation exceeds limit");
@@ -1629,7 +1629,7 @@ private:
                                 throw Error(ErrorKind::MemoryError, "resource_limit: tuple concatenation exceeds limit");
                             }
                         }
-                        push_val(binop(op_id, lhs, rhs, false));
+                        push_val(binop(op_id, lhs, rhs, false, config.max_seq_len));
                         ip += 1;
                         break;
                     }

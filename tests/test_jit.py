@@ -791,3 +791,47 @@ def test_jit_m2_checked_i64_post_mutation_overflow_safety(jit_cache_dir):
         helper_mutate_then_overflow(a6, 1 << 40)
     assert list(a6) == [15, 6]
 
+
+@pytest.mark.slow
+@_NEED_CXX
+def test_jit_inplace_augassign_aliasing_and_unboxed_scalars(jit_cache_dir):
+    cache = jit_cache_dir
+
+    @jit(lazy=False, cache_dir=cache)
+    def mutate_containers():
+        a = [1, 2]
+        b = a
+        a += [3]
+        a *= 2
+        d = {"x": 1}
+        e = d
+        d |= {"y": 2}
+        s = {1, 2}
+        t = s
+        s |= {3}
+        s &= {2, 3}
+        s -= {2}
+        s ^= {4}
+        s_list = [x for x in s]
+        s_list.sort()
+        return (a, a is b, d, d is e, s_list, s is t)
+
+    @jit(lazy=False, cache_dir=cache)
+    def scalar_aug_sum(n: int) -> int:
+        acc = 0
+        i = 0
+        while i < n:
+            acc += i
+            i += 1
+        return acc
+
+    a, a_same, d, d_same, s_sorted, s_same = mutate_containers()
+    assert a == [1, 2, 3, 1, 2, 3] and a_same is True
+    assert d == {"x": 1, "y": 2} and d_same is True
+    assert s_sorted == [3, 4] and s_same is True
+
+    assert scalar_aug_sum(100) == 4950
+    cpp_src = scalar_aug_sum.inspect_cpp()
+    assert "sp::binop(" not in cpp_src
+
+

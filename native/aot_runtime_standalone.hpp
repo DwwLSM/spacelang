@@ -2197,46 +2197,123 @@ inline void index_set(const Value& obj, const Value& key, Value val) {
     throw Error("object does not support item assignment");
 }
 
-inline Value list_extend(const Value& target, const Value& iterable) {
+inline Value list_extend(
+    const Value& target,
+    const Value& iterable,
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max()
+) {
     if (target.tag != Tag::List) throw Error("LIST_EXTEND target must be a list");
+    auto& items = as_list(target).items;
+    if (items.size() > max_seq_len) {
+        throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+    }
     if (iterable.tag == Tag::List && iterable.num.obj == target.num.obj) {
-        auto& items = as_list(target).items;
+        if (items.size() > max_seq_len - items.size()) {
+            throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+        }
         const std::vector<Value> copy = items;
         items.reserve(items.size() + copy.size());
         items.insert(items.end(), copy.begin(), copy.end());
         return target;
     }
+    const auto check_add_len = [&](std::size_t extra) {
+        if (extra > max_seq_len - items.size()) {
+            throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+        }
+    };
+    if (iterable.tag == Tag::List) check_add_len(as_list(iterable).items.size());
+    else if (iterable.tag == Tag::Tuple) check_add_len(as_tuple(iterable).items.size());
+    else if (iterable.tag == Tag::Dict) check_add_len(as_dict(iterable).items.size());
+    else if (iterable.tag == Tag::Set) check_add_len(as_set(iterable).items.size());
+    else if (iterable.tag == Tag::Str) check_add_len(utf8_codepoint_len(as_str(iterable).text));
+    else if (iterable.tag == Tag::IntArray) check_add_len(as_int_array(iterable).data.size());
+    else if (iterable.tag == Tag::FloatArray) check_add_len(as_float_array(iterable).data.size());
+    else if (iterable.tag == Tag::ByteBuffer) check_add_len(as_byte_buffer(iterable).data.size());
+    else if (iterable.tag == Tag::IntView) check_add_len(as_int_view(iterable).length);
+    else if (iterable.tag == Tag::FloatView) check_add_len(as_float_view(iterable).length);
+    else if (iterable.tag == Tag::ByteView) check_add_len(as_byte_view(iterable).length);
+    else if (iterable.tag == Tag::Range) {
+        const auto& r = as_range(iterable);
+        std::uint64_t rlen = 0;
+        if (r.step > 0 && r.start < r.stop) {
+            const auto span = static_cast<std::uint64_t>(r.stop) - static_cast<std::uint64_t>(r.start);
+            rlen = (span - 1ULL) / static_cast<std::uint64_t>(r.step) + 1ULL;
+        } else if (r.step < 0 && r.start > r.stop) {
+            const auto span = static_cast<std::uint64_t>(r.start) - static_cast<std::uint64_t>(r.stop);
+            const auto ustep = 0ULL - static_cast<std::uint64_t>(r.step);
+            rlen = (span - 1ULL) / ustep + 1ULL;
+        }
+        if (rlen > static_cast<std::uint64_t>(max_seq_len - items.size())) {
+            throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+        }
+    }
     if (iterable.tag == Tag::Iter && as_iter(iterable).source.obj_ptr() == target.num.obj) {
         std::vector<Value> staged;
         Value item;
-        while (iter_next(iterable, item)) staged.push_back(std::move(item));
-        auto& items = as_list(target).items;
+        while (iter_next(iterable, item)) {
+            if (staged.size() >= max_seq_len - items.size()) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+            }
+            staged.push_back(std::move(item));
+        }
         items.reserve(items.size() + staged.size());
         for (auto& v : staged) items.push_back(std::move(v));
         return target;
     }
     Value it = get_iter(iterable);
     Value item;
-    auto& items = as_list(target).items;
-    while (iter_next(it, item)) items.push_back(std::move(item));
+    while (iter_next(it, item)) {
+        if (items.size() >= max_seq_len) {
+            throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+        }
+        items.push_back(std::move(item));
+    }
     return target;
 }
 
-inline Value dict_update(const Value& target, const Value& mapping, bool strict_keywords) {
+inline Value dict_update(
+    const Value& target,
+    const Value& mapping,
+    bool strict_keywords,
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max()
+) {
     if (target.tag != Tag::Dict) throw Error("dict target must be a dictionary");
     if (mapping.tag != Tag::Dict) throw Error("argument after ** must be a mapping");
     auto& dst = as_dict(target);
+    if (dst.items.size() > max_seq_len) {
+        throw Error(ErrorKind::MemoryError, "resource_limit: dict size exceeds limit");
+    }
     const bool aliased = (target.num.obj == mapping.num.obj);
-    const std::vector<std::pair<Value, Value>> snapshot =
-        aliased ? dst.items : std::vector<std::pair<Value, Value>>{};
-    const auto& src_items = aliased ? snapshot : as_dict(mapping).items;
+    if (aliased) {
+        if (strict_keywords && !dst.items.empty()) {
+            const auto& first_k = dst.items.front().first;
+            if (first_k.tag != Tag::Str) throw Error("keywords must be strings");
+            throw Error("got multiple values for keyword argument '" + as_str(first_k).text + "'");
+        }
+        return target;
+    }
+    const auto& src_items = as_dict(mapping).items;
+    if (src_items.size() > max_seq_len) {
+        throw Error(ErrorKind::MemoryError, "resource_limit: dict size exceeds limit");
+    }
+    std::size_t new_keys = 0;
     for (const auto& kv : src_items) {
-        if (strict_keywords) {
-            if (kv.first.tag != Tag::Str) throw Error("keywords must be strings");
-            if (dict_find(dst, kv.first) != nullptr) {
+        if (strict_keywords && kv.first.tag != Tag::Str) {
+            throw Error("keywords must be strings");
+        }
+        Value* existing = dict_find(dst, kv.first);
+        if (existing != nullptr) {
+            if (strict_keywords) {
                 throw Error("got multiple values for keyword argument '" + as_str(kv.first).text + "'");
             }
+        } else {
+            ++new_keys;
+            if (new_keys > max_seq_len - dst.items.size()) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: dict size exceeds limit");
+            }
         }
+    }
+    for (const auto& kv : src_items) {
         dict_set(dst, kv.first, kv.second);
     }
     return target;
@@ -2274,7 +2351,164 @@ inline Value unary_invert(const Value& operand) {
     throw Error(ErrorKind::TypeError, "bad operand type for unary ~");
 }
 
-inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 = false) {
+inline Value binop(
+    int op,
+    const Value& left,
+    const Value& right,
+    bool fast_i64 = false,
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max()
+) {
+    // In-place sub-opcodes (BinOp 23..34): mutate mutable containers in place and
+    // preserve object identity/aliasing; immutable operands delegate to base ops.
+    if (op >= 23 && op <= 34) {
+        switch (op) {
+            case 23:  // IADD (+=)
+                if (left.tag == Tag::List) {
+                    return list_extend(left, right, max_seq_len);
+                }
+                op = 1;
+                break;
+            case 24:  // ISUB (-=)
+                if (left.tag == Tag::Set && right.tag == Tag::Set) {
+                    auto& lhs = as_set(left);
+                    if (left.num.obj == right.num.obj) {
+                        lhs.items.clear();
+                        return left;
+                    }
+                    const auto& rhs = as_set(right);
+                    std::vector<Value> kept;
+                    kept.reserve(lhs.items.size());
+                    for (auto& item : lhs.items) {
+                        if (!set_contains(rhs, item)) kept.push_back(std::move(item));
+                    }
+                    lhs.items.swap(kept);
+                    return left;
+                }
+                op = 2;
+                break;
+            case 25:  // IMUL (*=)
+                if (left.tag == Tag::List && is_int_like(right)) {
+                    auto& items = as_list(left).items;
+                    if (right.tag == Tag::BigInt) {
+                        const auto& bi = as_bigint(right);
+                        if (bi.is_negative()) {
+                            items.clear();
+                            return left;
+                        }
+                        if (items.empty()) return left;
+                        if (max_seq_len < std::numeric_limits<std::size_t>::max()) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: repeated sequence exceeds limit");
+                        }
+                        throw Error(ErrorKind::OverflowError, "OverflowError: repeated sequence is too long");
+                    }
+                    const std::int64_t count = as_i64(right);
+                    if (count <= 0) {
+                        items.clear();
+                        return left;
+                    }
+                    if (count == 1 || items.empty()) return left;
+                    const std::size_t base = items.size();
+                    const auto ucount = static_cast<std::uint64_t>(count);
+                    if (ucount > static_cast<std::uint64_t>(max_seq_len / base)) {
+                        if (max_seq_len < std::numeric_limits<std::size_t>::max()) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: repeated sequence exceeds limit");
+                        }
+                        throw Error(ErrorKind::OverflowError, "OverflowError: repeated sequence is too long");
+                    }
+                    const std::size_t total = base * static_cast<std::size_t>(ucount);
+                    items.reserve(total);
+                    for (std::int64_t rep = 1; rep < count; ++rep) {
+                        for (std::size_t i = 0; i < base; ++i) {
+                            items.push_back(items[i]);
+                        }
+                    }
+                    return left;
+                }
+                op = 3;
+                break;
+            case 26: op = 4; break;   // ITRUEDIV
+            case 27: op = 16; break;  // IFLOORDIV
+            case 28: op = 5; break;   // IMOD
+            case 29: op = 17; break;  // IPOW
+            case 30: op = 18; break;  // ILSHIFT
+            case 31: op = 19; break;  // IRSHIFT
+            case 32:  // IAND (&=)
+                if (left.tag == Tag::Set && right.tag == Tag::Set) {
+                    if (left.num.obj == right.num.obj) return left;
+                    auto& lhs = as_set(left);
+                    const auto& rhs = as_set(right);
+                    std::vector<Value> kept;
+                    kept.reserve(lhs.items.size());
+                    for (auto& item : lhs.items) {
+                        if (set_contains(rhs, item)) kept.push_back(std::move(item));
+                    }
+                    lhs.items.swap(kept);
+                    return left;
+                }
+                op = 20;
+                break;
+            case 33:  // IOR (|=)
+                if (left.tag == Tag::Dict && right.tag == Tag::Dict) {
+                    return dict_update(left, right, false, max_seq_len);
+                }
+                if (left.tag == Tag::Set && right.tag == Tag::Set) {
+                    if (left.num.obj == right.num.obj) return left;
+                    auto& lhs = as_set(left);
+                    const auto& rhs = as_set(right);
+                    if (lhs.items.size() > max_seq_len || rhs.items.size() > max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    std::size_t new_items = 0;
+                    for (const auto& item : rhs.items) {
+                        if (!set_contains(lhs, item)) {
+                            ++new_items;
+                            if (new_items > max_seq_len - lhs.items.size()) {
+                                throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                            }
+                        }
+                    }
+                    for (const auto& item : rhs.items) set_add(lhs, item);
+                    return left;
+                }
+                op = 21;
+                break;
+            case 34:  // IXOR (^=)
+                if (left.tag == Tag::Set && right.tag == Tag::Set) {
+                    auto& lhs = as_set(left);
+                    if (left.num.obj == right.num.obj) {
+                        lhs.items.clear();
+                        return left;
+                    }
+                    const auto& rhs = as_set(right);
+                    if (lhs.items.size() > max_seq_len || rhs.items.size() > max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    std::size_t added = 0;
+                    std::size_t removed = 0;
+                    for (const auto& item : rhs.items) {
+                        if (set_contains(lhs, item)) ++removed;
+                        else ++added;
+                    }
+                    if (lhs.items.size() - removed + added > max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    std::vector<Value> next;
+                    next.reserve(lhs.items.size() - removed + added);
+                    for (auto& item : lhs.items) {
+                        if (!set_contains(rhs, item)) next.push_back(std::move(item));
+                    }
+                    for (const auto& item : rhs.items) {
+                        if (!set_contains(lhs, item)) next.push_back(item);
+                    }
+                    lhs.items.swap(next);
+                    return left;
+                }
+                op = 22;
+                break;
+            default:
+                break;
+        }
+    }
     if (op == 6) return Value::from_bool(values_equal(left, right));
     if (op == 9) return Value::from_bool(!values_equal(left, right));
     if (op == 7) return Value::from_bool(compare_values(left, right) == PartialOrder::Less);
@@ -2349,6 +2583,12 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
         return Value::from_bool(op == 14 ? identical : !identical);
     }
     if (op >= 18 && op <= 22) {
+        if (op == 21 && left.tag == Tag::Dict && right.tag == Tag::Dict) {
+            Value res = make_dict();
+            dict_update(res, left, false, max_seq_len);
+            dict_update(res, right, false, max_seq_len);
+            return res;
+        }
         if (left.tag == Tag::Set && right.tag == Tag::Set && (op == 20 || op == 21 || op == 22)) {
             Value res = make_set();
             auto& out = as_set(res);
@@ -2357,11 +2597,35 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
             if (op == 20) {
                 for (const auto& item : lhs.items) if (set_contains(rhs, item)) set_add(out, item);
             } else if (op == 21) {
-                for (const auto& item : lhs.items) set_add(out, item);
-                for (const auto& item : rhs.items) set_add(out, item);
+                for (const auto& item : lhs.items) {
+                    if (out.items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    set_add(out, item);
+                }
+                for (const auto& item : rhs.items) {
+                    if (!set_contains(out, item) && out.items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    set_add(out, item);
+                }
             } else {
-                for (const auto& item : lhs.items) if (!set_contains(rhs, item)) set_add(out, item);
-                for (const auto& item : rhs.items) if (!set_contains(lhs, item)) set_add(out, item);
+                for (const auto& item : lhs.items) {
+                    if (!set_contains(rhs, item)) {
+                        if (out.items.size() >= max_seq_len) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                        }
+                        set_add(out, item);
+                    }
+                }
+                for (const auto& item : rhs.items) {
+                    if (!set_contains(lhs, item)) {
+                        if (out.items.size() >= max_seq_len) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                        }
+                        set_add(out, item);
+                    }
+                }
             }
             return res;
         }

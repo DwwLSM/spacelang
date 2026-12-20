@@ -124,21 +124,25 @@ Value numeric_binary(std::int64_t op, const Value& left, const Value& right) {
         std::int64_t int_res = 0;
         switch (op) {
             case 1:
+            case 23:
                 if (checked_add(left.data.i, right.data.i, int_res)) {
                     return Value(int_res);
                 }
                 break;
             case 2:
+            case 24:
                 if (checked_subtract(left.data.i, right.data.i, int_res)) {
                     return Value(int_res);
                 }
                 break;
             case 3:
+            case 25:
                 if (checked_multiply(left.data.i, right.data.i, int_res)) {
                     return Value(int_res);
                 }
                 break;
             case 5:
+            case 28:
                 if (checked_mod(left.data.i, right.data.i, int_res)) {
                     return Value(int_res);
                 }
@@ -156,6 +160,7 @@ Value numeric_binary(std::int64_t op, const Value& left, const Value& right) {
             case 11:
                 return Value(left.data.i >= right.data.i);
             case 16:
+            case 27:
                 if (checked_floordiv(left.data.i, right.data.i, int_res)) {
                     return Value(int_res);
                 }
@@ -204,6 +209,42 @@ Value numeric_binary(std::int64_t op, const Value& left, const Value& right) {
             break;
         case 22:
             result = PyNumber_Xor(left_object.ptr(), right_object.ptr());
+            break;
+        case 23:
+            result = PyNumber_InPlaceAdd(left_object.ptr(), right_object.ptr());
+            break;
+        case 24:
+            result = PyNumber_InPlaceSubtract(left_object.ptr(), right_object.ptr());
+            break;
+        case 25:
+            result = PyNumber_InPlaceMultiply(left_object.ptr(), right_object.ptr());
+            break;
+        case 26:
+            result = PyNumber_InPlaceTrueDivide(left_object.ptr(), right_object.ptr());
+            break;
+        case 27:
+            result = PyNumber_InPlaceFloorDivide(left_object.ptr(), right_object.ptr());
+            break;
+        case 28:
+            result = PyNumber_InPlaceRemainder(left_object.ptr(), right_object.ptr());
+            break;
+        case 29:
+            result = PyNumber_InPlacePower(left_object.ptr(), right_object.ptr(), Py_None);
+            break;
+        case 30:
+            result = PyNumber_InPlaceLshift(left_object.ptr(), right_object.ptr());
+            break;
+        case 31:
+            result = PyNumber_InPlaceRshift(left_object.ptr(), right_object.ptr());
+            break;
+        case 32:
+            result = PyNumber_InPlaceAnd(left_object.ptr(), right_object.ptr());
+            break;
+        case 33:
+            result = PyNumber_InPlaceOr(left_object.ptr(), right_object.ptr());
+            break;
+        case 34:
+            result = PyNumber_InPlaceXor(left_object.ptr(), right_object.ptr());
             break;
         case 6:
             result = PyObject_RichCompare(left_object.ptr(), right_object.ptr(), Py_EQ);
@@ -1706,6 +1747,8 @@ pybind11::object VM::run_impl(
             &&op_eq, &&op_lt, &&op_gt, &&op_ne, &&op_le, &&op_ge,
             &&op_in, &&op_not_in, &&op_is, &&op_is_not,
             &&op_floordiv, &&op_pow, &&op_lshift, &&op_rshift, &&op_bitand, &&op_bitor, &&op_bitxor,
+            &&op_iadd, &&op_isub, &&op_imul, &&op_itruediv, &&op_ifloordiv, &&op_imod,
+            &&op_ipow, &&op_ilshift, &&op_irshift, &&op_iand, &&op_ior, &&op_ixor,
             &&op_op_bad, &&op_unary_invert,
             &&op_jmp, &&op_jz, &&op_jnz,
             &&op_call_user, &&op_call_builtin, &&op_call_builtin_kw, &&op_call_builtin_ex,
@@ -2566,6 +2609,9 @@ pybind11::object VM::run_impl(
                 }
                 const auto rhs = pop("rhs");
                 const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(21, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
                 auto computed = numeric_binary(21, lhs, rhs);
                 if constexpr (Sandboxed) {
                     check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
@@ -2591,7 +2637,371 @@ pybind11::object VM::run_impl(
                 }
                 const auto rhs = pop("rhs");
                 const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(22, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
                 auto computed = numeric_binary(22, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IADD: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_iadd:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_add(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                } else if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left.data.f += right.data.f;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                } else if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::INT) {
+                    left.data.f += static_cast<double>(right.data.i);
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                } else if (left.tag == Value::Tag::INT && right.tag == Value::Tag::FLOAT) {
+                    left.tag = Value::Tag::FLOAT;
+                    left.data.f = static_cast<double>(left.data.i) + right.data.f;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(23, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(23, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_ISUB: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_isub:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_subtract(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                } else if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left.data.f -= right.data.f;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(24, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IMUL: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_imul:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_multiply(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                } else if (left.tag == Value::Tag::FLOAT && right.tag == Value::Tag::FLOAT) {
+                    left.data.f *= right.data.f;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(25, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(25, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_ITRUEDIV: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_itruediv:
+#endif
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(26, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IFLOORDIV: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_ifloordiv:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_floordiv(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(27, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IMOD: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_imod:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    std::int64_t res = 0;
+                    if (checked_mod(left.data.i, right.data.i, res)) {
+                        left.data.i = res;
+                        stack_.pop_back();
+                        ++ip;
+                        break;
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(28, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(28, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IPOW: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_ipow:
+#endif
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(29, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(29, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_ILSHIFT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_ilshift:
+#endif
+                check_binary_stack(meta.line);
+                if constexpr (!Sandboxed) {
+                    const std::size_t n = stack_.size();
+                    Value& left = stack_[n - 2];
+                    const Value& right = stack_[n - 1];
+                    if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT
+                        && right.data.i >= 0 && right.data.i < 63) {
+                        if (left.data.i == 0) {
+                            stack_.pop_back();
+                            ++ip;
+                            break;
+                        }
+                        if (left.data.i > 0
+                            && left.data.i <= (std::numeric_limits<std::int64_t>::max() >> right.data.i)) {
+                            left.data.i = static_cast<std::int64_t>(
+                                static_cast<std::uint64_t>(left.data.i) << right.data.i
+                            );
+                            stack_.pop_back();
+                            ++ip;
+                            break;
+                        }
+                    }
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(30, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(30, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IRSHIFT: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_irshift:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT && right.data.i >= 0) {
+                    if (right.data.i >= 63) {
+                        left.data.i = left.data.i < 0 ? -1 : 0;
+                    } else if (left.data.i >= 0) {
+                        left.data.i >>= right.data.i;
+                    } else {
+                        left.data.i = ~((~left.data.i) >> right.data.i);
+                    }
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(31, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IAND: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_iand:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left.data.i &= right.data.i;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                auto computed = numeric_binary(32, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IOR: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_ior:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left.data.i |= right.data.i;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(33, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(33, lhs, rhs);
+                if constexpr (Sandboxed) {
+                    check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                stack_.push_back(std::move(computed));
+                ++ip;
+                break;
+            }
+
+            case EXEC_IXOR: {
+#if defined(__GNUC__) || defined(__clang__)
+            op_ixor:
+#endif
+                check_binary_stack(meta.line);
+                const std::size_t n = stack_.size();
+                Value& left = stack_[n - 2];
+                const Value& right = stack_[n - 1];
+                if (left.tag == Value::Tag::INT && right.tag == Value::Tag::INT) {
+                    left.data.i ^= right.data.i;
+                    stack_.pop_back();
+                    ++ip;
+                    break;
+                }
+                const auto rhs = pop("rhs");
+                const auto lhs = pop("lhs");
+                if constexpr (Sandboxed) {
+                    check_sandbox_binary_op(34, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
+                }
+                auto computed = numeric_binary(34, lhs, rhs);
                 if constexpr (Sandboxed) {
                     check_sandbox_value_size(computed, int_bit_length_fn_.ptr(), sandbox->max_seq_len, sandbox->max_int_bits);
                 }

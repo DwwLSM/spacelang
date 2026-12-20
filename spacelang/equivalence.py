@@ -1332,7 +1332,7 @@ def _check_python_binary_op(
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     max_int_bits: int = DEFAULT_MAX_INT_BITS,
 ) -> None:
-    if op_id == BinOp.POW:
+    if op_id in (BinOp.POW, BinOp.IPOW):
         is_unit = isinstance(left, (int, bool)) and -1 <= int(left) <= 1
         if is_unit:
             return
@@ -1348,7 +1348,7 @@ def _check_python_binary_op(
             if abs(right) > max_power_exp:
                 raise SandboxAbort("resource_limit", "exponent exceeds sandbox limit")
         return
-    if op_id == BinOp.MUL:
+    if op_id in (BinOp.MUL, BinOp.IMUL):
         if isinstance(left, (str, list, tuple, bytes, bytearray)) and isinstance(right, (int, bool)):
             if len(left) > 0 and int(right) > 0 and len(left) * int(right) > max_seq_len:
                 raise SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit")
@@ -1363,16 +1363,52 @@ def _check_python_binary_op(
             if left_bits > 0 and right_bits > 0 and left_bits + right_bits > max_int_bits:
                 raise SandboxAbort("resource_limit", "integer multiplication exceeds bit-length limit")
         return
-    if op_id == BinOp.ADD:
+    if op_id in (BinOp.ADD, BinOp.IADD):
+        if op_id == BinOp.IADD and isinstance(left, list):
+            try:
+                right_len = len(right)
+            except OverflowError:
+                raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit") from None
+            except TypeError:
+                right_len = None
+            if right_len is not None and len(left) + right_len > max_seq_len:
+                raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit")
+            return
         if isinstance(left, (str, list, tuple, bytes, bytearray)) and isinstance(
             right, (str, list, tuple, bytes, bytearray)
         ):
             if len(left) + len(right) > max_seq_len:
                 raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit")
         return
-    if op_id == BinOp.MOD:
+    if op_id in (BinOp.MOD, BinOp.IMOD):
         if isinstance(left, (str, bytes, bytearray)):
             _check_percent_format(left, right, max_seq_len, max_int_bits)
+        return
+    if op_id in (BinOp.BITOR, BinOp.IOR):
+        if isinstance(left, dict) and isinstance(right, dict):
+            if len(left) + len(right) > max_seq_len:
+                if len(right) > max_seq_len:
+                    raise SandboxAbort("resource_limit", "dict size exceeds sandbox limit")
+                new_keys = sum(1 for k in right if k not in left)
+                if len(left) + new_keys > max_seq_len:
+                    raise SandboxAbort("resource_limit", "dict size exceeds sandbox limit")
+        elif isinstance(left, (set, frozenset)) and isinstance(right, (set, frozenset)):
+            if len(left) + len(right) > max_seq_len:
+                if len(right) > max_seq_len:
+                    raise SandboxAbort("resource_limit", "set size exceeds sandbox limit")
+                new_items = sum(1 for item in right if item not in left)
+                if len(left) + new_items > max_seq_len:
+                    raise SandboxAbort("resource_limit", "set size exceeds sandbox limit")
+        return
+    if op_id in (BinOp.BITXOR, BinOp.IXOR):
+        if isinstance(left, (set, frozenset)) and isinstance(right, (set, frozenset)):
+            if len(left) + len(right) > max_seq_len:
+                if len(right) > max_seq_len:
+                    raise SandboxAbort("resource_limit", "set size exceeds sandbox limit")
+                added = sum(1 for item in right if item not in left)
+                removed = len(right) - added
+                if len(left) - removed + added > max_seq_len:
+                    raise SandboxAbort("resource_limit", "set size exceeds sandbox limit")
         return
     if op_id in (
         BinOp.EQ,
@@ -1400,7 +1436,7 @@ def _check_python_binary_op(
                 for_repr=False,
             )
         return
-    if op_id == BinOp.LSHIFT:
+    if op_id in (BinOp.LSHIFT, BinOp.ILSHIFT):
         if isinstance(left, (int, bool)) and isinstance(right, (int, bool)):
             lval = int(left)
             rval = int(right)
