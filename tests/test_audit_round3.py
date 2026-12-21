@@ -183,15 +183,23 @@ def test_r3_pyfront_import_spacelang_std_hints_alias() -> None:
         compile_py("import spacelang.std.hints\n")
 
 
-def test_r3_native_scripts_use_cpp17_and_bootstrap_aot_uses_spc2() -> None:
-    """Native spvm/compiler scripts stay aligned on C++17 and bootstrap_check AOT compiles spc2.sp."""
-    for rel in ("native/build.sh", "native/build.ps1", "native/build_compiler.ps1", "native/embed.py"):
+def test_r3_native_scripts_use_cpp20_and_bootstrap_aot_uses_spc2() -> None:
+    """Native spvm/compiler scripts stay aligned on C++20 (-Icsrc) and bootstrap_check AOT compiles spc2.sp."""
+    for rel in (
+        "native/build.sh",
+        "native/build.ps1",
+        "native/build_compiler.ps1",
+        "native/embed.py",
+        "tools/bootstrap_check.py",
+    ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "c++17" in text, f"{rel} should target C++17"
-        assert "c++20" not in text, f"{rel} should not mention c++20 for spvm/compiler"
+        assert "c++20" in text, f"{rel} should target C++20"
+        assert "c++17" not in text, f"{rel} should not reference legacy C++17"
+        assert "csrc" in text, f"{rel} should pass the csrc include path"
 
     build_sh = (REPO_ROOT / "native/build.sh").read_text(encoding="utf-8")
     assert "Darwin" in build_sh
+    assert '"$cxx"' in build_sh
     embed_py = (REPO_ROOT / "native/embed.py").read_text(encoding="utf-8")
     assert 'os.name == "nt"' in embed_py
 

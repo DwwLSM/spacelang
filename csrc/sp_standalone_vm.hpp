@@ -15,6 +15,9 @@
 //     - Enforces configurable resource ceilings (`max_steps`, `max_call_depth`,
 //       `max_stack_depth`, `max_int_bits`, `max_str_digits`, `max_seq_len`,
 //       `max_output_chars`) to keep browser Workers responsive and bounded.
+//     - Host I/O (`open()`, `input()`, `sys.argv`) is disabled by default
+//       (`VmConfig::allow_host_io == false`) on every platform and only enabled
+//       when trusted CLI/self-hosting callers opt in via `VmConfig::cli_trusted()`.
 //   Ownership & Boundaries:
 //     - Every high-level JSON entry point runs inside `sp::RuntimeGuard`
 //       (`break_all_cycles()`), `sp::BigIntLimitsGuard`, and
@@ -73,6 +76,23 @@ struct VmConfig {
     std::size_t max_seq_len = 2'000'000;
     std::size_t max_output_chars = 512'000;
     bool include_heap = true;
+    bool allow_host_io = false;
+
+    // Trusted native CLI / self-hosting configuration: enables host open(),
+    // stdin input(), and sys.argv while removing browser-oriented caps.
+    static constexpr VmConfig cli_trusted() noexcept {
+        VmConfig cfg;
+        cfg.max_steps = 0ULL;
+        cfg.max_call_depth = 1000;
+        cfg.max_stack_depth = 65536;
+        cfg.max_int_bits = 0;
+        cfg.max_str_digits = 0;
+        cfg.max_seq_len = static_cast<std::size_t>(1ULL << 30);
+        cfg.max_output_chars = 0;
+        cfg.include_heap = false;
+        cfg.allow_host_io = true;
+        return cfg;
+    }
 };
 
 struct VmRunResult {
@@ -122,7 +142,7 @@ inline bool is_known_method_for_tag(Tag tag, std::string_view m) noexcept {
                 || m == "splitlines" || m == "join" || m == "replace" || m == "count"
                 || m == "isdigit" || m == "isalpha" || m == "isalnum" || m == "isspace"
                 || m == "isupper" || m == "islower" || m == "capitalize" || m == "title"
-                || m == "zfill";
+                || m == "zfill" || m == "format";
         case Tag::Dict:
             return m == "get" || m == "keys" || m == "values" || m == "items" || m == "pop"
                 || m == "setdefault" || m == "update" || m == "clear" || m == "copy";
@@ -532,17 +552,100 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
             }
             return make_str(std::move(out));
         }
+        if (method == "format") {
+            std::string out;
+            out.reserve(text.size());
+            std::size_t auto_index = 0;
+            bool used_auto = false;
+            bool used_manual = false;
+            auto append_checked = [&](std::string_view piece) {
+                if (piece.size() > max_seq_len || out.size() > max_seq_len - piece.size()) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+                }
+                out.append(piece.data(), piece.size());
+            };
+            const std::size_t n = text.size();
+            for (std::size_t i = 0; i < n;) {
+                if (text[i] == '{') {
+                    if (i + 1 < n && text[i + 1] == '{') {
+                        append_checked("{");
+                        i += 2;
+                        continue;
+                    }
+                    const std::size_t close = text.find('}', i + 1);
+                    if (close == std::string::npos) {
+                        throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                    }
+                    const std::string_view spec(text.data() + i + 1, close - (i + 1));
+                    std::string_view idx_part = spec;
+                    bool repr_mode = false;
+                    const std::size_t bang = spec.find('!');
+                    if (bang != std::string_view::npos) {
+                        idx_part = spec.substr(0, bang);
+                        const std::string_view conv = spec.substr(bang + 1);
+                        if (conv == "r") {
+                            repr_mode = true;
+                        } else if (conv == "s") {
+                            repr_mode = false;
+                        } else {
+                            throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                        }
+                    }
+                    std::size_t arg_idx = 0;
+                    if (idx_part.empty()) {
+                        if (used_manual) {
+                            throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                        }
+                        used_auto = true;
+                        arg_idx = auto_index++;
+                    } else {
+                        if (used_auto) {
+                            throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                        }
+                        used_manual = true;
+                        for (char ch : idx_part) {
+                            if (!std::isdigit(static_cast<unsigned char>(ch))) {
+                                throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                            }
+                            if (arg_idx > (std::numeric_limits<std::size_t>::max() - 9u) / 10u) {
+                                throw Error(ErrorKind::IndexError, "not enough arguments for format()");
+                            }
+                            arg_idx = arg_idx * 10u + static_cast<std::size_t>(ch - '0');
+                        }
+                    }
+                    if (arg_idx >= args.size()) {
+                        throw Error(ErrorKind::IndexError, "not enough arguments for format()");
+                    }
+                    const std::string piece = format_value(args[arg_idx], repr_mode);
+                    append_checked(piece);
+                    i = close + 1;
+                } else if (text[i] == '}') {
+                    if (i + 1 < n && text[i + 1] == '}') {
+                        append_checked("}");
+                        i += 2;
+                        continue;
+                    }
+                    throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                } else {
+                    append_checked(std::string_view(&text[i], 1));
+                    ++i;
+                }
+            }
+            return make_str(std::move(out));
+        }
     }
     if (recv.tag == Tag::Module && as_module(recv).name == "spacelang.std") {
         if ((method == "IntArray" || method == "FloatArray" || method == "ByteBuffer")
             && !args.empty() && args[0].tag == Tag::Int
-            && args[0].num.i > static_cast<std::int64_t>(max_seq_len)) {
+            && args[0].num.i > 0
+            && static_cast<std::uint64_t>(args[0].num.i) > static_cast<std::uint64_t>(max_seq_len)) {
             throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
         }
     }
     if ((recv.tag == Tag::IntArray || recv.tag == Tag::FloatArray || recv.tag == Tag::ByteBuffer)
         && method == "resize" && !args.empty() && args[0].tag == Tag::Int
-        && args[0].num.i > static_cast<std::int64_t>(max_seq_len)) {
+        && args[0].num.i > 0
+        && static_cast<std::uint64_t>(args[0].num.i) > static_cast<std::uint64_t>(max_seq_len)) {
         throw Error(ErrorKind::MemoryError, "resource_limit: typed array resize exceeds limit");
     }
     return call_method(recv, method, args);
@@ -832,6 +935,7 @@ public:
     std::uint64_t steps = 0;
     bool truncated = false;
     Value return_value = Value::nil();
+    Value sys_argv = Value::nil();
     std::string* output_buf = nullptr;
 
     // Trace JSON accumulation buffer (only populated when Traced == true).
@@ -842,6 +946,25 @@ public:
         : program(prog), config(cfg), trace_jw(0) {
         stack.reserve(256);
         call_stack.reserve(64);
+    }
+
+    // Bind CLI script path and arguments to `__file__`, `__argv__`, and `sys.argv`.
+    void set_program_arguments(const std::string& path, const std::vector<std::string>& arguments) {
+        std::vector<Value> argv;
+        argv.reserve(arguments.size() + 1);
+        argv.push_back(make_str(path));
+        for (const std::string& arg : arguments) {
+            argv.push_back(make_str(arg));
+        }
+        Value argv_list = make_list(std::move(argv));
+        set_global("__file__", make_str(path));
+        set_global("__argv__", argv_list);
+        sys_argv = std::move(argv_list);
+    }
+
+    bool global_is_nonzero(const std::string& name) const {
+        const Value* found = get_global(name);
+        return found != nullptr && truthy(*found);
     }
 
     enum class StepStatus : std::uint8_t {
@@ -1164,6 +1287,19 @@ private:
         return bound;
     }
 
+    Value vm_resolve_attr(const Value& obj, const std::string& attr) {
+        if (obj.tag == Tag::Module && as_module(obj).name == "sys" && attr == "argv") {
+            if (!config.allow_host_io) {
+                throw Error(ErrorKind::AttributeError, "module 'sys' has no attribute 'argv'");
+            }
+            if (sys_argv.tag != Tag::List) {
+                sys_argv = make_list();
+            }
+            return sys_argv;
+        }
+        return detail::vm_get_attr(obj, attr, config.max_seq_len);
+    }
+
     Value vm_call_builtin(
         std::int64_t func_id,
         const std::vector<Value>& args,
@@ -1181,11 +1317,19 @@ private:
 #ifdef __EMSCRIPTEN__
             return make_str("");
 #else
+            if (!config.allow_host_io) return make_str("");
+            std::cout.flush();
             std::string line;
             if (!std::getline(std::cin, line)) return make_str("");
             if (!line.empty() && line.back() == '\r') line.pop_back();
             return make_str(std::move(line));
 #endif
+        }
+        if (func_id == 10) {
+            if (!config.allow_host_io) {
+                throw Error(ErrorKind::RuntimeError, "file I/O is disabled in sandboxed standalone VM");
+            }
+            return call_builtin(10, args, kwargs);
         }
         if (func_id == 11) {
             // getattr(obj, name[, default])
@@ -1196,7 +1340,7 @@ private:
                 throw Error(ErrorKind::TypeError, "getattr(): attribute name must be string");
             }
             try {
-                return detail::vm_get_attr(args[0], as_str(args[1]).text, config.max_seq_len);
+                return vm_resolve_attr(args[0], as_str(args[1]).text);
             } catch (const Error& err) {
                 if (err.kind == ErrorKind::AttributeError && args.size() == 3) {
                     return args[2];
@@ -1849,7 +1993,7 @@ private:
                     case IrOp::GET_ATTR: {
                         const std::string& attr = resolve_name(ins.args[0]);
                         Value obj = pop_val("object");
-                        push_val(detail::vm_get_attr(obj, attr, config.max_seq_len));
+                        push_val(vm_resolve_attr(obj, attr));
                         ip += 1;
                         break;
                     }
