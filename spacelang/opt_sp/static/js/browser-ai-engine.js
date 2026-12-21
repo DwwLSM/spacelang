@@ -10,9 +10,68 @@
  * dead-worker teardown/reset.
  */
 
-import { DEFAULT_RUNTIME_CONFIG } from "./runtime-env.js";
+import {
+  DEFAULT_RUNTIME_CONFIG,
+  isLoopbackHostname,
+  validateTrustedWllamaUrl,
+} from "./runtime-env.js";
 
 const HF_ORIGIN = "https://huggingface.co";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export function validateRemoteModelUrl(rawUrl, { label = "Model URL" } = {}) {
+  const trimmed = String(rawUrl || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    const err = new Error(`${label} is invalid.`);
+    err.code = "bad_config";
+    throw err;
+  }
+  if (parsed.username || parsed.password) {
+    const err = new Error(`${label} must not embed credentials.`);
+    err.code = "bad_config";
+    throw err;
+  }
+  if (parsed.protocol === "https:") {
+    return trimmed;
+  }
+  if (parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname)) {
+    return trimmed;
+  }
+  const err = new Error(`${label} must use https:// (http:// is only allowed for localhost/127.0.0.1/[::1]).`);
+  err.code = "bad_config";
+  throw err;
+}
+
+async function verifyAssetSha256(url, expectedHex, { fetchImpl = globalThis.fetch, signal = null } = {}) {
+  const expected = String(expectedHex || "").trim().toLowerCase();
+  if (!expected) return;
+  if (!SHA256_HEX_RE.test(expected)) {
+    const err = new Error(`Invalid pinned SHA-256 digest configured for ${url}.`);
+    err.code = "integrity_mismatch";
+    throw err;
+  }
+  const subtle = globalThis.crypto?.subtle;
+  if (typeof fetchImpl !== "function" || !subtle || typeof subtle.digest !== "function") {
+    return;
+  }
+  const resp = await fetchImpl(url, { signal });
+  if (!resp?.ok) {
+    const err = new Error(`Failed to fetch ${url} for integrity verification (HTTP ${resp?.status || 0}).`);
+    err.code = "integrity_mismatch";
+    throw err;
+  }
+  const buf = await resp.arrayBuffer();
+  const digest = await subtle.digest("SHA-256", buf);
+  const actual = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  if (actual !== expected) {
+    const err = new Error(`Integrity verification failed for ${url} (SHA-256 mismatch).`);
+    err.code = "integrity_mismatch";
+    throw err;
+  }
+}
 const MIN_CACHED_GGUF_BYTES = 1024 * 1024;
 const ONE_MIB = 1024 * 1024;
 const ONE_GIB = 1024 * ONE_MIB;
@@ -116,20 +175,23 @@ export async function resolveHuggingFaceModel({
 } = {}) {
   const cleanRepo = String(repo || "").trim().replace(/^\/+|\/+$/g, "");
   const cleanFile = String(file || "").trim().replace(/^\/+/, "");
-  const origin = String(hfOrigin || HF_ORIGIN).replace(/\/+$/, "");
+  const origin = validateRemoteModelUrl(String(hfOrigin || HF_ORIGIN).replace(/\/+$/, ""), {
+    label: "Hugging Face origin",
+  });
 
   if (!cleanRepo) {
     throw new Error("Hugging Face model repository is not configured.");
   }
 
-  // Allow direct full HTTPS GGUF URL overrides for custom mirrors/checkpoints.
+  // Allow direct full GGUF URL overrides (HTTPS required outside loopback).
   if (/^https?:\/\//i.test(cleanRepo) && cleanRepo.toLowerCase().endsWith(".gguf")) {
-    const filename = cleanRepo.split("/").pop() || "model.gguf";
+    const safeUrl = validateRemoteModelUrl(cleanRepo, { label: "GGUF model URL" });
+    const filename = new URL(safeUrl).pathname.split("/").pop() || "model.gguf";
     return {
-      repo: cleanRepo,
+      repo: safeUrl,
       path: filename,
       filename,
-      url: cleanRepo,
+      url: safeUrl,
       sizeBytes: 0,
       source: "direct-url",
     };
@@ -899,6 +961,27 @@ export function createBrowserAIEngine({
   let loadGen = 0;
   let activeInstanceGen = 0;
   let teardownPromise = Promise.resolve();
+  const activeStreamControllers = new Set();
+  const activeStreamPromises = new Set();
+
+  function abortActiveStreams() {
+    for (const ctrl of [...activeStreamControllers]) {
+      try {
+        ctrl.abort();
+      } catch {
+        // Ignore duplicate abort errors.
+      }
+    }
+  }
+
+  async function drainActiveStreams(timeoutMs = 150) {
+    if (!activeStreamPromises.size) return;
+    const pending = [...activeStreamPromises];
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  }
 
   const getRuntimeConfig = (override = {}) => ({
     ...DEFAULT_RUNTIME_CONFIG.browserAi,
@@ -1015,8 +1098,10 @@ export function createBrowserAIEngine({
         throw err;
       }
 
-      // Detach and serialize teardown of any prior instance before loading a new checkpoint.
+      // Abort any active stream, then detach and serialize teardown of any prior instance.
+      abortActiveStreams();
       const priorInstance = detachCurrentInstance();
+      await drainActiveStreams();
       await enqueueExit(priorInstance);
       if (isStale()) throw makeCancelledError(myGen);
 
@@ -1046,7 +1131,28 @@ export function createBrowserAIEngine({
         detail: "Loading WebGPU GGUF runtime\u2026",
       });
 
-      const cdnBase = String(cfg.cdnBase || DEFAULT_RUNTIME_CONFIG.browserAi.cdnBase).replace(/\/+$/, "");
+      const pinnedVersion = DEFAULT_RUNTIME_CONFIG.browserAi.version;
+      const cdnBase = validateTrustedWllamaUrl(
+        cfg.cdnBase || DEFAULT_RUNTIME_CONFIG.browserAi.cdnBase,
+        { kind: "cdnBase", version: pinnedVersion },
+      );
+      const compatWasm = cfg.compatWasm
+        ? validateTrustedWllamaUrl(cfg.compatWasm, { kind: "compatWasm", version: pinnedVersion })
+        : "";
+      if (cfg.wasmSha256) {
+        await verifyAssetSha256(`${cdnBase}/wasm/wllama.wasm`, cfg.wasmSha256, {
+          fetchImpl,
+          signal: controller.signal,
+        });
+      }
+      if (compatWasm && cfg.compatWasmSha256) {
+        await verifyAssetSha256(compatWasm, cfg.compatWasmSha256, {
+          fetchImpl,
+          signal: controller.signal,
+        });
+      }
+      if (isStale()) throw makeCancelledError(myGen);
+
       const mod = typeof importWllama === "function"
         ? await importWllama(cdnBase)
         : await import(`${cdnBase}/index.js`);
@@ -1084,8 +1190,8 @@ export function createBrowserAIEngine({
             logger: tracker.logger,
           },
         );
-        if (typeof instance.setCompat === "function" && cfg.compatWasm) {
-          instance.setCompat({ wasm: cfg.compatWasm });
+        if (typeof instance.setCompat === "function" && compatWasm) {
+          instance.setCompat({ wasm: compatWasm });
         }
 
         const canUseGpu = Boolean(
@@ -1211,7 +1317,13 @@ export function createBrowserAIEngine({
       if (myGen !== loadGen) {
         throw makeCancelledError(myGen);
       }
-      if (error?.code === "webgpu_unavailable" && !latestTracker) {
+      if (
+        (error?.code === "webgpu_unavailable"
+          || error?.code === "untrusted_cdn"
+          || error?.code === "bad_config"
+          || error?.code === "integrity_mismatch")
+        && !latestTracker
+      ) {
         throw error;
       }
       const recentLogs = latestTracker ? latestTracker.getRecentLines(15) : [];
@@ -1249,7 +1361,9 @@ export function createBrowserAIEngine({
       loadController.abort();
       loadController = null;
     }
+    abortActiveStreams();
     const current = detachCurrentInstance();
+    await drainActiveStreams();
     await enqueueExit(current);
   }
 
@@ -1300,105 +1414,127 @@ export function createBrowserAIEngine({
       throw err;
     }
 
-    let text = "";
-    let truncated = false;
-    let usage = null;
-    let sawCallbackChunk = false;
-    const logStartSeq = runTracker ? runTracker.getTotalCount() : 0;
+    const streamController = new AbortController();
+    const streamSignal = streamController.signal;
+    const onExternalStreamAbort = () => streamController.abort();
+    if (signal) {
+      if (signal.aborted) streamController.abort();
+      else signal.addEventListener("abort", onExternalStreamAbort, { once: true });
+    }
+    activeStreamControllers.add(streamController);
 
-    const handleChunk = (chunk) => {
-      if (!chunk || typeof chunk !== "object") return;
-      const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
-      const deltaText = choice?.delta?.content;
-      if (typeof deltaText === "string" && deltaText.length > 0) {
-        text += deltaText;
-        onDelta(deltaText, text);
+    const runStream = async () => {
+      let text = "";
+      let truncated = false;
+      let usage = null;
+      let sawCallbackChunk = false;
+      const logStartSeq = runTracker ? runTracker.getTotalCount() : 0;
+
+      const handleChunk = (chunk) => {
+        if (!chunk || typeof chunk !== "object" || streamSignal.aborted) return;
+        const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
+        const deltaText = choice?.delta?.content;
+        if (typeof deltaText === "string" && deltaText.length > 0) {
+          text += deltaText;
+          onDelta(deltaText, text);
+        }
+        if (choice?.finish_reason === "length") truncated = true;
+        if (chunk.usage && typeof chunk.usage === "object") usage = chunk.usage;
+      };
+
+      try {
+        const result = await runInst.createChatCompletion({
+          messages,
+          stream: true,
+          temperature,
+          max_tokens: maxTokens,
+          abortSignal: streamSignal,
+          cache_prompt: true,
+          chat_template_kwargs: {
+            enable_thinking: !disableThinking,
+            preserve_thinking: false,
+          },
+          onData: (chunk) => {
+            sawCallbackChunk = true;
+            handleChunk(chunk);
+          },
+        });
+
+        if (!sawCallbackChunk && result && typeof result[Symbol.asyncIterator] === "function") {
+          for await (const chunk of result) {
+            if (streamSignal.aborted) {
+              return { ok: false, aborted: true, text, truncated, usage };
+            }
+            handleChunk(chunk);
+          }
+        } else if (!sawCallbackChunk && result?.choices?.[0]?.message?.content) {
+          const whole = String(result.choices[0].message.content);
+          text = whole;
+          onDelta(whole, text);
+          truncated = result.choices[0].finish_reason === "length";
+          usage = result.usage ?? null;
+        }
+
+        if (streamSignal.aborted) {
+          return { ok: false, aborted: true, text, truncated, usage };
+        }
+        if (runTracker && wllama === runInst) {
+          lastDiagnostics = runTracker.getRecentLines(20);
+        }
+        return {
+          ok: true,
+          aborted: false,
+          text,
+          truncated,
+          usage,
+          model: runModel.label,
+        };
+      } catch (error) {
+        if (isUserCancellation(error, streamSignal)) {
+          return { ok: false, aborted: true, text, truncated, usage };
+        }
+        const recentLogs = runTracker ? runTracker.getRecentLines(15) : lastDiagnostics;
+        const failureHint = runTracker ? runTracker.getFailureHint(logStartSeq) : "";
+        const workerDead =
+          isFatalRuntimeError(error, recentLogs)
+          || Boolean(runInst?.proxy?.exited || runInst?.proxy?.failure)
+          || (typeof runInst?.isModelLoaded === "function" && !runInst.isModelLoaded());
+
+        const stillActive = wllama === runInst && activeInstanceGen === runGen;
+        if (workerDead && stillActive) {
+          await resetDeadInstance(recentLogs, runInst);
+        } else if (stillActive && recentLogs.length) {
+          lastDiagnostics = recentLogs;
+        }
+
+        const classified = classifyBrowserError(error, {
+          signal: streamSignal,
+          nativeLogs: recentLogs,
+          failureHint,
+        });
+        const err = new Error(classified.message);
+        err.code = workerDead && classified.code === "browser_ai_failed"
+          ? "browser_ai_crashed"
+          : classified.code;
+        err.fatal = Boolean(workerDead || classified.fatal);
+        err.diagnostics = classified.diagnostics;
+        err.loadGen = runGen;
+        if (err.fatal && runGen === loadGen) {
+          onFatalError?.(err);
+        }
+        throw err;
+      } finally {
+        activeStreamControllers.delete(streamController);
+        if (signal) signal.removeEventListener("abort", onExternalStreamAbort);
       }
-      if (choice?.finish_reason === "length") truncated = true;
-      if (chunk.usage && typeof chunk.usage === "object") usage = chunk.usage;
     };
 
+    const streamPromise = runStream();
+    activeStreamPromises.add(streamPromise);
     try {
-      const result = await runInst.createChatCompletion({
-        messages,
-        stream: true,
-        temperature,
-        max_tokens: maxTokens,
-        abortSignal: signal,
-        cache_prompt: true,
-        chat_template_kwargs: {
-          enable_thinking: !disableThinking,
-          preserve_thinking: false,
-        },
-        onData: (chunk) => {
-          sawCallbackChunk = true;
-          handleChunk(chunk);
-        },
-      });
-
-      if (!sawCallbackChunk && result && typeof result[Symbol.asyncIterator] === "function") {
-        for await (const chunk of result) {
-          if (signal?.aborted) {
-            return { ok: false, aborted: true, text, truncated, usage };
-          }
-          handleChunk(chunk);
-        }
-      } else if (!sawCallbackChunk && result?.choices?.[0]?.message?.content) {
-        const whole = String(result.choices[0].message.content);
-        text = whole;
-        onDelta(whole, text);
-        truncated = result.choices[0].finish_reason === "length";
-        usage = result.usage ?? null;
-      }
-
-      if (signal?.aborted) {
-        return { ok: false, aborted: true, text, truncated, usage };
-      }
-      if (runTracker && wllama === runInst) {
-        lastDiagnostics = runTracker.getRecentLines(20);
-      }
-      return {
-        ok: true,
-        aborted: false,
-        text,
-        truncated,
-        usage,
-        model: runModel.label,
-      };
-    } catch (error) {
-      if (isUserCancellation(error, signal)) {
-        return { ok: false, aborted: true, text, truncated, usage };
-      }
-      const recentLogs = runTracker ? runTracker.getRecentLines(15) : lastDiagnostics;
-      const failureHint = runTracker ? runTracker.getFailureHint(logStartSeq) : "";
-      const workerDead =
-        isFatalRuntimeError(error, recentLogs)
-        || Boolean(runInst?.proxy?.exited || runInst?.proxy?.failure)
-        || (typeof runInst?.isModelLoaded === "function" && !runInst.isModelLoaded());
-
-      const stillActive = wllama === runInst && activeInstanceGen === runGen;
-      if (workerDead && stillActive) {
-        await resetDeadInstance(recentLogs, runInst);
-      } else if (stillActive && recentLogs.length) {
-        lastDiagnostics = recentLogs;
-      }
-
-      const classified = classifyBrowserError(error, {
-        signal,
-        nativeLogs: recentLogs,
-        failureHint,
-      });
-      const err = new Error(classified.message);
-      err.code = workerDead && classified.code === "browser_ai_failed"
-        ? "browser_ai_crashed"
-        : classified.code;
-      err.fatal = Boolean(workerDead || classified.fatal);
-      err.diagnostics = classified.diagnostics;
-      err.loadGen = runGen;
-      if (err.fatal && runGen === loadGen) {
-        onFatalError?.(err);
-      }
-      throw err;
+      return await streamPromise;
+    } finally {
+      activeStreamPromises.delete(streamPromise);
     }
   }
 

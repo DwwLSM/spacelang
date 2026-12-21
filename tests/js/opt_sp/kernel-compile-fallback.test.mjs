@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { kernel } from "../../../spacelang/opt_sp/static/js/spacelang-kernel.js";
+import { WorkerChannel, kernel } from "../../../spacelang/opt_sp/static/js/spacelang-kernel.js";
 
 test("compilePyFast uses the server when available and falls back on 403", async () => {
   const originalFetch = globalThis.fetch;
@@ -35,4 +35,44 @@ test("compilePyFast uses the server when available and falls back on 403", async
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("Wave 3B: WorkerChannel marks worker unavailable on async startup error without respawning", async () => {
+  let spawnCount = 0;
+
+  class BrokenWorker {
+    constructor() {
+      spawnCount += 1;
+      this.listeners = new Map();
+      this.terminated = false;
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    postMessage() {
+      // Simulate async worker module/Wasm initialization crash after _spawn() returned.
+      setTimeout(() => {
+        for (const fn of this.listeners.get("error") ?? []) {
+          fn({ message: "Failed to load wasm-worker.js" });
+        }
+      }, 5);
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  const ch = new WorkerChannel("wasm-worker.js", { WorkerCtor: BrokenWorker });
+  const first = await ch.request({ cmd: "init" });
+  assert.equal(first.ok, false);
+  assert.equal(ch.unavailable, true);
+  assert.equal(spawnCount, 1);
+
+  // Subsequent calls must short-circuit as unavailable without spawning another worker.
+  const second = await ch.request({ cmd: "run" });
+  assert.equal(second.ok, false);
+  assert.equal(second.unavailable, true);
+  assert.equal(spawnCount, 1);
 });
