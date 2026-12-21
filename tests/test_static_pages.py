@@ -182,3 +182,83 @@ def test_asgi_server_includes_unified_ai_loader_and_serves_ai_prompts():
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_wave3b_build_pages_safe_output_guard_workflows_and_dist_wasm(tmp_path):
+    import zipfile
+    import pytest
+    from tools import check_distribution
+
+    # 1. build_pages refuses destructive output directories without touching repository files.
+    for bad_out in (Path("."), build_pages.ROOT, build_pages.ROOT.parent, Path.home(), build_pages.STATIC):
+        with pytest.raises(ValueError, match="Refusing to overwrite"):
+            build_pages.build_pages(bad_out, require_wasm=False, sync_static=False)
+    assert (build_pages.ROOT / "pyproject.toml").is_file()
+
+    # 2. _pages.default_runtime_config rejects untrusted Wllama CDN origins.
+    with pytest.raises(ValueError, match="Untrusted Wllama"):
+        _pages.default_runtime_config(
+            runtime_mode="static",
+            cdn_base="https://evil.example/npm/@wllama/wllama@4.1.0/esm",
+        )
+
+    # 3. check_distribution --require-wasm fails closed if spacelang_vm.{mjs,wasm} are absent.
+    from spacelang._version import __version__ as pkg_ver
+
+    whl_no_wasm = tmp_path / f"spacelanguage-{pkg_ver}-py3-none-any.whl"
+    with zipfile.ZipFile(whl_no_wasm, "w") as zf:
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/METADATA", "Metadata-Version: 2.1\nName: spacelanguage\n")
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/LICENSE", "MIT License\n")
+        zf.writestr("spacelang/opt_sp/static/js/app.js", "// ok\n")
+    errs_missing = check_distribution.check_archive(
+        whl_no_wasm,
+        required_static={"js/app.js"},
+        expected_classifiers=[],
+        require_wasm=True,
+    )
+    assert any("wasm/spacelang_vm.wasm" in e for e in errs_missing)
+    assert any("wasm/spacelang_vm.mjs" in e for e in errs_missing)
+
+    whl_with_wasm = tmp_path / f"spacelanguage-{pkg_ver}-cp313-cp313-manylinux_x86_64.whl"
+    with zipfile.ZipFile(whl_with_wasm, "w") as zf:
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/METADATA", "Metadata-Version: 2.1\nName: spacelanguage\n")
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/LICENSE", "MIT License\n")
+        zf.writestr("spacelang/opt_sp/static/js/app.js", "// ok\n")
+        zf.writestr("spacelang/opt_sp/static/wasm/spacelang_vm.mjs", "export default {};\n")
+        zf.writestr("spacelang/opt_sp/static/wasm/spacelang_vm.wasm", b"\x00asm\x01\x00\x00\x00")
+    errs_ok = check_distribution.check_archive(
+        whl_with_wasm,
+        required_static={"js/app.js"},
+        expected_classifiers=[],
+        require_wasm=True,
+    )
+    assert errs_ok == []
+
+    # 4. All GitHub Actions workflows enforce top-level contents:read and 40-char SHA-pinned actions.
+    wf_dir = build_pages.ROOT / ".github" / "workflows"
+    workflows = sorted(wf_dir.glob("*.yml"))
+    assert len(workflows) >= 6
+    uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)", re.MULTILINE)
+    sha_pin_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+    for wf_path in workflows:
+        text = wf_path.read_text(encoding="utf-8")
+        assert re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\b", text), wf_path.name
+        refs = uses_re.findall(text)
+        assert refs, f"{wf_path.name} has no action refs"
+        for ref in refs:
+            assert sha_pin_re.fullmatch(ref), f"{wf_path.name}: unpinned action {ref!r}"
+
+    # deploy-pages.yml must scope pages:write + id-token:write to the deploy job only.
+    pages_wf = (wf_dir / "deploy-pages.yml").read_text(encoding="utf-8")
+    before_jobs, _, _ = pages_wf.partition("\njobs:")
+    assert "pages: write" not in before_jobs
+    assert "id-token: write" not in before_jobs
+    _, _, deploy_section = pages_wf.partition("\n  deploy:")
+    assert "pages: write" in deploy_section
+    assert "id-token: write" in deploy_section
+
+    # publish-testpypi.yml must build and verify the Wasm VM bundle like publish-pypi.yml.
+    testpypi_wf = (wf_dir / "publish-testpypi.yml").read_text(encoding="utf-8")
+    assert "tools/build_wasm.py" in testpypi_wf
+    assert "wasm_smoke.mjs" in testpypi_wf
+    assert "--require-wasm" in testpypi_wf

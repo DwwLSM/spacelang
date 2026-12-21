@@ -12,10 +12,12 @@ export const DEFAULT_RUN_MAX_STEPS = 1_618_033_988;
 export const DEFAULT_TRACE_MAX_STEPS = 3_141_592;
 export const DEFAULT_PYODIDE_TRACE_MAX_STEPS = 314_159;
 
-class WorkerChannel {
-  constructor(scriptUrl) {
+export class WorkerChannel {
+  constructor(scriptUrl, { WorkerCtor = null } = {}) {
     this.scriptUrl = scriptUrl;
+    this.WorkerCtor = WorkerCtor;
     this.worker = null;
+    this.ready = false;
     this.nextId = 1;
     this.pending = new Map();
     this.unavailable = false;
@@ -23,22 +25,29 @@ class WorkerChannel {
 
   _spawn() {
     if (this.worker) return this.worker;
-    if (typeof Worker === "undefined") {
+    const Ctor = this.WorkerCtor ?? (typeof Worker !== "undefined" ? Worker : null);
+    if (typeof Ctor !== "function") {
       this.unavailable = true;
       throw new Error("Web Workers are unavailable in this browser.");
     }
-    const worker = new Worker(this.scriptUrl, { type: "module" });
+    const worker = new Ctor(this.scriptUrl, { type: "module" });
+    this.ready = false;
     worker.addEventListener("message", (event) => {
       const data = event.data ?? {};
       const entry = this.pending.get(data.id);
       if (!entry) return;
       this.pending.delete(data.id);
-      if (data.unavailable) this.unavailable = true;
+      if (data.unavailable) {
+        this.unavailable = true;
+        this.ready = false;
+      } else {
+        this.ready = true;
+      }
       entry.resolve(data);
     });
     worker.addEventListener("error", (event) => {
       const message = event?.message || "Worker execution error.";
-      this.terminateAll(message, { markUnavailable: !this.worker });
+      this.terminateAll(message, { markUnavailable: !this.ready });
     });
     this.worker = worker;
     return worker;
@@ -71,6 +80,7 @@ class WorkerChannel {
       this.worker.terminate();
       this.worker = null;
     }
+    this.ready = false;
     for (const { resolve } of this.pending.values()) {
       resolve({ ok: false, aborted: true, error: reason });
     }

@@ -1,5 +1,6 @@
 """SpaceLang package."""
 
+from ._version import __version__
 from .asm import assemble
 from .compress import pack_bytes, pack_file, unpack_bytes, unpack_file
 from .decoder import decode
@@ -28,6 +29,7 @@ from .pyfront import compile_py
 from .quine import quine
 
 __all__ = [
+    "__version__",
     "EncodingError",
     "Instr",
     "JumpOutOfRange",

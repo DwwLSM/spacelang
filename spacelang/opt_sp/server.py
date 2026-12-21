@@ -579,8 +579,15 @@ def _create_asgi_app(
         return JSONResponse(payload, status_code=status_code, headers=headers)
 
     def local_only_error(request: Any) -> Any | None:
-        if is_loopback(_client_host_from_scope(request.scope)):
+        if _is_direct_local_scope(request.scope, ctx):
             return None
+        # Explicitly configured `--allowed-host` reverse proxies may reach BYO-key
+        # LLM endpoints from loopback (with direct-local host privileges stripped);
+        # unconfigured proxies and loopback requests carrying X-Forwarded-For are denied.
+        if is_loopback(_client_host_from_scope(request.scope)) and ctx.proxy_hosts:
+            host_info = _normalize_host_header(_first_header(request.scope, b"host"))
+            if host_info is not None and host_info[0] in ctx.proxy_hosts:
+                return None
         return json_resp({"error": "This endpoint is only available locally."}, 403)
 
     def authorized_control(request: Any) -> bool:
@@ -1498,7 +1505,7 @@ def _create_asgi_app(
     async def lifespan(app: Any) -> Any:
         del app
         if ctx.local_ai is not None and ctx.local_ai.config.enabled and ctx.local_ai.configured:
-            ctx.local_ai.start_async()
+            await anyio.to_thread.run_sync(ctx.local_ai.start_async)
         if ready_file is not None:
             fd = os.open(ready_file, _open_nofollow_flags(os.O_CREAT | os.O_WRONLY), 0o600)
             os.close(fd)

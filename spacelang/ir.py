@@ -1,4 +1,28 @@
-"""Intermediate representation and single-source-of-truth opcode metadata for SpaceLang."""
+"""Intermediate representation and single-source-of-truth opcode metadata for SpaceLang.
+
+Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+  State Invariants:
+    - Core IR contains exactly 49 contiguous opcodes (`OP` 0..48), with `49`
+      reserved exclusively as the `.sp` embedded name-table trailer and
+      `[55, 2]` (`[55, 1]` legacy v1) as the wire-format header.
+    - `OPCODE_SPECS`, `OPCODE_BY_ID`, and `BINOP_SPECS` (1..34, including
+      in-place augmented operators 23..34) are the single authoritative schema
+      mirrored 1:1 by `csrc/ir.hpp`, `csrc/sp_codec_asm.hpp`, `bootstrap/sp_vm.py`,
+      and `spacelang/opt_sp/llm_proxy.py`.
+  Ownership & Boundaries:
+    - Pure Python standard-library module with zero C-extension, I/O, or
+      third-party dependencies; safe to bundle verbatim into Pyodide.
+    - Legacy v0 opcodes live strictly inside `spacelang/compat_v0.py` and never
+      re-enter `OP` or `OPCODE_SPECS`.
+  Concurrency & Complexity:
+    - Module-level lookup tables are immutable after import; all metadata
+      queries are O(1).
+  Why Not:
+    - Why keep Core IR fixed at 49 RISC opcodes instead of adding specialized
+      high-level opcodes per feature? Frontend desugaring, `spacelang.std`
+      intrinsics, and load-time `Exec-IR` fusion preserve `.sp` v2 compactness
+      and self-hosting fixed-point parity (`spc2.sp == spc3.sp`).
+"""
 
 from __future__ import annotations
 

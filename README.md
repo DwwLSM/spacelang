@@ -41,8 +41,10 @@ Experimental and actively developed. This project does not claim completion beyo
   closures, walrus `:=` expressions, bitwise operators (`<<`, `>>`, `&`, `|`,
   `^`, `~`), loops, collections, comprehensions, argument binding, and imports
   within a bounded subset.
-- **Presentation tools:** the browser visualizer and optional Manim and Remotion
-  introduction videos.
+- **Presentation tools:** the `OPT_SP` browser visualizer and `/studio`
+  playground (archived Manim and Remotion showcase sources live on the
+  [`archive/remotion-video`](https://github.com/DwwLSM/spacelang/tree/archive/remotion-video)
+  branch).
 
 For the full architecture, language reference, instruction set, APIs, and
 development notes, see [the project documentation](documentation.md).
@@ -64,7 +66,7 @@ For `@spacelang.jit`, `spacelang.std`, `spacelang.std.hints`, and standalone /
 ## Try it
 
 Python 3.10 or later is required. PyPI provides prebuilt wheels for CPython
-3.10–3.14 on x64 Windows, x86-64 and ARM64 Linux, and Intel/Apple Silicon
+3.10–3.15 on x64 Windows, x86-64 and ARM64 Linux, and Intel/Apple Silicon
 macOS. These installs do not need a local C++ toolchain:
 
 ```bash
@@ -233,7 +235,7 @@ python -m pytest
 
 The suite covers the assembler and file formats, compiler, Python and C++
 virtual machines, optimizer, CLI, quines, debugger trace API, and differential
-engine behavior. CI exercises Python 3.10–3.14 on Linux, macOS, and Windows.
+engine behavior. CI exercises Python 3.10–3.15 on Linux, macOS, and Windows.
 
 To compare VM performance on the same recursive workload, or benchmark
 `spacelang.std`, `@spacelang.jit`, and the native `.sp` lexer:
@@ -259,29 +261,10 @@ When demonstrating from a source checkout, prepare them first with
 
 ## Showcase materials
 
-The optional Manim animation source is [`scene.py`](scene.py). Install Manim's
-system requirements and the project extra:
-
-```bash
-python -m pip install -e ".[animation]"
-manim -ql scene.py SpacelangIntroEnglishWithSubtitle
-```
-
-Other scene variants are listed in [the documentation](documentation.md#project-presentation-and-animation).
-
-The separate [`remotion/`](remotion/) project provides English and Chinese
-project videos without changing the existing Manim scenes:
-
-```bash
-cd remotion
-npm ci
-npm run dev
-npm run render
-npm run render:tour
-```
-
-See [the Remotion project guide](remotion/README.md) for requirements, subtitle
-files, and rendering details.
+The historical Manim animation source (`scene.py`) and the Remotion English /
+Chinese video project (`remotion/`) are permanently preserved on the
+[`archive/remotion-video`](https://github.com/DwwLSM/spacelang/tree/archive/remotion-video)
+branch to keep `main` slim and focused on the compiler, runtimes, and `OPT_SP`.
 
 ## Related work
 
@@ -290,7 +273,7 @@ Encoding programs or data using whitespace characters is an established idea; Sp
 - **Whitespace (Edwin Brady & Chris Morris, 2003):** An esoteric stack-based programming language whose only meaningful characters are `space`, `tab`, and `linefeed` (non-whitespace characters are ignored as comments), using prefix-coded instructions and binary space/tab numbers.
 - **SNOW (Matthew Kwan, 1996):** A whitespace steganography tool (*Steganographic Nature Of Whitespace*) that conceals data in trailing spaces and tabs appended to lines of plain text.
 
-SpaceLang differs in both encoding and engineering focus: `.sp` uses only spaces and newlines (no tabs), encodes integer tokens in unary (`N` spaces followed by a newline, rejecting non-whitespace characters), and focuses on building a full compiler/runtime toolchain around the format—including a Python-subset frontend, bidirectional assembly tools (`.spasm`), differentially tested Python and C++20 VMs, a C++20 AOT compiler and `@spacelang.jit` accelerator, a standalone Python-free C++17 VM (`native/spvm.cpp`), runtime and three-stage fixed-point compiler self-hosting, and the Pyodide-based `OPT_SP` browser debugger and Studio. For a detailed comparison, see [Related work in `documentation.md`](documentation.md#related-work).
+SpaceLang differs in both encoding and engineering focus: `.sp` uses only spaces and newlines (no tabs), encodes integer tokens in unary (`N` spaces followed by a newline, rejecting non-whitespace characters), and focuses on building a full compiler/runtime toolchain around the format—including a Python-subset frontend, bidirectional assembly tools (`.spasm`), differentially tested Python and C++20 VMs, a C++20 AOT compiler and `@spacelang.jit` accelerator, a unified zero-Python C++20 standalone/Wasm VM (`csrc/sp_standalone_vm.hpp` wrapped by `native/spvm.cpp`), runtime and three-stage fixed-point compiler self-hosting, and the `OPT_SP` browser debugger and Studio. For a detailed comparison, see [Related work in `documentation.md`](documentation.md#related-work).
 
 ## Scope and safety
 
@@ -312,7 +295,7 @@ The VMs expose capabilities such as file access and selected operating-system fu
 | `csrc/`, `spacelang/vm_cpp.py` | C++20 VM, C++20 AOT runtime, `spacelang.std` native kernels, and Python wrappers |
 | `spacelang/jit.py`, `spacelang/std/`, `spacelang/aot/` | `@spacelang.jit` accelerator, typed buffers/kernels/hints, and C++20 AOT compiler |
 | `bootstrap/` | Runtime self-hosting experiments |
-| `native/` | Standalone C++17 runner (`spvm.cpp`), C++20 AOT standalone runtime, and self-hosting compiler tools |
+| `native/` | Thin C++20 CLI facade (`spvm.cpp`), C++20 AOT standalone runtime, and self-hosting compiler tools |
 | `tests/` | Automated tests, C++20 GoogleTest suites (`tests/cpp/`), frozen v0 corpus, and language examples |
 | [`documentation.md`](documentation.md) | Detailed project and technical reference |
 | [`docs/JIT_AND_STD.md`](docs/JIT_AND_STD.md) | `@spacelang.jit`, `spacelang.std`, `spacelang.std.hints`, and C++20 AOT guide |

@@ -33,7 +33,7 @@ import {
   waitForLocalAIReady,
 } from "./llm-bridge.js";
 import { llmHeaders, loadLLMSettings } from "./llm-settings.js";
-import { getControlToken, getRuntimeConfig, isStaticMode } from "./runtime-env.js";
+import { getControlToken, getRuntimeConfig, isLoopbackHostname, isStaticMode } from "./runtime-env.js";
 
 const PREFS_KEY = "opt-sp-ai-loader";
 const CUSTOM_KEY_SECRET = "opt-sp-ai-custom-key";
@@ -93,10 +93,30 @@ export function saveAIPrefs(prefs, { local = globalThis.localStorage, session = 
   writeStorage(session, CUSTOM_KEY_SECRET, typeof customApiKey === "string" ? customApiKey.trim() : "");
 }
 
-function normaliseOpenAIBaseUrl(raw) {
+export function normaliseOpenAIBaseUrl(raw) {
   const trimmed = String(raw || "").trim().replace(/\/+$/, "");
-  if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) {
-    const err = new Error("Custom endpoint URL must start with http:// or https://");
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    const err = new Error("Custom endpoint URL must be a valid https:// (or localhost http://) URL.");
+    err.code = "bad_config";
+    throw err;
+  }
+  if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !parsed.hostname) {
+    const err = new Error("Custom endpoint URL must start with https:// (or http:// for localhost).");
+    err.code = "bad_config";
+    throw err;
+  }
+  if (parsed.username || parsed.password) {
+    const err = new Error("Custom endpoint URL must not embed credentials.");
+    err.code = "bad_config";
+    throw err;
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname)) {
+    const err = new Error(
+      "Custom endpoints outside localhost/127.0.0.1/[::1] must use https:// so API keys are never sent in plaintext.",
+    );
     err.code = "bad_config";
     throw err;
   }

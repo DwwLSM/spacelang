@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "spacelanguage"
-version = "0.3.0"
+dynamic = ["version"]
 description = "SpaceLang core package"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -51,7 +51,6 @@ spacelang-opt-sp = "spacelang.opt_sp.server:_cli"
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-xdist>=3.5"]
 test = ["pytest>=8", "pytest-xdist>=3.5"]
-animation = ["manim>=0.19,<1.0"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -75,7 +74,6 @@ sdist.include = [
   ".github/workflows/opt-sp-smoke.yml",
 ]
 sdist.exclude = [
-  "remotion/**",
   "build/**",
   "build-cpp-tests/**",
   "dist/**",
@@ -93,8 +91,11 @@ sdist.exclude = [
   "**/__pycache__/**",
   "**/*.pyc",
   ".pytest_cache/**",
-  "scene.py",
 ]
+
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "spacelang/_version.py"
 
 [tool.cibuildwheel]
 # Free-threaded builds (cp315t-*) are intentionally excluded until csrc/ supports Py_MOD_GIL_NOT_USED.

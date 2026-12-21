@@ -60,6 +60,27 @@ def _redirect_html(target: str, label: str) -> str:
     )
 
 
+def _validate_safe_output_dir(output_dir: Path) -> Path:
+    """Refuse destructive cleanup if ``output_dir`` targets a root, home, or repo ancestor."""
+    out = output_dir.resolve()
+    repo_root = ROOT.resolve()
+    static_root = STATIC.resolve()
+    try:
+        home_dir: Path | None = Path.home().resolve()
+    except RuntimeError:
+        home_dir = None
+
+    if out == out.parent:
+        raise ValueError(f"Refusing to overwrite filesystem root as --output: {out}")
+    if home_dir is not None and out == home_dir:
+        raise ValueError(f"Refusing to overwrite user home directory as --output: {out}")
+    if out == repo_root or out in repo_root.parents:
+        raise ValueError(f"Refusing to overwrite repository root or ancestor as --output: {out}")
+    if out == static_root or out in static_root.parents:
+        raise ValueError(f"Refusing to overwrite OPT_SP static source tree as --output: {out}")
+    return out
+
+
 def build_pages(
     output_dir: Path,
     *,
@@ -89,7 +110,7 @@ def build_pages(
                     f"Missing Wasm VM artifact {wpath}. Run `python tools/build_wasm.py` first."
                 )
 
-    out = output_dir.resolve()
+    out = _validate_safe_output_dir(output_dir)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)

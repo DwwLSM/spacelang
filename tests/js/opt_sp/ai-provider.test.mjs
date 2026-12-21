@@ -7,9 +7,11 @@ import {
   createNativeLogTracker,
   isUserCancellation,
   probeWebGPU,
+  resolveHuggingFaceModel,
   selectGgufFromTree,
 } from "../../../spacelang/opt_sp/static/js/browser-ai-engine.js";
-import { createAIProvider } from "../../../spacelang/opt_sp/static/js/ai-provider.js";
+import { createAIProvider, normaliseOpenAIBaseUrl } from "../../../spacelang/opt_sp/static/js/ai-provider.js";
+import { validateTrustedWllamaUrl } from "../../../spacelang/opt_sp/static/js/runtime-env.js";
 import { normalizeChatLinkHref } from "../../../spacelang/opt_sp/static/js/chat-panel.js";
 
 function makeMemoryStorage() {
@@ -920,4 +922,127 @@ test("concurrent browser-ai-engine load() calls exit stale workers and leave onl
   assert.equal(engine.getLoadedModel()?.filename, "second.gguf");
   assert.equal(instances.length, 1);
   assert.equal(instances[0].exited, false);
+});
+
+test("Wave 3B: Browser AI rejects untrusted CDN origins and non-loopback plaintext HTTP URLs", async () => {
+  assert.throws(
+    () => validateTrustedWllamaUrl("https://evil.example/npm/@wllama/wllama@4.1.0/esm"),
+    (err) => err?.code === "untrusted_cdn",
+  );
+  assert.throws(
+    () => validateTrustedWllamaUrl("https://cdn.jsdelivr.net/npm/@wllama/wllama@4.1.0/../evil/esm"),
+    (err) => err?.code === "untrusted_cdn",
+  );
+  assert.throws(
+    () => validateTrustedWllamaUrl("https://cdn.jsdelivr.net/npm/@wllama/wllama@9.9.9/esm"),
+    (err) => err?.code === "untrusted_cdn",
+  );
+  assert.equal(
+    validateTrustedWllamaUrl("https://cdn.jsdelivr.net/npm/@wllama/wllama@4.1.0/esm/"),
+    "https://cdn.jsdelivr.net/npm/@wllama/wllama@4.1.0/esm",
+  );
+
+  // Direct GGUF URLs and custom endpoints require https:// outside loopback.
+  await assert.rejects(
+    () => resolveHuggingFaceModel({ repo: "http://mirror.example/model.gguf" }),
+    (err) => err?.code === "bad_config",
+  );
+  const localGguf = await resolveHuggingFaceModel({ repo: "http://127.0.0.1:8080/model.gguf" });
+  assert.equal(localGguf.url, "http://127.0.0.1:8080/model.gguf");
+
+  assert.throws(
+    () => normaliseOpenAIBaseUrl("http://api.example.com/v1"),
+    (err) => err?.code === "bad_config",
+  );
+  assert.equal(normaliseOpenAIBaseUrl("http://127.0.0.1:8080/v1/"), "http://127.0.0.1:8080/v1");
+  assert.equal(normaliseOpenAIBaseUrl("http://localhost:8080/v1"), "http://localhost:8080/v1");
+  assert.equal(normaliseOpenAIBaseUrl("http://[::1]:8080/v1"), "http://[::1]:8080/v1");
+  assert.equal(normaliseOpenAIBaseUrl("https://api.example.com/v1"), "https://api.example.com/v1");
+
+  let imported = false;
+  const engine = createBrowserAIEngine({
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+      gpu: {
+        requestAdapter: async () => ({
+          info: { description: "Test GPU" },
+          features: new Set(["shader-f16"]),
+          limits: { maxBufferSize: 2 * 1024 * 1024 * 1024, maxStorageBufferBindingSize: 1024 * 1024 * 1024 },
+        }),
+      },
+    },
+    env: { WebAssembly: { Suspending: () => {} } },
+    importWllama: async () => {
+      imported = true;
+      return {};
+    },
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+  });
+
+  await assert.rejects(
+    () => engine.load({ override: { cdnBase: "https://evil.example/wllama" } }),
+    (err) => err?.code === "untrusted_cdn",
+  );
+  assert.equal(imported, false);
+});
+
+test("Wave 3B: unload() aborts in-flight chatStream() cleanly before exiting the worker", async () => {
+  const events = [];
+  class StreamingWllama {
+    constructor(_paths, cfg) {
+      this.cfg = cfg;
+    }
+    isSupportWebGPU() { return true; }
+    async loadModelFromUrl() {
+      this.cfg.logger.debug("load_tensors: offloaded 33/33 layers to GPU");
+    }
+    async createChatCompletion({ abortSignal, onData }) {
+      onData({ choices: [{ delta: { content: "part-" } }] });
+      await new Promise((_resolve, reject) => {
+        if (abortSignal?.aborted) {
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          reject(e);
+          return;
+        }
+        abortSignal?.addEventListener("abort", () => {
+          events.push("stream_aborted");
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          reject(e);
+        }, { once: true });
+      });
+    }
+    async exit() {
+      events.push("worker_exit");
+    }
+  }
+
+  const engine = createBrowserAIEngine({
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+      gpu: {
+        requestAdapter: async () => ({
+          info: { description: "Test GPU" },
+          features: new Set(["shader-f16"]),
+          limits: { maxBufferSize: 2 * 1024 * 1024 * 1024, maxStorageBufferBindingSize: 1024 * 1024 * 1024 },
+        }),
+      },
+    },
+    env: { WebAssembly: { Suspending: () => {} } },
+    importWllama: async () => ({ Wllama: StreamingWllama }),
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+  });
+
+  await engine.load();
+  const streamPromise = engine.chatStream({
+    messages: [{ role: "user", content: "hello" }],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  await engine.unload();
+  const streamResult = await streamPromise;
+  assert.equal(streamResult.ok, false);
+  assert.equal(streamResult.aborted, true);
+  assert.equal(streamResult.text, "part-");
+  assert.deepEqual(events, ["stream_aborted", "worker_exit"]);
 });

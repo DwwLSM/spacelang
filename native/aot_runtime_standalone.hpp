@@ -7,7 +7,8 @@
 //   State Invariants:
 //     - `sizeof(sp::Value) == 16` (enforced via `static_assert`); scalar tags
 //       (`Nil`, `Bool`, `Int`, `Float`) never touch heap refcounts.
-//     - Every heap object inherits `Obj` (`std::uint32_t rc = 1`). Cycle-capable
+//     - Every heap object inherits `Obj` (`std::uint64_t rc = 1`, saturating
+//       immortally at `kImmortalRc` to prevent wrap-around UAF). Cycle-capable
 //       containers (`ListObj`, `TupleObj`, `DictObj`, `SetObj`, `CellObj`,
 //       `FuncObj`, `IterObj`) inherit `CycleObj` and stay linked on the global
 //       intrusive doubly-linked cycle list for their entire lifetime.
@@ -570,13 +571,15 @@ inline constexpr bool is_obj_tag(Tag t) noexcept {
     return static_cast<std::uint8_t>(t) >= static_cast<std::uint8_t>(Tag::Str);
 }
 
+inline constexpr std::uint64_t kImmortalRc = std::numeric_limits<std::uint64_t>::max();
+
 struct Obj {
-    std::uint32_t rc = 1;
+    std::uint64_t rc = 1;
     virtual ~Obj() = default;
 };
 
 inline void add_ref(Obj* p) noexcept {
-    if (p != nullptr) {
+    if (p != nullptr && p->rc != kImmortalRc) {
         ++p->rc;
     }
 }
@@ -593,7 +596,7 @@ SP_TLS_HIDDEN inline std::vector<Obj*>*& deferred_release_queue() noexcept {
 }
 
 inline void release_obj(Obj* p) noexcept {
-    if (p == nullptr || --p->rc != 0) {
+    if (p == nullptr || p->rc == kImmortalRc || --p->rc != 0) {
         return;
     }
     // Stack-rooted iterative worklist with a trivial POD TLS pointer:

@@ -932,7 +932,11 @@ inline int extract_annotated_line(std::string_view raw, int fallback) noexcept {
     while (p < raw.size() && std::isdigit(static_cast<unsigned char>(raw[p]))) ++p;
     if (p == d_start) return fallback;
     int val = 0;
-    for (std::size_t k = d_start; k < p; ++k) val = val * 10 + (raw[k] - '0');
+    for (std::size_t k = d_start; k < p; ++k) {
+        const int d = raw[k] - '0';
+        if (val > (std::numeric_limits<int>::max() - d) / 10) return fallback;
+        val = val * 10 + d;
+    }
     while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t')) ++p;
     if (raw.substr(p, 7) != "spaces=") return fallback;
     return val;

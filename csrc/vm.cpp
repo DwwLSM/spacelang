@@ -1,3 +1,29 @@
+// =============================================================================
+// Core Module: csrc/vm.cpp  (CPython-Backed Exec-IR Virtual Machine)
+//
+// Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+//   State Invariants:
+//     - Executes lowered `Exec-IR` iteratively on explicit `frames_` and
+//       `try_stack_` vectors; SpaceLang function calls never recurse on the C++
+//       call stack and `RET` unwinds leaked operand-stack items to `stack_depth`.
+//     - Integer fast-paths (`INT64`) use overflow-checked arithmetic before
+//       promoting transparently to CPython arbitrary-precision `PyLongObject*`.
+//     - Matches `spacelang/vm_py.py` semantics 1:1 across all 49 Core opcodes
+//       and `BinOp` 1..34 (including in-place container aliasing).
+//   Ownership & Boundaries:
+//     - Operates strictly under the CPython GIL; every borrowed `PyObject*`
+//       is converted via `Value::from_borrowed` / `pybind11::reinterpret_steal`
+//       with exception-safe RAII cleanup on stack unwinding.
+//     - All sandbox pre- and post-allocation bounds delegate to `csrc/sandbox.*`.
+//   Concurrency & Complexity:
+//     - Single-threaded GIL-serialized execution; O(1) dispatch per Exec-IR op.
+//   Why Not:
+//     - Why keep both `csrc/vm.cpp` (CPython-backed) and `sp_standalone_vm.hpp`
+//       (Python-free)? `vm.cpp` interops directly with live CPython objects and
+//       `SafeVM` behavioral equivalence, whereas `sp_standalone_vm.hpp` compiles
+//       to zero-Python native binaries and browser Wasm.
+// =============================================================================
+
 #include "vm.hpp"
 #include "exec_ir.hpp"
 #include "sandbox.hpp"

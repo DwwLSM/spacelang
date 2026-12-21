@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 from threading import Lock
 from typing import Any, Mapping
+from urllib.parse import unquote, urlsplit
 
 from . import markdown_doc
 
@@ -75,6 +76,7 @@ DOCUMENT_MISSING = (
 )
 
 DEFAULT_WLLAMA_VERSION = "4.1.0"
+TRUSTED_WLLAMA_CDN_ORIGINS: frozenset[str] = frozenset({"https://cdn.jsdelivr.net"})
 DEFAULT_WLLAMA_CDN_BASE = (
     f"https://cdn.jsdelivr.net/npm/@wllama/wllama@{DEFAULT_WLLAMA_VERSION}/esm"
 )
@@ -83,6 +85,41 @@ DEFAULT_WLLAMA_COMPAT_WASM = (
 )
 DEFAULT_BROWSER_ESTIMATED_BYTES = 2_650_000_000
 DEFAULT_BROWSER_CTX_SIZE = 4096
+
+
+def validate_trusted_wllama_url(raw_url: str, *, kind: str = "cdn_base") -> str:
+    """Ensure Browser AI runtime URLs stay on allowlisted HTTPS CDN origins and pinned version."""
+    trimmed = raw_url.strip()
+    parsed = urlsplit(trimmed)
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or origin not in TRUSTED_WLLAMA_CDN_ORIGINS
+    ):
+        raise ValueError(
+            f"Untrusted Wllama {kind} URL {raw_url!r}; allowed origins: {sorted(TRUSTED_WLLAMA_CDN_ORIGINS)}"
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Wllama {kind} URL must not include query parameters or fragments: {raw_url!r}")
+    decoded_path = unquote(parsed.path)
+    if (
+        any(seg in (".", "..") for seg in parsed.path.split("/"))
+        or any(seg in (".", "..") or "\\" in seg for seg in decoded_path.split("/"))
+    ):
+        raise ValueError(f"Wllama {kind} URL must not contain path traversal segments: {raw_url!r}")
+    norm_path = parsed.path.rstrip("/")
+    if kind == "compat_wasm":
+        prefix = f"/npm/@wllama/wllama-compat@{DEFAULT_WLLAMA_VERSION}/"
+        if not norm_path.startswith(prefix) or not norm_path.endswith(".wasm"):
+            raise ValueError(f"Wllama compat WASM URL must target pinned {prefix}*.wasm: {raw_url!r}")
+    else:
+        prefix = f"/npm/@wllama/wllama@{DEFAULT_WLLAMA_VERSION}/"
+        if not norm_path.startswith(prefix):
+            raise ValueError(f"Wllama CDN base URL must target pinned {prefix}: {raw_url!r}")
+    return f"{origin}{norm_path}"
 
 _INCLUDE_RE = re.compile(
     r"[ \t]*<!-- #include (partials/[A-Za-z0-9_\-/]+\.html) -->[ \t]*\r?\n?"
@@ -204,8 +241,8 @@ def default_runtime_config(
     mode = "static" if runtime_mode == "static" else "server"
     repo = (hf_repo or DEFAULT_HF_MODEL_REPO).strip()
     filename = (hf_file or DEFAULT_HF_MODEL_FILENAME).strip()
-    cdn = (cdn_base or DEFAULT_WLLAMA_CDN_BASE).strip().rstrip("/")
-    compat = (compat_wasm or DEFAULT_WLLAMA_COMPAT_WASM).strip()
+    cdn = validate_trusted_wllama_url(cdn_base or DEFAULT_WLLAMA_CDN_BASE, kind="cdn_base")
+    compat = validate_trusted_wllama_url(compat_wasm or DEFAULT_WLLAMA_COMPAT_WASM, kind="compat_wasm")
     n_ctx = int(ctx_size) if ctx_size and int(ctx_size) >= 512 else DEFAULT_BROWSER_CTX_SIZE
     return {
         "mode": mode,

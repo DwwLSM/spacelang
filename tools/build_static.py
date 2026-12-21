@@ -7,7 +7,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import sys
 import tarfile
@@ -44,21 +43,9 @@ PYODIDE_EXCLUDED_DIRS = frozenset({"_include", "aot", "opt_sp"})
 
 
 def _project_version() -> str:
-    pyproject = ROOT / "pyproject.toml"
-    text = pyproject.read_text(encoding="utf-8")
-    try:
-        import tomllib  # Python 3.11+
+    from spacelang._version import __version__
 
-        data = tomllib.loads(text)
-        ver = data.get("project", {}).get("version")
-        if isinstance(ver, str) and ver:
-            return ver
-    except ModuleNotFoundError:
-        pass
-    match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
-    if match:
-        return match.group(1)
-    return "0.2.5"
+    return __version__
 
 
 def _pyodide_init_bytes() -> bytes:

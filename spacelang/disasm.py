@@ -33,12 +33,34 @@ def _encoded_values(instr, ip: int = 0) -> list[int]:
     return encode_v1_instruction(instr, ip)
 
 
+def _validate_spasm_symbol(symbol: str, *, kind: str) -> str:
+    if not isinstance(symbol, str) or not symbol:
+        raise ValueError(f"invalid empty {kind} in program table")
+    for ch in symbol:
+        code = ord(ch)
+        if (
+            code < 0x20
+            or code == 0x7F
+            or ch.isspace()
+            or ch in '="\';#'
+            or 0xD800 <= code <= 0xDFFF
+        ):
+            raise ValueError(f"unsafe {kind} {symbol!r} cannot be represented in .spasm")
+    return symbol
+
+
 def disassemble(program: Program) -> str:
-    reverse_names = {index: name for name, index in program.names.items()}
-    labels = {idx: name for name, idx in program.labels.items()}
+    reverse_names = {
+        index: _validate_spasm_symbol(name, kind=".name")
+        for name, index in program.names.items()
+    }
+    labels = {
+        idx: _validate_spasm_symbol(name, kind=".label")
+        for name, idx in program.labels.items()
+    }
     lines: list[str] = [
-        f".name {name}={name_id}"
-        for name, name_id in sorted(program.names.items(), key=lambda item: item[1])
+        f".name {reverse_names[name_id]}={name_id}"
+        for _name, name_id in sorted(program.names.items(), key=lambda item: item[1])
     ]
 
     for idx, instr in enumerate(program.instrs):

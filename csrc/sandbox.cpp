@@ -1,3 +1,27 @@
+// =============================================================================
+// Core Module: csrc/sandbox.cpp  (Native Sandbox Guard Implementations)
+//
+// Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+//   State Invariants:
+//     - Mirrors `spacelang/equivalence.py` `SafeVM` bounds across `OP` 1..34
+//       (including in-place `IMUL`, `IPOW`, `ILSHIFT`, `IADD`, `IOR`), container
+//       builders, string formatting, and restricted `math` helpers.
+//     - Rejects dunder attribute traversal, `format()` / `format_map()` field
+//       injection, and super-linear integer/sequence growth before allocation.
+//   Ownership & Boundaries:
+//     - Executes strictly under the CPython GIL; clears or propagates CPython
+//       errors cleanly without leaking references on `SandboxAbort` throws.
+//     - Must stay synchronized with `spacelang/equivalence.py` whenever a new
+//       `BinOp` or container method is added to Core IR.
+//   Concurrency & Complexity:
+//     - Stateless per-call checks under the GIL; O(1) numeric/repeat pre-checks
+//       and bounded O(budget) container/iterable inspection.
+//   Why Not:
+//     - Why duplicate `SafeVM` guard checks in C++ instead of calling back into
+//       Python on every op? Native pre-checks keep behavioral equivalence
+//       verification fast enough for interactive Studio AI sync and batch grading.
+// =============================================================================
+
 #include "sandbox.hpp"
 
 #include <algorithm>

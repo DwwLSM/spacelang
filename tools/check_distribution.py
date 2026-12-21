@@ -21,6 +21,12 @@ from build_static import STATIC
 
 
 PACKAGE_STATIC = "spacelang/opt_sp/static/"
+REQUIRED_WASM_STATIC: frozenset[str] = frozenset(
+    {
+        "wasm/spacelang_vm.mjs",
+        "wasm/spacelang_vm.wasm",
+    }
+)
 PYPROJECT = ROOT / "pyproject.toml"
 SDIST_FORBIDDEN_SUBPATHS = ("tests/cpp/", "build-cpp-tests/")
 
@@ -114,10 +120,13 @@ def check_archive(
     *,
     required_static: set[str] | None = None,
     expected_classifiers: list[str] | None = None,
+    require_wasm: bool = False,
 ) -> list[str]:
     """Return a list of verification error messages (empty list means pass)."""
     errors: list[str] = []
-    req_static = _static_files() if required_static is None else required_static
+    req_static = set(_static_files() if required_static is None else required_static)
+    if require_wasm:
+        req_static.update(REQUIRED_WASM_STATIC)
     exp_classifiers = _expected_classifiers() if expected_classifiers is None else expected_classifiers
 
     present_static, metadata_text, license_text, forbidden_hits = _inspect_archive(path)
@@ -142,6 +151,11 @@ def check_archive(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archives", nargs="+", type=Path)
+    parser.add_argument(
+        "--require-wasm",
+        action="store_true",
+        help="fail unless the built Wasm VM bundle (wasm/spacelang_vm.{mjs,wasm}) is included",
+    )
     args = parser.parse_args(argv)
 
     archives: list[Path] = []
@@ -158,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
             archives.append(path)
 
     required = _static_files()
+    if args.require_wasm:
+        required |= REQUIRED_WASM_STATIC
     expected_classifiers = _expected_classifiers()
     if not archives:
         parser.error("no distribution archives found")
@@ -166,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             path,
             required_static=required,
             expected_classifiers=expected_classifiers,
+            require_wasm=args.require_wasm,
         )
         if errors:
             for line in errors:

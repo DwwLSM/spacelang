@@ -78,7 +78,10 @@ def _parse_string_literal(token: str, line: int) -> list[int]:
             hex_part = value[i + 2 : i + 6]
             if len(hex_part) != 4 or not all(c in _HEX_DIGITS for c in hex_part):
                 raise ParseError(line=line, ip=0, msg=f"invalid \\u escape in string literal: {token}")
-            out.append(int(hex_part, 16))
+            cp = int(hex_part, 16)
+            if 0xD800 <= cp <= 0xDFFF:
+                raise ParseError(line=line, ip=0, msg=f"invalid Unicode scalar value in \\u escape: {token}")
+            out.append(cp)
             i += 6
         elif esc == "U":
             hex_part = value[i + 2 : i + 10]

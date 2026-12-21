@@ -739,17 +739,46 @@ def test_batch4_markdown_no_double_escape_and_no_em_in_href():
 
 
 def test_batch4_ci_and_pyproject_packaging_config():
+    import importlib.metadata
+    import re
+    import spacelang
+    import spacelang._version
+    import spacelang.opt_sp
+    from spacelang.opt_sp import local_llm_provisioner
+
     wf = Path(".github/workflows/publish-testpypi.yml").read_text(encoding="utf-8")
     assert "cibuildwheel" in wf
     assert "--sdist" in wf
     assert "manylinux" in wf
     assert "TEST_PYPI_API_TOKEN" in wf
+    assert "tools/build_wasm.py" in wf
+    assert "--require-wasm" in wf
 
     pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.3.0"' in pyproject
+    assert 'dynamic = ["version"]' in pyproject
+    assert not re.search(r'(?m)^version\s*=', pyproject)
+    assert "[tool.scikit-build.metadata.version]" in pyproject
+    assert 'provider = "scikit_build_core.metadata.regex"' in pyproject
+    assert 'input = "spacelang/_version.py"' in pyproject
     assert "sdist.exclude = [" in pyproject
-    for pattern in ('"remotion/**"', '"build/**"', '"spacelang/*.pyd"', '"native/*.exe"', '"scene.py"'):
+    for pattern in ('"build/**"', '"spacelang/*.pyd"', '"native/*.exe"'):
         assert pattern in pyproject
+    assert '"remotion/**"' not in pyproject
+    assert '"scene.py"' not in pyproject
+
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    spec = importlib.util.spec_from_file_location("_opt_sp_build_static_ver", tools / "build_static.py")
+    assert spec is not None and spec.loader is not None
+    build_static = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_static)
+
+    canonical = spacelang._version.__version__
+    assert isinstance(canonical, str) and canonical
+    assert importlib.metadata.version("spacelanguage") == canonical
+    assert spacelang.__version__ == canonical
+    assert spacelang.opt_sp.__version__ == canonical
+    assert local_llm_provisioner._USER_AGENT == f"SpaceLang-OPT-SP/{canonical}"
+    assert build_static._project_version() == canonical
 
 
 def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkeypatch):
