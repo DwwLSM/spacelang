@@ -1043,17 +1043,23 @@ def test_batch1_sandbox_escape_type_mro_and_single_step_dos_blocked(engine: str)
         ctor_out = backend.run_toplevel(compile_py(src))
         assert ctor_out.ok is False and ctor_out.abort_code == "resource_limit", (engine, src, ctor_out)
 
-    # Surrogate printf width bypass blocked on both engines.
-    surrogate_prog = Program(
-        instrs=[
-            Instr(OP.PUSH_STR, [12, 0xD800, *map(ord, "%100000000s")]),
-            Instr(OP.PUSH_STR, [1, ord("a")]),
-            Instr(OP.OP, [5]),
-            Instr(OP.HALT),
-        ]
+    # Surrogate printf width bypass blocked on both engines (runtime-created & host-supplied).
+    surrogate_runtime_src = (
+        "s = (0xD800).to_bytes(2, 'little').decode('utf-16-le', 'surrogatepass')\n"
+        "x = (s + '%100000000s') % 'a'\n"
     )
-    surrogate_out = backend.run_toplevel(surrogate_prog)
+    surrogate_out = backend.run_toplevel(compile_py(surrogate_runtime_src))
     assert surrogate_out.ok is False and surrogate_out.abort_code == "resource_limit", (engine, surrogate_out)
+
+    surrogate_fn_out = backend.call_function(
+        compile_py("def f(fmt):\n    return fmt % 'a'\n"),
+        0,
+        ["\ud800%100000000s"],
+    )
+    assert surrogate_fn_out.ok is False and surrogate_fn_out.abort_code == "resource_limit", (
+        engine,
+        surrogate_fn_out,
+    )
 
     # str.translate pre-check and variadic set.update pre-check.
     translate_out = backend.run_toplevel(
@@ -1086,6 +1092,26 @@ def test_batch1_sandbox_escape_type_mro_and_single_step_dos_blocked(engine: str)
     )
     slot_out = backend.run_toplevel(big_slot)
     assert slot_out.ok is False and slot_out.abort_code == "resource_limit", (engine, slot_out)
+
+
+@pytest.mark.skipif(
+    not _cpp_sandbox_available(),
+    reason="native _spacelang_cpp sandbox kernel is not built",
+)
+def test_cpp_vm_rejects_lone_surrogates_in_push_str() -> None:
+    """csrc/lowering.cpp must reject lone UTF-16 surrogates in PUSH_STR IR with ValueError."""
+    from spacelang.ir import Instr, OP, Program
+    from spacelang.vm_cpp import VM as CppVM
+
+    for cp in (0xD800, 0xDBFF, 0xDC00, 0xDFFF):
+        prog = Program(
+            instrs=[
+                Instr(OP.PUSH_STR, [1, cp]),
+                Instr(OP.HALT),
+            ]
+        )
+        with pytest.raises(ValueError, match="Unicode scalar"):
+            CppVM(prog)
 
 
 @pytest.mark.parametrize("engine", ENGINES)

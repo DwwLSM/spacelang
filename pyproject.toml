@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "spacelanguage"
-version = "0.3.0"
+dynamic = ["version"]
 description = "SpaceLang core package"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -92,6 +92,10 @@ sdist.exclude = [
   "**/*.pyc",
   ".pytest_cache/**",
 ]
+
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "spacelang/_version.py"
 
 [tool.cibuildwheel]
 # Free-threaded builds (cp315t-*) are intentionally excluded until csrc/ supports Py_MOD_GIL_NOT_USED.

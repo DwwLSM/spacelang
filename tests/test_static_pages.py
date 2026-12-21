@@ -203,10 +203,12 @@ def test_wave3b_build_pages_safe_output_guard_workflows_and_dist_wasm(tmp_path):
         )
 
     # 3. check_distribution --require-wasm fails closed if spacelang_vm.{mjs,wasm} are absent.
-    whl_no_wasm = tmp_path / "spacelanguage-0.3.0-py3-none-any.whl"
+    from spacelang._version import __version__ as pkg_ver
+
+    whl_no_wasm = tmp_path / f"spacelanguage-{pkg_ver}-py3-none-any.whl"
     with zipfile.ZipFile(whl_no_wasm, "w") as zf:
-        zf.writestr("spacelanguage-0.3.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: spacelanguage\n")
-        zf.writestr("spacelanguage-0.3.0.dist-info/LICENSE", "MIT License\n")
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/METADATA", "Metadata-Version: 2.1\nName: spacelanguage\n")
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/LICENSE", "MIT License\n")
         zf.writestr("spacelang/opt_sp/static/js/app.js", "// ok\n")
     errs_missing = check_distribution.check_archive(
         whl_no_wasm,
@@ -217,10 +219,10 @@ def test_wave3b_build_pages_safe_output_guard_workflows_and_dist_wasm(tmp_path):
     assert any("wasm/spacelang_vm.wasm" in e for e in errs_missing)
     assert any("wasm/spacelang_vm.mjs" in e for e in errs_missing)
 
-    whl_with_wasm = tmp_path / "spacelanguage-0.3.0-cp313-cp313-manylinux_x86_64.whl"
+    whl_with_wasm = tmp_path / f"spacelanguage-{pkg_ver}-cp313-cp313-manylinux_x86_64.whl"
     with zipfile.ZipFile(whl_with_wasm, "w") as zf:
-        zf.writestr("spacelanguage-0.3.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: spacelanguage\n")
-        zf.writestr("spacelanguage-0.3.0.dist-info/LICENSE", "MIT License\n")
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/METADATA", "Metadata-Version: 2.1\nName: spacelanguage\n")
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/LICENSE", "MIT License\n")
         zf.writestr("spacelang/opt_sp/static/js/app.js", "// ok\n")
         zf.writestr("spacelang/opt_sp/static/wasm/spacelang_vm.mjs", "export default {};\n")
         zf.writestr("spacelang/opt_sp/static/wasm/spacelang_vm.wasm", b"\x00asm\x01\x00\x00\x00")

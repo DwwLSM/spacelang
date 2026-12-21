@@ -47,6 +47,7 @@ from urllib.parse import quote, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 import zipfile
 
+from .._version import __version__ as _SPACELANG_VERSION
 from .local_llm import (
     _default_config_path,
     _load_trusted_local_config,
@@ -95,18 +96,7 @@ _DEST_LOCKS_GUARD = Lock()
 _DEST_LOCKS: dict[str, Lock] = {}
 
 
-def _resolve_user_agent() -> str:
-    try:
-        from .. import __version__
-
-        if isinstance(__version__, str) and __version__.strip():
-            return f"SpaceLang-OPT-SP/{__version__.strip()}"
-    except Exception:  # noqa: BLE001
-        pass
-    return "SpaceLang-OPT-SP/0.3.0"
-
-
-_USER_AGENT = _resolve_user_agent()
+_USER_AGENT = f"SpaceLang-OPT-SP/{_SPACELANG_VERSION}"
 
 
 def _validate_repo_slug(raw_repo: str, *, label: str = "repository") -> str:
