@@ -1221,3 +1221,246 @@ def test_pyfront_toplevel_def_first_class_identity_shadowing_and_rebinding():
     with pytest.raises(UndefinedName):
         VM(before_def).run()
 
+
+def test_pyfront_inplace_augassign_opcodes_and_aliasing():
+    from spacelang.ir import BinOp, OP
+
+    assert len(OP) == 49
+
+    # Regular BinOp must emit non-in-place BinOp.ADD; AugAssign must emit BinOp.IADD.
+    prog_add = compile_py("x = a + b\n")
+    prog_iadd = compile_py("a += b\n")
+    assert any(ins.op == OP.OP and ins.args == [int(BinOp.ADD)] for ins in prog_add.instrs)
+    assert any(ins.op == OP.OP and ins.args == [int(BinOp.IADD)] for ins in prog_iadd.instrs)
+    assert not any(ins.op == OP.OP and ins.args == [int(BinOp.ADD)] for ins in prog_iadd.instrs)
+
+    source = textwrap.dedent("""
+    # List += and *= preserve identity and handle iterables + self-aliasing + count <= 0
+    a = [1, 2]
+    b = a
+    a += [3]
+    a += (4, 5)
+    a += range(6, 8)
+    list_add_same = (a is b)
+
+    c = [1, 2]
+    d = c
+    c *= 3
+    list_mul_same = (c is d)
+
+    z = [9, 8]
+    z_alias = z
+    z *= 0
+    list_zero_same = (z is z_alias)
+
+    sa = [1, 2]
+    sb = sa
+    sa += sa
+    list_self_same = (sa is sb)
+
+    # Dict | and |= preserve identity
+    dm = {"x": 1}
+    dm_alias = dm
+    dm |= {"y": 2}
+    dm |= {"x": 10}
+    dict_same = (dm is dm_alias)
+    dict_union = {"a": 1} | {"b": 2, "a": 3}
+
+    # Set |=, &=, -=, ^= preserve identity including self-aliasing
+    s = {1, 2}
+    t = s
+    s |= {3}
+    s &= {2, 3}
+    s -= {2}
+    s ^= {3, 4}
+    set_same = (s is t)
+
+    s_sub = {1, 2}
+    s_sub_a = s_sub
+    s_sub -= s_sub
+    s_xor = {1, 2}
+    s_xor_a = s_xor
+    s_xor ^= s_xor
+    s_and = {1, 2}
+    s_and_a = s_and
+    s_and &= s_and
+    s_or = {1, 2}
+    s_or_a = s_or
+    s_or |= s_or
+
+    # All numeric/immutable augmented assignments
+    n = 10
+    n += 5
+    n -= 3
+    n *= 4
+    n //= 3
+    n %= 7
+    n **= 3
+    n <<= 2
+    n >>= 1
+    n &= 15
+    n |= 16
+    n ^= 3
+    f = 9.0
+    f /= 2.0
+    txt = "ab"
+    txt += "cd"
+    txt *= 2
+    tup = (1,)
+    tup += (2,)
+    tup *= 2
+
+    # Subscript augmented assignment evaluates container and index exactly once
+    evals = []
+    def get_box():
+        evals.append("box")
+        return box
+    def get_idx():
+        evals.append("idx")
+        return 0
+    box = [[10]]
+    inner_alias = box[0]
+    get_box()[get_idx()] += [20]
+    sub_same = (box[0] is inner_alias)
+
+    def set_sorted(val):
+        out = [item for item in val]
+        out.sort()
+        return out
+
+    print(
+        a, list_add_same,
+        c, list_mul_same,
+        z, list_zero_same,
+        sa, list_self_same,
+        dm, dict_same, dict_union,
+        set_sorted(s), set_same,
+        len(s_sub), s_sub is s_sub_a,
+        len(s_xor), s_xor is s_xor_a,
+        set_sorted(s_and), s_and is s_and_a,
+        set_sorted(s_or), s_or is s_or_a,
+        n, f, txt, tup,
+        evals, box, sub_same,
+    )
+    """)
+    expected = (
+        "[1, 2, 3, 4, 5, 6, 7] True "
+        "[1, 2, 1, 2, 1, 2] True "
+        "[] True "
+        "[1, 2, 1, 2] True "
+        "{'x': 10, 'y': 2} True {'a': 3, 'b': 2} "
+        "[4] True "
+        "0 True 0 True [1, 2] True [1, 2] True "
+        "19 4.5 abcdabcd (1, 2, 1, 2) "
+        "['box', 'idx'] [[10, 20]] True\n"
+    )
+    assert run_source(source) == expected
+    try:
+        from spacelang.vm_cpp import VM as CppVM
+    except ImportError:
+        return
+    cpp_buf = StringIO()
+    with redirect_stdout(cpp_buf):
+        CppVM(compile_py(source)).run()
+    assert cpp_buf.getvalue() == expected
+
+
+def test_pyfront_comprehension_lambda_capture_matches_cpython():
+    from spacelang.ir import OP
+
+    # Ordinary non-capturing comprehension stays inline with zero helper functions or closures.
+    plain_prog = compile_py("res = [x * 2 for x in range(5)]\n")
+    assert not any(ins.op in (OP.DEF, OP.MAKE_CLOSURE, OP.CELLIFY) for ins in plain_prog.instrs)
+
+    source = textwrap.dedent("""
+    # 1. Module top-level late-binding, early-binding, shadowing & outer iterable evaluation
+    x = 99
+    top_late = [lambda: x for x in range(3)]
+    top_early = [lambda x=x: x for x in range(3)]
+    top_mixed = [lambda y=x: (x, y) for x in range(3)]
+    top_shadow_iter = [lambda: x for x in range(x - 96)]
+    top_x_after = x
+
+    # 2. Function-local late & early binding + outer local capture
+    def fn_basic():
+        fs_late = [lambda: x for x in range(3)]
+        fs_early = [lambda x=x: x for x in range(3)]
+        return ([g() for g in fs_late], [g() for g in fs_early])
+
+    def fn_outer_capture(base):
+        x = 77
+        fs = [lambda: base + x for x in range(3)]
+        return (x, [g() for g in fs])
+
+    # 3. Fresh cell per comprehension evaluation inside a loop
+    def fn_in_loop():
+        groups = []
+        for k in range(2):
+            groups.append([lambda: x for x in range(k + 2)])
+        return [[g() for g in grp] for grp in groups]
+
+    # 4. Multi-for, if-filter, and unpacking targets
+    def fn_multi_filter_unpack():
+        fs = [lambda: (a, b) for a, b in [(1, 2), (3, 4)] for c in range(2) if (a + c) % 2 == 1]
+        fs2 = [lambda: (i, j) for i in range(2) for j in range(2) if i != j]
+        return ([g() for g in fs], [g() for g in fs2])
+
+    # 5. Nested comprehensions with lambdas
+    def fn_nested():
+        grid = [[lambda: (i, j) for j in range(i + 1)] for i in range(3)]
+        return [[g() for g in row] for row in grid]
+
+    # 6. Dict & set comprehensions (even with `set` shadowed)
+    def fn_dict_set():
+        set = 123
+        d = {k: (lambda: k * 10) for k in range(3)}
+        s = {lambda: v for v in range(2)}
+        vals = [fn() for fn in s]
+        vals.sort()
+        return ([d[0](), d[1](), d[2]()], vals, set)
+
+    # 7. Lambda returning a capturing comprehension
+    make_funcs = lambda n: [lambda: x for x in range(n)]
+
+    # 8. Walrus := inside capturing comprehension (local & module global)
+    top_walrus = [(top_last := w, lambda: (w, top_last)) for w in range(3)]
+    def fn_walrus():
+        pairs = [(loc_last := w * 2, lambda: (w, loc_last)) for w in range(3)]
+        return (loc_last, [(v, g()) for v, g in pairs])
+
+    print(
+        [g() for g in top_late],
+        [g() for g in top_early],
+        [g() for g in top_mixed],
+        [g() for g in top_shadow_iter],
+        top_x_after,
+    )
+    print(fn_basic())
+    print(fn_outer_capture(10))
+    print(fn_in_loop())
+    print(fn_multi_filter_unpack())
+    print(fn_nested())
+    print(fn_dict_set())
+    print([g() for g in make_funcs(4)])
+    print(top_last, [(v, g()) for v, g in top_walrus])
+    print(fn_walrus())
+    """)
+
+    # Compare directly against CPython exec() as ground truth.
+    py_buf = StringIO()
+    with redirect_stdout(py_buf):
+        exec(compile(source, "<comp_lambda_test>", "exec"), {})
+    expected = py_buf.getvalue()
+
+    assert run_source(source) == expected
+    try:
+        from spacelang.vm_cpp import VM as CppVM
+    except ImportError:
+        return
+    cpp_buf = StringIO()
+    with redirect_stdout(cpp_buf):
+        CppVM(compile_py(source)).run()
+    assert cpp_buf.getvalue() == expected
+
+
+

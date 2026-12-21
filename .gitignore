@@ -11,6 +11,7 @@ spacelang/opt_sp/static/pyodide/
 spacelang/opt_sp/static/spacelang_pkg/
 spacelang/opt_sp/static/wasm/
 spacelang/opt_sp/static/documentation.md
+spacelang/opt_sp/static/ai-prompts.json
 /media/
 
 # native runner artifacts (build them with native/build.ps1)

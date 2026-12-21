@@ -58,7 +58,7 @@ to explore programming-language construction. It provides:
 
 The package metadata names the distribution `spacelanguage` (version defined in
 `pyproject.toml`) and the import package `spacelang`. The project requires Python
-3.10 or later. PyPI provides prebuilt wheels for CPython 3.10–3.14 on x64
+3.10 or later. PyPI provides prebuilt wheels for CPython 3.10–3.15 on x64
 Windows, x86-64 and ARM64 Linux, and universal2 macOS (Intel and Apple Silicon).
 Installing one of these wheels does not require a local compiler. Building the
 native extension from source requires CMake 3.18 or later, a C++20-capable
@@ -139,7 +139,7 @@ Representing programs or hidden payloads exclusively with whitespace characters 
 | **Alphabet** | `space`, `tab`, `LF` (other chars ignored as comments) | Trailing `space` and `tab` appended to text lines | `space` and `LF`/`CRLF` only (non-whitespace rejected) |
 | **Number / token encoding** | Binary (`space`/`tab`), logarithmic length | 3-bit space runs separated by tabs | Unary (`N` spaces per integer token; capped at `MAX_LINE = 65535`) |
 | **High-level frontend** | None built in (third-party assemblers/compilers exist) | N/A (data encoder/decoder) | Built-in Python-subset compiler (`pyfront.py`), bidirectional `.spasm` assembler/disassembler, peephole optimizer |
-| **Execution engines** | Reference Haskell interpreter (and community VMs) | N/A | Python reference VM, differentially tested `pybind11` C++20 VM, C++20 AOT compiler (`standalone`/`pyext`/`@spacelang.jit`), and standalone zero-Python C++17 VM (`native/spvm.cpp`) |
+| **Execution engines** | Reference Haskell interpreter (and community VMs) | N/A | Python reference VM, differentially tested `pybind11` C++20 VM, C++20 AOT compiler (`standalone`/`pyext`/`@spacelang.jit`), and unified zero-Python C++20 standalone/Wasm VM (`csrc/sp_standalone_vm.hpp` / `native/spvm.cpp`) |
 | **Self-hosting** | Not part of the original distribution | N/A | Depth-2 self-hosted VM (`bootstrap/sp_vm.sp`) and three-stage byte-identical compiler fixed point (`native/spc.py` / `compiler.exe`) |
 | **Interactive tooling** | External / community tools | CLI only | Pyodide browser debugger (`OPT_SP`) and three-pane `/studio` with compiler-verified AI mirror sync |
 
@@ -148,7 +148,7 @@ Representing programs or hidden payloads exclusively with whitespace characters 
 SpaceLang does not claim novelty for encoding instructions in whitespace; in fact, its unary space-count encoding is deliberately simpler and significantly larger per token than Whitespace's binary `{space, tab}` encoding (for instance, integer literals above `32767` exceed `MAX_LINE = 65535` unless transformed with `--compress-source`, while `.sp` v2 UTF-8 byte-encoding keeps every string payload byte within `0..255` spaces so full Unicode including CJK and astral emoji fits compactly). SpaceLang's contribution is the **full systems and developer-tooling pipeline** built around the format:
 
 1. **Bounded Python-subset frontend and assembly tooling:** `spacelang/pyfront.py` compiles functions, closures, loops, collections, comprehensions, slicing, bitwise operations, and `*args`/`**kwargs` into a contiguous 49-opcode stack-machine Core IR (`0..48`, with `49` as the embedded name-table trailer and `[55, 2]` as the canonical v2 whitespace magic header with UTF-8 `PUSH_STR`; v1 `[55, 1]` and legacy v0 `.sp` files are automatically decoded/lifted), paired with a peephole optimizer (`peephole.py`), bidirectional mnemonic assembly (`.spasm`), and gzip container support (`.spz`).
-2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++20 engine (`csrc/`) and C++20 AOT backends (`spacelang/aot/`), alongside a standalone Python-free C++17 runner (`native/spvm.cpp`).
+2. **Multi-engine verification:** Differential test suites (`tests/test_differential.py`) cross-check the Python reference VM against the `pybind11` C++20 engine (`csrc/`) and C++20 AOT backends (`spacelang/aot/`), alongside the unified zero-Python C++20 standalone/Wasm VM (`csrc/sp_standalone_vm.hpp` / `native/spvm.cpp`).
 3. **Verified runtime and compiler bootstrapping:** Both a self-hosted interpreter (`bootstrap/sp_vm.sp`, demonstrated to depth 2) and a standalone self-hosting compiler (`native/spc.py` embedded in `compiler.exe`) that reproduces itself to a byte-identical fixed point (`stage2 == stage3`).
 4. **Browser-based visual debugging and verified sync:** The `OPT_SP` web debugger and `/studio` workspace run the reference toolchain in-browser via Pyodide, visualizing stacks, frames, and heap objects step by step and gating optional LLM-assisted Python mirror rewrites behind a two-tier verifier (exact instruction equality first, followed by sandboxed differential behavioral testing on generated inputs).
 
@@ -455,7 +455,7 @@ this single Core IR by `spacelang/compat_v0.py`.
 | 3 | `STORE_LOCAL` | `slot` | Pop and store a local variable (updating cell if cellified). |
 | 4 | `LOAD_GLOBAL` | `name_id` | Push a global value. |
 | 5 | `STORE_GLOBAL` | `name_id` | Pop and store a global value. |
-| 6 | `OP` | `operation_id` | Apply a binary operation (`BinOp`, `1..22`) to the top two values. |
+| 6 | `OP` | `operation_id` | Apply a binary operation (`BinOp`, `1..34`) to the top two values. |
 | 7 | `CALL_USER` | `func_id, nargs` | Call a 0-based user function defined by `DEF` with positional arguments. |
 | 8 | `CALL_BUILTIN` | `builtin_id, nargs` | Call a builtin (`BuiltinID`, `0..30`) with positional arguments. |
 | 9 | `CALL_METHOD` | `name_id, nargs` | Call a named method on a receiver. |
@@ -535,8 +535,20 @@ The left operand is popped before the right operand is applied as shown.
 | 18 | Bitwise left shift (`left << right`) |
 | 19 | Bitwise right shift (`left >> right`) |
 | 20 | Bitwise AND / set intersection (`left & right`) |
-| 21 | Bitwise OR / set union (`left \| right`) |
+| 21 | Bitwise OR / dict or set union (`left \| right`) |
 | 22 | Bitwise XOR / set symmetric difference (`left ^ right`) |
+| 23 | In-place addition / list extend (`left += right`) |
+| 24 | In-place subtraction / set difference (`left -= right`) |
+| 25 | In-place multiplication / list repeat (`left *= right`) |
+| 26 | In-place true division (`left /= right`) |
+| 27 | In-place floor division (`left //= right`) |
+| 28 | In-place modulo (`left %= right`) |
+| 29 | In-place exponentiation (`left **= right`) |
+| 30 | In-place bitwise left shift (`left <<= right`) |
+| 31 | In-place bitwise right shift (`left >>= right`) |
+| 32 | In-place bitwise AND / set intersection (`left &= right`) |
+| 33 | In-place bitwise OR / dict or set union (`left \|= right`) |
+| 34 | In-place bitwise XOR / set symmetric difference (`left ^= right`) |
 
 ### Stack operation IDs
 
@@ -1222,38 +1234,11 @@ not a performance guarantee or a general-purpose benchmark suite.
 
 ### Project presentation and animation
 
-`scene.py` contains a Manim introduction scene and four language/subtitle
-variants:
-
-- `SpacelangIntroEnglishWithSubtitle`
-- `SpacelangIntroEnglishWithoutSubtitle`
-- `SpacelangIntroChineseWithSubtitle`
-- `SpacelangIntroChineseWithoutSubtitle`
-
-Install the project's optional extra and Manim's required native/system
-dependencies:
-
-```bash
-python -m pip install -e ".[animation]"
-```
-
-Render a variant:
-
-```bash
-manim -ql scene.py SpacelangIntroEnglishWithSubtitle
-```
-
-The output is written under Manim's `media/` directory, which is ignored by
-Git. Refer to the official Manim installation guide for system dependencies.
-
-The separate `remotion/` project preserves the Manim scenes and provides both
-a 60-second English introduction and a 56-second engineering tour. The tour
-opens on whitespace-encoded source, then covers the compiler, debugger,
-verified mirror sync, runtime implementations, self-hosting, and CI. From that
-directory, run `npm ci` and `npm run dev` to preview; use `npm run render` for
-the introduction or `npm run render:tour` for the tour. Both MP4s are written
-under `remotion/out/`. See `remotion/README.md` for Node.js requirements and
-details.
+The historical Manim introduction scenes (`scene.py`) and the Remotion video
+project (`remotion/`, covering both the 60-second English introduction and the
+56-second engineering tour) are preserved on the
+[`archive/remotion-video`](https://github.com/DwwLSM/spacelang/tree/archive/remotion-video)
+branch. Check out that branch to inspect or re-render those presentation videos.
 
 ### Suggested course-project walkthrough
 
@@ -1289,8 +1274,7 @@ python -m pytest -n auto -q         # full suite in parallel
 ```
 
 The pytest configuration sets the repository root on the import path and uses
-`tests/` as the test directory. Legacy example programs remain in
-`test_spaclang/`.
+`tests/` as the test directory.
 
 ### Test organization
 

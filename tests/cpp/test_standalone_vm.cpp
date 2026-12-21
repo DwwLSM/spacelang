@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cstdio>
+#include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "sp_standalone_vm.hpp"
@@ -251,6 +255,378 @@ TEST(StandaloneVMTest, StreamingTraceSessionDeterminismCyclesAndPiLimit) {
     const std::string limit_run = sp::vm_run_json(inf_asm, "asm", 75);
     EXPECT_NE(limit_run.find("\"ok\":false"), std::string::npos);
     EXPECT_NE(limit_run.find("\"steps\":75"), std::string::npos);
+}
+
+TEST(StandaloneVMTest, ConcurrentMultiThreadedCyclicWorkloads) {
+    // Cyclic list + cyclic dict created and torn down concurrently across threads;
+    // thread-local cycle tracking guarantees zero races, leaks, or cross-thread UAF.
+    const std::string cyclic_asm =
+        ".name xs=0\n"
+        ".name dm=1\n"
+        ".name i=2\n"
+        "BUILD_LIST 0\n"
+        "STORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\n"
+        "CALL_METHOD append 1\n"
+        "STACK 3\n"
+        "BUILD_DICT 0\n"
+        "STORE_GLOBAL dm\n"
+        "LOAD_GLOBAL xs\n"
+        "LOAD_GLOBAL dm\n"
+        "PUSH_STR \"self\"\n"
+        "STORE_INDEX\n"
+        "PUSH_INT 0\n"
+        "STORE_GLOBAL i\n"
+        ".label loop\n"
+        "LOAD_GLOBAL i\n"
+        "PUSH_INT 12\n"
+        "OP 7\n"
+        "JZ done\n"
+        "LOAD_GLOBAL xs\n"
+        "LOAD_GLOBAL i\n"
+        "CALL_METHOD append 1\n"
+        "STACK 3\n"
+        "LOAD_GLOBAL i\n"
+        "PUSH_INT 1\n"
+        "OP 23\n"
+        "STORE_GLOBAL i\n"
+        "JMP loop\n"
+        ".label done\n"
+        "LOAD_GLOBAL xs\n"
+        "CALL_BUILTIN 2 1\n"
+        "CALL_BUILTIN 0 1\n"
+        "STACK 3\n"
+        "HALT\n";
+
+    constexpr int kThreads = 6;
+    constexpr int kIters = 15;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int tid = 0; tid < kThreads; ++tid) {
+        workers.emplace_back([&, tid]() {
+            for (int iter = 0; iter < kIters; ++iter) {
+                const std::string run_res = sp::vm_run_json(cyclic_asm, "asm", 5000);
+                if (run_res.find("\"ok\":true") == std::string::npos
+                    || run_res.find("\"output\":\"13\\n\"") == std::string::npos) {
+                    failures.fetch_add(1);
+                }
+                if (sp::cycle_live_count() != 0) {
+                    failures.fetch_add(1);
+                }
+                if ((iter + tid) % 3 == 0) {
+                    const std::string tr_res = sp::vm_trace_json(cyclic_asm, "asm", 500);
+                    if (tr_res.find("\"ok\":true") == std::string::npos
+                        || tr_res.find("\"output\":\"13\\n\"") == std::string::npos) {
+                        failures.fetch_add(1);
+                    }
+                    if (sp::cycle_live_count() != 0) {
+                        failures.fetch_add(1);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(sp::cycle_live_count(), 0U);
+}
+
+TEST(StandaloneVMTest, PreAllocationMaxSeqLenAndBoundMethodCeiling) {
+    auto run_with_limit = [](const std::string& asm_src, std::size_t max_seq) -> sp::VmRunResult {
+        sp::RuntimeGuard guard;
+        sp::VmConfig cfg;
+        cfg.max_steps = 10000;
+        cfg.max_seq_len = max_seq;
+        sp::BigIntLimitsGuard bi_guard(cfg.max_int_bits, cfg.max_str_digits);
+        std::string out_buf;
+        sp::StdoutCaptureGuard io_guard(&out_buf, cfg.max_output_chars);
+        sp::IrProgram prog = sp::assemble_spasm(asm_src);
+        sp::StandaloneVM vm(prog, cfg);
+        sp::VmRunResult res;
+        try {
+            res.return_value = vm.run_fast(&out_buf);
+            res.steps = vm.steps;
+            res.ok = true;
+            res.output = std::move(out_buf);
+        } catch (const sp::Error& err) {
+            res.ok = false;
+            res.error = err.what();
+        }
+        return res;
+    };
+
+    // 1. lst.extend(lst) exceeds max_seq_len=6 (4 + 4 = 8 > 6)
+    const std::string extend_self =
+        ".name xs=0\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nPUSH_INT 4\nBUILD_LIST 4\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nLOAD_GLOBAL xs\nCALL_METHOD extend 1\nSTACK 3\nHALT\n";
+    auto r_ext = run_with_limit(extend_self, 6);
+    EXPECT_FALSE(r_ext.ok);
+    EXPECT_NE(r_ext.error.find("resource_limit"), std::string::npos);
+
+    // 2. lst.insert(0, 99) at max_seq_len=4 rejects before inserting
+    const std::string insert_over =
+        ".name xs=0\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nPUSH_INT 4\nBUILD_LIST 4\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nPUSH_INT 0\nPUSH_INT 99\nCALL_METHOD insert 2\nSTACK 3\nHALT\n";
+    auto r_ins = run_with_limit(insert_over, 4);
+    EXPECT_FALSE(r_ins.ok);
+    EXPECT_NE(r_ins.error.find("resource_limit"), std::string::npos);
+
+    // 3. d.update(d2) rejects before adding keys past max_seq_len=3
+    const std::string dict_upd_over =
+        ".name d1=0\n.name d2=1\n"
+        "PUSH_INT 1\nPUSH_INT 10\nPUSH_INT 2\nPUSH_INT 20\nBUILD_DICT 2\nSTORE_GLOBAL d1\n"
+        "PUSH_INT 3\nPUSH_INT 30\nPUSH_INT 4\nPUSH_INT 40\nBUILD_DICT 2\nSTORE_GLOBAL d2\n"
+        "LOAD_GLOBAL d1\nLOAD_GLOBAL d2\nCALL_METHOD update 1\nSTACK 3\nHALT\n";
+    auto r_du = run_with_limit(dict_upd_over, 3);
+    EXPECT_FALSE(r_du.ok);
+    EXPECT_NE(r_du.error.find("resource_limit"), std::string::npos);
+
+    // 4. LIST_EXTEND, DICT_MERGE, DICT_UPDATE all enforce pre-allocation max_seq_len
+    const std::string list_extend_op =
+        ".name xs=0\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nBUILD_LIST 3\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nLOAD_GLOBAL xs\nLIST_EXTEND\nHALT\n";
+    auto r_le = run_with_limit(list_extend_op, 4);
+    EXPECT_FALSE(r_le.ok);
+    EXPECT_NE(r_le.error.find("resource_limit"), std::string::npos);
+
+    const std::string dict_merge_op =
+        "PUSH_STR \"a\"\nPUSH_INT 1\nPUSH_STR \"b\"\nPUSH_INT 2\nBUILD_DICT 2\n"
+        "PUSH_STR \"c\"\nPUSH_INT 3\nPUSH_STR \"d\"\nPUSH_INT 4\nBUILD_DICT 2\n"
+        "DICT_MERGE\nHALT\n";
+    auto r_dm = run_with_limit(dict_merge_op, 3);
+    EXPECT_FALSE(r_dm.ok);
+    EXPECT_NE(r_dm.error.find("resource_limit"), std::string::npos);
+
+    const std::string dict_update_op =
+        "PUSH_INT 1\nPUSH_INT 1\nPUSH_INT 2\nPUSH_INT 2\nBUILD_DICT 2\n"
+        "PUSH_INT 3\nPUSH_INT 3\nPUSH_INT 4\nPUSH_INT 4\nBUILD_DICT 2\n"
+        "DICT_UPDATE\nHALT\n";
+    auto r_duo = run_with_limit(dict_update_op, 3);
+    EXPECT_FALSE(r_duo.ok);
+    EXPECT_NE(r_duo.error.find("resource_limit"), std::string::npos);
+
+    // 5. Bound-method trampoline propagates custom VmConfig::max_seq_len (both GET_ATTR and getattr)
+    const std::string bound_append =
+        ".name xs=0\n.name f=1\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nBUILD_LIST 3\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nGET_ATTR append\nSTORE_GLOBAL f\n"
+        "LOAD_GLOBAL f\nPUSH_INT 4\nCALL_OBJ 1\nSTACK 3\nHALT\n";
+    auto r_ba = run_with_limit(bound_append, 3);
+    EXPECT_FALSE(r_ba.ok);
+    EXPECT_NE(r_ba.error.find("resource_limit"), std::string::npos);
+
+    const std::string getattr_append =
+        ".name xs=0\n.name f=1\n"
+        "PUSH_INT 1\nPUSH_INT 2\nPUSH_INT 3\nBUILD_LIST 3\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nPUSH_STR \"append\"\nCALL_BUILTIN 11 2\nSTORE_GLOBAL f\n"
+        "LOAD_GLOBAL f\nPUSH_INT 4\nCALL_OBJ 1\nSTACK 3\nHALT\n";
+    auto r_ga = run_with_limit(getattr_append, 3);
+    EXPECT_FALSE(r_ga.ok);
+    EXPECT_NE(r_ga.error.find("resource_limit"), std::string::npos);
+
+    // 6. In-place list *= 1000000000 rejects before allocating
+    const std::string imul_bomb =
+        ".name xs=0\n"
+        "PUSH_INT 1\nBUILD_LIST 1\nSTORE_GLOBAL xs\n"
+        "LOAD_GLOBAL xs\nPUSH_INT 1000000000\nOP 25\nSTORE_GLOBAL xs\nHALT\n";
+    auto r_imul = run_with_limit(imul_bomb, 8);
+    EXPECT_FALSE(r_imul.ok);
+    EXPECT_NE(r_imul.error.find("resource_limit"), std::string::npos);
+}
+
+TEST(StandaloneVMTest, ContainerNanEqualityAndMembershipParity) {
+    sp::RuntimeGuard guard;
+    const sp::Value nan_v = sp::Value::from_float(std::numeric_limits<double>::quiet_NaN());
+
+    // Direct scalar NaN comparison stays strictly IEEE-754.
+    EXPECT_FALSE(sp::truthy(sp::binop(6, nan_v, nan_v)));  // nan == nan -> False
+    EXPECT_TRUE(sp::truthy(sp::binop(9, nan_v, nan_v)));   // nan != nan -> True
+
+    // Container equality treats unboxed NaN elements as equal across List/Tuple/Set/Dict.
+    const sp::Value l1 = sp::make_list({nan_v});
+    const sp::Value l2 = sp::make_list({nan_v});
+    EXPECT_TRUE(sp::truthy(sp::binop(6, l1, l2)));
+    EXPECT_FALSE(sp::truthy(sp::binop(9, l1, l2)));
+
+    const sp::Value t1 = sp::make_tuple({nan_v});
+    const sp::Value t2 = sp::make_tuple({nan_v});
+    EXPECT_TRUE(sp::truthy(sp::binop(6, t1, t2)));
+
+    const sp::Value d1 = sp::make_dict();
+    sp::dict_set_val(d1, sp::make_str("a"), nan_v);
+    const sp::Value d2 = sp::make_dict();
+    sp::dict_set_val(d2, sp::make_str("a"), nan_v);
+    EXPECT_TRUE(sp::truthy(sp::binop(6, d1, d2)));
+
+    const sp::Value dk1 = sp::make_dict();
+    sp::dict_set_val(dk1, nan_v, sp::Value::from_int(1));
+    const sp::Value dk2 = sp::make_dict();
+    sp::dict_set_val(dk2, nan_v, sp::Value::from_int(1));
+    EXPECT_TRUE(sp::truthy(sp::binop(6, dk1, dk2)));
+
+    const sp::Value s1 = sp::make_set_from({nan_v});
+    const sp::Value s2 = sp::make_set_from({nan_v});
+    EXPECT_TRUE(sp::truthy(sp::binop(6, s1, s2)));
+
+    // Membership (`in` / `not in`) and search methods agree with container equality.
+    EXPECT_TRUE(sp::truthy(sp::binop(12, nan_v, l1)));
+    EXPECT_FALSE(sp::truthy(sp::binop(13, nan_v, l1)));
+    EXPECT_TRUE(sp::truthy(sp::binop(12, nan_v, t1)));
+    EXPECT_TRUE(sp::truthy(sp::binop(12, nan_v, s1)));
+    EXPECT_FALSE(sp::truthy(sp::binop(13, nan_v, s1)));
+    EXPECT_TRUE(sp::truthy(sp::binop(12, nan_v, dk1)));
+    EXPECT_FALSE(sp::truthy(sp::binop(13, nan_v, dk1)));
+
+    const sp::Value st = sp::make_set_from({t1});
+    EXPECT_TRUE(sp::truthy(sp::binop(12, t2, st)));
+
+    EXPECT_EQ(sp::as_i64(sp::call_method(l1, "count", {nan_v})), 1);
+    EXPECT_EQ(sp::as_i64(sp::call_method(l1, "index", {nan_v})), 0);
+    EXPECT_EQ(sp::as_i64(sp::detail::vm_call_method(t1, "count", {nan_v}, 100)), 1);
+    EXPECT_EQ(sp::as_i64(sp::detail::vm_call_method(t1, "index", {nan_v}, 100)), 0);
+
+    sp::Value l_rem = sp::make_list({nan_v, sp::Value::from_int(7)});
+    sp::detail::vm_call_method(l_rem, "remove", {nan_v}, 100);
+    EXPECT_EQ(sp::length_of(l_rem), 1u);
+    EXPECT_EQ(sp::as_i64(sp::index_get(l_rem, sp::Value::from_int(0))), 7);
+}
+
+TEST(StandaloneVMTest, HostIoBoundaryCliArgsAndStrFormat) {
+    // 1. Default VmConfig is strictly sandboxed: open() and sys.argv are disabled.
+    const std::string open_asm =
+        "PUSH_STR \"nonexistent_sandbox_probe.txt\"\n"
+        "PUSH_STR \"r\"\n"
+        "CALL_BUILTIN 10 2\n"
+        "HALT\n";
+    const std::string sandbox_open = sp::vm_run_json(open_asm, "asm");
+    EXPECT_NE(sandbox_open.find("\"ok\":false"), std::string::npos);
+    EXPECT_NE(sandbox_open.find("disabled"), std::string::npos);
+
+    const std::string sys_argv_asm =
+        ".name argv=0\n"
+        "IMPORT 4\n"
+        "GET_ATTR argv\n"
+        "HALT\n";
+    const std::string sandbox_argv = sp::vm_run_json(sys_argv_asm, "asm");
+    EXPECT_NE(sandbox_argv.find("\"ok\":false"), std::string::npos);
+    EXPECT_NE(sandbox_argv.find("argv"), std::string::npos);
+
+    // 2. Trusted CLI config enables open(), __file__, __argv__, sys.argv, and global_is_nonzero().
+    const auto tmp_file = std::filesystem::temp_directory_path() / "spacelang_wave3a_io_test.txt";
+    std::string escaped_path;
+    for (char ch : tmp_file.string()) {
+        if (ch == '\\' || ch == '"') escaped_path.push_back('\\');
+        escaped_path.push_back(ch);
+    }
+    const std::string cli_asm =
+        ".name write=0\n"
+        ".name close=1\n"
+        ".name read=2\n"
+        ".name f=3\n"
+        ".name argv=4\n"
+        ".name __file__=5\n"
+        ".name __argv__=6\n"
+        ".name BAD=7\n"
+        ".name out=8\n"
+        "PUSH_STR \"" + escaped_path + "\"\n"
+        "PUSH_STR \"w\"\n"
+        "CALL_BUILTIN 10 2\n"
+        "STORE_GLOBAL f\n"
+        "LOAD_GLOBAL f\n"
+        "PUSH_STR \"wave3a-ok\"\n"
+        "CALL_METHOD write 1\n"
+        "STACK 3\n"
+        "LOAD_GLOBAL f\n"
+        "CALL_METHOD close 0\n"
+        "STACK 3\n"
+        "PUSH_STR \"" + escaped_path + "\"\n"
+        "PUSH_STR \"r\"\n"
+        "CALL_BUILTIN 10 2\n"
+        "STORE_GLOBAL f\n"
+        "LOAD_GLOBAL f\n"
+        "CALL_METHOD read 0\n"
+        "STORE_GLOBAL out\n"
+        "LOAD_GLOBAL f\n"
+        "CALL_METHOD close 0\n"
+        "STACK 3\n"
+        "PUSH_INT 1\n"
+        "STORE_GLOBAL BAD\n"
+        "IMPORT 4\n"
+        "GET_ATTR argv\n"
+        "LOAD_GLOBAL __argv__\n"
+        "OP 14\n"
+        "HALT\n";
+    {
+        sp::RuntimeGuard guard;
+        sp::IrProgram prog = sp::assemble_spasm(cli_asm);
+        sp::StandaloneVM vm(prog, sp::VmConfig::cli_trusted());
+        vm.set_program_arguments("demo.sp", {"arg1", "arg2"});
+        std::string captured;
+        sp::StdoutCaptureGuard io(&captured);
+        const sp::Value same_argv = vm.run_fast(&captured);
+        EXPECT_TRUE(sp::truthy(same_argv));
+        EXPECT_TRUE(vm.global_is_nonzero("BAD"));
+        EXPECT_FALSE(vm.global_is_nonzero("MISSING"));
+        // Verify file round-trip content via globals_list.
+        bool saw_out = false;
+        for (const auto& kv : vm.globals_list) {
+            if (kv.first == "out") {
+                EXPECT_EQ(sp::format_value(kv.second, false), "wave3a-ok");
+                saw_out = true;
+            }
+        }
+        EXPECT_TRUE(saw_out);
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmp_file, ec);
+
+    // 3. str.format() supports {}, {0}, {!r}, {{}}, and rejects malformed specs cleanly.
+    const sp::Value fmt_direct = sp::detail::vm_call_method(
+        sp::make_str("{{k}}={} {!r}"),
+        "format",
+        {sp::Value::from_int(42), sp::make_str("hi")},
+        1024
+    );
+    EXPECT_EQ(sp::format_value(fmt_direct, false), "{k}=42 'hi'");
+
+    const std::string fmt_ok =
+        ".name format=0\n"
+        "PUSH_STR \"{{k}}={} {!r}\"\n"
+        "PUSH_INT 42\n"
+        "PUSH_STR \"hi\"\n"
+        "CALL_METHOD format 2\n"
+        "CALL_BUILTIN 0 1\n"
+        "STACK 3\n"
+        "HALT\n";
+    const std::string fmt_res = sp::vm_run_json(fmt_ok, "asm");
+    EXPECT_NE(fmt_res.find("\"ok\":true"), std::string::npos);
+    EXPECT_NE(fmt_res.find("{k}=42 'hi'"), std::string::npos);
+
+    const std::string fmt_bad =
+        ".name format=0\n"
+        "PUSH_STR \"{!\"\n"
+        "PUSH_INT 1\n"
+        "CALL_METHOD format 1\n"
+        "HALT\n";
+    const std::string fmt_bad_res = sp::vm_run_json(fmt_bad, "asm");
+    EXPECT_NE(fmt_bad_res.find("\"ok\":false"), std::string::npos);
+    EXPECT_NE(fmt_bad_res.find("bad format()"), std::string::npos);
+}
+
+TEST(StandaloneVMTest, AnnotatedLineOverflowFallsBackSafely) {
+    // Oversized `; line=<digits>` annotation must not trigger signed integer overflow UB.
+    const std::string asm_src =
+        "PUSH_INT 42 ; line=99999999999999999999999 spaces=1,84\n"
+        "HALT ; line=7 spaces=48\n";
+    sp::IrProgram prog = sp::assemble_spasm(asm_src);
+    ASSERT_EQ(prog.instrs.size(), 2u);
+    EXPECT_EQ(prog.instrs[0].line, 1);  // fell back cleanly to 1-based source line
+    EXPECT_EQ(prog.instrs[1].line, 7);
 }
 
 }  // namespace

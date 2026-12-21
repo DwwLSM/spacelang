@@ -7,13 +7,18 @@
  */
 
 import {
+  cancelLocalAIProvision,
   describeError,
   fetchLlmStatus,
+  formatLocalAIProvisionProgress,
+  isProvisioningState,
+  provisionLocalAI,
   startLocalAI,
   stopLocalAI,
   testLlmConnection,
   waitForLocalAIReady,
 } from "./llm-bridge.js";
+import { getControlToken, isStaticMode } from "./runtime-env.js";
 
 const KEY = "opt-sp-llm";
 const SECRET_KEY = "opt-sp-llm-key";
@@ -138,18 +143,30 @@ export function llmHeaders(settings = loadLLMSettings()) {
  * the dialog for runtime decisions breaks after a reload, when no radio is
  * checked yet.
  */
-export function initLLMSettings({ dialog, openers = [] }) {
+export function initLLMSettings({
+  dialog,
+  openers = [],
+  aiProvider = null,
+  onOpenAILoader = null,
+}) {
   if (!dialog) return { get: loadLLMSettings, read: loadLLMSettings, open: () => {} };
   const baseUrl = dialog.querySelector("#llm-base-url");
   const model = dialog.querySelector("#llm-model");
   const key = dialog.querySelector("#llm-key");
   const maxRepairs = dialog.querySelector("#llm-max-repairs");
   const disableThinking = dialog.querySelector("#llm-disable-thinking");
+  const browserHfRepo = dialog.querySelector("#llm-browser-hf-repo");
+  const browserHfFile = dialog.querySelector("#llm-browser-hf-file");
   const statusBanner = dialog.querySelector("#llm-server-status");
   const localAiBox = dialog.querySelector("#llm-local-ai-box");
   const localAiState = dialog.querySelector("#llm-local-ai-state");
   const localAiDetail = dialog.querySelector("#llm-local-ai-detail");
+  const localAiProgressWrap = dialog.querySelector("#llm-local-ai-progress-wrap");
+  const localAiProgress = dialog.querySelector("#llm-local-ai-progress");
+  const localAiProgressMeta = dialog.querySelector("#llm-local-ai-progress-meta");
   const localAiActions = dialog.querySelector("#llm-local-ai-actions");
+  const localAiProvision = dialog.querySelector("#llm-local-ai-provision");
+  const localAiCancel = dialog.querySelector("#llm-local-ai-cancel");
   const localAiStart = dialog.querySelector("#llm-local-ai-start");
   const localAiStop = dialog.querySelector("#llm-local-ai-stop");
   const localAiSetup = dialog.querySelector("#llm-local-ai-setup");
@@ -157,9 +174,8 @@ export function initLLMSettings({ dialog, openers = [] }) {
   const testResult = dialog.querySelector("#llm-test-result");
   const save = dialog.querySelector("#llm-save");
   const clear = dialog.querySelector("#llm-clear");
-  const controlToken = document.querySelector(
-    'meta[name="opt-sp-control-token"]',
-  )?.content || "";
+  const controlToken = getControlToken();
+  const staticMode = isStaticMode();
   let localAiPollController = null;
 
   const abortLocalAiPoll = () => {
@@ -177,10 +193,21 @@ export function initLLMSettings({ dialog, openers = [] }) {
     }
     const state = localAi.state || "stopped";
     const configured = Boolean(localAi.configured);
+    const provisioning = isProvisioningState(state);
     const canControl = Boolean(controlToken) && configured;
+    const hasLoader = typeof onOpenAILoader === "function";
+    const canProvision = hasLoader
+      ? !provisioning
+      : (Boolean(controlToken) && !configured && !provisioning);
+    const prog = formatLocalAIProvisionProgress(localAi);
     localAiBox.hidden = false;
     if (localAiState) {
-      localAiState.textContent = state;
+      const stateLabel = state === "downloading_binary"
+        ? "downloading binary"
+        : state === "downloading_model"
+          ? "downloading model"
+          : state;
+      localAiState.textContent = stateLabel;
       localAiState.dataset.state = state;
     }
     if (localAiDetail) {
@@ -189,6 +216,10 @@ export function initLLMSettings({ dialog, openers = [] }) {
         const portPart = localAi.port ? ` on 127.0.0.1:${localAi.port}` : "";
         const idlePart = localAi.idle_timeout ? ` \u00b7 idle ${Math.round(localAi.idle_timeout)}s` : "";
         localAiDetail.textContent = `Running ${modelLabel} (ctx ${localAi.ctx_size || 8192})${portPart}${idlePart}.`;
+      } else if (state === "downloading_binary") {
+        localAiDetail.textContent = prog.detail || "Downloading llama-server runtime\u2026";
+      } else if (state === "downloading_model") {
+        localAiDetail.textContent = prog.detail || `Downloading ${modelLabel}\u2026`;
       } else if (state === "starting") {
         localAiDetail.textContent = `Loading ${modelLabel} into llama-server\u2026`;
       } else if (state === "stopping") {
@@ -200,13 +231,36 @@ export function initLLMSettings({ dialog, openers = [] }) {
         localAiDetail.textContent = `${localAi.error || "Local 4B AI failed to start."}${tail}`;
       } else if (state === "stopped") {
         localAiDetail.textContent = `Ready to start ${modelLabel} on demand (ctx ${localAi.ctx_size || 8192}).`;
+      } else if (canProvision) {
+        localAiDetail.textContent = hasLoader
+          ? "Open Load AI to pick Browser AI (WebGPU) or set up the local 4B llama-server sidecar."
+          : "Install llama-server and download the SpaceLang 4B GGUF model automatically (~2.7 GB).";
       } else {
         localAiDetail.textContent = localAi.reason
           ? `Not configured (${localAi.reason}).`
           : "Not configured on this host.";
       }
     }
-    if (localAiActions) localAiActions.hidden = !canControl;
+    if (localAiProgressWrap) {
+      localAiProgressWrap.hidden = !provisioning;
+      if (localAiProgress) {
+        if (prog.percent !== null) localAiProgress.value = prog.percent;
+        else localAiProgress.removeAttribute("value");
+      }
+      if (localAiProgressMeta) localAiProgressMeta.textContent = prog.meta;
+    }
+    if (localAiActions) localAiActions.hidden = !(canControl || canProvision || (Boolean(controlToken) && provisioning));
+    if (localAiProvision) {
+      localAiProvision.hidden = !canProvision;
+      localAiProvision.disabled = provisioning;
+      localAiProvision.textContent = hasLoader
+        ? "Load AI"
+        : (state === "error" ? "Retry Setup Local 4B AI" : "One-Click Setup Local 4B AI");
+    }
+    if (localAiCancel) {
+      localAiCancel.hidden = !(Boolean(controlToken) && provisioning);
+      localAiCancel.disabled = false;
+    }
     if (localAiStart) {
       localAiStart.hidden = !canControl || state === "ready" || state === "stopping";
       localAiStart.disabled = state === "starting" || state === "stopping";
@@ -216,7 +270,7 @@ export function initLLMSettings({ dialog, openers = [] }) {
       localAiStop.hidden = !canControl || (state !== "starting" && state !== "ready" && state !== "stopping");
       localAiStop.disabled = state === "stopping";
     }
-    if (localAiSetup) localAiSetup.hidden = configured;
+    if (localAiSetup) localAiSetup.hidden = configured || provisioning;
   };
 
   const fill = () => {
@@ -231,6 +285,11 @@ export function initLLMSettings({ dialog, openers = [] }) {
     }
     for (const radio of dialog.querySelectorAll("input[name='llm-verify-mode']")) {
       radio.checked = radio.value === settings.verify_mode;
+    }
+    if (aiProvider) {
+      const prefs = aiProvider.getState().prefs;
+      if (browserHfRepo) browserHfRepo.value = prefs.hfRepo || "";
+      if (browserHfFile) browserHfFile.value = prefs.hfFile || "";
     }
   };
 
@@ -252,6 +311,44 @@ export function initLLMSettings({ dialog, openers = [] }) {
 
   const refreshStatus = async () => {
     if (!statusBanner) return;
+    if (staticMode) {
+      const snap = aiProvider?.getState?.();
+      if (snap?.status === "ready") {
+        statusBanner.textContent = `Active (${snap.activeMode}): ${snap.modelLabel}`;
+        statusBanner.dataset.state = "ok";
+      } else {
+        statusBanner.textContent = "Static playground mode — click Load AI for Browser WebGPU or a custom local endpoint.";
+        statusBanner.dataset.state = "";
+      }
+      if (localAiBox && typeof onOpenAILoader === "function") {
+        localAiBox.hidden = false;
+        if (localAiState) {
+          localAiState.textContent = snap?.status === "ready" ? snap.activeMode : "idle";
+          localAiState.dataset.state = snap?.status === "ready" ? "ready" : "stopped";
+        }
+        if (localAiDetail) {
+          localAiDetail.textContent = snap?.status === "ready"
+            ? `Running ${snap.modelLabel}. Open Load AI to switch mode or unload.`
+            : "Open Load AI to run SpaceLang 4B in your browser via WebGPU or connect a custom local endpoint.";
+        }
+        if (localAiProgressWrap) localAiProgressWrap.hidden = true;
+        if (localAiActions) localAiActions.hidden = false;
+        if (localAiProvision) {
+          localAiProvision.hidden = false;
+          localAiProvision.disabled = false;
+          localAiProvision.textContent = "Load AI";
+        }
+        if (localAiCancel) localAiCancel.hidden = true;
+        if (localAiStart) localAiStart.hidden = true;
+        if (localAiStop) localAiStop.hidden = true;
+        if (localAiSetup) localAiSetup.hidden = true;
+      } else {
+        renderLocalAi(null);
+      }
+      if (testButton) testButton.hidden = true;
+      return;
+    }
+    if (testButton) testButton.hidden = false;
     statusBanner.textContent = "Checking active configuration\u2026";
     statusBanner.dataset.state = "";
     const info = await fetchLlmStatus(llmHeaders(read()));
@@ -268,6 +365,36 @@ export function initLLMSettings({ dialog, openers = [] }) {
     statusBanner.textContent = `Active: ${info.model} @ ${info.base_url} \u00b7 ${keyInfo}${rpm}`;
     statusBanner.dataset.state = info.key_present ? "ok" : "warn";
     renderLocalAi(info.local_ai ?? null);
+    if (
+      (isProvisioningState(info.local_ai?.state) || info.local_ai?.state === "starting")
+      && !localAiPollController
+    ) {
+      void pollLocalAiUntilReady();
+    }
+  };
+
+  const pollLocalAiUntilReady = async () => {
+    abortLocalAiPoll();
+    const controller = new AbortController();
+    localAiPollController = controller;
+    try {
+      const waitRes = await waitForLocalAIReady({
+        headers: llmHeaders(read()),
+        intervalMs: 500,
+        timeoutMs: 90_000,
+        signal: controller.signal,
+        onProgress: (info) => {
+          if (info?.local_ai) renderLocalAi(info.local_ai);
+        },
+      });
+      if (controller.signal.aborted) return;
+      if (!waitRes.ok && waitRes.error !== "cancelled") {
+        setTestResult(describeError(waitRes), "error");
+      }
+      void refreshStatus();
+    } finally {
+      if (localAiPollController === controller) localAiPollController = null;
+    }
   };
 
   const setTestResult = (text, state = "") => {
@@ -308,11 +435,73 @@ export function initLLMSettings({ dialog, openers = [] }) {
 
   save?.addEventListener("click", () => {
     saveLLMSettings(read());
+    if (aiProvider && (browserHfRepo || browserHfFile)) {
+      const patch = {};
+      if (browserHfRepo && browserHfRepo.value.trim()) patch.hfRepo = browserHfRepo.value.trim();
+      if (browserHfFile && browserHfFile.value.trim()) patch.hfFile = browserHfFile.value.trim();
+      if (Object.keys(patch).length) aiProvider.updatePrefs(patch);
+    }
     dialog.close?.();
   });
 
   dialog.addEventListener("close", abortLocalAiPoll);
   window.addEventListener("pagehide", abortLocalAiPoll);
+
+  localAiProvision?.addEventListener("click", async () => {
+    if (typeof onOpenAILoader === "function") {
+      abortLocalAiPoll();
+      if (dialog.open) dialog.close?.();
+      else dialog.removeAttribute("open");
+      onOpenAILoader();
+      return;
+    }
+    abortLocalAiPoll();
+    const controller = new AbortController();
+    localAiPollController = controller;
+    localAiProvision.disabled = true;
+    localAiProvision.textContent = "Setting up\u2026";
+    setTestResult("");
+    try {
+      const res = await provisionLocalAI(controlToken, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (res.local_ai) renderLocalAi(res.local_ai);
+      if (!res.ok) {
+        setTestResult(describeError(res), "error");
+        void refreshStatus();
+        return;
+      }
+      if (res.local_ai?.state !== "ready") {
+        const waitRes = await waitForLocalAIReady({
+          headers: llmHeaders(read()),
+          intervalMs: 500,
+          timeoutMs: 90_000,
+          signal: controller.signal,
+          onProgress: (info) => {
+            if (info?.local_ai) renderLocalAi(info.local_ai);
+          },
+        });
+        if (controller.signal.aborted) return;
+        if (!waitRes.ok && waitRes.error !== "cancelled") {
+          setTestResult(describeError(waitRes), "error");
+        }
+      }
+      void refreshStatus();
+    } finally {
+      if (localAiPollController === controller) localAiPollController = null;
+    }
+  });
+
+  localAiCancel?.addEventListener("click", async () => {
+    abortLocalAiPoll();
+    localAiCancel.disabled = true;
+    try {
+      const cancelRes = await cancelLocalAIProvision(controlToken);
+      if (cancelRes.local_ai) renderLocalAi(cancelRes.local_ai);
+      void refreshStatus();
+    } finally {
+      localAiCancel.disabled = false;
+    }
+  });
 
   localAiStart?.addEventListener("click", async () => {
     abortLocalAiPoll();

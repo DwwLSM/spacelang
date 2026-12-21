@@ -24,6 +24,18 @@ const ERRORS = {
   not_verifiable: "Mirror rejected: could not verify behavioral equivalence within sandbox rules.",
   local_ai_unavailable: "Local 4B AI is not configured. Pass --local-ai-model or configure an endpoint in LLM settings.",
   local_ai_failed: "Local 4B AI failed to start.",
+  local_ai_provision_failed: "Local 4B AI setup failed.",
+  auth_required: "Authentication required for model download.",
+  insufficient_disk_space: "Insufficient disk space for Local 4B AI setup.",
+  unsupported_platform: "Automatic llama-server download is unavailable on this platform.",
+  integrity_error: "Downloaded file failed integrity verification.",
+  archive_error: "Downloaded llama-server archive could not be extracted safely.",
+  browser_ai_not_loaded: "Browser AI is not loaded yet. Click Load AI in the header to initialize it.",
+  browser_ai_failed: "Browser AI failed.",
+  browser_ai_crashed: "Browser AI runtime crashed and was reset.",
+  browser_ai_oom: "Browser GPU/RAM memory limit reached for the 4B model.",
+  webgpu_unavailable: "WebGPU is unavailable on this browser/device.",
+  custom_endpoint_error: "Could not reach the custom local AI endpoint.",
 };
 
 function formatCounterexample(cx) {
@@ -78,7 +90,20 @@ export function describeError(result) {
       || result.error === "python_unparsable"
       || result.error === "bad_key"
       || result.error === "local_ai_unavailable"
-      || result.error === "local_ai_failed")
+      || result.error === "local_ai_failed"
+      || result.error === "local_ai_provision_failed"
+      || result.error === "auth_required"
+      || result.error === "insufficient_disk_space"
+      || result.error === "unsupported_platform"
+      || result.error === "integrity_error"
+      || result.error === "archive_error"
+      || result.error === "network_error"
+      || result.error === "browser_ai_not_loaded"
+      || result.error === "browser_ai_failed"
+      || result.error === "browser_ai_crashed"
+      || result.error === "browser_ai_oom"
+      || result.error === "webgpu_unavailable"
+      || result.error === "custom_endpoint_error")
     && result.message
   ) {
     return `${base} (${result.message})`;
@@ -200,6 +225,43 @@ export function stopLocalAI(controlToken, options = {}) {
   return postLocalAIControl("api/local-ai/stop", controlToken, options);
 }
 
+export function provisionLocalAI(controlToken, options = {}) {
+  return postLocalAIControl("api/local-ai/provision", controlToken, options);
+}
+
+export function cancelLocalAIProvision(controlToken, options = {}) {
+  return postLocalAIControl("api/local-ai/provision/cancel", controlToken, options);
+}
+
+export function isProvisioningState(state) {
+  return state === "downloading_binary" || state === "downloading_model";
+}
+
+export function formatLocalAIProvisionProgress(localAi) {
+  const prov = localAi?.provisioning;
+  if (!prov || !prov.active) {
+    return { active: false, percent: null, meta: "", detail: "" };
+  }
+  const dlMb = (Number(prov.bytes_downloaded) || 0) / (1024 * 1024);
+  const totalBytes = Number(prov.total_bytes);
+  const hasTotal = Number.isFinite(totalBytes) && totalBytes > 0;
+  const totalMb = hasTotal ? totalBytes / (1024 * 1024) : 0;
+  const rawPct = prov.percent;
+  const percent = Number.isFinite(Number(rawPct)) ? Math.max(0, Math.min(100, Number(rawPct))) : null;
+  const speed = Number(prov.speed_mbps) || 0;
+  const parts = [];
+  if (percent !== null) parts.push(`${percent.toFixed(1)}%`);
+  if (hasTotal) parts.push(`${dlMb.toFixed(1)} / ${totalMb.toFixed(1)} MB`);
+  else if (dlMb > 0) parts.push(`${dlMb.toFixed(1)} MB`);
+  if (speed > 0.05) parts.push(`${speed.toFixed(1)} MB/s`);
+  return {
+    active: true,
+    percent,
+    meta: parts.join(" \u00b7 "),
+    detail: prov.detail || "",
+  };
+}
+
 function abortableSleep(ms, signal) {
   if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -225,7 +287,7 @@ export async function waitForLocalAIReady({
   now = Date.now,
   sleep = abortableSleep,
 } = {}) {
-  const startedAt = now();
+  let startingTimerOrigin = null;
   let lastLocalAi = null;
 
   while (true) {
@@ -247,7 +309,7 @@ export async function waitForLocalAIReady({
     if (state === "error") {
       return {
         ok: false,
-        error: "local_ai_failed",
+        error: localAi.error_code || "local_ai_failed",
         message: localAi.error || "Local 4B AI exited before becoming ready.",
         local_ai: localAi,
       };
@@ -260,13 +322,20 @@ export async function waitForLocalAIReady({
         local_ai: localAi,
       };
     }
-    if (now() - startedAt >= timeoutMs) {
-      return {
-        ok: false,
-        error: "local_ai_failed",
-        message: "Timed out waiting for Local 4B AI to become ready.",
-        local_ai: lastLocalAi,
-      };
+    // Multi-minute downloads (`downloading_binary` / `downloading_model`) do not count
+    // against the 90 s llama-server startup readiness timeout.
+    if (isProvisioningState(state)) {
+      startingTimerOrigin = null;
+    } else {
+      if (startingTimerOrigin === null) startingTimerOrigin = now();
+      if (now() - startingTimerOrigin >= timeoutMs) {
+        return {
+          ok: false,
+          error: "local_ai_failed",
+          message: "Timed out waiting for Local 4B AI to become ready.",
+          local_ai: lastLocalAi,
+        };
+      }
     }
     const slept = await sleep(intervalMs, signal);
     if (!slept || signal?.aborted) {

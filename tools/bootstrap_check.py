@@ -44,6 +44,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "native"
+CSRC = ROOT / "csrc"
 BUILD = ROOT / "build"
 SPC_PY = NATIVE / "spc.py"
 EXAMPLES = ["tour.py", "flow.py"]
@@ -104,7 +105,7 @@ def _resolve_cxx_compiler() -> list[str]:
 
 
 def build_compiler(spc_sp: Path, exe: Path) -> None:
-    """Compile compiler.cpp + spvm.cpp (C++17) with `spc_sp` embedded as spc_blob.h."""
+    """Compile compiler.cpp + spvm.cpp (C++20, -Icsrc) with `spc_sp` embedded as spc_blob.h."""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from spacelang.aot.driver import _is_msvc
@@ -121,17 +122,17 @@ def build_compiler(spc_sp: Path, exe: Path) -> None:
     src_cpp = source_dir / "compiler_main.cpp"
     if _is_msvc(cxx_argv[0]):
         obj = source_dir / (exe.stem + ".obj")
-        res = run([*cxx_argv, "/nologo", "/utf-8", "/EHsc", "/O2", "/std:c++17", f"/Fo:{obj}", str(src_cpp), f"/Fe:{exe}"])
+        res = run([*cxx_argv, "/nologo", "/utf-8", "/EHsc", "/O2", "/std:c++20", f"/I{CSRC}", f"/Fo:{obj}", str(src_cpp), f"/Fe:{exe}"])
         if res.returncode != 0:
             raise RuntimeError(f"C++ build failed\n{res.stdout}\n{res.stderr}")
         return
-    common = [*cxx_argv, "-O2", "-std=c++17", "-o", str(exe), str(src_cpp)]
+    common = [*cxx_argv, "-O2", "-std=c++20", f"-I{CSRC}", "-o", str(exe), str(src_cpp)]
     if sys.platform == "darwin":
         res = run(common)
         if res.returncode != 0:
             raise RuntimeError(f"C++ build failed\n{res.stderr}")
         return
-    first = run([*cxx_argv, "-O2", "-std=c++17", "-static", "-o", str(exe), str(src_cpp)])
+    first = run([*cxx_argv, "-O2", "-std=c++20", f"-I{CSRC}", "-static", "-o", str(exe), str(src_cpp)])
     if first.returncode != 0:
         # Some toolchains have no static libstdc++; the artifact still runs.
         second = run(common)

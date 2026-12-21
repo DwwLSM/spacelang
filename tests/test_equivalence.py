@@ -1043,17 +1043,23 @@ def test_batch1_sandbox_escape_type_mro_and_single_step_dos_blocked(engine: str)
         ctor_out = backend.run_toplevel(compile_py(src))
         assert ctor_out.ok is False and ctor_out.abort_code == "resource_limit", (engine, src, ctor_out)
 
-    # Surrogate printf width bypass blocked on both engines.
-    surrogate_prog = Program(
-        instrs=[
-            Instr(OP.PUSH_STR, [12, 0xD800, *map(ord, "%100000000s")]),
-            Instr(OP.PUSH_STR, [1, ord("a")]),
-            Instr(OP.OP, [5]),
-            Instr(OP.HALT),
-        ]
+    # Surrogate printf width bypass blocked on both engines (runtime-created & host-supplied).
+    surrogate_runtime_src = (
+        "s = (0xD800).to_bytes(2, 'little').decode('utf-16-le', 'surrogatepass')\n"
+        "x = (s + '%100000000s') % 'a'\n"
     )
-    surrogate_out = backend.run_toplevel(surrogate_prog)
+    surrogate_out = backend.run_toplevel(compile_py(surrogate_runtime_src))
     assert surrogate_out.ok is False and surrogate_out.abort_code == "resource_limit", (engine, surrogate_out)
+
+    surrogate_fn_out = backend.call_function(
+        compile_py("def f(fmt):\n    return fmt % 'a'\n"),
+        0,
+        ["\ud800%100000000s"],
+    )
+    assert surrogate_fn_out.ok is False and surrogate_fn_out.abort_code == "resource_limit", (
+        engine,
+        surrogate_fn_out,
+    )
 
     # str.translate pre-check and variadic set.update pre-check.
     translate_out = backend.run_toplevel(
@@ -1086,6 +1092,26 @@ def test_batch1_sandbox_escape_type_mro_and_single_step_dos_blocked(engine: str)
     )
     slot_out = backend.run_toplevel(big_slot)
     assert slot_out.ok is False and slot_out.abort_code == "resource_limit", (engine, slot_out)
+
+
+@pytest.mark.skipif(
+    not _cpp_sandbox_available(),
+    reason="native _spacelang_cpp sandbox kernel is not built",
+)
+def test_cpp_vm_rejects_lone_surrogates_in_push_str() -> None:
+    """csrc/lowering.cpp must reject lone UTF-16 surrogates in PUSH_STR IR with ValueError."""
+    from spacelang.ir import Instr, OP, Program
+    from spacelang.vm_cpp import VM as CppVM
+
+    for cp in (0xD800, 0xDBFF, 0xDC00, 0xDFFF):
+        prog = Program(
+            instrs=[
+                Instr(OP.PUSH_STR, [1, cp]),
+                Instr(OP.HALT),
+            ]
+        )
+        with pytest.raises(ValueError, match="Unicode scalar"):
+            CppVM(prog)
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -2044,6 +2070,50 @@ def test_behavioral_equivalence_with_self_referential_and_shared_closures(engine
     )
     rep_cnt = verify_behavioral(compile_py(cnt_a), compile_py(cnt_b), engine=engine)
     assert rep_cnt["ok"] is True, (engine, rep_cnt)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_inplace_binop_preallocation_limits(engine):
+    from spacelang.equivalence import select_backend
+
+    backend = select_backend(engine)
+    cfg = SandboxConfig(
+        max_steps=50_000,
+        max_seq_len=64,
+        max_int_bits=128,
+        max_power_exp=64,
+        max_seconds=2.0,
+    )
+    cases = [
+        ("imul_list", "lst = [1]\nlst *= 10**9\n"),
+        ("imul_str", "s = 'a'\ns *= 10**9\n"),
+        ("iadd_list_self", "lst = [1] * 40\nlst += lst\n"),
+        ("iadd_list_range", "lst = [1]\nlst += range(10**9)\n"),
+        ("iadd_str", "s = 'a' * 40\ns += 'b' * 40\n"),
+        ("ipow_exp", "x = 2\nx **= 10**9\n"),
+        ("ipow_bits", "x = 1 << 50\nx **= 5\n"),
+        ("ilshift_bits", "x = 1\nx <<= 10**9\n"),
+        ("ior_dict", "d1 = {i: i for i in range(40)}\nd2 = {i + 40: i for i in range(40)}\nd1 |= d2\n"),
+        ("ior_set", "s1 = {i for i in range(40)}\ns2 = {i + 40 for i in range(40)}\ns1 |= s2\n"),
+        ("ixor_set", "s1 = {i for i in range(40)}\ns2 = {i + 40 for i in range(40)}\ns1 ^= s2\n"),
+    ]
+    for label, src in cases:
+        out = backend.run_toplevel(compile_py(src), config=cfg)
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, label, out)
+
+    # Safe in-place mutations within ceiling succeed and preserve aliasing.
+    ok_src = (
+        "a = [1, 2]\nb = a\na += [3]\na *= 2\n"
+        "d = {'x': 1}\ne = d\nd |= {'y': 2}\n"
+        "s = {1, 2}\nt = s\ns |= {3}\ns &= {2, 3}\ns -= {2}\ns ^= {4}\n"
+        "ok = (a is b) and (d is e) and (s is t)\n"
+    )
+    ok_out = backend.run_toplevel(compile_py(ok_src), config=cfg)
+    assert ok_out.ok is True, (engine, ok_out)
+    assert ok_out.globals_["ok"] is True
+    assert ok_out.globals_["a"] == [1, 2, 3, 1, 2, 3]
+    assert ok_out.globals_["d"] == {"x": 1, "y": 2}
+    assert ok_out.globals_["s"] == {3, 4}
 
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import secrets
@@ -628,6 +629,16 @@ def load_pyext_module(ext_path: Path, module_name: str):
     return mod
 
 
+def _canonical_ir_signature(program: Program) -> bytes:
+    """Serialize IR structure canonically for AOT cache keying without raw disasm formatting."""
+    payload = {
+        "names": [[str(k), int(v)] for k, v in sorted(program.names.items(), key=lambda item: (item[1], item[0]))],
+        "labels": [[str(k), int(v)] for k, v in sorted(program.labels.items(), key=lambda item: (item[1], item[0]))],
+        "instrs": [[int(ins.op), [int(a) for a in ins.args]] for ins in program.instrs],
+    }
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
 def run_aot_cached(
     program: Program,
     *,
@@ -640,11 +651,9 @@ def run_aot_cached(
     cxx: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Compile `program` to a cached CPython extension (`--target=pyext`) and run it."""
-    from ..disasm import disassemble
-
     compiler_argv = _resolve_cxx_argv(cxx)
     ir_prog = optimize_program(program, constant_pool=False) if optimize_ir else program
-    ir_sig = disassemble(ir_prog).encode("utf-8")
+    ir_sig = _canonical_ir_signature(ir_prog)
     toolchain_fp = _aot_toolchain_fingerprint(compiler_argv)
     key = aot_cache_key(
         ir_sig + b"|" + toolchain_fp,

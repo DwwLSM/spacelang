@@ -28,7 +28,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from ..ir import BinOp, BuiltinID, ModuleID
+from ..ir import BinOp, BuiltinID, INPLACE_TO_BINOP, ModuleID
 from .cfg_ir import (
     AOTError,
     BasicBlock,
@@ -1981,6 +1981,7 @@ class _CppEmitter:
         indent: str,
     ) -> None:
         bop, lhs, rhs = mop.args
+        eff_bop = int(INPLACE_TO_BINOP.get(int(bop), int(bop)))
         lt = _op_type(ft, lhs)
         rt = _op_type(ft, rhs)
         ln = _op_name(lhs)
@@ -1988,46 +1989,46 @@ class _CppEmitter:
         fast_flag = "true" if self.fast_i64 else "false"
 
         if lt == ValType.INT64 and rt == ValType.INT64:
-            if bop == int(BinOp.ADD) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.ADD) and dst_ty == ValType.INT64:
                 fn_nm = "sp::add_fast" if self.fast_i64 else ("sp::add_jit_checked" if self.jit_checked else "sp::add_checked")
                 self.emit(f"{indent}{dst_name} = {fn_nm}({ln}, {rn});")
                 return
-            if bop == int(BinOp.SUB) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.SUB) and dst_ty == ValType.INT64:
                 fn_nm = "sp::sub_fast" if self.fast_i64 else ("sp::sub_jit_checked" if self.jit_checked else "sp::sub_checked")
                 self.emit(f"{indent}{dst_name} = {fn_nm}({ln}, {rn});")
                 return
-            if bop == int(BinOp.MUL) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.MUL) and dst_ty == ValType.INT64:
                 fn_nm = "sp::mul_fast" if self.fast_i64 else ("sp::mul_jit_checked" if self.jit_checked else "sp::mul_checked")
                 self.emit(f"{indent}{dst_name} = {fn_nm}({ln}, {rn});")
                 return
-            if bop == int(BinOp.FLOORDIV) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.FLOORDIV) and dst_ty == ValType.INT64:
                 fn_nm = "sp::floordiv_jit_checked" if self.jit_checked else "sp::floordiv_i64"
                 self.emit(f"{indent}{dst_name} = {fn_nm}({ln}, {rn});")
                 return
-            if bop == int(BinOp.MOD) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.MOD) and dst_ty == ValType.INT64:
                 self.emit(f"{indent}{dst_name} = sp::mod_i64({ln}, {rn});")
                 return
-            if bop == int(BinOp.TRUEDIV) and dst_ty == ValType.DOUBLE:
+            if eff_bop == int(BinOp.TRUEDIV) and dst_ty == ValType.DOUBLE:
                 self.emit(f"{indent}{dst_name} = sp::truediv_i64({ln}, {rn});")
                 return
-            if bop == int(BinOp.LSHIFT) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.LSHIFT) and dst_ty == ValType.INT64:
                 fn_nm = "sp::lshift_jit_checked" if self.jit_checked else "sp::lshift_checked"
                 self.emit(f"{indent}{dst_name} = {fn_nm}({ln}, {rn});")
                 return
-            if bop == int(BinOp.RSHIFT) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.RSHIFT) and dst_ty == ValType.INT64:
                 self.emit(f"{indent}{dst_name} = sp::rshift_i64({ln}, {rn});")
                 return
-            if bop == int(BinOp.POW) and dst_ty == ValType.INT64 and (self.jit_checked or (self.target == "pyext" and self.fast_i64)):
+            if eff_bop == int(BinOp.POW) and dst_ty == ValType.INT64 and (self.jit_checked or (self.target == "pyext" and self.fast_i64)):
                 fn_nm = "sp::pow_i64_fast" if self.fast_i64 else "sp::pow_i64_jit_checked"
                 self.emit(f"{indent}{dst_name} = {fn_nm}({ln}, {rn});")
                 return
-            if bop == int(BinOp.BITAND) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.BITAND) and dst_ty == ValType.INT64:
                 self.emit(f"{indent}{dst_name} = ({ln} & {rn});")
                 return
-            if bop == int(BinOp.BITOR) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.BITOR) and dst_ty == ValType.INT64:
                 self.emit(f"{indent}{dst_name} = ({ln} | {rn});")
                 return
-            if bop == int(BinOp.BITXOR) and dst_ty == ValType.INT64:
+            if eff_bop == int(BinOp.BITXOR) and dst_ty == ValType.INT64:
                 self.emit(f"{indent}{dst_name} = ({ln} ^ {rn});")
                 return
             cmp_map = {
@@ -2040,21 +2041,21 @@ class _CppEmitter:
                 int(BinOp.IS): "==",
                 int(BinOp.IS_NOT): "!=",
             }
-            if bop in cmp_map:
-                self.emit(f"{indent}{dst_name} = {self._coerce(f'({ln} {cmp_map[bop]} {rn})', ValType.BOOL, dst_ty)};")
+            if eff_bop in cmp_map:
+                self.emit(f"{indent}{dst_name} = {self._coerce(f'({ln} {cmp_map[eff_bop]} {rn})', ValType.BOOL, dst_ty)};")
                 return
 
         if lt == ValType.DOUBLE and rt == ValType.DOUBLE:
-            if bop == int(BinOp.ADD) and dst_ty == ValType.DOUBLE:
+            if eff_bop == int(BinOp.ADD) and dst_ty == ValType.DOUBLE:
                 self.emit(f"{indent}{dst_name} = ({ln} + {rn});")
                 return
-            if bop == int(BinOp.SUB) and dst_ty == ValType.DOUBLE:
+            if eff_bop == int(BinOp.SUB) and dst_ty == ValType.DOUBLE:
                 self.emit(f"{indent}{dst_name} = ({ln} - {rn});")
                 return
-            if bop == int(BinOp.MUL) and dst_ty == ValType.DOUBLE:
+            if eff_bop == int(BinOp.MUL) and dst_ty == ValType.DOUBLE:
                 self.emit(f"{indent}{dst_name} = ({ln} * {rn});")
                 return
-            if bop == int(BinOp.TRUEDIV) and dst_ty == ValType.DOUBLE:
+            if eff_bop == int(BinOp.TRUEDIV) and dst_ty == ValType.DOUBLE:
                 self.emit(f"{indent}{dst_name} = sp::truediv_f64({ln}, {rn});")
                 return
             cmp_map = {
@@ -2065,24 +2066,24 @@ class _CppEmitter:
                 int(BinOp.GT): ">",
                 int(BinOp.GE): ">=",
             }
-            if bop in cmp_map:
-                self.emit(f"{indent}{dst_name} = {self._coerce(f'({ln} {cmp_map[bop]} {rn})', ValType.BOOL, dst_ty)};")
+            if eff_bop in cmp_map:
+                self.emit(f"{indent}{dst_name} = {self._coerce(f'({ln} {cmp_map[eff_bop]} {rn})', ValType.BOOL, dst_ty)};")
                 return
 
         if (lt == ValType.DOUBLE and rt == ValType.INT64) or (lt == ValType.INT64 and rt == ValType.DOUBLE):
             if dst_ty == ValType.DOUBLE:
                 dl = f"static_cast<double>({ln})" if lt == ValType.INT64 else ln
                 dr = f"static_cast<double>({rn})" if rt == ValType.INT64 else rn
-                if bop == int(BinOp.ADD):
+                if eff_bop == int(BinOp.ADD):
                     self.emit(f"{indent}{dst_name} = ({dl} + {dr});")
                     return
-                if bop == int(BinOp.SUB):
+                if eff_bop == int(BinOp.SUB):
                     self.emit(f"{indent}{dst_name} = ({dl} - {dr});")
                     return
-                if bop == int(BinOp.MUL):
+                if eff_bop == int(BinOp.MUL):
                     self.emit(f"{indent}{dst_name} = ({dl} * {dr});")
                     return
-                if bop == int(BinOp.TRUEDIV):
+                if eff_bop == int(BinOp.TRUEDIV):
                     self.emit(f"{indent}{dst_name} = sp::truediv_f64({dl}, {dr});")
                     return
             if self.target == "pyext":
@@ -2096,8 +2097,8 @@ class _CppEmitter:
                         int(BinOp.GT): "sp::gt_f64_i64",
                         int(BinOp.GE): "sp::ge_f64_i64",
                     }
-                    if bop in fi_map:
-                        self.emit(f"{indent}{dst_name} = {self._coerce(f'{fi_map[bop]}({ln}, {rn})', ValType.BOOL, dst_ty)};")
+                    if eff_bop in fi_map:
+                        self.emit(f"{indent}{dst_name} = {self._coerce(f'{fi_map[eff_bop]}({ln}, {rn})', ValType.BOOL, dst_ty)};")
                         return
                 else:
                     if_map = {
@@ -2108,8 +2109,8 @@ class _CppEmitter:
                         int(BinOp.GT): "sp::lt_f64_i64",
                         int(BinOp.GE): "sp::le_f64_i64",
                     }
-                    if bop in if_map:
-                        self.emit(f"{indent}{dst_name} = {self._coerce(f'{if_map[bop]}({rn}, {ln})', ValType.BOOL, dst_ty)};")
+                    if eff_bop in if_map:
+                        self.emit(f"{indent}{dst_name} = {self._coerce(f'{if_map[eff_bop]}({rn}, {ln})', ValType.BOOL, dst_ty)};")
                         return
 
         expr = f"sp::binop({bop}, {_box_expr(ln, lt)}, {_box_expr(rn, rt)}, {fast_flag})"

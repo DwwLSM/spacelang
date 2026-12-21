@@ -15,6 +15,9 @@
 //     - Enforces configurable resource ceilings (`max_steps`, `max_call_depth`,
 //       `max_stack_depth`, `max_int_bits`, `max_str_digits`, `max_seq_len`,
 //       `max_output_chars`) to keep browser Workers responsive and bounded.
+//     - Host I/O (`open()`, `input()`, `sys.argv`) is disabled by default
+//       (`VmConfig::allow_host_io == false`) on every platform and only enabled
+//       when trusted CLI/self-hosting callers opt in via `VmConfig::cli_trusted()`.
 //   Ownership & Boundaries:
 //     - Every high-level JSON entry point runs inside `sp::RuntimeGuard`
 //       (`break_all_cycles()`), `sp::BigIntLimitsGuard`, and
@@ -73,6 +76,23 @@ struct VmConfig {
     std::size_t max_seq_len = 2'000'000;
     std::size_t max_output_chars = 512'000;
     bool include_heap = true;
+    bool allow_host_io = false;
+
+    // Trusted native CLI / self-hosting configuration: enables host open(),
+    // stdin input(), and sys.argv while removing browser-oriented caps.
+    static constexpr VmConfig cli_trusted() noexcept {
+        VmConfig cfg;
+        cfg.max_steps = 0ULL;
+        cfg.max_call_depth = 1000;
+        cfg.max_stack_depth = 65536;
+        cfg.max_int_bits = 0;
+        cfg.max_str_digits = 0;
+        cfg.max_seq_len = static_cast<std::size_t>(1ULL << 30);
+        cfg.max_output_chars = 0;
+        cfg.include_heap = false;
+        cfg.allow_host_io = true;
+        return cfg;
+    }
 };
 
 struct VmRunResult {
@@ -90,16 +110,20 @@ namespace detail {
 inline Value vm_call_method(const Value& recv, const std::string& method, const std::vector<Value>& args, std::size_t max_seq_len);
 
 inline Value vm_bound_method_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
-    // cells[0] = receiver, cells[1] = method name str
-    return vm_call_method(cells[0], as_str(cells[1]).text, args, 2'000'000);
+    // cells[0] = receiver, cells[1] = method name str, cells[2] = active VmConfig::max_seq_len
+    const std::size_t limit = cells.size() >= 3
+        ? static_cast<std::size_t>(as_i64(cells[2]))
+        : 2'000'000;
+    return vm_call_method(cells[0], as_str(cells[1]).text, args, limit);
 }
 
-inline Value make_bound_method(const Value& recv, std::string method) {
+inline Value make_bound_method(const Value& recv, std::string method, std::size_t max_seq_len = 2'000'000) {
     auto obj = make_rc<FuncObj>();
     obj->fn = &vm_bound_method_trampoline;
     obj->variadic_builtin = true;
     obj->cells.push_back(recv);
     obj->cells.push_back(make_str(std::move(method)));
+    obj->cells.push_back(Value::from_int(static_cast<std::int64_t>(max_seq_len)));
     return Value::from_obj(Tag::Func, std::move(obj));
 }
 
@@ -118,7 +142,7 @@ inline bool is_known_method_for_tag(Tag tag, std::string_view m) noexcept {
                 || m == "splitlines" || m == "join" || m == "replace" || m == "count"
                 || m == "isdigit" || m == "isalpha" || m == "isalnum" || m == "isspace"
                 || m == "isupper" || m == "islower" || m == "capitalize" || m == "title"
-                || m == "zfill";
+                || m == "zfill" || m == "format";
         case Tag::Dict:
             return m == "get" || m == "keys" || m == "values" || m == "items" || m == "pop"
                 || m == "setdefault" || m == "update" || m == "clear" || m == "copy";
@@ -149,7 +173,7 @@ inline bool is_known_method_for_tag(Tag tag, std::string_view m) noexcept {
     }
 }
 
-inline Value vm_get_attr(const Value& recv, const std::string& attr) {
+inline Value vm_get_attr(const Value& recv, const std::string& attr, std::size_t max_seq_len = 2'000'000) {
     if (recv.tag == Tag::Module) {
         const std::string& m = as_module(recv).name;
         if (m == "math") {
@@ -212,7 +236,7 @@ inline Value vm_get_attr(const Value& recv, const std::string& attr) {
         if (attr == "step") return sl.has_step ? Value::from_int(sl.step) : Value::nil();
     }
     if (is_known_method_for_tag(recv.tag, attr)) {
-        return make_bound_method(recv, attr);
+        return make_bound_method(recv, attr, max_seq_len);
     }
     throw Error(ErrorKind::AttributeError, "object has no attribute '" + attr + "'");
 }
@@ -236,13 +260,13 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
         if (method == "count") {
             if (args.size() != 1) throw Error(ErrorKind::TypeError, "tuple.count() takes exactly 1 argument");
             std::int64_t n = 0;
-            for (const auto& x : items) if (values_equal(x, args[0])) ++n;
+            for (const auto& x : items) if (values_equal(x, args[0], 1)) ++n;
             return Value::from_int(n);
         }
         if (method == "index") {
             if (args.empty()) throw Error(ErrorKind::TypeError, "tuple.index() takes at least 1 argument");
             for (std::size_t i = 0; i < items.size(); ++i) {
-                if (values_equal(items[i], args[0])) return Value::from_int(static_cast<std::int64_t>(i));
+                if (values_equal(items[i], args[0], 1)) return Value::from_int(static_cast<std::int64_t>(i));
             }
             throw Error(ErrorKind::ValueError, "tuple.index(x): x not in tuple");
         }
@@ -253,7 +277,7 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
         if (method == "remove") {
             if (args.size() != 1) throw Error(ErrorKind::TypeError, "list.remove() takes exactly 1 argument");
             for (auto it = items.begin(); it != items.end(); ++it) {
-                if (values_equal(*it, args[0])) {
+                if (values_equal(*it, args[0], 1)) {
                     items.erase(it);
                     return Value::nil();
                 }
@@ -262,6 +286,17 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
         }
         if (method == "append" && items.size() >= max_seq_len) {
             throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+        }
+        if (method == "insert") {
+            if (args.size() != 2) throw Error(ErrorKind::TypeError, "list.insert() takes 2 arguments");
+            if (items.size() >= max_seq_len) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+            }
+        }
+        if (method == "extend") {
+            if (args.size() != 1) throw Error(ErrorKind::TypeError, "list.extend() takes 1 argument");
+            list_extend(recv, args[0], max_seq_len);
+            return Value::nil();
         }
     }
     if (recv.tag == Tag::Dict) {
@@ -275,9 +310,22 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
             dict_set(d, args[0], def);
             return def;
         }
+        if (method == "update") {
+            if (args.size() > 1) throw Error(ErrorKind::TypeError, "dict.update() takes at most 1 argument");
+            if (args.size() == 1) dict_update(recv, args[0], false, max_seq_len);
+            return Value::nil();
+        }
     }
     if (recv.tag == Tag::Set) {
         auto& s = as_set(recv);
+        if (method == "add") {
+            if (args.size() != 1) throw Error(ErrorKind::TypeError, "set.add() takes 1 argument");
+            if (!set_contains(s, args[0]) && s.items.size() >= max_seq_len) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+            }
+            set_add(s, args[0]);
+            return Value::nil();
+        }
         if (method == "pop") {
             if (!args.empty()) throw Error(ErrorKind::TypeError, "set.pop() takes no arguments");
             if (s.items.empty()) throw Error(ErrorKind::KeyError, "pop from an empty set");
@@ -290,7 +338,9 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
                 Value it = get_iter(arg);
                 Value item;
                 while (iter_next(it, item)) {
-                    if (s.items.size() >= max_seq_len) throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    if (!set_contains(s, item) && s.items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
                     set_add(s, item);
                 }
             }
@@ -304,7 +354,9 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
                 Value it = get_iter(arg);
                 Value item;
                 while (iter_next(it, item)) {
-                    if (out.items.size() >= max_seq_len) throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    if (!set_contains(out, item) && out.items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
                     set_add(out, item);
                 }
             }
@@ -318,7 +370,12 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
                 Value rhs_set = make_set();
                 Value it = get_iter(arg);
                 Value item;
-                while (iter_next(it, item)) set_add(as_set(rhs_set), item);
+                while (iter_next(it, item)) {
+                    if (!set_contains(as_set(rhs_set), item) && as_set(rhs_set).items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    set_add(as_set(rhs_set), item);
+                }
                 std::vector<Value> kept;
                 for (const auto& x : out.items) {
                     if (set_contains(as_set(rhs_set), x)) kept.push_back(x);
@@ -335,7 +392,12 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
                 Value rhs_set = make_set();
                 Value it = get_iter(arg);
                 Value item;
-                while (iter_next(it, item)) set_add(as_set(rhs_set), item);
+                while (iter_next(it, item)) {
+                    if (!set_contains(as_set(rhs_set), item) && as_set(rhs_set).items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    set_add(as_set(rhs_set), item);
+                }
                 std::vector<Value> kept;
                 for (const auto& x : out.items) {
                     if (!set_contains(as_set(rhs_set), x)) kept.push_back(x);
@@ -349,11 +411,30 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
             Value rhs_set = make_set();
             Value it = get_iter(args[0]);
             Value item;
-            while (iter_next(it, item)) set_add(as_set(rhs_set), item);
+            while (iter_next(it, item)) {
+                if (!set_contains(as_set(rhs_set), item) && as_set(rhs_set).items.size() >= max_seq_len) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                }
+                set_add(as_set(rhs_set), item);
+            }
             Value res = make_set();
             auto& out = as_set(res);
-            for (const auto& x : s.items) if (!set_contains(as_set(rhs_set), x)) set_add(out, x);
-            for (const auto& x : as_set(rhs_set).items) if (!set_contains(s, x)) set_add(out, x);
+            for (const auto& x : s.items) {
+                if (!set_contains(as_set(rhs_set), x)) {
+                    if (out.items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    set_add(out, x);
+                }
+            }
+            for (const auto& x : as_set(rhs_set).items) {
+                if (!set_contains(s, x)) {
+                    if (out.items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    set_add(out, x);
+                }
+            }
             return res;
         }
         if (method == "issubset" || method == "issuperset" || method == "isdisjoint") {
@@ -471,17 +552,100 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
             }
             return make_str(std::move(out));
         }
+        if (method == "format") {
+            std::string out;
+            out.reserve(text.size());
+            std::size_t auto_index = 0;
+            bool used_auto = false;
+            bool used_manual = false;
+            auto append_checked = [&](std::string_view piece) {
+                if (piece.size() > max_seq_len || out.size() > max_seq_len - piece.size()) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+                }
+                out.append(piece.data(), piece.size());
+            };
+            const std::size_t n = text.size();
+            for (std::size_t i = 0; i < n;) {
+                if (text[i] == '{') {
+                    if (i + 1 < n && text[i + 1] == '{') {
+                        append_checked("{");
+                        i += 2;
+                        continue;
+                    }
+                    const std::size_t close = text.find('}', i + 1);
+                    if (close == std::string::npos) {
+                        throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                    }
+                    const std::string_view spec(text.data() + i + 1, close - (i + 1));
+                    std::string_view idx_part = spec;
+                    bool repr_mode = false;
+                    const std::size_t bang = spec.find('!');
+                    if (bang != std::string_view::npos) {
+                        idx_part = spec.substr(0, bang);
+                        const std::string_view conv = spec.substr(bang + 1);
+                        if (conv == "r") {
+                            repr_mode = true;
+                        } else if (conv == "s") {
+                            repr_mode = false;
+                        } else {
+                            throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                        }
+                    }
+                    std::size_t arg_idx = 0;
+                    if (idx_part.empty()) {
+                        if (used_manual) {
+                            throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                        }
+                        used_auto = true;
+                        arg_idx = auto_index++;
+                    } else {
+                        if (used_auto) {
+                            throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                        }
+                        used_manual = true;
+                        for (char ch : idx_part) {
+                            if (!std::isdigit(static_cast<unsigned char>(ch))) {
+                                throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                            }
+                            if (arg_idx > (std::numeric_limits<std::size_t>::max() - 9u) / 10u) {
+                                throw Error(ErrorKind::IndexError, "not enough arguments for format()");
+                            }
+                            arg_idx = arg_idx * 10u + static_cast<std::size_t>(ch - '0');
+                        }
+                    }
+                    if (arg_idx >= args.size()) {
+                        throw Error(ErrorKind::IndexError, "not enough arguments for format()");
+                    }
+                    const std::string piece = format_value(args[arg_idx], repr_mode);
+                    append_checked(piece);
+                    i = close + 1;
+                } else if (text[i] == '}') {
+                    if (i + 1 < n && text[i + 1] == '}') {
+                        append_checked("}");
+                        i += 2;
+                        continue;
+                    }
+                    throw Error(ErrorKind::ValueError, "bad format() replacement field");
+                } else {
+                    append_checked(std::string_view(&text[i], 1));
+                    ++i;
+                }
+            }
+            return make_str(std::move(out));
+        }
     }
     if (recv.tag == Tag::Module && as_module(recv).name == "spacelang.std") {
         if ((method == "IntArray" || method == "FloatArray" || method == "ByteBuffer")
             && !args.empty() && args[0].tag == Tag::Int
-            && args[0].num.i > static_cast<std::int64_t>(max_seq_len)) {
+            && args[0].num.i > 0
+            && static_cast<std::uint64_t>(args[0].num.i) > static_cast<std::uint64_t>(max_seq_len)) {
             throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
         }
     }
     if ((recv.tag == Tag::IntArray || recv.tag == Tag::FloatArray || recv.tag == Tag::ByteBuffer)
         && method == "resize" && !args.empty() && args[0].tag == Tag::Int
-        && args[0].num.i > static_cast<std::int64_t>(max_seq_len)) {
+        && args[0].num.i > 0
+        && static_cast<std::uint64_t>(args[0].num.i) > static_cast<std::uint64_t>(max_seq_len)) {
         throw Error(ErrorKind::MemoryError, "resource_limit: typed array resize exceeds limit");
     }
     return call_method(recv, method, args);
@@ -771,6 +935,7 @@ public:
     std::uint64_t steps = 0;
     bool truncated = false;
     Value return_value = Value::nil();
+    Value sys_argv = Value::nil();
     std::string* output_buf = nullptr;
 
     // Trace JSON accumulation buffer (only populated when Traced == true).
@@ -781,6 +946,25 @@ public:
         : program(prog), config(cfg), trace_jw(0) {
         stack.reserve(256);
         call_stack.reserve(64);
+    }
+
+    // Bind CLI script path and arguments to `__file__`, `__argv__`, and `sys.argv`.
+    void set_program_arguments(const std::string& path, const std::vector<std::string>& arguments) {
+        std::vector<Value> argv;
+        argv.reserve(arguments.size() + 1);
+        argv.push_back(make_str(path));
+        for (const std::string& arg : arguments) {
+            argv.push_back(make_str(arg));
+        }
+        Value argv_list = make_list(std::move(argv));
+        set_global("__file__", make_str(path));
+        set_global("__argv__", argv_list);
+        sys_argv = std::move(argv_list);
+    }
+
+    bool global_is_nonzero(const std::string& name) const {
+        const Value* found = get_global(name);
+        return found != nullptr && truthy(*found);
     }
 
     enum class StepStatus : std::uint8_t {
@@ -1103,6 +1287,19 @@ private:
         return bound;
     }
 
+    Value vm_resolve_attr(const Value& obj, const std::string& attr) {
+        if (obj.tag == Tag::Module && as_module(obj).name == "sys" && attr == "argv") {
+            if (!config.allow_host_io) {
+                throw Error(ErrorKind::AttributeError, "module 'sys' has no attribute 'argv'");
+            }
+            if (sys_argv.tag != Tag::List) {
+                sys_argv = make_list();
+            }
+            return sys_argv;
+        }
+        return detail::vm_get_attr(obj, attr, config.max_seq_len);
+    }
+
     Value vm_call_builtin(
         std::int64_t func_id,
         const std::vector<Value>& args,
@@ -1120,11 +1317,19 @@ private:
 #ifdef __EMSCRIPTEN__
             return make_str("");
 #else
+            if (!config.allow_host_io) return make_str("");
+            std::cout.flush();
             std::string line;
             if (!std::getline(std::cin, line)) return make_str("");
             if (!line.empty() && line.back() == '\r') line.pop_back();
             return make_str(std::move(line));
 #endif
+        }
+        if (func_id == 10) {
+            if (!config.allow_host_io) {
+                throw Error(ErrorKind::RuntimeError, "file I/O is disabled in sandboxed standalone VM");
+            }
+            return call_builtin(10, args, kwargs);
         }
         if (func_id == 11) {
             // getattr(obj, name[, default])
@@ -1135,7 +1340,7 @@ private:
                 throw Error(ErrorKind::TypeError, "getattr(): attribute name must be string");
             }
             try {
-                return detail::vm_get_attr(args[0], as_str(args[1]).text);
+                return vm_resolve_attr(args[0], as_str(args[1]).text);
             } catch (const Error& err) {
                 if (err.kind == ErrorKind::AttributeError && args.size() == 3) {
                     return args[2];
@@ -1609,13 +1814,13 @@ private:
                         const int op_id = static_cast<int>(ins.args[0]);
                         Value rhs = pop_val("rhs");
                         Value lhs = pop_val("lhs");
-                        if (op_id == 3) {
+                        if (op_id == 3 || op_id == 25) {
                             if ((lhs.tag == Tag::Str || lhs.tag == Tag::List || lhs.tag == Tag::Tuple) && is_int_like(rhs)) {
                                 check_seq_repeat_limit(lhs, rhs);
                             } else if ((rhs.tag == Tag::Str || rhs.tag == Tag::List || rhs.tag == Tag::Tuple) && is_int_like(lhs)) {
                                 check_seq_repeat_limit(rhs, lhs);
                             }
-                        } else if (op_id == 1) {
+                        } else if (op_id == 1 || op_id == 23) {
                             if (lhs.tag == Tag::Str && rhs.tag == Tag::Str
                                 && as_str(lhs).text.size() + as_str(rhs).text.size() > config.max_seq_len) {
                                 throw Error(ErrorKind::MemoryError, "resource_limit: string concatenation exceeds limit");
@@ -1629,7 +1834,7 @@ private:
                                 throw Error(ErrorKind::MemoryError, "resource_limit: tuple concatenation exceeds limit");
                             }
                         }
-                        push_val(binop(op_id, lhs, rhs, false));
+                        push_val(binop(op_id, lhs, rhs, false, config.max_seq_len));
                         ip += 1;
                         break;
                     }
@@ -1744,10 +1949,7 @@ private:
                         if (target.tag != Tag::List) {
                             throw Error(ErrorKind::TypeError, "LIST_EXTEND target must be a list");
                         }
-                        list_extend(target, iterable);
-                        if (as_list(target).items.size() > config.max_seq_len) {
-                            throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
-                        }
+                        list_extend(target, iterable, config.max_seq_len);
                         push_val(std::move(target));
                         ip += 1;
                         break;
@@ -1756,10 +1958,7 @@ private:
                     case IrOp::DICT_MERGE: {
                         Value mapping = pop_val("keyword mapping");
                         Value target = pop_val("keyword arguments");
-                        dict_update(target, mapping, true);
-                        if (as_dict(target).items.size() > config.max_seq_len) {
-                            throw Error(ErrorKind::MemoryError, "resource_limit: dict size exceeds limit");
-                        }
+                        dict_update(target, mapping, true, config.max_seq_len);
                         push_val(std::move(target));
                         ip += 1;
                         break;
@@ -1768,10 +1967,7 @@ private:
                     case IrOp::DICT_UPDATE: {
                         Value mapping = pop_val("dictionary mapping");
                         Value target = pop_val("dictionary");
-                        dict_update(target, mapping, false);
-                        if (as_dict(target).items.size() > config.max_seq_len) {
-                            throw Error(ErrorKind::MemoryError, "resource_limit: dict size exceeds limit");
-                        }
+                        dict_update(target, mapping, false, config.max_seq_len);
                         push_val(std::move(target));
                         ip += 1;
                         break;
@@ -1797,7 +1993,7 @@ private:
                     case IrOp::GET_ATTR: {
                         const std::string& attr = resolve_name(ins.args[0]);
                         Value obj = pop_val("object");
-                        push_val(detail::vm_get_attr(obj, attr));
+                        push_val(vm_resolve_attr(obj, attr));
                         ip += 1;
                         break;
                     }
@@ -2117,23 +2313,30 @@ struct TraceSessionState {
     std::string cached_step_json;
 };
 
-inline std::unique_ptr<TraceSessionState>& active_trace_session() noexcept {
+SP_TLS_HIDDEN inline bool& has_active_trace_session() noexcept {
+    static thread_local bool active = false;
+    return active;
+}
+
+SP_TLS_HIDDEN inline std::unique_ptr<TraceSessionState>& active_trace_session() noexcept {
     static thread_local std::unique_ptr<TraceSessionState> session;
     return session;
 }
 
-inline std::uint64_t next_trace_session_id() noexcept {
+SP_TLS_HIDDEN inline std::uint64_t next_trace_session_id() noexcept {
     static thread_local std::uint64_t counter = 0;
     return ++counter;
 }
 
 inline void close_active_trace_session() noexcept {
+    if (!has_active_trace_session()) return;
     auto& slot = active_trace_session();
     if (slot) {
         slot->cursor_vm.reset();
         slot.reset();
         break_all_cycles();
     }
+    has_active_trace_session() = false;
 }
 
 inline void reset_session_cursor(TraceSessionState& s) {
@@ -2260,6 +2463,7 @@ inline std::string vm_trace_open_json(
         const bool trunc = session->truncated;
         const std::string out_copy = session->final_output;
         const std::string term_err = session->terminal_error;
+        detail::has_active_trace_session() = true;
         detail::active_trace_session() = std::move(session);
 
         jw.raw("{\"ok\":true,\"session_id\":");
@@ -2304,6 +2508,9 @@ inline std::string vm_trace_open_json(
 inline std::string vm_trace_step_json(std::uint64_t session_id, std::uint64_t step_index) {
     JsonWriter jw(1024);
     try {
+        if (!detail::has_active_trace_session()) {
+            throw Error(ErrorKind::RuntimeError, "trace session expired or invalid");
+        }
         auto& slot = detail::active_trace_session();
         if (!slot || slot->session_id != session_id) {
             throw Error(ErrorKind::RuntimeError, "trace session expired or invalid");

@@ -183,15 +183,23 @@ def test_r3_pyfront_import_spacelang_std_hints_alias() -> None:
         compile_py("import spacelang.std.hints\n")
 
 
-def test_r3_native_scripts_use_cpp17_and_bootstrap_aot_uses_spc2() -> None:
-    """Native spvm/compiler scripts stay aligned on C++17 and bootstrap_check AOT compiles spc2.sp."""
-    for rel in ("native/build.sh", "native/build.ps1", "native/build_compiler.ps1", "native/embed.py"):
+def test_r3_native_scripts_use_cpp20_and_bootstrap_aot_uses_spc2() -> None:
+    """Native spvm/compiler scripts stay aligned on C++20 (-Icsrc) and bootstrap_check AOT compiles spc2.sp."""
+    for rel in (
+        "native/build.sh",
+        "native/build.ps1",
+        "native/build_compiler.ps1",
+        "native/embed.py",
+        "tools/bootstrap_check.py",
+    ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "c++17" in text, f"{rel} should target C++17"
-        assert "c++20" not in text, f"{rel} should not mention c++20 for spvm/compiler"
+        assert "c++20" in text, f"{rel} should target C++20"
+        assert "c++17" not in text, f"{rel} should not reference legacy C++17"
+        assert "csrc" in text, f"{rel} should pass the csrc include path"
 
     build_sh = (REPO_ROOT / "native/build.sh").read_text(encoding="utf-8")
     assert "Darwin" in build_sh
+    assert '"$cxx"' in build_sh
     embed_py = (REPO_ROOT / "native/embed.py").read_text(encoding="utf-8")
     assert 'os.name == "nt"' in embed_py
 
@@ -203,3 +211,34 @@ def test_r3_native_scripts_use_cpp17_and_bootstrap_aot_uses_spc2() -> None:
     src_aot = inspect.getsource(bootstrap_check.build_spc_aot)
     assert "parse(tokenize(" in src_aot
     assert "compile_py(" not in src_aot
+
+
+def test_wave3b_disasm_injection_surrogates_and_canonical_aot_signature() -> None:
+    """Wave 3B: disassemble rejects unsafe symbols, asm rejects \\u surrogates, AOT hashes canonical IR."""
+    from spacelang.aot.driver import _canonical_ir_signature
+    from spacelang.asm import assemble
+    from spacelang.disasm import disassemble
+    from spacelang.errors import ParseError
+    from spacelang.ir import Instr, OP, Program
+
+    # 1. Crafted .name or .label entries cannot inject .spasm instructions or directives.
+    for bad_name in ("x=0\nPUSH_INT 1\nHALT", "a b", "foo;comment", "bad=name", "q\"uote", ""):
+        prog = Program(instrs=[Instr(OP.HALT)], names={bad_name: 0})
+        with pytest.raises(ValueError, match="unsafe|empty"):
+            disassemble(prog)
+
+    bad_label_prog = Program(instrs=[Instr(OP.HALT)], labels={"ok\nHALT": 0})
+    with pytest.raises(ValueError, match="unsafe"):
+        disassemble(bad_label_prog)
+
+    # 2. asm.py rejects lone UTF-16 surrogates in \uXXXX escapes (matching \UXXXXXXXX & encoder.py).
+    for esc in (r'PUSH_STR "\ud800"', r'PUSH_STR "\udfff"'):
+        with pytest.raises(ParseError, match="Unicode scalar"):
+            assemble(esc + "\nHALT\n")
+
+    # 3. Canonical AOT cache signature is deterministic JSON independent of disassemble().
+    p1 = Program(instrs=[Instr(OP.PUSH_INT, [7]), Instr(OP.HALT)], names={"x": 0})
+    p2 = Program(instrs=[Instr(OP.PUSH_INT, [8]), Instr(OP.HALT)], names={"x": 0})
+    assert _canonical_ir_signature(p1) == _canonical_ir_signature(p1)
+    assert _canonical_ir_signature(p1) != _canonical_ir_signature(p2)
+    assert b'"instrs"' in _canonical_ir_signature(p1)

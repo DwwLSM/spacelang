@@ -29,7 +29,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import ProxyHandler, Request as UrllibRequest, build_opener
 import webbrowser
 
-from . import markdown_doc
+from . import _pages, markdown_doc
 from ._locate import static_dir
 from .. import web_bridge
 from ..llm_client import LLMError, StreamCancelHandle
@@ -101,28 +101,7 @@ _LLM_STATUS = {
     "empty_completion": 502,
     "upstream_error": 502,
 }
-_PAGES = {
-    "/": "home.html",
-    "/home": "home.html",
-    "/home.html": "home.html",
-    "/editor": "editor.html",
-    "/editor.html": "editor.html",
-    "/index.html": "editor.html",
-    "/visualizer": "visualize.html",
-    "/visualize": "visualize.html",
-    "/visualize.html": "visualize.html",
-    "/studio": "studio.html",
-    "/studio.html": "studio.html",
-    "/docs": "docs.html",
-    "/docs.html": "docs.html",
-    "/tutorial": "tutorial.html",
-    "/tutorial.html": "tutorial.html",
-}
-_INCLUDE_RE = re.compile(
-    r"[ \t]*<!-- #include (partials/[A-Za-z0-9_\-/]+\.html) -->[ \t]*\r?\n?"
-)
-_PARTIAL_RE = re.compile(r"partials/[A-Za-z0-9_\-/]+\.html")
-_DOC_PLACEHOLDER_RE = re.compile(r"\{\{doc_(?:body|toc)\}\}")
+_PAGES = _pages.PAGES
 _FORWARDED_HEADERS = (
     "X-Forwarded-For",
     "Forwarded",
@@ -133,35 +112,24 @@ _FORWARDED_HEADERS = (
     "True-Client-IP",
     "Via",
 )
-_MAX_INCLUDE_PASSES = 2
-_BACK_LINK = '<a class="back-link" href="/editor">\u2190 Back to editor</a>'
-_NO_BACK_LINK = frozenset({"editor.html", "home.html"})
-_PAGE_TITLES = {
-    "home.html": "SpaceLang",
-    "docs.html": "SpaceLang \u00b7 Documentation",
-    "tutorial.html": "SpaceLang \u00b7 Tutorial",
-}
-_DEFAULT_PAGE_TITLE = "OPT_SP \u2014 SpaceLang Visual Debugger"
-_DOCUMENTED_PAGES = frozenset({"docs.html"})
-_DOCUMENT = "documentation.md"
-_DOCUMENT_MISSING = (
-    "<h1>Documentation is unavailable</h1>"
-    "<p>This page renders <code>documentation.md</code>, which this installation "
-    "does not ship. From a checkout, run <code>python tools/build_static.py</code> "
-    "to bake a copy into the served static files.</p>"
-)
-_DOCUMENT_CACHE: tuple[tuple[str, int, int], tuple[str, str]] | None = None
-_PAGE_CACHE_LOCK = Lock()
-_PAGE_CACHE: dict[tuple[str, str], tuple[tuple[tuple[str, int, int], ...], str]] = {}
+_BACK_LINK = _pages.BACK_LINK_SERVER
+_NO_BACK_LINK = _pages.NO_BACK_LINK
+_PAGE_TITLES = _pages.PAGE_TITLES
+_DEFAULT_PAGE_TITLE = _pages.DEFAULT_PAGE_TITLE
+_DOCUMENTED_PAGES = _pages.DOCUMENTED_PAGES
+_DOCUMENT = _pages.DOCUMENT_FILENAME
+_DOCUMENT_MISSING = _pages.DOCUMENT_MISSING
+_PAGE_CACHE_LOCK = _pages.PAGE_CACHE_LOCK
+_PAGE_CACHE = _pages.PAGE_CACHE
 
 _CSP_HTML = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob:; "
+    "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "font-src 'self' data:; "
-    "connect-src 'self' data: blob:; "
-    "worker-src 'self' blob:; "
+    "connect-src 'self' data: blob: https://cdn.jsdelivr.net https://huggingface.co https://*.hf.co https://*.huggingface.co; "
+    "worker-src 'self' blob: https://cdn.jsdelivr.net; "
     "object-src 'none'; "
     "base-uri 'none'; "
     "form-action 'self'; "
@@ -206,116 +174,21 @@ def _require_asgi_deps() -> dict[str, Any]:
 
 
 def _document_path() -> Path | None:
-    """Return the Markdown file behind ``/docs``, if this installation has one.
-
-    A checkout keeps the document at the repository root. An installed wheel
-    cannot ship the root file, so ``tools/build_static.py`` copies it next to
-    the static pages; prefer the checkout copy so an edit never serves a stale
-    build.
-    """
-    candidates = (
-        Path(__file__).resolve().parents[2] / _DOCUMENT,
-        Path(static_dir()) / _DOCUMENT,
-    )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+    """Return the Markdown file behind ``/docs``, if this installation has one."""
+    return _pages.document_path(Path(static_dir()))
 
 
 def _render_documentation() -> tuple[str, str]:
-    """Render ``documentation.md`` to ``(body, table of contents)``.
-
-    The result is cached against the file's modification time: the page is
-    re-read only when the document changes, so browsing costs one render.
-    """
-    global _DOCUMENT_CACHE
-
-    path = _document_path()
-    if path is None:
-        return _DOCUMENT_MISSING, ""
-    try:
-        st = path.stat()
-        key = (str(path), st.st_mtime_ns, st.st_size)
-        if _DOCUMENT_CACHE is not None and _DOCUMENT_CACHE[0] == key:
-            return _DOCUMENT_CACHE[1]
-        source = path.read_text(encoding="utf-8")
-    except OSError:
-        return _DOCUMENT_MISSING, ""
-
-    body, toc = markdown_doc.render_document(source)
-    rendered = (body, markdown_doc.render_toc(toc))
-    _DOCUMENT_CACHE = (key, rendered)
-    return rendered
-
-
-def _read_partial_with_stat(
-    root: Path,
-    relative: str,
-    deps: list[tuple[str, int, int]],
-) -> str:
-    if not _PARTIAL_RE.fullmatch(relative):
-        return ""
-    resolved_root = root.resolve()
-    path = (root / relative).resolve()
-    if not path.is_relative_to(resolved_root) or not path.is_file():
-        return ""
-    try:
-        st = path.stat()
-        content = path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    deps.append((str(path), st.st_mtime_ns, st.st_size))
-    return content
+    """Render ``documentation.md`` to ``(body, table of contents)``."""
+    return _pages.render_documentation(
+        Path(static_dir()),
+        doc_path_resolver=_document_path,
+    )
 
 
 def _load_page_template(root: Path, filename: str) -> str:
-    """Expand static HTML includes with mtime-based invalidation.
-
-    Leaves ``__OPT_SP_CONTROL_TOKEN__`` and ``{{doc_*}}`` placeholders intact
-    so per-request authorization tokens and dynamic docs never leak across
-    cached responses.
-    """
-    cache_key = (str(root), filename)
-    with _PAGE_CACHE_LOCK:
-        cached = _PAGE_CACHE.get(cache_key)
-    if cached is not None:
-        dep_stats, cached_text = cached
-        fresh = True
-        for dep_path, old_mtime_ns, old_size in dep_stats:
-            try:
-                st = os.stat(dep_path)
-            except OSError:
-                fresh = False
-                break
-            if st.st_mtime_ns != old_mtime_ns or st.st_size != old_size:
-                fresh = False
-                break
-        if fresh:
-            return cached_text
-
-    page_path = root / filename
-    st = page_path.stat()
-    deps: list[tuple[str, int, int]] = [(str(page_path), st.st_mtime_ns, st.st_size)]
-    text = page_path.read_text(encoding="utf-8")
-    # Includes first: {{back_link}} lives inside partials/app-header.html.
-    for _ in range(_MAX_INCLUDE_PASSES):
-        text, replaced = _INCLUDE_RE.subn(
-            lambda match: _read_partial_with_stat(root, match.group(1), deps),
-            text,
-        )
-        if not replaced:
-            break
-    back_link = "" if filename in _NO_BACK_LINK else _BACK_LINK
-    text = text.replace("{{back_link}}", back_link)
-    text = text.replace(
-        "{{page_title}}",
-        html.escape(_PAGE_TITLES.get(filename, _DEFAULT_PAGE_TITLE)),
-    )
-    dep_tuple = tuple(dict.fromkeys(deps))
-    with _PAGE_CACHE_LOCK:
-        _PAGE_CACHE[cache_key] = (dep_tuple, text)
-    return text
+    """Expand static HTML includes with mtime-based invalidation."""
+    return _pages.load_page_template(root, filename, runtime_mode="server")
 
 
 def _render_page(
@@ -325,15 +198,14 @@ def _render_page(
     direct_local: bool,
 ) -> bytes:
     """Render a controlled HTML page with per-request token injection."""
-    root = Path(static_dir())
-    text = _load_page_template(root, filename)
-    control_token = (stop_token or "") if direct_local else ""
-    text = text.replace("__OPT_SP_CONTROL_TOKEN__", control_token)
-    if filename in _DOCUMENTED_PAGES:
-        body, toc = _render_documentation()
-        doc_slots = {"{{doc_body}}": body, "{{doc_toc}}": toc}
-        text = _DOC_PLACEHOLDER_RE.sub(lambda match: doc_slots[match.group(0)], text)
-    return text.encode("utf-8")
+    return _pages.render_page(
+        Path(static_dir()),
+        filename,
+        stop_token=stop_token,
+        direct_local=direct_local,
+        runtime_mode="server",
+        doc_renderer=_render_documentation,
+    )
 
 
 def _normalize_host_header(raw_host: str) -> tuple[str, int | None] | None:
@@ -707,8 +579,15 @@ def _create_asgi_app(
         return JSONResponse(payload, status_code=status_code, headers=headers)
 
     def local_only_error(request: Any) -> Any | None:
-        if is_loopback(_client_host_from_scope(request.scope)):
+        if _is_direct_local_scope(request.scope, ctx):
             return None
+        # Explicitly configured `--allowed-host` reverse proxies may reach BYO-key
+        # LLM endpoints from loopback (with direct-local host privileges stripped);
+        # unconfigured proxies and loopback requests carrying X-Forwarded-For are denied.
+        if is_loopback(_client_host_from_scope(request.scope)) and ctx.proxy_hosts:
+            host_info = _normalize_host_header(_first_header(request.scope, b"host"))
+            if host_info is not None and host_info[0] in ctx.proxy_hosts:
+                return None
         return json_resp({"error": "This endpoint is only available locally."}, 403)
 
     def authorized_control(request: Any) -> bool:
@@ -783,8 +662,11 @@ def _create_asgi_app(
             "idle_timeout": None,
             "port": None,
             "error": None,
+            "error_code": None,
             "stderr_tail": [],
             "starter_model": DEFAULT_STARTER_MODEL,
+            "can_provision": False,
+            "provisioning": None,
         }
 
     def llm_error_resp(error: LLMError) -> Any:
@@ -1267,6 +1149,42 @@ def _create_asgi_app(
         status_obj = await anyio.to_thread.run_sync(ctx.local_ai.stop)
         return json_resp({"ok": True, "local_ai": status_obj})
 
+    async def ep_local_ai_provision(request: Any) -> Any:
+        if not authorized_control(request):
+            return json_resp({"ok": False, "error": "Server control is not authorized."}, 403)
+        if ctx.local_ai is None:
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": "local_ai_unavailable",
+                    "message": "Local 4B AI manager is unavailable on this server.",
+                    "local_ai": local_ai_public_status(True),
+                },
+                400,
+            )
+        # Never accept paths, model URLs, or CLI overrides from HTTP request bodies.
+        status_obj = await anyio.to_thread.run_sync(ctx.local_ai.start_provision_async)
+        if status_obj["state"] == "error":
+            return json_resp(
+                {
+                    "ok": False,
+                    "error": status_obj.get("error_code") or "local_ai_provision_failed",
+                    "message": status_obj.get("error") or "Local 4B AI setup failed.",
+                    "local_ai": status_obj,
+                },
+                502,
+            )
+        code = 200 if status_obj["state"] == "ready" else 202
+        return json_resp({"ok": True, "local_ai": status_obj}, code)
+
+    async def ep_local_ai_provision_cancel(request: Any) -> Any:
+        if not authorized_control(request):
+            return json_resp({"ok": False, "error": "Server control is not authorized."}, 403)
+        if ctx.local_ai is None:
+            return json_resp({"ok": True, "local_ai": local_ai_public_status(True)})
+        status_obj = await anyio.to_thread.run_sync(ctx.local_ai.cancel_provision)
+        return json_resp({"ok": True, "local_ai": status_obj})
+
     async def ep_llm_test(request: Any) -> Any:
         err_local = local_only_error(request)
         if err_local is not None:
@@ -1548,7 +1466,7 @@ def _create_asgi_app(
         parts = [part for part in norm.split("/") if part and part != "."]
         if any(part == ".." for part in parts):
             return PlainTextResponse("Forbidden", status_code=403)
-        if any(part.casefold() == "partials" for part in parts):
+        if any(part.casefold() in ("partials", "package.json") for part in parts):
             return PlainTextResponse("Not Found", status_code=404)
 
         static_root = Path(static_dir()).resolve()
@@ -1566,6 +1484,20 @@ def _create_asgi_app(
         if resolved.is_dir():
             return PlainTextResponse("Directory listing is disabled.", status_code=403)
         if not resolved.is_file():
+            if len(parts) == 1 and parts[0].casefold() == "ai-prompts.json":
+                payload_bytes = await anyio.to_thread.run_sync(
+                    _pages.export_ai_prompts_json_bytes
+                )
+                return Response(
+                    content=payload_bytes,
+                    status_code=200,
+                    media_type="application/json; charset=utf-8",
+                    headers={"Cache-Control": "no-cache"},
+                )
+            if len(parts) == 1 and parts[0].casefold() == "documentation.md":
+                doc_file = _document_path()
+                if doc_file is not None and doc_file.is_file():
+                    return FileResponse(doc_file, media_type="text/markdown; charset=utf-8")
             return PlainTextResponse("Not Found", status_code=404)
         return FileResponse(resolved, media_type=_guess_static_mime(resolved))
 
@@ -1573,7 +1505,7 @@ def _create_asgi_app(
     async def lifespan(app: Any) -> Any:
         del app
         if ctx.local_ai is not None and ctx.local_ai.config.enabled and ctx.local_ai.configured:
-            ctx.local_ai.start_async()
+            await anyio.to_thread.run_sync(ctx.local_ai.start_async)
         if ready_file is not None:
             fd = os.open(ready_file, _open_nofollow_flags(os.O_CREAT | os.O_WRONLY), 0o600)
             os.close(fd)
@@ -1598,6 +1530,8 @@ def _create_asgi_app(
         Route("/api/llm-test", ep_llm_test, methods=["POST"]),
         Route("/api/local-ai/start", ep_local_ai_start, methods=["POST"]),
         Route("/api/local-ai/stop", ep_local_ai_stop, methods=["POST"]),
+        Route("/api/local-ai/provision", ep_local_ai_provision, methods=["POST"]),
+        Route("/api/local-ai/provision/cancel", ep_local_ai_provision_cancel, methods=["POST"]),
         Route("/api/refine-py", ep_refine_py, methods=["POST"]),
         Route("/api/chat", ep_chat, methods=["POST"]),
         Route("/api/chat-stream", ep_chat_stream, methods=["POST"]),
@@ -1686,6 +1620,7 @@ def server(
     local_ai_idle_timeout: float | None = None,
     local_ai_ctx_size: int | None = None,
     _local_ai_config: LocalAIConfig | None = None,
+    _local_ai_provision_fn: Any = None,
 ) -> tuple[_ASGIHandle, str] | None:
     deps = _require_asgi_deps()
     uvicorn = deps["uvicorn"]
@@ -1732,7 +1667,7 @@ def server(
             ctx_size=local_ai_ctx_size,
             idle_timeout=local_ai_idle_timeout,
         )
-    local_ai_manager = LocalAIManager(local_ai_cfg)
+    local_ai_manager = LocalAIManager(local_ai_cfg, _provision_fn=_local_ai_provision_fn)
 
     sock = _bind_listening_socket(bind_host, port)
     bound_port = int(sock.getsockname()[1])
@@ -2139,7 +2074,55 @@ def _cli() -> None:
         type=int,
         help="Context window size passed to llama-server --ctx-size (default: 8192).",
     )
+    parser.add_argument(
+        "--setup-local-ai",
+        action="store_true",
+        help="Download llama-server and the default SpaceLang 4B GGUF model, persist local_ai.json, and exit (unless --local-ai is also set).",
+    )
     args = parser.parse_args()
+
+    if args.setup_local_ai:
+        from .local_llm_provisioner import ProvisionError, provision_local_ai
+
+        last_printed = {"phase": "", "pct": -1}
+
+        def _cli_progress(phase: str, info: dict[str, Any]) -> None:
+            pct = info.get("percent")
+            pct_i = int(pct) if pct is not None else -1
+            if phase != last_printed["phase"] or (pct_i >= 0 and abs(pct_i - last_printed["pct"]) >= 5) or pct_i == 100:
+                last_printed["phase"] = phase
+                last_printed["pct"] = pct_i
+                dl_mb = (info.get("bytes_downloaded") or 0) / (1024 * 1024)
+                tot = info.get("total_bytes")
+                spd = info.get("speed_mbps") or 0.0
+                if tot:
+                    tot_mb = tot / (1024 * 1024)
+                    print(
+                        f"[local-ai] {phase}: {pct:.1f}% ({dl_mb:.1f}/{tot_mb:.1f} MB, {spd:.1f} MB/s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    print(f"[local-ai] {phase}: {info.get('detail') or '...'}", file=sys.stderr, flush=True)
+
+        try:
+            res = provision_local_ai(
+                existing_model_path=Path(args.local_ai_model).expanduser() if args.local_ai_model else None,
+                existing_binary_path=Path(args.local_ai_bin).expanduser() if args.local_ai_bin else None,
+                progress_cb=_cli_progress,
+            )
+        except ProvisionError as exc:
+            print(f"Local 4B AI setup failed ({exc.code}): {exc.message}", file=sys.stderr)
+            raise SystemExit(2) from None
+        print(
+            f"Local 4B AI ready:\n"
+            f"  llama-server: {res.binary_path}\n"
+            f"  model:        {res.model_path}\n"
+            f"  config:       {res.config_path}",
+            flush=True,
+        )
+        if not args.local_ai:
+            return
 
     llm_overrides: dict[str, object] = {}
     if args.llm_base_url:

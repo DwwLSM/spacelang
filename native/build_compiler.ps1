@@ -26,14 +26,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "compile-py failed" }
     & $python -S "$here/make_blob.py" "$here/spc.sp" "$here/spc_blob.h"
     if ($LASTEXITCODE -ne 0) { throw "make_blob failed" }
+    $csrc = Join-Path $root "csrc"
     $base = [System.IO.Path]::GetFileNameWithoutExtension($compiler).ToLowerInvariant()
     if ($base -eq "cl") {
-        & $compiler /nologo /utf-8 /EHsc /O2 /std:c++17 "$here/compiler.cpp" "/Fe:$here/compiler.exe"
+        & $compiler /nologo /utf-8 /EHsc /O2 /std:c++20 "/I$csrc" "$here/compiler.cpp" "/Fe:$here/compiler.exe"
         if ($LASTEXITCODE -ne 0) { throw "cl failed" }
     } else {
-        & $compiler -O2 -std=c++17 -static -o "$here/compiler.exe" "$here/compiler.cpp"
+        & $compiler -O2 -std=c++20 "-I$csrc" -static -o "$here/compiler.exe" "$here/compiler.cpp"
         if ($LASTEXITCODE -ne 0) {
-            & $compiler -O2 -std=c++17 -o "$here/compiler.exe" "$here/compiler.cpp"
+            & $compiler -O2 -std=c++20 "-I$csrc" -o "$here/compiler.exe" "$here/compiler.cpp"
             if ($LASTEXITCODE -ne 0) { throw "$compiler failed" }
         }
     }
