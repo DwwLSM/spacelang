@@ -1,5 +1,29 @@
 #pragma once
 
+// =============================================================================
+// Core Module: csrc/vm.hpp  (CPython-Backed Native VM Interface)
+//
+// Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+//   State Invariants:
+//     - `VM` owns immutable lowered Core IR (`core_instrs_`), fused `Exec-IR`
+//       (`exec_instrs_`), interned identifier/string pools, and per-run operand
+//       stack, call frames, and try frames; `VM` is non-copyable and non-movable.
+//     - Every `Value` stored on the operand stack or in local slots owns its
+//       `PyObject*` reference when `tag == Value::Tag::PYOBJ`.
+//   Ownership & Boundaries:
+//     - Requires the caller to hold the CPython GIL for construction,
+//       `run()`, `run_sandboxed()`, and destruction.
+//     - `SandboxAbort` carries a structured machine-readable `code` propagated
+//       cleanly across the pybind11 boundary without leaking C++ frames.
+//   Concurrency & Complexity:
+//     - Single-threaded per `VM` instance under the GIL; O(1) per dispatched
+//       instruction (excluding Python container/math callbacks).
+//   Why Not:
+//     - Why expose a dedicated `run_sandboxed()` entry point on `VM` instead of
+//       wrapping `run()` in Python? Checking step, wall-time, depth, and
+//       container ceilings natively in C++ avoids per-step Python overhead.
+// =============================================================================
+
 #include <array>
 #include <chrono>
 #include <cstdint>

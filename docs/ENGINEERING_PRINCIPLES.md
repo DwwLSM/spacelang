@@ -23,7 +23,7 @@ This document is the standing design specification for SpaceLang's Core runtimes
 | Layer | Representative Modules | Standard |
 |---|---|---|
 | **Core** (high fan-in, low churn tolerance, hot-path execution) | `spacelang/ir.py`, `csrc/vm.{hpp,cpp}`, `csrc/lowering.cpp`, `csrc/sandbox.{hpp,cpp}`, `native/aot_runtime_standalone.hpp`, `csrc/aot_runtime_py.hpp`, `csrc/std_kernels.hpp`, `csrc/std_capi.hpp`, `csrc/std_binding.cpp`, `spacelang/aot/types.py`, `spacelang/aot/codegen_cpp.py`, `spacelang/jit.py` | Strictly enforce all Five Core Principles, portable C++20 discipline, and Three-Tier Invariant Contracts. |
-| **Shell** (CLI glue, config parsing, scripts, studio UI, demos) | `spacelang/main.py`, `spacelang/cli_tools.py`, `spacelang/opt_sp/`, `tools/`, `benchmarks/`, `remotion/` | Prioritize clarity, directness, and delivery speed with zero unnecessary abstraction overhead. |
+| **Shell** (CLI glue, config parsing, scripts, studio UI, demos) | `spacelang/main.py`, `spacelang/cli_tools.py`, `spacelang/opt_sp/`, `tools/`, `benchmarks/` | Prioritize clarity, directness, and delivery speed with zero unnecessary abstraction overhead. |
 
 ### 2.2 Hot/Cold Path Circuit Breaker (Transparency Before Zero-Cost)
 

@@ -168,7 +168,7 @@ gate (configurable under **LLM settings → Verification gate** or `--llm-verify
 2. **Differential behavioral testing (`behavioral`, default):** When instructions
    differ (for example, a `while` loop refactored to `for`, commutative operand
    reordering, or helper extraction), both programs run inside a sandboxed VM
-   (the native C++17 `csrc` kernel when built, with an automatic pure-Python
+   (the native C++20 `csrc` kernel when built, with an automatic pure-Python
    `SafeVM` fallback) across top-level execution, scripted `input()` feeds, and
    generated function arguments. If every observable result agrees with at least
    one non-erroring witness, the mirror is accepted with an **equivalent** badge

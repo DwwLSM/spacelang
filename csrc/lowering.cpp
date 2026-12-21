@@ -1,3 +1,28 @@
+// =============================================================================
+// Core Module: csrc/lowering.cpp  (Core IR Validation & Exec-IR Superinstruction Lowering)
+//
+// Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+//   State Invariants:
+//     - Validates every Core IR instruction shape, opcode range (`0..48`),
+//       non-negative operand indices, and Unicode scalar range (`0..0x10FFFF`,
+//       excluding UTF-16 surrogates `0xD800..0xDFFF`) before lowering.
+//     - Fused `Exec-IR` superinstructions preserve exact observable semantics
+//       and jump-target alignment with the un-fused Core IR; fusion never crosses
+//       jump targets, function boundaries, or `TRY`/`END_TRY` blocks.
+//   Ownership & Boundaries:
+//     - Runs under the CPython GIL during `VM` construction; interns identifier
+//       and constant `PyUnicodeObject*` objects owned by the `VM` instance.
+//     - Rejects NUL bytes in identifier names and malformed instruction shapes
+//       deterministically with `pybind11::value_error`.
+//   Concurrency & Complexity:
+//     - Pure per-VM load-time pass; O(N) time and O(N) space over `N` Core IR
+//       instructions.
+//   Why Not:
+//     - Why fuse common local/jump/arithmetic patterns at load time in C++
+//       rather than adding new Core IR opcodes? Keeping optimizations in Exec-IR
+//       preserves the 49-opcode `.sp` v2 wire format and self-hosting parity.
+// =============================================================================
+
 #include "vm.hpp"
 #include "exec_ir.hpp"
 

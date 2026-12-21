@@ -58,7 +58,7 @@ def _project_version() -> str:
     match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
     if match:
         return match.group(1)
-    return "0.2.5"
+    return "0.3.0"
 
 
 def _pyodide_init_bytes() -> bytes:
