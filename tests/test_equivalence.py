@@ -1927,6 +1927,151 @@ def test_pr1_round2_sandbox_parity_polish(engine: str) -> None:
             assert exc_c.value.code == "unsafe_operation", (engine, cell_src)
 
 
+def test_clone_closure_readonly_cells_cycles_and_shared_cells() -> None:
+    import copy
+    from spacelang.equivalence import _clone_closure, _safe_deepcopy, _snapshot_globals
+    from spacelang.vm_py import Cell, Closure
+
+    # 1. Standard closure with read-only cells & defaults clones cleanly (direct and via copy.deepcopy).
+    base_cell = Cell([1, 2], True)
+    base_closure = Closure(7, [base_cell], ("x", "y"), defaults={"y": [10]})
+    with pytest.raises(AttributeError):
+        base_closure.cells = ()  # type: ignore[misc]
+
+    c1 = _clone_closure(base_closure)
+    assert c1 is not base_closure
+    assert isinstance(c1.cells, tuple) and c1.cells[0] is not base_cell
+    assert c1.cells[0].value == [1, 2] and c1.cells[0].value is not base_cell.value
+    assert c1.defaults["y"] == [10] and c1.defaults["y"] is not base_closure.defaults["y"]
+
+    # Nested inside list/dict/tuple and via copy.deepcopy must not raise AttributeError.
+    nested = {"items": [base_closure, (base_closure,)]}
+    nested_clone = _safe_deepcopy(nested)
+    assert nested_clone["items"][0] is nested_clone["items"][1][0]
+    assert nested_clone["items"][0] is not base_closure
+    deep_clone = copy.deepcopy(nested)
+    assert deep_clone["items"][0] is deep_clone["items"][1][0]
+    assert deep_clone["items"][0] is not base_closure
+
+    # 2. Self-referential closure (direct cycle through Cell) clones without RecursionError.
+    self_cell = Cell(None, True)
+    self_closure = Closure(11, [self_cell], ("n",))
+    self_cell.value = self_closure
+
+    cloned_self = _clone_closure(self_closure)
+    assert cloned_self is not self_closure
+    assert cloned_self.cells[0] is not self_cell
+    assert cloned_self.cells[0].value is cloned_self
+
+    deep_self = copy.deepcopy(self_closure)
+    assert deep_self is not self_closure
+    assert deep_self.cells[0].value is deep_self
+
+    # 3. Mutually recursive closures + shared nonlocal Cell identity across sibling globals.
+    shared_count = Cell(0, True)
+    cell_a = Cell(None, True)
+    cell_b = Cell(None, True)
+    fn_a = Closure(20, [cell_b, shared_count], ("n",))
+    fn_b = Closure(21, [cell_a, shared_count], ("n",))
+    cell_a.value = fn_a
+    cell_b.value = fn_b
+
+    snap = _snapshot_globals({"a": fn_a, "b": fn_b, "pair": [fn_a, fn_b]})
+    assert snap["a"] is not fn_a and snap["b"] is not fn_b
+    assert snap["a"].cells[0].value is snap["b"]
+    assert snap["b"].cells[0].value is snap["a"]
+    assert snap["a"].cells[1] is snap["b"].cells[1]
+    assert snap["a"].cells[1] is not shared_count
+    assert snap["pair"][0] is snap["a"] and snap["pair"][1] is snap["b"]
+    snap["a"].cells[1].value = 99
+    assert shared_count.value == 0 and snap["b"].cells[1].value == 99
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_equivalence_with_self_referential_and_shared_closures(engine: str) -> None:
+    # Self-referential nested closure exposed in module globals exercises _snapshot_globals + _clone_closure.
+    src_a = (
+        "def make_rec():\n"
+        "    def fact(n):\n"
+        "        if n <= 1:\n"
+        "            return 1\n"
+        "        return n * fact(n - 1)\n"
+        "    return fact\n"
+        "f = make_rec()\n"
+        "ans = f(6)\n"
+    )
+    src_b = (
+        "def make_rec():\n"
+        "    def fact(k):\n"
+        "        return 1 if k <= 1 else k * fact(k - 1)\n"
+        "    return fact\n"
+        "f = make_rec()\n"
+        "ans = f(6)\n"
+    )
+    rep = verify_behavioral(compile_py(src_a), compile_py(src_b), engine=engine)
+    assert rep["ok"] is True, (engine, rep)
+
+    # Mutually recursive nested closures + stateful nonlocal closure tested across probed inputs.
+    mut_a = (
+        "def check_parity(x):\n"
+        "    if x < 0:\n"
+        "        x = -x\n"
+        "    if x > 20:\n"
+        "        x = x % 20\n"
+        "    def is_even(n):\n"
+        "        return True if n == 0 else is_odd(n - 1)\n"
+        "    def is_odd(n):\n"
+        "        return False if n == 0 else is_even(n - 1)\n"
+        "    return (is_even(x), is_odd(x))\n"
+        "res = check_parity(6)\n"
+    )
+    mut_b = (
+        "def check_parity(x):\n"
+        "    if x < 0:\n"
+        "        x = -x\n"
+        "    if x > 20:\n"
+        "        x = x % 20\n"
+        "    def ev(k):\n"
+        "        if k == 0:\n"
+        "            return True\n"
+        "        return od(k - 1)\n"
+        "    def od(k):\n"
+        "        if k == 0:\n"
+        "            return False\n"
+        "        return ev(k - 1)\n"
+        "    return (ev(x), od(x))\n"
+        "res = check_parity(6)\n"
+    )
+    rep_mut = verify_behavioral(compile_py(mut_a), compile_py(mut_b), engine=engine)
+    assert rep_mut["ok"] is True, (engine, rep_mut)
+
+    # Stateful nonlocal counter closure returned and probed across multiple calls.
+    cnt_a = (
+        "def make_counter(start):\n"
+        "    val = start\n"
+        "    def bump(step=1):\n"
+        "        nonlocal val\n"
+        "        val += step\n"
+        "        return val\n"
+        "    return bump\n"
+        "c = make_counter(10)\n"
+        "out = (c(), c(4))\n"
+    )
+    cnt_b = (
+        "def make_counter(start):\n"
+        "    acc = start\n"
+        "    def bump(step=1):\n"
+        "        nonlocal acc\n"
+        "        acc = acc + step\n"
+        "        return acc\n"
+        "    return bump\n"
+        "c = make_counter(10)\n"
+        "out = (c(), c(4))\n"
+    )
+    rep_cnt = verify_behavioral(compile_py(cnt_a), compile_py(cnt_b), engine=engine)
+    assert rep_cnt["ok"] is True, (engine, rep_cnt)
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_sandbox_inplace_binop_preallocation_limits(engine):
     from spacelang.equivalence import select_backend

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 import math
 import operator
@@ -36,6 +37,15 @@ class Cell:
     def __init__(self, value: Any = None, initialized: bool = False):
         self.value = value
         self.initialized = initialized
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Cell:
+        oid = id(self)
+        if oid in memo:
+            return memo[oid]
+        cloned = Cell(None, self.initialized)
+        memo[oid] = cloned
+        cloned.value = copy.deepcopy(self.value, memo)
+        return cloned
 
 
 class Closure:
@@ -80,6 +90,27 @@ class Closure:
 
     def __delattr__(self, name: str) -> None:
         raise AttributeError(f"Closure attribute {name!r} is read-only")
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Closure:
+        oid = id(self)
+        if oid in memo:
+            return memo[oid]
+        cloned = Closure.__new__(Closure)
+        memo[oid] = cloned
+        object.__setattr__(cloned, "func_id", self.func_id)
+        object.__setattr__(cloned, "arg_count", self.arg_count)
+        object.__setattr__(cloned, "parameter_names", self.parameter_names)
+        object.__setattr__(cloned, "positional_count", self.positional_count)
+        object.__setattr__(cloned, "vararg_name", self.vararg_name)
+        object.__setattr__(cloned, "kwarg_name", self.kwarg_name)
+        object.__setattr__(cloned, "positional_only_count", self.positional_only_count)
+        cloned_cells = tuple(copy.deepcopy(c, memo) for c in self.cells)
+        cloned_defaults = types.MappingProxyType(
+            {k: copy.deepcopy(v, memo) for k, v in self.defaults.items()}
+        )
+        object.__setattr__(cloned, "cells", cloned_cells)
+        object.__setattr__(cloned, "defaults", cloned_defaults)
+        return cloned
 
 
 @dataclass
