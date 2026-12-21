@@ -76,6 +76,10 @@ STACK_OP_DETAILS: dict[int, tuple[str, str, str]] = {
 BINOP_BY_ID: dict[int, tuple[str, str]] = {
     int(spec.op): (spec.op.name, spec.symbol) for spec in BINOP_SPECS
 }
+BINOP_MIN = min(BINOP_BY_ID)
+BINOP_MAX = max(BINOP_BY_ID)
+BINOP_COUNT = len(BINOP_BY_ID)
+BINOP_RANGE_TEXT = f"{BINOP_MIN}..{BINOP_MAX}"
 
 BUILTIN_NAME_BY_ID: dict[int, str] = {
     int(b): b.name.lower().replace("math_", "math.").replace("random_", "random.").replace("os_", "os.").replace("re_", "re.").replace("sys_", "sys.")
@@ -98,7 +102,7 @@ OPCODE_EXPLANATIONS: dict[str, str] = {
     "STORE_LOCAL": "pops the top stack value and stores it into a local variable slot in the active call frame",
     "LOAD_GLOBAL": "looks up a global variable by name table ID and pushes its value onto the stack",
     "STORE_GLOBAL": "pops the top stack value and binds it to a global name table ID",
-    "OP": "pops two operands (`rhs`, then `lhs`), applies binary operator code `1..22` (arithmetic, comparison, membership/identity, or bitwise), and pushes the result",
+    "OP": f"pops two operands (`rhs`, then `lhs`), applies binary operator code `{BINOP_RANGE_TEXT}` (arithmetic, comparison, membership/identity, bitwise, or in-place augmented assignment), and pushes the result",
     "CALL_USER": "calls a defined user function by `func_id` with `argc` positional arguments popped from the stack",
     "CALL_BUILTIN": "invokes a built-in function by `BuiltinID` (`0..30`, e.g., `0=print`, `2=len`, `8=range`) with `argc` positional arguments",
     "CALL_METHOD": "pops a receiver object and `argc` arguments and invokes a named method (e.g., `append`, `get`, `split`)",
@@ -333,7 +337,7 @@ def _build_tier_a_catalog() -> list[tuple[str, tuple[str, ...], str]]:
             )
         )
 
-    # 2. Binary OP 1..22 overview & individual codes.
+    # 2. Binary OP overview & individual codes, derived from BINOP_SPECS.
     op_list_str = ", ".join(f"`{code}` (`{sym}`)" for code, (_nm, sym) in sorted(BINOP_BY_ID.items()))
     items.append(
         (
@@ -345,16 +349,23 @@ def _build_tier_a_catalog() -> list[tuple[str, tuple[str, ...], str]]:
             ),
             (
                 "In SpaceLang Core IR, `OP <code>` (opcode 6) pops two operands from the stack (`rhs` first, then `lhs`), "
-                "applies the binary operator identified by `code` (`1..22`), and pushes the result. "
-                f"The 22 operator codes are: {op_list_str}."
+                f"applies the binary operator identified by `code` (`{BINOP_RANGE_TEXT}`), and pushes the result. "
+                f"The {BINOP_COUNT} operator codes are: {op_list_str}."
             ),
         )
     )
     for code, (enum_name, sym) in sorted(BINOP_BY_ID.items()):
-        ans = (
-            f"In SpaceLang assembly, `OP {code}` (`BinOp.{enum_name}`) applies the `{sym}` operator. "
-            f"It pops `rhs`, then `lhs` from the operand stack, evaluates `lhs {sym} rhs`, and pushes the result."
-        )
+        if sym.endswith("="):
+            ans = (
+                f"In SpaceLang assembly, `OP {code}` (`BinOp.{enum_name}`) applies the in-place `{sym}` operator. "
+                f"It pops `rhs`, then `lhs` from the operand stack, evaluates `lhs {sym} rhs` "
+                "(mutating mutable operands in place), and pushes the result."
+            )
+        else:
+            ans = (
+                f"In SpaceLang assembly, `OP {code}` (`BinOp.{enum_name}`) applies the `{sym}` operator. "
+                f"It pops `rhs`, then `lhs` from the operand stack, evaluates `lhs {sym} rhs`, and pushes the result."
+            )
         items.append(
             (
                 f"binop_{code}_{enum_name.lower()}",

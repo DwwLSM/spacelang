@@ -297,6 +297,7 @@ The VMs expose capabilities such as file access and selected operating-system fu
 | `bootstrap/` | Runtime self-hosting experiments |
 | `native/` | Thin C++20 CLI facade (`spvm.cpp`), C++20 AOT standalone runtime, and self-hosting compiler tools |
 | `tests/` | Automated tests, C++20 GoogleTest suites (`tests/cpp/`), frozen v0 corpus, and language examples |
+| `training/` | Isolated offline Qwen3.5-4B training/eval/export subsystem (excluded from PyPI sdist; heavy ML deps only in `training/requirements.txt`, see [`training/README.md`](training/README.md)) |
 | [`documentation.md`](documentation.md) | Detailed project and technical reference |
 | [`docs/JIT_AND_STD.md`](docs/JIT_AND_STD.md) | `@spacelang.jit`, `spacelang.std`, `spacelang.std.hints`, and C++20 AOT guide |
 | [`docs/PERF.md`](docs/PERF.md) | VM, `.sp` lexer, `@spacelang.jit`, and `spc_aot` benchmark passes |

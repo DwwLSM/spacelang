@@ -2684,3 +2684,51 @@ def test_run03_optimizer_steps_estimate_matches_corrected_schedule() -> None:
     assert train_sft.estimate_total_optimizer_steps(608823, 32, 1.0, max_steps=20) == 20
     assert train_sft.estimate_total_optimizer_steps(100, 32, 1.0) == 4
 
+
+def test_wave2_binop_and_golden_anti_drift() -> None:
+    """Fast pure-Python guard: gen_qa coverage and eval_golden stay aligned with Wave 2."""
+    from spacelang.disasm import disassemble
+    from spacelang.ir import BINOP_SPECS
+    from spacelang.pyfront import compile_py
+
+    expected = {int(spec.op): (spec.op.name, spec.symbol) for spec in BINOP_SPECS}
+    assert expected and min(expected) == 1 and max(expected) == 34
+    assert gen_qa.BINOP_BY_ID == expected
+    assert gen_qa.BINOP_COUNT == len(expected) == 34
+    assert gen_qa.BINOP_RANGE_TEXT == "1..34"
+    assert "`1..34`" in gen_qa.OPCODE_EXPLANATIONS["OP"]
+
+    # gen_qa.py source must never hardcode the pre-Wave-2 operator ranges again.
+    gen_qa_src = Path(gen_qa.__file__).read_text(encoding="utf-8")
+    assert "1..22" not in gen_qa_src
+    assert "22 operator codes" not in gen_qa_src
+
+    # Generated Tier A catalog covers every BinOp including in-place OP 23..34.
+    catalog = {key: ans for key, _prompts, ans in gen_qa._build_tier_a_catalog()}
+    overview = catalog["binop_overview"]
+    assert "`1..34`" in overview
+    assert f"The {len(BINOP_SPECS)} operator codes are" in overview
+    for code, (enum_name, _sym) in expected.items():
+        assert f"binop_{code}_{enum_name.lower()}" in catalog
+    assert "in-place `+=`" in catalog["binop_23_iadd"]
+    assert "in-place `^=`" in catalog["binop_34_ixor"]
+
+    golden = common.load_jsonl(common.GOLDEN_EVAL_PATH)
+    assert len(golden) == 136
+    old_mnemonic_tail = "22 = ^); CALL_USER"
+    for case in golden:
+        for msg in case["messages"]:
+            content = str(msg.get("content") or "")
+            assert "1..22" not in content, case["id"]
+            assert old_mnemonic_tail not in content, case["id"]
+            if "Canonical v1 assembly mnemonics" in content:
+                assert "34 = ^=); CALL_USER" in content, case["id"]
+            if "- Binary `OP <code>` (" in content:
+                assert "- Binary `OP <code>` (1..34):" in content, case["id"]
+        if case.get("target_spasm"):
+            compiled = disassemble(compile_py(str(case["reference"]))).strip()
+            stored = str(case["target_spasm"]).strip()
+            assert common.strip_spasm_annotations(compiled) == common.strip_spasm_annotations(stored), case["id"]
+        scored = verifier.score_completion_reward(str(case.get("reference") or ""), case)
+        assert scored.get("ok") is True, (case["id"], scored.get("result"))
+
