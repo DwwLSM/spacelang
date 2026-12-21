@@ -618,4 +618,15 @@ TEST(StandaloneVMTest, HostIoBoundaryCliArgsAndStrFormat) {
     EXPECT_NE(fmt_bad_res.find("bad format()"), std::string::npos);
 }
 
+TEST(StandaloneVMTest, AnnotatedLineOverflowFallsBackSafely) {
+    // Oversized `; line=<digits>` annotation must not trigger signed integer overflow UB.
+    const std::string asm_src =
+        "PUSH_INT 42 ; line=99999999999999999999999 spaces=1,84\n"
+        "HALT ; line=7 spaces=48\n";
+    sp::IrProgram prog = sp::assemble_spasm(asm_src);
+    ASSERT_EQ(prog.instrs.size(), 2u);
+    EXPECT_EQ(prog.instrs[0].line, 1);  // fell back cleanly to 1-based source line
+    EXPECT_EQ(prog.instrs[1].line, 7);
+}
+
 }  // namespace

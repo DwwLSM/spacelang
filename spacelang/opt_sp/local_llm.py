@@ -399,6 +399,75 @@ def _probe_health(port: int, timeout: float = 1.5) -> str:
             pass
 
 
+_CHILD_ENV_EXACT_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "VULKAN_SDK",
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "OMP_NUM_THREADS",
+    }
+)
+_CHILD_ENV_PREFIX_ALLOWLIST: tuple[str, ...] = (
+    "LC_",
+    "VK_",
+    "GGML_",
+    "LLAMA_",
+    "METAL_",
+    "MTL_",
+)
+_TEST_HARNESS_ENV_PREFIXES: tuple[str, ...] = ("MOCK_LLAMA_", "PYTHON")
+
+
+def _build_llama_child_env(
+    session_key: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    include_test_harness_env: bool = False,
+) -> dict[str, str]:
+    """Construct a least-privilege environment for the managed ``llama-server`` child."""
+    src = os.environ if base_env is None else base_env
+    child_env: dict[str, str] = {}
+    for key, value in src.items():
+        upper = key.upper()
+        if (
+            upper in _CHILD_ENV_EXACT_ALLOWLIST
+            or upper.startswith(_CHILD_ENV_PREFIX_ALLOWLIST)
+            or (include_test_harness_env and upper.startswith(_TEST_HARNESS_ENV_PREFIXES))
+        ):
+            child_env[key] = value
+    # Always override LLAMA_API_KEY with the freshly generated per-session token.
+    for existing in [k for k in child_env if k.upper() == "LLAMA_API_KEY"]:
+        del child_env[existing]
+    child_env["LLAMA_API_KEY"] = session_key
+    return child_env
+
+
 class LocalAIManager:
     """Thread-safe lifecycle controller for a single managed ``llama-server`` subprocess."""
 
@@ -582,6 +651,17 @@ class LocalAIManager:
     def reconfigure(self, new_config: LocalAIConfig) -> dict[str, Any]:
         """Thread-safely replace `self.config` when idle and recompute availability."""
         with self._lock:
+            self._reconcile_live_process_locked()
+            if self._state in (
+                "downloading_binary",
+                "downloading_model",
+                "starting",
+                "ready",
+                "stopping",
+            ) or (self._provision_thread is not None and self._provision_thread.is_alive()):
+                raise RuntimeError(
+                    f"Cannot reconfigure LocalAIManager while active (state={self._state!r})."
+                )
             self.config = new_config
             self._configured, self._unavailability_reason = new_config.availability()
             if self._state in ("unavailable", "stopped", "error"):
@@ -601,6 +681,10 @@ class LocalAIManager:
         with self._lock:
             self._reconcile_live_process_locked()
             if self._state in ("downloading_binary", "downloading_model", "starting", "ready"):
+                return self.status_dict()
+            if self._provision_thread is not None and self._provision_thread.is_alive():
+                self._error = "Previous local AI setup is still shutting down; please retry shortly."
+                self._error_code = "provision_busy"
                 return self.status_dict()
             if self._configured:
                 return self.start_async() if auto_start else self.status_dict()
@@ -698,8 +782,8 @@ class LocalAIManager:
                 self._error = None
                 self._error_code = None
                 self._state = "stopped" if self._configured else "unavailable"
-            if auto_start and self._configured:
-                self.start_async()
+                if auto_start and self._configured:
+                    self.start_async()
         except ProvisionCancelled:
             with self._lock:
                 if self._generation == gen:
@@ -730,12 +814,16 @@ class LocalAIManager:
     def cancel_provision(self, *, wait: bool = True, timeout: float = 5.0) -> dict[str, Any]:
         """Cancel any active provisioning download cleanly."""
         done_ev: Event | None = None
+        worker: Thread | None = None
         with self._lock:
             if self._provision_cancel is not None:
                 self._provision_cancel.set()
                 done_ev = self._provision_done
+                worker = self._provision_thread
         if wait and done_ev is not None:
-            done_ev.wait(timeout=max(0.1, float(timeout)))
+            finished = done_ev.wait(timeout=max(0.1, float(timeout)))
+            if finished and worker is not None and worker.is_alive():
+                worker.join(timeout=0.5)
         with self._lock:
             if self._state in ("downloading_binary", "downloading_model"):
                 self._generation += 1
@@ -779,8 +867,10 @@ class LocalAIManager:
                 str(self.config.ctx_size),
                 "--jinja",
             ]
-            child_env = os.environ.copy()
-            child_env["LLAMA_API_KEY"] = session_key
+            child_env = _build_llama_child_env(
+                session_key,
+                include_test_harness_env=bool(self.config._launcher_prefix),
+            )
             popen_kwargs: dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.PIPE,
@@ -797,6 +887,7 @@ class LocalAIManager:
 
             next_gen = self._generation + 1
             spawn_done = Event()
+            spawn_abandoned = Event()
             spawn_result: list[Any] = [None, None]
 
             def _spawn_and_reap() -> None:
@@ -804,6 +895,10 @@ class LocalAIManager:
                     spawned = subprocess.Popen(cmd, **popen_kwargs)
                 except OSError as exc:
                     spawn_result[1] = exc
+                    spawn_done.set()
+                    return
+                if spawn_abandoned.is_set():
+                    self._terminate_process(spawned, None, None)
                     spawn_done.set()
                     return
                 spawn_result[0] = spawned
@@ -822,8 +917,13 @@ class LocalAIManager:
                 daemon=True,
             )
             owner.start()
-            spawn_done.wait(timeout=15.0)
+            completed = spawn_done.wait(timeout=15.0)
+            if not completed:
+                spawn_abandoned.set()
             proc, spawn_err = spawn_result[0], spawn_result[1]
+            if not completed and proc is not None:
+                self._terminate_process(proc, None, None)
+                proc = None
             if spawn_err is not None or proc is None:
                 self._state = "error"
                 self._error = f"Failed to spawn llama-server: {spawn_err or 'spawn timed out'}"

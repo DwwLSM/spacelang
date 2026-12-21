@@ -79,8 +79,10 @@ VM::VM(pybind11::object program) {
             if (!(instr.op == CORE_PUSH_INT && index == 0) && raw_args[index] < 0) {
                 throw pybind11::value_error("native VM arguments must be non-negative");
             }
-            if (instr.op == CORE_PUSH_STR && index > 0 && raw_args[index] > 0x10FFFF) {
-                throw pybind11::value_error("native VM string code point exceeds U+10FFFF");
+            if (instr.op == CORE_PUSH_STR && index > 0
+                && (raw_args[index] > 0x10FFFF
+                    || (raw_args[index] >= 0xD800 && raw_args[index] <= 0xDFFF))) {
+                throw pybind11::value_error("native VM string code point is not a valid Unicode scalar value");
             }
         }
         if (instr.op == CORE_PUSH_STR) {

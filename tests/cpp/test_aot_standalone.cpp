@@ -394,4 +394,20 @@ TEST(AotStandaloneAuditRound1, ExceptionSafeSortHashabilityNanDeepChainAndClosur
     }
 }
 
+TEST(AotStandaloneRcValue, ImmortalRefcountSaturatesWithoutWraparound) {
+    static_assert(sizeof(sp::Obj::rc) == 8, "Obj::rc must be 64-bit to prevent 32-bit wrap-around");
+    auto* raw = new sp::StrObj("immortal");
+    raw->rc = sp::kImmortalRc - 1;
+    sp::add_ref(raw);
+    EXPECT_EQ(raw->rc, sp::kImmortalRc);
+    // Further add_ref / release_obj on an immortal object must saturate without wrapping to 0 or freeing.
+    sp::add_ref(raw);
+    EXPECT_EQ(raw->rc, sp::kImmortalRc);
+    sp::release_obj(raw);
+    EXPECT_EQ(raw->rc, sp::kImmortalRc);
+    // Cleanly restore refcount to 1 and free so sanitizers observe zero leaks.
+    raw->rc = 1;
+    sp::release_obj(raw);
+}
+
 }  // namespace

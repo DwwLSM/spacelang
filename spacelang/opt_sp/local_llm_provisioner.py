@@ -34,11 +34,12 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import shutil
 import stat
 import sys
 import tarfile
-from threading import Event
+from threading import Event, Lock
 import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
@@ -89,7 +90,49 @@ _MAX_ARCHIVE_EXTRACT_BYTES = 512 * 1024 * 1024
 _MAX_ARCHIVE_MEMBERS = 2048
 _MAX_REDIRECTS = 10
 _BUILD_TAG_RE = re.compile(r"^b(\d+)$", re.IGNORECASE)
-_USER_AGENT = "SpaceLang-OPT-SP/0.2.5"
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DEST_LOCKS_GUARD = Lock()
+_DEST_LOCKS: dict[str, Lock] = {}
+
+
+def _resolve_user_agent() -> str:
+    try:
+        from .. import __version__
+
+        if isinstance(__version__, str) and __version__.strip():
+            return f"SpaceLang-OPT-SP/{__version__.strip()}"
+    except Exception:  # noqa: BLE001
+        pass
+    return "SpaceLang-OPT-SP/0.3.0"
+
+
+_USER_AGENT = _resolve_user_agent()
+
+
+def _validate_repo_slug(raw_repo: str, *, label: str = "repository") -> str:
+    """Validate a GitHub/Hugging Face ``owner/name`` slug before URL interpolation."""
+    repo = raw_repo.strip()
+    if (
+        not repo
+        or not _REPO_SLUG_RE.fullmatch(repo)
+        or ".." in repo
+        or any(seg in (".", "..") for seg in repo.split("/"))
+    ):
+        raise ProvisionError(
+            "invalid_repo",
+            f"Invalid {label} {raw_repo!r}: expected 'owner/name' with alphanumeric, '.', '_', or '-' characters.",
+        )
+    return repo
+
+
+def _dest_staging_lock(dest_path: Path) -> Lock:
+    key = str(dest_path.resolve())
+    with _DEST_LOCKS_GUARD:
+        lock = _DEST_LOCKS.get(key)
+        if lock is None:
+            lock = Lock()
+            _DEST_LOCKS[key] = lock
+        return lock
 
 
 # ------------------------------------------------------------------ Errors & Models
@@ -636,11 +679,12 @@ def resolve_llama_release_asset(
     require_sha256: bool = True,
 ) -> ResolvedBinaryAsset:
     """Resolve the matching `ggml-org/llama.cpp` release archive for `host_platform`."""
+    safe_repo = _validate_repo_slug(repo, label="GitHub repository")
     eff_tag = (tag or os.environ.get(ENV_LLAMA_TAG, "").strip() or DEFAULT_LLAMA_CPP_TAG).strip()
     tok = github_token if github_token is not None else (os.environ.get(ENV_GITHUB_TOKEN, "").strip() or None)
 
     if eff_tag.lower() == "latest":
-        url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases?per_page=15"
+        url = f"{api_base_url.rstrip('/')}/repos/{safe_repo}/releases?per_page=15"
         payload = _fetch_json(
             url,
             token=tok,
@@ -656,7 +700,7 @@ def resolve_llama_release_asset(
             require_sha256=require_sha256,
         )
 
-    url = f"{api_base_url.rstrip('/')}/repos/{repo}/releases/tags/{quote(eff_tag, safe='')}"
+    url = f"{api_base_url.rstrip('/')}/repos/{safe_repo}/releases/tags/{quote(eff_tag, safe='')}"
     payload = _fetch_json(
         url,
         token=tok,
@@ -763,7 +807,10 @@ def resolve_hf_model_asset(
     require_sha256: bool = True,
 ) -> ResolvedModelAsset:
     """Resolve the GGUF model download URL, exact byte size, and LFS SHA-256 from Hugging Face."""
-    eff_repo = (repo or os.environ.get(ENV_HF_REPO, "").strip() or DEFAULT_HF_MODEL_REPO).strip()
+    eff_repo = _validate_repo_slug(
+        repo or os.environ.get(ENV_HF_REPO, "").strip() or DEFAULT_HF_MODEL_REPO,
+        label="Hugging Face repository",
+    )
     eff_file = (
         filename
         if filename is not None
@@ -862,154 +909,172 @@ def download_file_resumable(
         )
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    part_path = dest_path.with_name(dest_path.name + ".part")
+    dest_lock = _dest_staging_lock(dest_path)
+    owns_shared_part = dest_lock.acquire(blocking=False)
+    if owns_shared_part:
+        part_path = dest_path.with_name(dest_path.name + ".part")
+    else:
+        part_path = dest_path.with_name(f"{dest_path.name}.part.{os.getpid()}.{secrets.token_hex(6)}")
 
-    resume_offset = 0
-    if part_path.is_file():
-        part_size = part_path.stat().st_size
-        if expected_size is not None and part_size > expected_size:
-            part_path.unlink(missing_ok=True)
-            resume_offset = 0
-        else:
-            resume_offset = part_size
-
-    if expected_size is not None:
-        _check_disk_space(
-            dest_path.parent,
-            max(0, expected_size - resume_offset),
-            buffer_bytes=min_free_buffer_bytes,
-        )
-
-    need_download = not (expected_size is not None and resume_offset == expected_size and part_path.is_file())
-    if need_download:
-        headers = {"User-Agent": _USER_AGENT}
-        if token and (host in auth_hosts or allow_loopback_http):
-            headers["Authorization"] = f"Bearer {token}"
-        if resume_offset > 0:
-            headers["Range"] = f"bytes={resume_offset}-"
-
-        req = Request(url, headers=headers, method="GET")
-        opener = _build_safe_opener(auth_hosts=auth_hosts, allow_loopback_http=allow_loopback_http)
-
-        try:
-            resp = opener.open(req, timeout=timeout)
-        except HTTPError as exc:
-            if exc.code == 416 and expected_size is not None and resume_offset == expected_size:
-                need_download = False
-                resp = None
-            elif exc.code in (401, 403):
-                raise ProvisionError(
-                    "auth_required",
-                    f"Download authentication required (HTTP {exc.code}) for {url}. "
-                    "Set HF_TOKEN if accessing a private repository.",
-                ) from exc
-            elif exc.code == 404:
-                raise ProvisionError("model_not_found", f"Download target not found (HTTP 404): {url}") from exc
+    try:
+        resume_offset = 0
+        if owns_shared_part and part_path.is_file():
+            part_size = part_path.stat().st_size
+            if expected_size is not None and part_size > expected_size:
+                part_path.unlink(missing_ok=True)
+                resume_offset = 0
             else:
-                raise ProvisionError("network_error", f"HTTP {exc.code} while downloading {dest_path.name}.") from exc
-        except (URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
-            if isinstance(exc, ProvisionError):
-                raise
-            raise ProvisionError("network_error", f"Network error downloading {dest_path.name}: {exc}") from exc
+                resume_offset = part_size
 
-        if need_download and resp is not None:
-            try:
-                status = getattr(resp, "status", 200)
-                resp_headers = resp.headers
-                content_len_hdr = resp_headers.get("Content-Length") if resp_headers else None
-                resp_len = int(content_len_hdr) if content_len_hdr and content_len_hdr.isdigit() else None
+        if expected_size is not None:
+            _check_disk_space(
+                dest_path.parent,
+                max(0, expected_size - resume_offset),
+                buffer_bytes=min_free_buffer_bytes,
+            )
 
-                if status == 206 and resume_offset > 0:
-                    file_mode = "ab"
-                    downloaded = resume_offset
-                    total_bytes = (
-                        expected_size
-                        if expected_size is not None
-                        else (resume_offset + resp_len if resp_len is not None else None)
-                    )
-                else:
-                    file_mode = "wb"
-                    resume_offset = 0
-                    downloaded = 0
-                    total_bytes = expected_size if expected_size is not None else resp_len
-
-                if total_bytes is not None and expected_size is None:
-                    _check_disk_space(
-                        dest_path.parent,
-                        max(0, total_bytes - downloaded),
-                        buffer_bytes=min_free_buffer_bytes,
-                    )
-
-                t_start = time.monotonic()
-                session_bytes = 0
-                last_emit = 0.0
-                if progress_cb is not None:
-                    progress_cb(downloaded, total_bytes, 0.0)
-
-                with part_path.open(file_mode) as fh:
-                    while True:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise ProvisionCancelled()
-                        chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise ProvisionCancelled()
-                        fh.write(chunk)
-                        n = len(chunk)
-                        downloaded += n
-                        session_bytes += n
-                        now = time.monotonic()
-                        if progress_cb is not None and (now - last_emit >= 0.1 or (total_bytes and downloaded >= total_bytes)):
-                            elapsed = max(1e-3, now - t_start)
-                            speed_mbps = (session_bytes / (1024 * 1024)) / elapsed
-                            progress_cb(downloaded, total_bytes, speed_mbps)
-                            last_emit = now
-                    fh.flush()
-            except ProvisionCancelled:
-                if cleanup_part_on_cancel:
-                    part_path.unlink(missing_ok=True)
-                raise
-            except (OSError, TimeoutError, http.client.HTTPException, URLError) as exc:
-                raise ProvisionError("network_error", f"Download interrupted for {dest_path.name}: {exc}") from exc
-            finally:
-                try:
-                    resp.close()
-                except Exception:  # noqa: BLE001
-                    pass
-
-    # Final integrity verification before atomic rename.
-    actual_size = part_path.stat().st_size if part_path.is_file() else 0
-    if expected_size is not None and actual_size != expected_size:
-        part_path.unlink(missing_ok=True)
-        raise ProvisionError(
-            "integrity_error",
-            f"Size mismatch for {dest_path.name}: got {actual_size} bytes, expected {expected_size} bytes.",
+        need_download = not (
+            owns_shared_part
+            and expected_size is not None
+            and resume_offset == expected_size
+            and part_path.is_file()
         )
+        if need_download:
+            headers = {"User-Agent": _USER_AGENT}
+            if token and (host in auth_hosts or allow_loopback_http):
+                headers["Authorization"] = f"Bearer {token}"
+            if resume_offset > 0:
+                headers["Range"] = f"bytes={resume_offset}-"
 
-    if require_gguf_magic:
-        with part_path.open("rb") as fh:
-            magic = fh.read(4)
-        if magic != b"GGUF":
+            req = Request(url, headers=headers, method="GET")
+            opener = _build_safe_opener(auth_hosts=auth_hosts, allow_loopback_http=allow_loopback_http)
+
+            try:
+                resp = opener.open(req, timeout=timeout)
+            except HTTPError as exc:
+                if exc.code == 416 and expected_size is not None and resume_offset == expected_size:
+                    need_download = False
+                    resp = None
+                elif exc.code in (401, 403):
+                    raise ProvisionError(
+                        "auth_required",
+                        f"Download authentication required (HTTP {exc.code}) for {url}. "
+                        "Set HF_TOKEN if accessing a private repository.",
+                    ) from exc
+                elif exc.code == 404:
+                    raise ProvisionError("model_not_found", f"Download target not found (HTTP 404): {url}") from exc
+                else:
+                    raise ProvisionError("network_error", f"HTTP {exc.code} while downloading {dest_path.name}.") from exc
+            except (URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+                if isinstance(exc, ProvisionError):
+                    raise
+                raise ProvisionError("network_error", f"Network error downloading {dest_path.name}: {exc}") from exc
+
+            if need_download and resp is not None:
+                try:
+                    status = getattr(resp, "status", 200)
+                    resp_headers = resp.headers
+                    content_len_hdr = resp_headers.get("Content-Length") if resp_headers else None
+                    resp_len = int(content_len_hdr) if content_len_hdr and content_len_hdr.isdigit() else None
+
+                    if status == 206 and resume_offset > 0:
+                        file_mode = "ab"
+                        downloaded = resume_offset
+                        total_bytes = (
+                            expected_size
+                            if expected_size is not None
+                            else (resume_offset + resp_len if resp_len is not None else None)
+                        )
+                    else:
+                        file_mode = "wb"
+                        resume_offset = 0
+                        downloaded = 0
+                        total_bytes = expected_size if expected_size is not None else resp_len
+
+                    if total_bytes is not None and expected_size is None:
+                        _check_disk_space(
+                            dest_path.parent,
+                            max(0, total_bytes - downloaded),
+                            buffer_bytes=min_free_buffer_bytes,
+                        )
+
+                    t_start = time.monotonic()
+                    session_bytes = 0
+                    last_emit = 0.0
+                    if progress_cb is not None:
+                        progress_cb(downloaded, total_bytes, 0.0)
+
+                    with part_path.open(file_mode) as fh:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise ProvisionCancelled()
+                            chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise ProvisionCancelled()
+                            fh.write(chunk)
+                            n = len(chunk)
+                            downloaded += n
+                            session_bytes += n
+                            now = time.monotonic()
+                            if progress_cb is not None and (now - last_emit >= 0.1 or (total_bytes and downloaded >= total_bytes)):
+                                elapsed = max(1e-3, now - t_start)
+                                speed_mbps = (session_bytes / (1024 * 1024)) / elapsed
+                                progress_cb(downloaded, total_bytes, speed_mbps)
+                                last_emit = now
+                        fh.flush()
+                except ProvisionCancelled:
+                    if cleanup_part_on_cancel or not owns_shared_part:
+                        part_path.unlink(missing_ok=True)
+                    raise
+                except (OSError, TimeoutError, http.client.HTTPException, URLError) as exc:
+                    if not owns_shared_part:
+                        part_path.unlink(missing_ok=True)
+                    raise ProvisionError("network_error", f"Download interrupted for {dest_path.name}: {exc}") from exc
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        # Final integrity verification before atomic rename.
+        actual_size = part_path.stat().st_size if part_path.is_file() else 0
+        if expected_size is not None and actual_size != expected_size:
             part_path.unlink(missing_ok=True)
             raise ProvisionError(
                 "integrity_error",
-                f"Downloaded model {dest_path.name} is not a valid GGUF file (bad header magic).",
+                f"Size mismatch for {dest_path.name}: got {actual_size} bytes, expected {expected_size} bytes.",
             )
 
-    if verified_sha256:
-        actual_sha = _sha256_file(part_path, cancel_event=cancel_event)
-        if actual_sha.lower() != verified_sha256.lower():
+        if require_gguf_magic:
+            with part_path.open("rb") as fh:
+                magic = fh.read(4)
+            if magic != b"GGUF":
+                part_path.unlink(missing_ok=True)
+                raise ProvisionError(
+                    "integrity_error",
+                    f"Downloaded model {dest_path.name} is not a valid GGUF file (bad header magic).",
+                )
+
+        if verified_sha256:
+            actual_sha = _sha256_file(part_path, cancel_event=cancel_event)
+            if actual_sha.lower() != verified_sha256.lower():
+                part_path.unlink(missing_ok=True)
+                raise ProvisionError(
+                    "integrity_error",
+                    f"SHA-256 verification failed for {dest_path.name} (got {actual_sha[:12]}..., expected {verified_sha256[:12]}...).",
+                )
+
+        os.replace(part_path, dest_path)
+        if progress_cb is not None:
+            progress_cb(actual_size, actual_size, 0.0)
+        return dest_path
+    finally:
+        if not owns_shared_part:
             part_path.unlink(missing_ok=True)
-            raise ProvisionError(
-                "integrity_error",
-                f"SHA-256 verification failed for {dest_path.name} (got {actual_sha[:12]}..., expected {verified_sha256[:12]}...).",
-            )
-
-    os.replace(part_path, dest_path)
-    if progress_cb is not None:
-        progress_cb(actual_size, actual_size, 0.0)
-    return dest_path
+        else:
+            dest_lock.release()
 
 
 # ------------------------------------------------------------------ Safe Archive Extraction
@@ -1042,7 +1107,7 @@ def extract_llama_archive(
 ) -> Path:
     """Safely extract a multi-file `llama.cpp` `.zip` or `.tar.gz` archive and return `llama-server`."""
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = dest_dir.with_name(f"{dest_dir.name}.tmp.{os.getpid()}")
+    tmp_dir = dest_dir.with_name(f"{dest_dir.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1170,7 +1235,7 @@ def save_trusted_local_config(
                 merged[k] = v
 
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cfg_path.with_name(f"{cfg_path.name}.tmp.{os.getpid()}")
+    tmp_path = cfg_path.with_name(f"{cfg_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
     data = json.dumps(merged, indent=2) + "\n"
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp_path, flags, 0o600)

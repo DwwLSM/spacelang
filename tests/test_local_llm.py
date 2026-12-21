@@ -1771,3 +1771,108 @@ def test_local_ai_ephemeral_caller_thread_exit_keeps_sidecar_alive(
         if owner is not None:
             owner.join(timeout=2.0)
             assert not owner.is_alive()
+
+
+def test_wave3b_proxy_local_gate_child_env_repo_validation_and_provision_guards(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Wave 3B: X-Forwarded-For gate, minimal child env, strict repo slugs, reconfigure & provision guards."""
+    from spacelang import __version__
+    from spacelang.opt_sp import local_llm_provisioner as prov
+
+    # 1. User-Agent tracks package version (not stale 0.2.5).
+    assert prov._USER_AGENT == f"SpaceLang-OPT-SP/{__version__}"
+    assert "0.2.5" not in prov._USER_AGENT
+
+    # 2. Least-privilege child environment strips secrets while keeping runtime/GPU vars + LLAMA_API_KEY.
+    fake_env = {
+        "PATH": "/usr/bin",
+        "HOME": "/home/user",
+        "CUDA_VISIBLE_DEVICES": "0",
+        "VK_ICD_FILENAMES": "/etc/vulkan/icd.json",
+        "HF_TOKEN": "hf_secret_token",
+        "GITHUB_TOKEN": "ghp_secret_token",
+        "OPENAI_API_KEY": "sk-secret",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        "LLAMA_API_KEY": "old-key",
+    }
+    child_env = local_llm._build_llama_child_env("fresh-session-key", base_env=fake_env)
+    assert child_env["LLAMA_API_KEY"] == "fresh-session-key"
+    assert child_env["PATH"] == "/usr/bin"
+    assert child_env["CUDA_VISIBLE_DEVICES"] == "0"
+    assert child_env["VK_ICD_FILENAMES"] == "/etc/vulkan/icd.json"
+    for leaked in ("HF_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY"):
+        assert leaked not in child_env
+
+    # 3. Strict owner/name repo validation rejects traversal/query/fragment before any network call.
+    def _fail_if_network(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("network must not be called for malformed repo slug")
+
+    monkeypatch.setattr(prov, "_fetch_json", _fail_if_network)
+    plat = prov.HostPlatform("linux", "x86_64", "cpu", ("-bin-ubuntu-x64.tar.gz",), "llama-server")
+    for bad_repo in ("../evil/repo", "owner/repo?foo=1", "owner/repo#frag", "owner/..", "noslash", "a/b/c"):
+        with pytest.raises(prov.ProvisionError) as gh_exc:
+            prov.resolve_llama_release_asset(plat, repo=bad_repo)
+        assert gh_exc.value.code == "invalid_repo"
+        with pytest.raises(prov.ProvisionError) as hf_exc:
+            prov.resolve_hf_model_asset(repo=bad_repo)
+        assert hf_exc.value.code == "invalid_repo"
+
+    # 4. Overlapping provision after timed-out cancel is blocked, and reconfigure() refuses active states.
+    stuck_gate = threading.Event()
+    started_gate = threading.Event()
+
+    def _stuck_provision(**_kwargs: Any) -> Any:
+        started_gate.set()
+        stuck_gate.wait(timeout=5.0)
+        raise prov.ProvisionCancelled()
+
+    unconfigured = local_llm.LocalAIConfig(enabled=False, model_path=None, binary_path=None)
+    mgr = local_llm.LocalAIManager(unconfigured, _provision_fn=_stuck_provision)
+    try:
+        st1 = mgr.start_provision_async(auto_start=False)
+        assert st1["state"] in ("downloading_binary", "downloading_model")
+        assert started_gate.wait(timeout=2.0)
+
+        with pytest.raises(RuntimeError, match="Cannot reconfigure"):
+            mgr.reconfigure(unconfigured)
+
+        # Cancel with very short timeout while worker ignores cancel_event -> worker stays alive.
+        mgr.cancel_provision(wait=True, timeout=0.1)
+        st_busy = mgr.start_provision_async(auto_start=False)
+        assert st_busy["error_code"] == "provision_busy"
+    finally:
+        stuck_gate.set()
+        if mgr._provision_thread is not None:
+            mgr._provision_thread.join(timeout=2.0)
+
+    # Once idle again, reconfigure() succeeds cleanly.
+    st_reconf = mgr.reconfigure(unconfigured)
+    assert st_reconf["state"] == "unavailable"
+
+    # 5. local_only_error rejects loopback reverse-proxied requests carrying X-Forwarded-For.
+    httpd, url = opt_sp_server.server(port=0, open_browser=False, blocking=False)
+    try:
+        code_direct, _ = _http_json(url, "GET", "/api/llm-status")
+        assert code_direct == 200
+        code_proxied_status, body_proxied_status = _http_json(
+            url,
+            "GET",
+            "/api/llm-status",
+            headers={"X-Forwarded-For": "203.0.113.42"},
+        )
+        assert code_proxied_status == 403
+        assert "locally" in str(body_proxied_status.get("error", "")).lower()
+
+        code_proxied_compile, _ = _http_json(
+            url,
+            "POST",
+            "/api/compile-py",
+            body={"source": "x = 1\n"},
+            headers={"X-Forwarded-For": "203.0.113.42"},
+        )
+        assert code_proxied_compile == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
