@@ -27,12 +27,15 @@ import json
 import os
 from pathlib import Path
 import math
+import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
@@ -44,7 +47,9 @@ from training.common import (  # noqa: E402
     GPUProfile,
     SystemResources,
     append_jsonl,
+    configure_pytorch_cuda_alloc_conf,
     detect_gpu_profile,
+    detect_optional_kernels,
     detect_system_resources,
     format_messages_qwen35,
     has_think_leak,
@@ -492,10 +497,7 @@ def _map_tokenize_batch(
 
 def detect_kernel_availability() -> dict[str, bool]:
     """Non-blocking spec check for optional CUDA kernels (zero imports, zero source builds)."""
-    return {
-        name: (importlib.util.find_spec(name) is not None)
-        for name in ("causal_conv1d", "fla", "flash_attn", "xformers")
-    }
+    return detect_optional_kernels()
 
 
 def tokenize_and_mask_conversation(
@@ -655,7 +657,7 @@ class AssistantOnlyCollator:
         *,
         pad_token_id: int,
         packed: bool = False,
-        pad_to_multiple_of: int = 8,
+        pad_to_multiple_of: int = 64,
         return_tensors: str = "pt",
     ) -> None:
         self.pad_token_id = int(pad_token_id)
@@ -837,7 +839,9 @@ def build_compute_candidates(
         bs_options = [explicit_batch_size]
         eff_total = max(explicit_batch_size, eff_total)
     else:
-        if profile.vram_gb >= 70.0:
+        if profile.vram_gb >= 90.0:
+            max_bs = min(eff_total, 32)
+        elif profile.vram_gb >= 70.0:
             max_bs = min(eff_total, 16)
         elif profile.vram_gb >= 34.0:
             max_bs = min(eff_total, 8)
@@ -930,6 +934,352 @@ def build_compute_candidates(
             }
         )
     return candidates
+
+
+# ------------------------------------------------------------------ Lossless Efficiency Helpers
+
+
+def resolve_eval_batch_size(
+    train_batch_size: int,
+    profile: GPUProfile,
+    *,
+    multiplier: int = 2,
+    max_batch_size: int = 64,
+) -> int:
+    """Auto-size eval micro-batch upward (no backward activations) within a safe cap."""
+    train_bs = max(1, int(train_batch_size))
+    base = max(1, int(getattr(profile, "eval_batch_size", 1)))
+    candidate = max(base, train_bs * max(1, int(multiplier)))
+    cap = max(base, int(max_batch_size))
+    return int(min(candidate, cap))
+
+
+def configure_tf32(torch_module: Any, *, enabled: bool, bf16_capable: bool) -> bool:
+    """Enable TF32 matmul/cuDNN on Ampere+ BF16-capable GPUs; no-op when disabled."""
+    if not enabled or not bf16_capable:
+        return False
+    try:
+        torch_module.backends.cuda.matmul.allow_tf32 = True
+        torch_module.backends.cudnn.allow_tf32 = True
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def normalize_profile_steps(value: int | None) -> int:
+    try:
+        steps = int(value or 0)
+    except (TypeError, ValueError):
+        steps = 0
+    return max(0, steps)
+
+
+def _profile_attr(event: Any, *names: str) -> Any:
+    if isinstance(event, Mapping):
+        for name in names:
+            if name in event:
+                return event[name]
+        return None
+    for name in names:
+        if hasattr(event, name):
+            return getattr(event, name)
+    return None
+
+
+def summarize_cuda_profile_key_averages(key_averages: Iterable[Any], *, top_n: int = 15) -> dict[str, Any]:
+    n = max(1, int(top_n))
+    kernels: list[dict[str, Any]] = []
+    total_us = 0.0
+    for event in key_averages:
+        raw_time = _profile_attr(event, "self_device_time_total", "self_cuda_time_total", "cuda_time_total")
+        if raw_time is None:
+            continue
+        try:
+            cuda_us = float(raw_time)
+        except (TypeError, ValueError):
+            continue
+        if cuda_us <= 0.0:
+            continue
+        raw_count = _profile_attr(event, "count") or 1
+        try:
+            count = int(raw_count)
+        except (TypeError, ValueError):
+            count = 1
+        name = _profile_attr(event, "key", "name") or "<unknown>"
+        total_us += cuda_us
+        kernels.append(
+            {
+                "name": str(name),
+                "cuda_time_us": round(cuda_us, 3),
+                "cuda_time_ms": round(cuda_us / 1000.0, 3),
+                "count": count,
+            }
+        )
+    kernels.sort(key=lambda item: (-float(item["cuda_time_us"]), str(item["name"])))
+    return {
+        "top_n": n,
+        "total_cuda_time_us": round(total_us, 3),
+        "total_cuda_time_ms": round(total_us / 1000.0, 3),
+        "kernels": kernels[:n],
+    }
+
+
+def write_cuda_profile_top15(output_path: Path, key_averages: Iterable[Any], *, top_n: int = 15) -> dict[str, Any]:
+    summary = {
+        "schema_version": 1,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        **summarize_cuda_profile_key_averages(key_averages, top_n=top_n),
+    }
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(path, summary)
+    return summary
+
+
+def _build_cuda_profile_callback(
+    TrainerCallback: Any,
+    profiler_obj: Any,
+    output_path: Path,
+    profile_steps: int,
+) -> Any:
+    steps_limit = normalize_profile_steps(profile_steps)
+
+    class _CudaProfileCallback(TrainerCallback):
+        def __init__(self) -> None:
+            self.steps = 0
+            self.finished = False
+            self.summary: dict[str, Any] | None = None
+            self.error: str | None = None
+
+        def finish(self) -> dict[str, Any] | None:
+            if self.finished:
+                return self.summary
+            self.finished = True
+            try:
+                profiler_obj.__exit__(None, None, None)
+            except Exception as exc:  # noqa: BLE001
+                self.error = str(exc)[:200]
+            try:
+                self.summary = write_cuda_profile_top15(output_path, profiler_obj.key_averages(), top_n=15)
+            except Exception as exc:  # noqa: BLE001
+                self.error = str(exc)[:200]
+            return self.summary
+
+        def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            del args, state, kwargs
+            self.steps += 1
+            if steps_limit > 0 and self.steps >= steps_limit:
+                self.finish()
+            return control
+
+        def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            del args, state, kwargs
+            if steps_limit > 0:
+                self.finish()
+            return control
+
+    return _CudaProfileCallback()
+
+
+def plan_checkpoint_io(
+    output_dir: Path,
+    fast_stage_dir: str | Path,
+    *,
+    local_first: bool = True,
+    is_remote_fn: Callable[[Path], bool] | None = None,
+) -> dict[str, Any]:
+    """Plan local-NVMe-first checkpointing + background sync for remote/Drive output dirs."""
+    remote = Path(output_dir)
+    is_remote = is_remote_fn or _is_remote_or_drive_path
+    plan: dict[str, Any] = {
+        "local_first": bool(local_first),
+        "enabled": False,
+        "reason": None,
+        "remote_output_dir": str(remote),
+        "trainer_dir": str(remote),
+        "sync_dir": None,
+    }
+    if not local_first:
+        plan["reason"] = "disabled_by_flag"
+        return plan
+    if not is_remote(remote):
+        plan["reason"] = "output_dir_is_local"
+        return plan
+    try:
+        stage_root = Path(fast_stage_dir) / "spacelang_sft_checkpoints"
+        key = hashlib.sha256(str(remote.resolve()).encode("utf-8")).hexdigest()[:12]
+        trainer_dir = stage_root / key
+        probe = stage_root
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free_gb = shutil.disk_usage(probe).free / (1024**3)
+        if free_gb < 2.0:
+            plan["reason"] = "local_stage_low_disk"
+            return plan
+        plan.update(
+            {
+                "enabled": True,
+                "reason": "remote_output_dir",
+                "trainer_dir": str(trainer_dir),
+                "sync_dir": str(remote),
+            }
+        )
+    except OSError:
+        plan["reason"] = "local_stage_unavailable"
+    return plan
+
+
+def _checkpoint_step(path: Path) -> int:
+    m = _CKPT_RE.match(path.name)
+    return int(m.group(1)) if m else -1
+
+
+def resolve_local_first_resume(
+    output_dir: Path,
+    trainer_dir: Path,
+    spec: str,
+) -> tuple[str | None, dict[str, Any]]:
+    """Resolve the checkpoint for trainer.train, staging remote checkpoints into local NVMe."""
+    norm = (spec or "auto").strip()
+    info: dict[str, Any] = {"spec": norm, "source": None, "staged": False}
+    if not norm or norm.lower() in ("none", "false", "0"):
+        return None, info
+    trainer_dir = Path(trainer_dir)
+    trainer_dir.mkdir(parents=True, exist_ok=True)
+    chosen: Path | None = None
+    if norm.lower() == "auto":
+        candidates = find_checkpoints(Path(output_dir)) + find_checkpoints(trainer_dir)
+        if candidates:
+            chosen = max(candidates, key=_checkpoint_step)
+    else:
+        explicit = Path(norm)
+        if explicit.is_dir():
+            chosen = explicit
+    if chosen is None:
+        return None, info
+    try:
+        in_local = chosen.parent.resolve() == trainer_dir.resolve()
+    except OSError:
+        in_local = False
+    if in_local:
+        info["source"] = str(chosen)
+        return str(chosen), info
+    dest = trainer_dir / chosen.name
+    if not dest.is_dir():
+        tmp = trainer_dir / f".{chosen.name}.tmp.{os.getpid()}"
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(chosen, tmp)
+        os.replace(tmp, dest)
+        info["staged"] = True
+    info["source"] = str(chosen)
+    return str(dest), info
+
+
+class BackgroundCheckpointSyncer:
+    """Copy local NVMe checkpoint dirs to Drive/network output in a background thread."""
+
+    def __init__(self, *, local_dir: Path, remote_dir: Path) -> None:
+        self.local_dir = Path(local_dir)
+        self.remote_dir = Path(remote_dir)
+        self._queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
+        self._cond = threading.Condition()
+        self._pending = 0
+        self._copied = 0
+        self._errors: list[str] = []
+        self._closed = False
+        self._thread = threading.Thread(target=self._worker, name="spacelang-ckpt-sync", daemon=True)
+        self._thread.start()
+
+    def submit(self, local_path: Path | str, remote_name: str | None = None) -> None:
+        src = Path(local_path)
+        name = remote_name or src.name
+        with self._cond:
+            self._pending += 1
+        self._queue.put((str(src), name))
+
+    def _copy_entry(self, src: Path, name: str) -> None:
+        self.remote_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.remote_dir / name
+        tmp = self.remote_dir / f".{name}.tmp.{os.getpid()}"
+        if tmp.exists():
+            if tmp.is_dir():
+                shutil.rmtree(tmp, ignore_errors=True)
+            else:
+                tmp.unlink()
+        if src.is_dir():
+            shutil.copytree(src, tmp)
+        else:
+            shutil.copy2(src, tmp)
+        if dst.exists():
+            if dst.is_dir():
+                shutil.rmtree(dst, ignore_errors=True)
+            else:
+                dst.unlink()
+        os.replace(tmp, dst)
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                src_s, name = item
+                try:
+                    self._copy_entry(Path(src_s), name)
+                    with self._cond:
+                        self._copied += 1
+                except Exception as exc:  # noqa: BLE001
+                    with self._cond:
+                        self._errors.append(f"{name}: {exc}")
+            finally:
+                with self._cond:
+                    if item is not None:
+                        self._pending -= 1
+                    self._cond.notify_all()
+                self._queue.task_done()
+
+    @property
+    def pending(self) -> int:
+        with self._cond:
+            return self._pending
+
+    @property
+    def errors(self) -> list[str]:
+        with self._cond:
+            return list(self._errors)
+
+    def flush(self, timeout: float | None = None) -> dict[str, Any]:
+        with self._cond:
+            flushed = self._cond.wait_for(lambda: self._pending == 0, timeout=timeout)
+            return {
+                "flushed": bool(flushed),
+                "pending": self._pending,
+                "copied": self._copied,
+                "errors": list(self._errors),
+            }
+
+    def close(self) -> dict[str, Any]:
+        result = self.flush()
+        if not self._closed:
+            self._closed = True
+            self._queue.put(None)
+            self._thread.join(timeout=5.0)
+        return result
+
+    def __enter__(self) -> BackgroundCheckpointSyncer:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+def submit_checkpoint_step(syncer: BackgroundCheckpointSyncer, local_output_dir: Path, global_step: int) -> bool:
+    ckpt = Path(local_output_dir) / f"checkpoint-{int(global_step)}"
+    if ckpt.is_dir():
+        syncer.submit(ckpt, ckpt.name)
+        return True
+    return False
 
 
 def _snapshot_gradient_checkpointing_funcs(model: Any) -> dict[int, Any]:
@@ -1948,6 +2298,7 @@ def _build_sft_config(
     has_val: bool,
     seed: int,
     eval_steps: int | None = 0,
+    eval_batch_size: int = 0,
     report_to: str = "none",
 ) -> Any:
     """Construct `trl.SFTConfig` safely across TRL 0.16–0.25+ parameter renames."""
@@ -1986,6 +2337,10 @@ def _build_sft_config(
         kwargs["dataset_kwargs"] = {"skip_prepare_dataset": True}
     if sys_res.dataloader_num_workers > 0 and sys_res.dataloader_prefetch_factor is not None:
         kwargs["dataloader_prefetch_factor"] = sys_res.dataloader_prefetch_factor
+    if sys_res.dataloader_num_workers > 0:
+        kwargs["dataloader_persistent_workers"] = True
+    if int(eval_batch_size) > 0:
+        kwargs["per_device_eval_batch_size"] = int(eval_batch_size)
     if group_by_length and "length_column_name" in params:
         kwargs["length_column_name"] = "length"
     if "remove_unused_columns" in params:
@@ -2141,13 +2496,59 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--eval-limit", type=int, default=0)
     parser.add_argument("--max-eval-checkpoints", type=int, default=4)
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument(
+        "--pad-to-multiple-of",
+        type=int,
+        default=64,
+        help="Collator dynamic-pad alignment for Tensor Core efficiency (default: 64; labels/mask pads stay strictly masked)",
+    )
+    parser.add_argument(
+        "--tf32",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable TF32 matmul/cuDNN on Ampere+ BF16-capable GPUs (default: True; use --no-tf32 to disable)",
+    )
+    parser.add_argument(
+        "--profile-steps",
+        type=int,
+        default=0,
+        help="When > 0, profile the first N SFT steps with torch.profiler and write <output_dir>/cuda_profile_top15.json",
+    )
+    parser.add_argument(
+        "--local-first-checkpoints",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Write checkpoints to local NVMe and background-sync to Drive/network output dirs (default: True)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate config & data on CPU without torch/unsloth")
     args = parser.parse_args(argv)
 
+    alloc_conf = configure_pytorch_cuda_alloc_conf()
+    profile_steps = normalize_profile_steps(args.profile_steps)
+    pad_multiple = max(1, int(args.pad_to_multiple_of))
     profile = detect_gpu_profile(args.gpu_profile)
     sys_res = detect_system_resources(has_cuda=(profile.vram_gb > 0.0))
+    checkpoint_io_plan = plan_checkpoint_io(
+        args.output_dir,
+        sys_res.fast_stage_dir,
+        local_first=bool(args.local_first_checkpoints),
+    )
     resume_ckpt = resolve_resume_checkpoint(args.output_dir, args.resume_from_checkpoint)
-    preserved = load_resume_preserved_config(args.output_dir, resume_ckpt)
+    trainer_resume_ckpt = resume_ckpt
+    if checkpoint_io_plan["enabled"] and not args.dry_run:
+        trainer_resume_ckpt, resume_info = resolve_local_first_resume(
+            args.output_dir,
+            Path(checkpoint_io_plan["trainer_dir"]),
+            args.resume_from_checkpoint,
+        )
+        checkpoint_io_plan["resume"] = resume_info
+    else:
+        checkpoint_io_plan["resume"] = {
+            "spec": (args.resume_from_checkpoint or "auto").strip(),
+            "source": resume_ckpt,
+            "staged": False,
+        }
+    preserved = load_resume_preserved_config(args.output_dir, resume_ckpt or trainer_resume_ckpt)
 
     eff_seq = preserved.get("max_seq_length") or args.max_seq_length or profile.sft_max_seq_length
     default_eff_bs = (
@@ -2221,6 +2622,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "gpu_profile": profile.to_dict(),
         "system_resources": sys_res.to_dict(),
         "kernel_availability": kernel_avail,
+        "pytorch_cuda_alloc_conf": alloc_conf,
+        "tf32_requested": bool(args.tf32),
+        "cuda_profiler": {
+            "profile_steps": profile_steps,
+            "output_path": str(args.output_dir / "cuda_profile_top15.json") if profile_steps > 0 else None,
+        },
+        "checkpoint_io": dict(checkpoint_io_plan),
         "packing_decision": packing_plan,
         "compute_candidates": candidates,
         "resumed_preserved_fields": preserved,
@@ -2260,6 +2668,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             "save_steps": args.save_steps,
             "eval_steps": eff_eval_steps,
             "eval_max_samples": int(args.eval_max_samples),
+            "per_device_eval_batch_size": resolve_eval_batch_size(
+                int(initial_compute["per_device_train_batch_size"]), profile
+            ),
+            "pad_to_multiple_of": pad_multiple,
+            "persistent_workers": bool(sys_res.dataloader_num_workers > 0),
+            "tf32_requested": bool(args.tf32),
+            "profile_steps": profile_steps,
+            "local_first_checkpoints": bool(checkpoint_io_plan["enabled"]),
             "resume_from_checkpoint": resume_ckpt,
         },
         "train_check": _validate_dataset_file(args.train_file),
@@ -2291,9 +2707,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         flush=True,
     )
 
+    print(
+        f"[train_sft] Kernel availability: causal_conv1d={kernel_avail.get('causal_conv1d')} "
+        f"fla={kernel_avail.get('fla')} flash_attn={kernel_avail.get('flash_attn')} "
+        f"| alloc_conf={alloc_conf['action']} ({alloc_conf['setting']}) "
+        f"| tf32_requested={bool(args.tf32)} pad_to_multiple_of={pad_multiple} "
+        f"profile_steps={profile_steps} "
+        f"| checkpoint_io={'local_first_sync' if checkpoint_io_plan['enabled'] else 'direct'} "
+        f"({checkpoint_io_plan['reason']})",
+        file=sys.stderr,
+        flush=True,
+    )
+
     if preserved:
         print(
-            f"[train_sft] Resuming {resume_ckpt}; preserved from train_config.json: {preserved}",
+            f"[train_sft] Resuming {trainer_resume_ckpt or resume_ckpt}; preserved from train_config.json: {preserved}",
             file=sys.stderr,
             flush=True,
         )
@@ -2301,8 +2729,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Lazy GPU imports so CPU dry-runs have zero torch/unsloth dependency.
     import torch  # type: ignore[import-not-found]
     from datasets import Dataset, load_from_disk  # type: ignore[import-not-found]
+    from transformers import TrainerCallback  # type: ignore[import-not-found]
     from unsloth import FastLanguageModel  # type: ignore[import-not-found]
     from trl import SFTConfig, SFTTrainer  # type: ignore[import-not-found]
+
+    tf32_enabled = configure_tf32(
+        torch,
+        enabled=bool(args.tf32),
+        bf16_capable=bool(profile.bf16 and torch.cuda.is_available()),
+    )
+    plan["tf32_enabled"] = tf32_enabled
 
     dtype = torch.bfloat16 if profile.bf16 else (torch.float16 if eff_load_in_4bit else None)
     model, tokenizer = FastLanguageModel.from_pretrained(
@@ -2733,6 +3169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "train_truncation_stats": train_trunc_stats,
         "val_truncation_stats": val_trunc_stats,
     }
+    eval_batch_size = resolve_eval_batch_size(int(chosen_compute["per_device_train_batch_size"]), profile)
     plan["effective_hparams"].update(
         {
             "per_device_train_batch_size": chosen_compute["per_device_train_batch_size"],
@@ -2747,6 +3184,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "drop_truncated_target": drop_truncated_target,
             "eval_steps": eff_eval_steps,
             "eval_max_samples": int(args.eval_max_samples),
+            "per_device_eval_batch_size": eval_batch_size,
+            "pad_to_multiple_of": pad_multiple,
+            "persistent_workers": bool(sys_res.dataloader_num_workers > 0),
+            "tf32_enabled": bool(plan.get("tf32_enabled", False)),
+            "profile_steps": profile_steps,
+            "local_first_checkpoints": bool(checkpoint_io_plan["enabled"]),
+            "resume_from_checkpoint": trainer_resume_ckpt,
             "save_total_limit": int(args.save_total_limit),
             "max_eval_checkpoints": int(args.max_eval_checkpoints),
         }
@@ -2765,18 +3209,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"epochs={args.epochs} lr={args.lr:.12g} save_steps={args.save_steps} "
         f"eval_steps={eff_eval_steps} save_total_limit={args.save_total_limit} "
         f"max_seq_length={eff_seq} load_in_4bit={eff_load_in_4bit} "
+        f"eval_bs={eval_batch_size} pad_multiple={pad_multiple} "
+        f"tf32={plan.get('tf32_enabled', False)} profile_steps={profile_steps} "
+        f"persistent_workers={bool(sys_res.dataloader_num_workers > 0)} "
         f"train_rows={len(train_ds)} estimated_total_optimizer_steps={estimated_total_steps}",
         file=sys.stderr,
         flush=True,
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    trainer_output_dir = Path(checkpoint_io_plan["trainer_dir"]) if checkpoint_io_plan["enabled"] else args.output_dir
+    if checkpoint_io_plan["enabled"]:
+        trainer_output_dir.mkdir(parents=True, exist_ok=True)
     write_json_atomic(args.output_dir / "aot_schedule.json", aot_schedule)
     write_json_atomic(args.output_dir / "train_config.json", plan)
 
     sft_cfg = _build_sft_config(
         SFTConfig,
-        output_dir=args.output_dir,
+        output_dir=trainer_output_dir,
         max_seq_length=eff_seq,
         batch_size=int(chosen_compute["per_device_train_batch_size"]),
         grad_accum=int(chosen_compute["gradient_accumulation_steps"]),
@@ -2795,16 +3245,72 @@ def main(argv: Sequence[str] | None = None) -> int:
         has_val=eval_ds_for_trainer is not None,
         seed=args.seed,
         eval_steps=eff_eval_steps,
+        eval_batch_size=eval_batch_size,
         report_to=args.report_to,
     )
 
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (tokenizer.eos_token_id or 0))
-    collator = AssistantOnlyCollator(pad_token_id=pad_id, packed=use_packing, pad_to_multiple_of=8)
+    collator = AssistantOnlyCollator(
+        pad_token_id=pad_id,
+        packed=use_packing,
+        pad_to_multiple_of=pad_multiple,
+    )
     telemetry_cb = _build_telemetry_callback(
         telemetry_path=args.output_dir / "telemetry.jsonl",
         effective_batch_size=int(chosen_compute["effective_batch_size"]),
         mean_seq_len=mean_train_len,
     )
+    callbacks: list[Any] = [telemetry_cb]
+
+    checkpoint_syncer: BackgroundCheckpointSyncer | None = None
+    if checkpoint_io_plan["enabled"]:
+        checkpoint_syncer = BackgroundCheckpointSyncer(
+            local_dir=trainer_output_dir,
+            remote_dir=args.output_dir,
+        )
+
+        class _LocalFirstCheckpointSyncCallback(TrainerCallback):
+            def on_save(self, args_: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+                del kwargs
+                submit_checkpoint_step(
+                    checkpoint_syncer,
+                    Path(args_.output_dir),
+                    int(getattr(state, "global_step", 0) or 0),
+                )
+                return control
+
+        callbacks.append(_LocalFirstCheckpointSyncCallback())
+
+    profile_cb: Any = None
+    profile_summary_path = args.output_dir / "cuda_profile_top15.json"
+    if profile_steps > 0:
+        try:
+            from torch.profiler import ProfilerActivity, profile as torch_profile
+
+            activities = [ProfilerActivity.CPU]
+            if torch.cuda.is_available():
+                activities.append(ProfilerActivity.CUDA)
+            profiler_obj = torch_profile(
+                activities=activities,
+                record_shapes=False,
+                profile_memory=False,
+                with_stack=False,
+            )
+            profiler_obj.__enter__()
+            profile_cb = _build_cuda_profile_callback(
+                TrainerCallback,
+                profiler_obj,
+                profile_summary_path,
+                profile_steps,
+            )
+            callbacks.append(profile_cb)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[train_sft] CUDA profiler unavailable ({type(exc).__name__}: {exc}); continuing without profiling",
+                file=sys.stderr,
+                flush=True,
+            )
+            profile_cb = None
 
     trainer_kwargs: dict[str, Any] = {
         "model": model,
@@ -2812,7 +3318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "eval_dataset": eval_ds_for_trainer,
         "args": sft_cfg,
         "data_collator": collator,
-        "callbacks": [telemetry_cb],
+        "callbacks": callbacks,
     }
     trainer_params = inspect.signature(SFTTrainer.__init__).parameters
     if "processing_class" in trainer_params:
@@ -2830,11 +3336,53 @@ def main(argv: Sequence[str] | None = None) -> int:
             saved_funcs=saved_ckpt_funcs,
         ).attach()
 
+    prev_signal_handlers: dict[Any, Any] = {}
+    if checkpoint_syncer is not None:
+        def _checkpoint_sync_signal(signum: int, frame: Any) -> None:
+            del signum, frame
+            try:
+                checkpoint_syncer.flush(timeout=30.0)
+            finally:
+                raise KeyboardInterrupt
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev_signal_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _checkpoint_sync_signal)
+            except (ValueError, OSError):
+                pass
+
+    train_result: Any = None
     try:
-        train_result = trainer.train(resume_from_checkpoint=resume_ckpt)
+        train_result = trainer.train(resume_from_checkpoint=trainer_resume_ckpt)
     finally:
         if aot_controller is not None:
             aot_controller.detach()
+        if profile_cb is not None:
+            profiler_summary = profile_cb.finish()
+            if profiler_summary is not None:
+                plan["cuda_profiler"]["completed"] = True
+                plan["cuda_profiler"]["summary_path"] = str(profile_summary_path)
+                plan["cuda_profiler"]["top_kernel_count"] = len(profiler_summary.get("kernels", []))
+        if checkpoint_syncer is not None:
+            sync_result = checkpoint_syncer.close()
+            checkpoint_io_plan["sync_result"] = sync_result
+            plan["checkpoint_io"] = dict(checkpoint_io_plan)
+            trainer_state_src = trainer_output_dir / "trainer_state.json"
+            if trainer_state_src.is_file():
+                try:
+                    shutil.copy2(trainer_state_src, args.output_dir / "trainer_state.json")
+                except OSError:
+                    pass
+        write_json_atomic(args.output_dir / "train_config.json", plan)
+        for sig, handler in prev_signal_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
 
     if aot_controller is not None:
         aot_schedule = {**aot_schedule, "runtime_stats": aot_controller.stats()}
@@ -2858,6 +3406,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "group_by_length": use_group_by_len,
         "chosen_compute": chosen_compute,
         "aot_schedule": aot_schedule,
+        "kernel_availability": kernel_avail,
+        "tf32_enabled": bool(plan.get("tf32_enabled", False)),
+        "per_device_eval_batch_size": eval_batch_size,
+        "pad_to_multiple_of": pad_multiple,
+        "profile_steps": profile_steps,
+        "cuda_profile_top15": str(profile_summary_path) if profile_cb is not None else None,
+        "checkpoint_io": plan.get("checkpoint_io"),
         "pretokenized_aot_loaded": bool(plan["pretokenized_aot"].get("loaded")),
         "telemetry_path": str(args.output_dir / "telemetry.jsonl"),
     }

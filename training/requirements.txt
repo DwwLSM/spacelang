@@ -20,3 +20,7 @@ tqdm>=4.66.0
 # Live training monitor dashboard (starlette + uvicorn, zero Node build step).
 starlette>=0.37.0
 uvicorn>=0.30.0
+
+# Optional lossless throughput extras (best-effort prebuilt installs; never required):
+#   causal-conv1d + flash-linear-attention  (installed by colab_train / run03_deploy --install-deps on Ampere+)
+#   vllm                                    (optional ReST^EM rollout backend; --rollout-backend auto falls back to HF)

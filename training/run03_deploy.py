@@ -49,6 +49,8 @@ from training.common import (  # noqa: E402
     GOLDEN_EVAL_PATH,
     GPUProfile,
     detect_gpu_profile,
+    detect_optional_kernels,
+    install_prebuilt_linear_attention_kernels,
     resolve_load_in_4bit,
     write_json_atomic,
 )
@@ -442,6 +444,7 @@ def run_bootstrap(*, install_deps: bool = False, dry_run: bool = False) -> dict[
         "checks": checks,
         "build_tools": tools,
         "install_deps": bool(install_deps),
+        "kernel_availability": detect_optional_kernels(),
         "actions": [],
         "ok": True,
     }
@@ -453,6 +456,10 @@ def run_bootstrap(*, install_deps: bool = False, dry_run: bool = False) -> dict[
         _record("check_python_cuda", "planned", checks)
         if install_deps:
             _record("install_deps", "planned", [sys.executable, "-m", "pip", "install", "-r", str(TRAINING_DIR / "requirements.txt")])
+            kernel_plan = install_prebuilt_linear_attention_kernels(dry_run=True)
+            _record("install_prebuilt_kernels", "planned" if kernel_plan["eligible"] else "skipped", kernel_plan)
+        else:
+            _record("install_prebuilt_kernels", "skipped", "--install-deps not requested")
         if ext_cpp_present:
             _record("build_spacelang_cpp", "already_available", "spacelang._spacelang_cpp importable")
         elif tools["cmake"] and tools["compiler"]:
@@ -479,6 +486,17 @@ def run_bootstrap(*, install_deps: bool = False, dry_run: bool = False) -> dict[
             return summary
     else:
         _record("install_deps", "skipped", "--install-deps not requested")
+
+    if install_deps:
+        kernel_result = install_prebuilt_linear_attention_kernels(dry_run=False)
+        _record(
+            "install_prebuilt_kernels",
+            "ok" if kernel_result.get("ok") else "warning",
+            kernel_result,
+        )
+        summary["kernel_availability"] = detect_optional_kernels()
+    else:
+        _record("install_prebuilt_kernels", "skipped", "--install-deps not requested")
 
     if ext_cpp_present:
         _record("build_spacelang_cpp", "already_available", "spacelang._spacelang_cpp importable")

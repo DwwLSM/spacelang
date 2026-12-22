@@ -2732,3 +2732,465 @@ def test_wave2_binop_and_golden_anti_drift() -> None:
         scored = verifier.score_completion_reward(str(case.get("reference") or ""), case)
         assert scored.get("ok") is True, (case["id"], scored.get("result"))
 
+
+def test_lossless_kernel_bootstrap_and_env_hygiene(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Prebuilt wheel bootstrap prefers binary wheels on Ampere+ and skips Turing/CPU gracefully.
+    available_none = {"causal_conv1d": False, "fla": False, "flash_attn": False, "xformers": False}
+    res = common.install_prebuilt_linear_attention_kernels(
+        dry_run=True,
+        platform_system="linux",
+        compute_capability=(9, 0),
+        availability=available_none,
+    )
+    assert res["eligible"] is True and res["ok"] is True
+    assert [pkg["status"] for pkg in res["packages"]] == ["planned", "planned"]
+    assert len(res["commands"]) == 2
+    assert all("--only-binary=:all:" in cmd for cmd in res["commands"])
+    assert any("causal-conv1d" in cmd for cmd in res["commands"])
+    assert any("flash-linear-attention" in cmd for cmd in res["commands"])
+
+    t4 = common.install_prebuilt_linear_attention_kernels(
+        dry_run=True, platform_system="linux", compute_capability=(7, 5)
+    )
+    assert t4["eligible"] is False and t4["reason"] == "compute_capability_below_ampere" and not t4["commands"]
+
+    monkeypatch.setattr(common, "_runtime_gpu_compute_capability", lambda: None)
+    cpu = common.install_prebuilt_linear_attention_kernels(
+        dry_run=True, platform_system="linux", compute_capability=None
+    )
+    assert cpu["eligible"] is False and cpu["reason"] == "cuda_unavailable"
+
+    win = common.install_prebuilt_linear_attention_kernels(
+        dry_run=True, platform_system="win32", compute_capability=(9, 0)
+    )
+    assert win["eligible"] is False and win["reason"] == "non_linux_runtime"
+
+    # Failed pip install is recorded but never fails setup.
+    calls: list[list[str]] = []
+
+    def _failing_runner(cmd: Any) -> Any:
+        calls.append(list(cmd))
+        return types.SimpleNamespace(returncode=1)
+
+    failed = common.install_prebuilt_linear_attention_kernels(
+        dry_run=False,
+        platform_system="linux",
+        compute_capability=(8, 0),
+        runner=_failing_runner,
+        availability={"causal_conv1d": False, "fla": True, "flash_attn": False, "xformers": False},
+    )
+    assert failed["ok"] is True
+    statuses = {pkg["module"]: pkg["status"] for pkg in failed["packages"]}
+    assert statuses["fla"] == "already_available" and statuses["causal_conv1d"] == "failed"
+    assert len(calls) == 1
+
+    # 2. PYTORCH_CUDA_ALLOC_CONF helper sets default but respects explicit user overrides.
+    env: dict[str, str] = {}
+    default = common.configure_pytorch_cuda_alloc_conf(env)
+    assert env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert default["action"] == "set_default"
+    env_override = {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}
+    override = common.configure_pytorch_cuda_alloc_conf(env_override)
+    assert env_override["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
+    assert override["action"] == "preserved_override"
+    env_same = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+    assert common.configure_pytorch_cuda_alloc_conf(env_same)["action"] == "already_configured"
+
+    # 3. Deploy bootstrap dry-run records kernel bootstrap action + availability.
+    boot = run03_deploy.run_bootstrap(install_deps=True, dry_run=True)
+    action_names = [action["name"] for action in boot["actions"]]
+    assert "install_prebuilt_kernels" in action_names
+    assert "kernel_availability" in boot
+
+
+def test_lossless_sft_hygiene_eval_batch_and_profiler_helpers(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. G4 96 GB unlocks bs=32, grad_accum=1 when effective_batch_size=32; 80 GB keeps <=16 fallback.
+    g4 = common.detect_gpu_profile("auto", vram_gb_override=95.5, gpu_name_override="NVIDIA RTX PRO 6000")
+    cands = train_sft.build_compute_candidates(effective_batch_size=32, profile=g4, max_seq_length=8192)
+    assert cands[0]["per_device_train_batch_size"] == 32
+    assert cands[0]["gradient_accumulation_steps"] == 1
+    assert cands[0]["effective_batch_size"] == 32
+    assert cands[0]["gradient_checkpointing"] == "none"
+    assert any(c["per_device_train_batch_size"] == 16 and c["gradient_accumulation_steps"] == 2 for c in cands)
+    assert any(c["per_device_train_batch_size"] == 8 and c["gradient_accumulation_steps"] == 4 for c in cands)
+    assert all(c["per_device_train_batch_size"] * c["gradient_accumulation_steps"] == 32 for c in cands)
+
+    a80 = common.detect_gpu_profile("auto", vram_gb_override=79.6, gpu_name_override="H100-SXM")
+    cands80 = train_sft.build_compute_candidates(effective_batch_size=32, profile=a80, max_seq_length=8192)
+    assert all(c["per_device_train_batch_size"] <= 16 for c in cands80)
+
+    # 2. pad_to_multiple_of=64 alignment parity with strict label/mask padding.
+    col64 = train_sft.AssistantOnlyCollator(pad_token_id=0, packed=False, pad_to_multiple_of=64, return_tensors="list")
+    col8 = train_sft.AssistantOnlyCollator(pad_token_id=0, packed=False, pad_to_multiple_of=8, return_tensors="list")
+    f1 = {"input_ids": [7] * 65, "labels": [-100] * 10 + [5] * 55, "attention_mask": [1] * 65}
+    f2 = {"input_ids": [9] * 130, "labels": [-100] * 20 + [6] * 110, "attention_mask": [1] * 130}
+    b64 = col64([f1, f2])
+    b8 = col8([f1, f2])
+    assert len(b64["input_ids"][0]) % 64 == 0 and len(b64["input_ids"][0]) >= 130
+    assert len(b8["input_ids"][0]) % 8 == 0
+    assert len(b64["input_ids"][0]) == len(b64["input_ids"][1])
+    for idx, feature in enumerate([f1, f2]):
+        n = len(feature["input_ids"])
+        assert b64["input_ids"][idx][:n] == feature["input_ids"]
+        assert b64["labels"][idx][:n] == feature["labels"]
+        assert b64["attention_mask"][idx][:n] == feature["attention_mask"]
+        assert all(v == -100 for v in b64["labels"][idx][n:])
+        assert all(v == 0 for v in b64["attention_mask"][idx][n:])
+        assert all(v == 0 for v in b64["input_ids"][idx][n:])
+    assert "attention_mask" in b64 and "position_ids" not in b64
+    pcol = train_sft.AssistantOnlyCollator(pad_token_id=0, packed=True, pad_to_multiple_of=64, return_tensors="list")
+    pfeat = {"input_ids": [1] * 70, "labels": [-100] * 10 + [2] * 60, "position_ids": list(range(70))}
+    pb = pcol([pfeat])
+    assert len(pb["input_ids"][0]) % 64 == 0
+    assert all(v == -100 for v in pb["labels"][0][70:]) and all(v == 0 for v in pb["position_ids"][0][70:])
+
+    # 3. Eval batch auto-sizing + persistent_workers wiring in SFTConfig.
+    assert train_sft.resolve_eval_batch_size(32, g4) == 64
+    assert train_sft.resolve_eval_batch_size(16, a80) == 32
+    assert train_sft.resolve_eval_batch_size(64, g4) == 64
+    t4 = common.detect_gpu_profile("t4-16gb")
+    assert train_sft.resolve_eval_batch_size(1, t4) == 2
+
+    captured: dict[str, Any] = {}
+
+    class _FakeCfg:
+        def __init__(
+            self,
+            output_dir: Path,
+            per_device_train_batch_size: int,
+            gradient_accumulation_steps: int,
+            num_train_epochs: float,
+            learning_rate: float,
+            lr_scheduler_type: str,
+            weight_decay: float,
+            optim: str,
+            bf16: bool,
+            fp16: bool,
+            logging_steps: int,
+            save_strategy: str,
+            save_steps: int,
+            save_total_limit: int,
+            seed: int,
+            report_to: str,
+            packing: bool,
+            dataloader_num_workers: int = 0,
+            dataloader_pin_memory: bool = False,
+            dataloader_prefetch_factor: int | None = None,
+            dataloader_persistent_workers: bool = False,
+            per_device_eval_batch_size: int = 4,
+            **kwargs: Any,
+        ) -> None:
+            captured.update(locals())
+            captured.pop("self", None)
+            captured.pop("kwargs", None)
+
+    sys_res_workers = common.SystemResources(
+        cpu_count=8,
+        ram_total_gb=64.0,
+        ram_avail_gb=48.0,
+        dataloader_num_workers=4,
+        dataloader_pin_memory=True,
+        dataloader_prefetch_factor=2,
+        dataset_num_proc=4,
+        fast_stage_dir=str(tmp_path),
+    )
+    train_sft._build_sft_config(
+        _FakeCfg,
+        output_dir=tmp_path,
+        max_seq_length=8192,
+        batch_size=32,
+        grad_accum=1,
+        epochs=1.0,
+        max_steps=0,
+        lr=1.5e-4,
+        warmup_ratio=0.05,
+        weight_decay=0.01,
+        bf16=True,
+        optim="adamw_torch_fused",
+        group_by_length=True,
+        sys_res=sys_res_workers,
+        save_steps=250,
+        save_total_limit=4,
+        logging_steps=10,
+        has_val=False,
+        seed=2026,
+        eval_batch_size=64,
+    )
+    assert captured["dataloader_persistent_workers"] is True
+    assert captured["per_device_eval_batch_size"] == 64
+
+    captured.clear()
+    sys_res_zero = common.SystemResources(
+        cpu_count=8,
+        ram_total_gb=64.0,
+        ram_avail_gb=48.0,
+        dataloader_num_workers=0,
+        dataloader_pin_memory=True,
+        dataloader_prefetch_factor=None,
+        dataset_num_proc=4,
+        fast_stage_dir=str(tmp_path),
+    )
+    train_sft._build_sft_config(
+        _FakeCfg,
+        output_dir=tmp_path,
+        max_seq_length=8192,
+        batch_size=32,
+        grad_accum=1,
+        epochs=1.0,
+        max_steps=0,
+        lr=1.5e-4,
+        warmup_ratio=0.05,
+        weight_decay=0.01,
+        bf16=True,
+        optim="adamw_torch_fused",
+        group_by_length=True,
+        sys_res=sys_res_zero,
+        save_steps=250,
+        save_total_limit=4,
+        logging_steps=10,
+        has_val=False,
+        seed=2026,
+    )
+    assert captured["dataloader_persistent_workers"] is False
+    assert captured["per_device_eval_batch_size"] == 4
+
+    # 4. TF32 helper only enables on BF16-capable GPUs when requested.
+    def _fake_torch() -> Any:
+        return types.SimpleNamespace(
+            backends=types.SimpleNamespace(
+                cuda=types.SimpleNamespace(matmul=types.SimpleNamespace(allow_tf32=False)),
+                cudnn=types.SimpleNamespace(allow_tf32=False),
+            )
+        )
+
+    ft = _fake_torch()
+    assert train_sft.configure_tf32(ft, enabled=True, bf16_capable=True) is True
+    assert ft.backends.cuda.matmul.allow_tf32 is True and ft.backends.cudnn.allow_tf32 is True
+    ft_off = _fake_torch()
+    assert train_sft.configure_tf32(ft_off, enabled=False, bf16_capable=True) is False
+    assert ft_off.backends.cuda.matmul.allow_tf32 is False
+    ft_no_bf16 = _fake_torch()
+    assert train_sft.configure_tf32(ft_no_bf16, enabled=True, bf16_capable=False) is False
+
+    # 5. CUDA profiler Top-15 JSON summary helper + --profile-steps dry-run plan.
+    class _ProfEvent:
+        def __init__(self, key: str, us: float, count: int = 1) -> None:
+            self.key = key
+            self.self_device_time_total = us
+            self.count = count
+
+    events = [_ProfEvent(f"kernel_{i}", float((i % 17 + 1) * 100), count=i + 1) for i in range(20)]
+    events.append(types.SimpleNamespace(key="cpu_only", self_device_time_total=0))
+    profile_path = tmp_path / "cuda_profile_top15.json"
+    summary = train_sft.write_cuda_profile_top15(profile_path, events)
+    data = json.loads(profile_path.read_text(encoding="utf-8"))
+    assert data["top_n"] == 15 and len(data["kernels"]) == 15
+    times = [kernel["cuda_time_us"] for kernel in data["kernels"]]
+    assert times == sorted(times, reverse=True)
+    assert summary["total_cuda_time_us"] == data["total_cuda_time_us"] > 0
+    assert train_sft.summarize_cuda_profile_key_averages([])["kernels"] == []
+    assert train_sft.normalize_profile_steps(-3) == 0
+    assert train_sft.normalize_profile_steps("bad") == 0  # type: ignore[arg-type]
+    assert train_sft.normalize_profile_steps(3) == 3
+
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    out_dir = tmp_path / "sft_dry"
+    rc = train_sft.main(
+        [
+            "--dry-run",
+            "--gpu-profile",
+            "g4-96gb",
+            "--effective-batch-size",
+            "32",
+            "--output-dir",
+            str(out_dir),
+            "--profile-steps",
+            "3",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["effective_hparams"]["profile_steps"] == 3
+    assert plan["effective_hparams"]["pad_to_multiple_of"] == 64
+    assert plan["effective_hparams"]["per_device_eval_batch_size"] == 64
+    assert plan["cuda_profiler"]["profile_steps"] == 3
+    assert plan["cuda_profiler"]["output_path"].endswith("cuda_profile_top15.json")
+    assert "expandable_segments" in plan["pytorch_cuda_alloc_conf"]["setting"]
+    assert plan["effective_hparams"]["tf32_requested"] is True
+    assert plan["compute_candidates"][0]["per_device_train_batch_size"] == 32
+
+
+def test_local_first_checkpoint_sync_and_resume_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote = tmp_path / "drive" / "sft"
+    stage = tmp_path / "nvme"
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    plan = train_sft.plan_checkpoint_io(remote, stage, local_first=True, is_remote_fn=lambda _p: True)
+    assert plan["enabled"] is True and plan["reason"] == "remote_output_dir"
+    trainer_dir = Path(plan["trainer_dir"])
+    trainer_dir.mkdir(parents=True)
+
+    remote_ckpt = remote / "checkpoint-10"
+    remote_ckpt.mkdir(parents=True)
+    (remote_ckpt / "trainer_state.json").write_text("{}", encoding="utf-8")
+    resume_path, info = train_sft.resolve_local_first_resume(remote, trainer_dir, "auto")
+    assert resume_path is not None and info["staged"] is True
+    assert Path(resume_path) == trainer_dir / "checkpoint-10"
+    assert (trainer_dir / "checkpoint-10" / "trainer_state.json").is_file()
+    resume_again, info_again = train_sft.resolve_local_first_resume(remote, trainer_dir, "auto")
+    assert resume_again == resume_path and info_again["staged"] is False
+
+    syncer = train_sft.BackgroundCheckpointSyncer(local_dir=trainer_dir, remote_dir=remote)
+    local_ckpt = trainer_dir / "checkpoint-20"
+    local_ckpt.mkdir()
+    (local_ckpt / "adapter.bin").write_bytes(b"weights")
+    assert train_sft.submit_checkpoint_step(syncer, trainer_dir, 20) is True
+    assert train_sft.submit_checkpoint_step(syncer, trainer_dir, 999) is False
+    synced = syncer.flush(timeout=15.0)
+    assert synced["flushed"] is True and synced["pending"] == 0 and synced["copied"] == 1 and not synced["errors"]
+    assert (remote / "checkpoint-20" / "adapter.bin").read_bytes() == b"weights"
+    syncer.close()
+
+    disabled = train_sft.plan_checkpoint_io(remote, stage, local_first=False, is_remote_fn=lambda _p: True)
+    assert disabled["enabled"] is False and disabled["reason"] == "disabled_by_flag"
+
+
+def test_lossless_grpo_rollout_backend_and_overlapped_verify(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    g4 = common.detect_gpu_profile("auto", vram_gb_override=95.5, gpu_name_override="NVIDIA RTX PRO 6000")
+    missing = train_grpo.resolve_rollout_backend("auto", vllm_available=False)
+    assert missing["selected"] == "hf" and missing["reason"] == "vllm_not_installed"
+
+    compatible = train_grpo.resolve_rollout_backend(
+        "auto",
+        vllm_available=True,
+        cuda_available=True,
+        gpu_profile=g4,
+        load_in_4bit=False,
+        has_adapter=True,
+    )
+    assert compatible["selected"] == "vllm" and compatible["reason"] == "auto_selected"
+    assert compatible["adapter_mode"] == "lora"
+
+    qlora = train_grpo.resolve_rollout_backend(
+        "auto", vllm_available=True, cuda_available=True, gpu_profile=g4, load_in_4bit=True
+    )
+    assert qlora["selected"] == "hf" and qlora["reason"] == "qlora_4bit_adapter_unsupported"
+
+    t4 = common.detect_gpu_profile("t4-16gb")
+    unsupported = train_grpo.resolve_rollout_backend(
+        "vllm", vllm_available=True, cuda_available=True, gpu_profile=t4, load_in_4bit=False
+    )
+    assert unsupported["selected"] == "hf" and unsupported["reason"] == "profile_precision_unsupported"
+
+    no_cuda = train_grpo.resolve_rollout_backend("auto", vllm_available=True, cuda_available=False)
+    assert no_cuda["selected"] == "hf" and no_cuda["reason"] == "cuda_unavailable"
+    forced_hf = train_grpo.resolve_rollout_backend("hf", vllm_available=True)
+    assert forced_hf["selected"] == "hf" and forced_hf["reason"] == "requested_hf"
+
+    monkeypatch.setattr(train_grpo, "detect_vllm_availability", lambda: False)
+    rc = train_grpo.main(["--dry-run", "--rollout-backend", "auto"])
+    assert rc == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["rollout_backend"]["selected"] == "hf"
+    assert dry_payload["rollout_backend"]["reason"] == "vllm_not_installed"
+
+    # Overlapped generate+verify parity with sequential scoring + incremental JSONL resume.
+    tasks = [
+        {
+            "id": f"p_{i}",
+            "bucket": "codegen",
+            "task_type": "spacelang_codegen",
+            "prompt_messages": [{"role": "user", "content": f"Print {i}"}],
+            "task": {"task_type": "spacelang_codegen", "expected_stdout": str(i)},
+        }
+        for i in range(4)
+    ]
+    sorted_items, _ = train_grpo.filter_and_sort_rest_em_prompts(
+        tasks, [f"P{i}" for i in range(4)], [300, 320, 340, 360], max_prompt_tokens=2048
+    )
+
+    def _det_gen(item: Mapping[str, Any]) -> list[str]:
+        val = item["task"]["expected_stdout"]
+        return [f"print({val})\n", f"x = {val}\nprint(x)\n", "print(999)\n"]
+
+    ckpt_path = tmp_path / "rest_em_round1_rollouts.jsonl"
+    train_grpo.append_rest_em_rollout_records(
+        ckpt_path, sorted_items[:2], [_det_gen(it) for it in sorted_items[:2]]
+    )
+    resumed_loaded = train_grpo.load_rest_em_rollouts_checkpoint(ckpt_path)
+    assert len(resumed_loaded) == 2
+    pending = [it for it in sorted_items if it["task_key"] not in resumed_loaded]
+
+    pipeline = train_grpo.OverlappedVerifyPipeline(workers=1)
+    pipeline.submit_batch(
+        [it for it in sorted_items if it["task_key"] in resumed_loaded],
+        [resumed_loaded[it["task_key"]]["completions"] for it in sorted_items if it["task_key"] in resumed_loaded],
+    )
+    # Simulate GPU generation of the remaining prompts continuing while first verify job runs.
+    appended = train_grpo.append_rest_em_rollout_records(
+        ckpt_path, pending, [_det_gen(it) for it in pending]
+    )
+    for row in appended:
+        resumed_loaded[row["task_key"]] = row
+    pipeline.submit_batch(pending, [_det_gen(it) for it in pending])
+    all_comps, all_tasks_x, all_recs_x, ov_scored = pipeline.collect(sorted_items, resumed_loaded)
+
+    seq_scored = train_grpo.compute_decomposed_rewards(all_comps, all_tasks_x, workers=1)
+    assert ov_scored == seq_scored
+    ov_winners, ov_solved = train_grpo.select_rest_em_winners(
+        all_comps, all_recs_x, ov_scored, round_num=1, max_per_prompt=2
+    )
+    seq_winners, seq_solved = train_grpo.select_rest_em_winners(
+        all_comps, all_recs_x, seq_scored, round_num=1, max_per_prompt=2
+    )
+    assert ov_winners == seq_winners and ov_solved == seq_solved == 4
+
+    # Non-blocking submit: background verify starts while main thread submits later batches.
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+    call_sizes: list[int] = []
+
+    def _slow_score(
+        texts: Sequence[str], tasks_x: Sequence[Mapping[str, Any]], *, workers: int | None = None
+    ) -> dict[str, list[Any]]:
+        del workers
+        started.set()
+        release.wait(timeout=5.0)
+        call_sizes.append(len(texts))
+        return {
+            "equivalence": [1.0] * len(texts),
+            "format_no_think": [0.1] * len(texts),
+            "subset_compliance": [0.1] * len(texts),
+            "raw_results": [{"ok": True} for _ in texts],
+        }
+
+    fake_pipe = train_grpo.OverlappedVerifyPipeline(score_fn=_slow_score, workers=1)
+    item0 = {"task_key": "k0", "id": "i0", "task": {"task_type": "spacelang_codegen"}}
+    item1 = {"task_key": "k1", "id": "i1", "task": {"task_type": "spacelang_codegen"}}
+    t0 = time.monotonic()
+    fake_pipe.submit_batch([item0], [["a", "b"]])
+    assert started.wait(timeout=5.0), "background verifier did not start"
+    assert time.monotonic() - t0 < 2.0
+    fake_pipe.submit_batch([item1], [["c"]])
+    release.set()
+    comps, _tasks_y, _recs_y, scored_y = fake_pipe.collect(
+        [item0, item1],
+        {"k0": {"completions": ["a", "b"]}, "k1": {"completions": ["c"]}},
+    )
+    assert comps == ["a", "b", "c"]
+    assert scored_y["equivalence"] == [1.0, 1.0, 1.0]
+    assert call_sizes == [2, 1]
+

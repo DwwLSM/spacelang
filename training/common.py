@@ -19,9 +19,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TRAINING_DIR = Path(__file__).resolve().parent
@@ -462,6 +463,131 @@ def detect_system_resources(
         dataset_num_proc=ds_proc,
         fast_stage_dir=stage_dir,
     )
+
+
+# ------------------------------------------------------------------ Optional CUDA Kernel Bootstrap & Env Hygiene
+
+KERNEL_PIP_PACKAGES: tuple[tuple[str, str], ...] = (
+    ("causal_conv1d", "causal-conv1d"),
+    ("fla", "flash-linear-attention"),
+)
+
+
+def detect_optional_kernels() -> dict[str, bool]:
+    """Non-blocking spec check for optional CUDA kernels (zero imports, zero source builds)."""
+    return {
+        name: (importlib.util.find_spec(name) is not None)
+        for name in ("causal_conv1d", "fla", "flash_attn", "xformers")
+    }
+
+
+def is_ampere_or_newer_compute_capability(
+    compute_capability: tuple[int, int] | None = None,
+    *,
+    major: int | None = None,
+) -> bool:
+    """True for Ampere/Hopper/Blackwell (SM >= 8.0); False for Turing (T4, SM 7.5) and CPU."""
+    if compute_capability is not None:
+        return int(compute_capability[0]) >= 8
+    if major is not None:
+        return int(major) >= 8
+    return False
+
+
+def _runtime_gpu_compute_capability() -> tuple[int, int] | None:
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            cc = torch.cuda.get_device_capability(0)
+            return (int(cc[0]), int(cc[1]))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def install_prebuilt_linear_attention_kernels(
+    *,
+    dry_run: bool = False,
+    compute_capability: tuple[int, int] | None = None,
+    platform_system: str | None = None,
+    runner: Callable[[Sequence[str]], Any] | None = None,
+    availability: Mapping[str, bool] | None = None,
+) -> dict[str, Any]:
+    """Best-effort install of prebuilt `causal-conv1d` + `fla` wheels on Ampere+ CUDA.
+
+    Prefers binary wheels (`--only-binary=:all:`) instead of slow source builds.
+    Never fails setup: Turing/CPU or unavailable wheels fall back to pure PyTorch.
+    """
+    sys_platform = sys.platform if platform_system is None else platform_system.lower()
+    avail = dict(detect_optional_kernels() if availability is None else availability)
+    summary: dict[str, Any] = {
+        "eligible": False,
+        "reason": None,
+        "available_before": avail,
+        "available_after": avail,
+        "packages": [],
+        "commands": [],
+        "dry_run": bool(dry_run),
+        "ok": True,
+    }
+    if not sys_platform.startswith("linux"):
+        summary["reason"] = "non_linux_runtime"
+        return summary
+    cc = compute_capability if compute_capability is not None else _runtime_gpu_compute_capability()
+    if cc is None:
+        summary["reason"] = "cuda_unavailable"
+        return summary
+    summary["compute_capability"] = [int(cc[0]), int(cc[1])]
+    if not is_ampere_or_newer_compute_capability(cc):
+        summary["reason"] = "compute_capability_below_ampere"
+        return summary
+    summary["eligible"] = True
+    run_fn = runner or (lambda cmd: subprocess.run(cmd, check=False, timeout=900))
+    for module_name, pip_name in KERNEL_PIP_PACKAGES:
+        if avail.get(module_name):
+            summary["packages"].append({"module": module_name, "pip": pip_name, "status": "already_available"})
+            continue
+        cmd = [sys.executable, "-m", "pip", "install", "--only-binary=:all:", "--prefer-binary", "-q", pip_name]
+        summary["commands"].append(cmd)
+        if dry_run:
+            summary["packages"].append({"module": module_name, "pip": pip_name, "status": "planned", "command": cmd})
+            continue
+        try:
+            result = run_fn(cmd)
+            if isinstance(result, int):
+                code = result
+            else:
+                code = int(getattr(result, "returncode", 1))
+        except Exception as exc:  # noqa: BLE001
+            summary["packages"].append(
+                {"module": module_name, "pip": pip_name, "status": "failed", "returncode": 1, "error": str(exc)[:200]}
+            )
+            continue
+        if code == 0:
+            summary["packages"].append({"module": module_name, "pip": pip_name, "status": "installed", "returncode": 0})
+        else:
+            summary["packages"].append(
+                {"module": module_name, "pip": pip_name, "status": "failed", "returncode": code}
+            )
+    summary["available_after"] = detect_optional_kernels() if availability is None else avail
+    return summary
+
+
+def configure_pytorch_cuda_alloc_conf(env: MutableMapping[str, str] | None = None) -> dict[str, Any]:
+    """Default `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` before CUDA init.
+
+    Any existing non-empty user override is respected and left untouched.
+    """
+    target = os.environ if env is None else env
+    existing = target.get("PYTORCH_CUDA_ALLOC_CONF")
+    if existing is None or not str(existing).strip():
+        target["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        return {"action": "set_default", "setting": target["PYTORCH_CUDA_ALLOC_CONF"], "prior": existing}
+    text = str(existing)
+    if "expandable_segments" in text:
+        return {"action": "already_configured", "setting": text, "prior": existing}
+    return {"action": "preserved_override", "setting": text, "prior": existing}
 
 
 def resolve_qwen35_language_target_modules(

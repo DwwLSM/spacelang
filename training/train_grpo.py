@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 import gc
 import hashlib
+import importlib.util
 import inspect
 import json
 from pathlib import Path
@@ -39,6 +41,7 @@ from training.common import (  # noqa: E402
     NearDedupIndex,
     append_jsonl,
     canonical_ast_hash,
+    configure_pytorch_cuda_alloc_conf,
     detect_gpu_profile,
     extract_code_block,
     format_messages_qwen35,
@@ -130,6 +133,173 @@ def compute_decomposed_rewards(
         "subset_compliance": subset_rewards,
         "raw_results": ver_results,
     }
+
+
+# ------------------------------------------------------------------ Rollout Backend & Overlapped Verify
+
+ROLLOUT_BACKENDS: tuple[str, ...] = ("auto", "vllm", "hf")
+
+
+def detect_vllm_availability() -> bool:
+    """Non-blocking spec check for optional vLLM rollout backend."""
+    return importlib.util.find_spec("vllm") is not None
+
+
+def resolve_rollout_backend(
+    requested: str,
+    *,
+    vllm_available: bool | None = None,
+    cuda_available: bool = True,
+    gpu_profile: Any | None = None,
+    load_in_4bit: bool = False,
+    has_adapter: bool = False,
+) -> dict[str, Any]:
+    """Pick the ReST^EM rollout backend; transparently fall back to HF when unsupported."""
+    req = (requested or "auto").strip().lower()
+    if req not in ROLLOUT_BACKENDS:
+        req = "auto"
+    avail = detect_vllm_availability() if vllm_available is None else bool(vllm_available)
+    info: dict[str, Any] = {
+        "requested": req,
+        "selected": "hf",
+        "vllm_available": avail,
+        "reason": None,
+        "adapter_mode": "lora" if (has_adapter and not load_in_4bit) else "none",
+    }
+    if req == "hf":
+        info["reason"] = "requested_hf"
+        return info
+    if not avail:
+        info["reason"] = "vllm_not_installed"
+        return info
+    if not cuda_available:
+        info["reason"] = "cuda_unavailable"
+        return info
+    if load_in_4bit:
+        info["reason"] = "qlora_4bit_adapter_unsupported"
+        return info
+    if gpu_profile is not None and not bool(getattr(gpu_profile, "bf16", True)):
+        info["reason"] = "profile_precision_unsupported"
+        return info
+    info["selected"] = "vllm"
+    info["reason"] = "requested_vllm" if req == "vllm" else "auto_selected"
+    return info
+
+
+def release_vllm_engine(llm_obj: Any) -> None:
+    """Release vLLM GPU memory / process groups before the SFT update phase."""
+    if llm_obj is not None:
+        try:
+            del llm_obj
+        except Exception:  # noqa: BLE001
+            pass
+    gc.collect()
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from vllm.distributed.parallel_state import cleanup_dist_env_and_memory  # type: ignore[import-not-found]
+
+        cleanup_dist_env_and_memory()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class OverlappedVerifyPipeline:
+    """Run CPU SafeCppVM verification in a background thread while GPU generates next batches."""
+
+    _CHANNELS: tuple[str, ...] = ("equivalence", "format_no_think", "subset_compliance", "raw_results")
+
+    def __init__(
+        self,
+        *,
+        score_fn: Callable[..., Mapping[str, Any]] | None = None,
+        workers: int | None = None,
+    ) -> None:
+        self._score_fn = score_fn or compute_decomposed_rewards
+        self._workers = workers
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spacelang-verify")
+        self._jobs: list[tuple[list[str], Future[Mapping[str, Any]]]] = []
+        self._closed = False
+
+    def submit_batch(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        completions_per_item: Sequence[Sequence[str]],
+    ) -> int:
+        if self._closed:
+            raise RuntimeError("OverlappedVerifyPipeline is closed")
+        task_keys: list[str] = []
+        texts: list[str] = []
+        tasks_expanded: list[dict[str, Any]] = []
+        for item, comps in zip(items, completions_per_item):
+            key = str(item["task_key"])
+            for comp in comps:
+                task_keys.append(key)
+                texts.append(str(comp))
+                tasks_expanded.append(dict(item["task"]))
+        if not texts:
+            return 0
+        future = self._executor.submit(self._score_fn, texts, tasks_expanded, workers=self._workers)
+        self._jobs.append((task_keys, future))
+        return len(texts)
+
+    def collect(
+        self,
+        sorted_items: Sequence[Mapping[str, Any]],
+        completed_by_key: Mapping[str, Mapping[str, Any]],
+    ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], dict[str, list[Any]]]:
+        """Assemble scored results in exact deterministic sorted_items order (sequential parity)."""
+        if not self._closed:
+            self._closed = True
+            self._executor.shutdown(wait=True)
+        by_key: dict[str, dict[str, list[Any]]] = {}
+        for task_keys, future in self._jobs:
+            scored = future.result()
+            for channel in self._CHANNELS:
+                values = scored.get(channel, [])
+                if len(values) != len(task_keys):
+                    raise RuntimeError(
+                        f"verifier returned {len(values)} values for channel {channel!r}, expected {len(task_keys)}"
+                    )
+            for idx, key in enumerate(task_keys):
+                bucket = by_key.setdefault(key, {channel: [] for channel in self._CHANNELS})
+                for channel in self._CHANNELS:
+                    bucket[channel].append(scored[channel][idx])
+
+        all_completions: list[str] = []
+        all_tasks_expanded: list[dict[str, Any]] = []
+        all_records_expanded: list[dict[str, Any]] = []
+        merged: dict[str, list[Any]] = {channel: [] for channel in self._CHANNELS}
+        for item in sorted_items:
+            key = str(item["task_key"])
+            entry = completed_by_key.get(key)
+            if entry is None:
+                continue
+            comps = entry["completions"]
+            scores = by_key.get(key)
+            if scores is None or len(scores["equivalence"]) != len(comps):
+                raise RuntimeError(
+                    f"missing overlapped verify scores for task {key!r} ({len(comps)} completions)"
+                )
+            for idx, gen_text in enumerate(comps):
+                all_completions.append(str(gen_text))
+                all_tasks_expanded.append(dict(item["task"]))
+                all_records_expanded.append(dict(item))
+                for channel in self._CHANNELS:
+                    merged[channel].append(scores[channel][idx])
+        return all_completions, all_tasks_expanded, all_records_expanded, merged
 
 
 def _build_golden_blocklist(golden_path: Path) -> tuple[set[str], NearDedupIndex]:
@@ -624,17 +794,97 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
     max_prompt_cap = min(max_prompt_cap, max(512, eff_seq - args.max_new_tokens))
     model_src = str(args.adapter) if args.adapter else args.model
 
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=model_src,
-        max_seq_length=eff_seq,
-        dtype=torch.bfloat16 if profile.bf16 else (torch.float16 if load_4bit else None),
+    def _cuda_cleanup() -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+
+    backend_info = resolve_rollout_backend(
+        getattr(args, "rollout_backend", "auto"),
+        cuda_available=bool(torch.cuda.is_available()),
+        gpu_profile=profile,
         load_in_4bit=load_4bit,
+        has_adapter=bool(args.adapter),
     )
-    FastLanguageModel.for_inference(model)
-    tokenizer = unwrap_text_tokenizer(tokenizer)
-    tokenizer.padding_side = "left"
-    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
-        tokenizer.pad_token = tokenizer.eos_token
+    backend_selected = str(backend_info["selected"])
+
+    def _load_tokenizer_only() -> Any:
+        from transformers import AutoTokenizer  # type: ignore[import-not-found]
+
+        tok = AutoTokenizer.from_pretrained(str(args.model), trust_remote_code=True)
+        tok = unwrap_text_tokenizer(tok)
+        tok.padding_side = "left"
+        if tok.pad_token_id is None and tok.eos_token_id is not None:
+            tok.pad_token = tok.eos_token
+        return tok
+
+    def _load_hf_model_and_tokenizer() -> tuple[Any, Any]:
+        loaded_model, loaded_tok = FastLanguageModel.from_pretrained(
+            model_name=model_src,
+            max_seq_length=eff_seq,
+            dtype=torch.bfloat16 if profile.bf16 else (torch.float16 if load_4bit else None),
+            load_in_4bit=load_4bit,
+        )
+        FastLanguageModel.for_inference(loaded_model)
+        loaded_tok = unwrap_text_tokenizer(loaded_tok)
+        loaded_tok.padding_side = "left"
+        if loaded_tok.pad_token_id is None and loaded_tok.eos_token_id is not None:
+            loaded_tok.pad_token = loaded_tok.eos_token
+        return loaded_model, loaded_tok
+
+    model: Any = None
+    tokenizer: Any = None
+    vllm_llm: Any = None
+    vllm_lora_request: Any = None
+    vllm_sampling_params_cls: Any = None
+    if backend_selected == "vllm":
+        try:
+            tokenizer = _load_tokenizer_only()
+        except Exception as exc:  # noqa: BLE001
+            backend_info.update({"selected": "hf", "reason": f"tokenizer_load_failed:{type(exc).__name__}"})
+            backend_selected = "hf"
+    if backend_selected == "vllm":
+        try:
+            from vllm import LLM, SamplingParams  # type: ignore[import-not-found]
+            from vllm.lora.request import LoRARequest  # type: ignore[import-not-found]
+
+            vllm_kwargs: dict[str, Any] = {
+                "model": str(args.model),
+                "trust_remote_code": True,
+                "dtype": "bfloat16" if profile.bf16 else "float16",
+                "max_model_len": int(eff_seq),
+                "gpu_memory_utilization": 0.85,
+                "enable_prefix_caching": True,
+            }
+            lora_request = None
+            if args.adapter is not None:
+                adapter_path = Path(args.adapter)
+                if not adapter_path.is_dir():
+                    raise FileNotFoundError(f"adapter path not found: {adapter_path}")
+                vllm_kwargs["enable_lora"] = True
+                vllm_kwargs["max_lora_rank"] = int(max(1, getattr(profile, "lora_r", 64)))
+                lora_request = LoRARequest("spacelang_adapter", 1, str(adapter_path))
+            vllm_llm = LLM(**vllm_kwargs)
+            vllm_lora_request = lora_request
+            vllm_sampling_params_cls = SamplingParams
+        except Exception as exc:  # noqa: BLE001
+            backend_info.update({"selected": "hf", "reason": f"vllm_init_failed:{type(exc).__name__}"})
+            backend_selected = "hf"
+            vllm_llm = None
+            vllm_lora_request = None
+            vllm_sampling_params_cls = None
+            _cuda_cleanup()
+    if backend_selected == "hf":
+        model, tokenizer = _load_hf_model_and_tokenizer()
+    print(
+        f"[rest_em] Rollout backend: selected={backend_selected} requested={backend_info['requested']} "
+        f"reason={backend_info['reason']} vllm_available={backend_info['vllm_available']}",
+        file=sys.stderr,
+        flush=True,
+    )
 
     free_vram_gb: float | None = None
     total_vram_gb = 0.0
@@ -687,6 +937,14 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
     pending_items = [it for it in sorted_items if it["task_key"] not in completed_by_key]
     resumed_count = len(sorted_items) - len(pending_items)
 
+    verify_pipeline = OverlappedVerifyPipeline(workers=args.workers)
+    resumed_items = [it for it in sorted_items if it["task_key"] in completed_by_key]
+    if resumed_items:
+        verify_pipeline.submit_batch(
+            resumed_items,
+            [completed_by_key[str(it["task_key"])]["completions"] for it in resumed_items],
+        )
+
     print(
         f"[rest_em] Round {args.round}: {len(sorted_items)}/{len(tasks)} prompts kept "
         f"(filtered>{max_prompt_cap}={filter_stats['filtered_over_max_prompt_tokens']}, "
@@ -697,15 +955,7 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         flush=True,
     )
 
-    def _cuda_cleanup() -> None:
-        gc.collect()
-        if torch.cuda.is_available():
-            try:
-                torch.cuda.empty_cache()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _generate_subbatch(sub_items: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
+    def _generate_subbatch_hf(sub_items: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
         batch_texts = [str(it["prompt_text"]) for it in sub_items]
         enc = None
         out_ids = None
@@ -747,6 +997,29 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
             if enc is not None:
                 del enc
 
+    def _generate_subbatch_vllm(sub_items: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
+        if vllm_llm is None or vllm_sampling_params_cls is None:
+            raise RuntimeError("vLLM rollout engine is not initialized")
+        sampling = vllm_sampling_params_cls(
+            n=int(k_chunk),
+            temperature=float(args.temperature),
+            top_p=float(args.top_p),
+            max_tokens=int(args.max_new_tokens),
+        )
+        batch_texts = [str(it["prompt_text"]) for it in sub_items]
+        outputs = vllm_llm.generate(batch_texts, sampling, lora_request=vllm_lora_request)
+        if len(outputs) != len(sub_items):
+            raise RuntimeError(f"vLLM generate returned {len(outputs)} outputs for batch of {len(sub_items)}")
+        decoded: list[list[str]] = []
+        for out in outputs:
+            gen_list = [str(item.text).strip() for item in (getattr(out, "outputs", None) or [])]
+            if len(gen_list) != int(k_chunk):
+                raise RuntimeError(f"vLLM returned {len(gen_list)} samples for k={k_chunk}")
+            decoded.append(gen_list)
+        return decoded
+
+    _generate_subbatch = _generate_subbatch_vllm if backend_selected == "vllm" else _generate_subbatch_hf
+
     t_gen_start = time.monotonic()
     last_log_t = t_gen_start
     total_oom_recoveries = 0
@@ -783,6 +1056,7 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         appended = append_rest_em_rollout_records(rollouts_path, batch, comps_per_item)
         for row in appended:
             completed_by_key[row["task_key"]] = row
+        verify_pipeline.submit_batch(batch, comps_per_item)
         done_new += len(batch)
 
         # Periodically reclaim allocator cache (every 8 batches or under high reserved VRAM pressure).
@@ -820,23 +1094,23 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
             )
             last_log_t = now
 
-    del model
+    if backend_selected == "vllm":
+        engine_obj = vllm_llm
+        vllm_llm = None
+        vllm_lora_request = None
+        vllm_sampling_params_cls = None
+        release_vllm_engine(engine_obj)
+        engine_obj = None
+    elif model is not None:
+        del model
+        model = None
     _cuda_cleanup()
 
-    # Assemble completions in exact deterministic `sorted_items` order so resumed runs score identically.
-    all_completions: list[str] = []
-    all_tasks_expanded: list[dict[str, Any]] = []
-    all_records_expanded: list[dict[str, Any]] = []
-    for item in sorted_items:
-        entry = completed_by_key.get(item["task_key"])
-        if entry is None:
-            continue
-        for gen_text in entry["completions"]:
-            all_completions.append(str(gen_text))
-            all_tasks_expanded.append(item["task"])
-            all_records_expanded.append(item)
-
-    scored = compute_decomposed_rewards(all_completions, all_tasks_expanded, workers=args.workers)
+    # Assemble overlapped verify results in exact deterministic `sorted_items` order (sequential parity).
+    all_completions, all_tasks_expanded, all_records_expanded, scored = verify_pipeline.collect(
+        sorted_items,
+        completed_by_key,
+    )
     winner_rows, prompts_solved = select_rest_em_winners(
         all_completions,
         all_records_expanded,
@@ -865,6 +1139,8 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "load_in_4bit": load_4bit,
         "gpu_profile": profile.to_dict(),
+        "rollout_backend": backend_info,
+        "overlapped_verify": True,
         "prompts_loaded": len(tasks),
         "prompts_filtered_over_max_prompt_tokens": filter_stats["filtered_over_max_prompt_tokens"],
         "max_prompt_tokens": max_prompt_cap,
@@ -1094,8 +1370,21 @@ def _run_online_grpo(args: argparse.Namespace, profile: Any) -> int:
     return 0
 
 
-def _run_dry_run(mode: str, profile: Any, *, load_in_4bit: bool | None = None) -> int:
+def _run_dry_run(
+    mode: str,
+    profile: Any,
+    *,
+    load_in_4bit: bool | None = None,
+    rollout_backend: str = "auto",
+) -> int:
     """Exercise the real C++20 verifier reward channels on CPU with zero GPU imports."""
+    backend_info = resolve_rollout_backend(
+        rollout_backend,
+        vllm_available=detect_vllm_availability(),
+        cuda_available=False,
+        gpu_profile=profile,
+        load_in_4bit=bool(profile.load_in_4bit if load_in_4bit is None else load_in_4bit),
+    )
     ref_ver = verify_python_program("def sq(x):\n    return x * x\nprint(sq(9))\n", include_spasm=True)
     assert ref_ver.ok and ref_ver.spasm
     sample_tasks = [
@@ -1127,6 +1416,7 @@ def _run_dry_run(mode: str, profile: Any, *, load_in_4bit: bool | None = None) -
                 "verifier_engine": active_vm_engine(),
                 "gpu_profile": profile.to_dict(),
                 "load_in_4bit": profile.load_in_4bit if load_in_4bit is None else bool(load_in_4bit),
+                "rollout_backend": backend_info,
                 "reward_channels": {
                     "equivalence": scored["equivalence"],
                     "format_no_think": scored["format_no_think"],
@@ -1185,6 +1475,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("none", "wandb", "tensorboard"),
         help="Optional external tracker pass-through for online GRPO (default: none)",
     )
+    parser.add_argument(
+        "--rollout-backend",
+        choices=ROLLOUT_BACKENDS,
+        default="auto",
+        help="ReST^EM rollout backend: auto prefers vLLM when installed/compatible, else HF model.generate",
+    )
     parser.add_argument("--max-prompts", type=int, default=2000)
     parser.add_argument("--max-seq-length", type=int, default=0)
     parser.add_argument("--workers", type=int, default=None, help="C++20 verifier worker processes")
@@ -1222,10 +1518,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Exercise C++20 reward functions on CPU")
     args = parser.parse_args(argv)
 
+    configure_pytorch_cuda_alloc_conf()
     profile = detect_gpu_profile(args.gpu_profile)
     args.load_in_4bit_resolved = resolve_load_in_4bit(args.load_in_4bit, profile)
     if args.dry_run:
-        return _run_dry_run(args.mode, profile, load_in_4bit=args.load_in_4bit_resolved)
+        return _run_dry_run(
+            args.mode,
+            profile,
+            load_in_4bit=args.load_in_4bit_resolved,
+            rollout_backend=args.rollout_backend,
+        )
     if args.mode == "rest-em":
         return _run_rest_em(args, profile)
     return _run_online_grpo(args, profile)
