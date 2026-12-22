@@ -679,13 +679,27 @@ def canonical_ast_hash(py_src: str) -> str:
     return hashlib.sha256(dumped.encode("utf-8")).hexdigest()[:24]
 
 
-def strip_spasm_annotations(spasm_src: str) -> str:
-    """Strip trailing `; ...` comments/annotations from `.spasm` without breaking string literals.
+_NATIVE_STRIP_SPASM_FN = None
+_NATIVE_STRIP_SPASM_PROBED = False
 
-    Scans each line respecting `"..."` and `'...'` string literals (including `\\` escapes),
-    so semicolons inside `PUSH_STR` payloads (e.g. `PUSH_STR "a;b" ; line=1 spaces=...`)
-    are preserved verbatim while disassembler annotations outside quotes are removed.
-    """
+
+def _get_native_strip_spasm():
+    global _NATIVE_STRIP_SPASM_FN, _NATIVE_STRIP_SPASM_PROBED
+    if not _NATIVE_STRIP_SPASM_PROBED:
+        _NATIVE_STRIP_SPASM_PROBED = True
+        try:
+            from spacelang._spacelang_cpp import strip_spasm_annotations as fn
+        except ImportError:
+            fn = None
+        _NATIVE_STRIP_SPASM_FN = fn
+    if _NATIVE_STRIP_SPASM_FN is None:
+        return None
+    if os.environ.get("SPACELANG_DISABLE_NATIVE", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    return _NATIVE_STRIP_SPASM_FN
+
+
+def _strip_spasm_annotations_python(spasm_src: str) -> str:
     cleaned_lines: list[str] = []
     for raw in (spasm_src or "").splitlines():
         quote: str | None = None
@@ -710,6 +724,26 @@ def strip_spasm_annotations(spasm_src: str) -> str:
         if trimmed:
             cleaned_lines.append(trimmed)
     return "\n".join(cleaned_lines)
+
+
+def strip_spasm_annotations(spasm_src: str) -> str:
+    """Strip trailing `; ...` comments/annotations from `.spasm` without breaking string literals.
+
+    Scans each line respecting `"..."` and `'...'` string literals (including `\\` escapes),
+    so semicolons inside `PUSH_STR` payloads (e.g. `PUSH_STR "a;b" ; line=1 spaces=...`)
+    are preserved verbatim while disassembler annotations outside quotes are removed.
+    Uses the C++20 `_spacelang_cpp.strip_spasm_annotations` fast path when built and
+    `SPACELANG_DISABLE_NATIVE` is not set, falling back transparently to pure Python.
+    """
+    if isinstance(spasm_src, str):
+        native_fn = _get_native_strip_spasm()
+        if native_fn is not None:
+            try:
+                return native_fn(spasm_src)
+            except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
+                if isinstance(exc, MemoryError):
+                    raise
+    return _strip_spasm_annotations_python(spasm_src)
 
 
 def canonical_spasm_hash(spasm_src: str) -> str:

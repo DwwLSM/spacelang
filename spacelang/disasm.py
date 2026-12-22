@@ -1,7 +1,23 @@
 from __future__ import annotations
 
+import os
+
 from .encoder import encode_v1_instruction
 from .ir import ArgKind, OP, OPCODE_BY_ID, Program
+
+try:
+    from ._spacelang_cpp import disassemble_spasm as _native_disassemble_spasm
+except ImportError:
+    _native_disassemble_spasm = None
+
+
+def _native_disabled() -> bool:
+    return os.environ.get("SPACELANG_DISABLE_NATIVE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
 
 OP_NAMES = {op.value: op.name for op in OP}
 
@@ -49,7 +65,7 @@ def _validate_spasm_symbol(symbol: str, *, kind: str) -> str:
     return symbol
 
 
-def disassemble(program: Program) -> str:
+def _disassemble_python(program: Program) -> str:
     reverse_names = {
         index: _validate_spasm_symbol(name, kind=".name")
         for name, index in program.names.items()
@@ -91,6 +107,16 @@ def disassemble(program: Program) -> str:
         lines.append(line)
 
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+def disassemble(program: Program) -> str:
+    if _native_disassemble_spasm is not None and not _native_disabled():
+        try:
+            return _native_disassemble_spasm(program)
+        except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
+            if isinstance(exc, MemoryError):
+                raise
+    return _disassemble_python(program)
 
 
 def disasm(program: Program) -> str:

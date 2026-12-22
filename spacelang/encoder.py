@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from .errors import EncodingError
 from .ir import (
@@ -16,6 +17,20 @@ from .ir import (
     encode_zigzag,
 )
 from .names import NameTable
+
+try:
+    from ._spacelang_cpp import encode_sp as _native_encode_sp
+except ImportError:
+    _native_encode_sp = None
+
+
+def _native_disabled() -> bool:
+    return os.environ.get("SPACELANG_DISABLE_NATIVE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
 
 MAX_LINE = 65535
 MAX_STRING_CHUNK = 1000
@@ -112,7 +127,7 @@ def encode_v1_instruction(instr: Instr, ip: int) -> list[int]:
 encode_instruction = encode_v1_instruction
 
 
-def encode(program: Program, *, include_names: bool = False) -> str:
+def _encode_python(program: Program, *, include_names: bool = False) -> str:
     """Encode a Core IR Program into canonical SpaceLang v2 wire format."""
     instrs = list(program.instrs)
     if not instrs or instrs[-1].op != OP.HALT:
@@ -146,6 +161,16 @@ def encode(program: Program, *, include_names: bool = False) -> str:
         )
 
     return "".join(lines)
+
+
+def encode(program: Program, *, include_names: bool = False) -> str:
+    if _native_encode_sp is not None and not _native_disabled():
+        try:
+            return _native_encode_sp(program, include_names=include_names)
+        except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
+            if isinstance(exc, MemoryError):
+                raise
+    return _encode_python(program, include_names=include_names)
 
 
 __all__ = ["MAX_LINE", "MAX_STRING_CHUNK", "decode", "encode", "encode_instruction", "encode_v1_instruction"]

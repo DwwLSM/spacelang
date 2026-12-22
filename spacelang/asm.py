@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 
 from .compat_v0 import (
@@ -20,6 +21,20 @@ from .ir import (
     Program,
     build_program_tables,
 )
+
+try:
+    from ._spacelang_cpp import assemble_spasm as _native_assemble_spasm
+except ImportError:
+    _native_assemble_spasm = None
+
+
+def _native_disabled() -> bool:
+    return os.environ.get("SPACELANG_DISABLE_NATIVE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
 
 MNEMONICS = {name: spec.op for name, spec in OPCODE_BY_NAME.items()}
 
@@ -149,7 +164,7 @@ def _annotated_line(raw: str, fallback: int) -> int:
     return int(match.group(1)) if match else fallback
 
 
-def assemble(src: str) -> Program:
+def _assemble_python(src: str) -> Program:
     names: dict[str, int] = {}
     labels: dict[str, int] = {}
     parsed_lines: list[tuple[str, list[int | str], int, int]] = []
@@ -327,6 +342,16 @@ def assemble(src: str) -> Program:
         funcs=funcs,
         try_table=try_table,
     )
+
+
+def assemble(src: str) -> Program:
+    if _native_assemble_spasm is not None and not _native_disabled():
+        try:
+            return _native_assemble_spasm(src)
+        except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
+            if isinstance(exc, MemoryError):
+                raise
+    return _assemble_python(src)
 
 
 __all__ = ["assemble", "MNEMONICS"]
