@@ -900,7 +900,7 @@ inline std::string format_spasm_spaces(const IrInstr& ins, std::int64_t ip) {
     return out;
 }
 
-inline std::string disassemble_spasm(const IrProgram& prog) {
+inline std::string disassemble_spasm(const IrProgram& prog, bool annotate = false) {
     const auto ordered = ordered_names(prog);
     for (const auto& kv : ordered) validate_spasm_symbol(kv.first, ".name");
     const auto ordered_lbls = ordered_labels(prog);
@@ -953,8 +953,11 @@ inline std::string disassemble_spasm(const IrProgram& prog) {
                 }
             }
         }
-        out += " ; line=" + std::to_string(ins.line) + " spaces="
-            + format_spasm_spaces(ins, static_cast<std::int64_t>(idx)) + "\n";
+        if (annotate) {
+            out += " ; line=" + std::to_string(ins.line) + " spaces="
+                + format_spasm_spaces(ins, static_cast<std::int64_t>(idx));
+        }
+        out.push_back('\n');
     }
     return out;
 }
@@ -1120,9 +1123,9 @@ inline int extract_annotated_line(std::string_view raw, int fallback) {
         for (std::size_t k = d_start; k < p; ++k) {
             const int d = raw[k] - '0';
             if (val > (std::numeric_limits<int>::max() - d) / 10) {
-                // Python allows arbitrary-precision line annotations; defer to the
-                // pure-Python fallback rather than truncating the line number.
-                throw Error(ErrorKind::ValueError, "ParseError: annotated line number out of range");
+                // Match the unified Python/Wasm/C++ 32-bit signed annotation line
+                // contract: oversized line= values fall back to the source line.
+                return fallback;
             }
             val = val * 10 + d;
         }
@@ -1472,7 +1475,7 @@ inline std::string strip_spasm_annotations(std::string_view src) {
 }
 
 inline std::string annotate_spasm(std::string_view src) {
-    return disassemble_spasm(assemble_spasm(src));
+    return disassemble_spasm(assemble_spasm(src), true);
 }
 
 }  // namespace sp

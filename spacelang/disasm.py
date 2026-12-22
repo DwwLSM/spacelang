@@ -65,7 +65,7 @@ def _validate_spasm_symbol(symbol: str, *, kind: str) -> str:
     return symbol
 
 
-def _disassemble_python(program: Program) -> str:
+def _disassemble_python(program: Program, *, annotate: bool = False) -> str:
     reverse_names = {
         index: _validate_spasm_symbol(name, kind=".name")
         for name, index in program.names.items()
@@ -102,25 +102,26 @@ def _disassemble_python(program: Program) -> str:
         line = op_name
         if rendered:
             line += " " + " ".join(rendered)
-        spaces = ",".join(str(value) for value in _encoded_values(instr, idx))
-        line += f" ; line={instr.line} spaces={spaces}"
+        if annotate:
+            spaces = ",".join(str(value) for value in _encoded_values(instr, idx))
+            line += f" ; line={instr.line} spaces={spaces}"
         lines.append(line)
 
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def disassemble(program: Program) -> str:
+def disassemble(program: Program, *, annotate: bool = False) -> str:
     if _native_disassemble_spasm is not None and not _native_disabled():
         try:
-            return _native_disassemble_spasm(program)
+            return _native_disassemble_spasm(program, annotate=annotate)
         except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
             if isinstance(exc, MemoryError):
                 raise
-    return _disassemble_python(program)
+    return _disassemble_python(program, annotate=annotate)
 
 
-def disasm(program: Program) -> str:
-    return disassemble(program)
+def disasm(program: Program, *, annotate: bool = False) -> str:
+    return disassemble(program, annotate=annotate)
 
 
 __all__ = ["disassemble", "disasm"]

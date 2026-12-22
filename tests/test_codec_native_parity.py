@@ -82,9 +82,9 @@ def test_public_codec_fast_path_invokes_native_and_honors_opt_out(monkeypatch) -
         calls.append("asm")
         return orig_asm(src)
 
-    def wrapped_disasm(program):
+    def wrapped_disasm(program, *, annotate=False):
         calls.append("disasm")
-        return orig_disasm(program)
+        return orig_disasm(program, annotate=annotate)
 
     def wrapped_encode(program, *, include_names=False):
         calls.append("encode")
@@ -101,13 +101,16 @@ def test_public_codec_fast_path_invokes_native_and_honors_opt_out(monkeypatch) -
 
     program = asm.assemble("PUSH_INT 7\nHALT\n")
     listing = disasm.disassemble(program)
+    annotated = disasm.disassemble(program, annotate=True)
     sp_text = encoder.encode(program, include_names=True)
     decoded = decoder.decode(sp_text)
     assert [(int(i.op), list(i.args)) for i in decoded.instrs] == [
         (int(i.op), list(i.args)) for i in program.instrs
     ]
-    assert calls == ["asm", "disasm", "encode", "decode"]
+    assert calls == ["asm", "disasm", "disasm", "encode", "decode"]
     assert "PUSH_INT 7" in listing
+    assert "; line=" not in listing
+    assert "; line=" in annotated
 
     calls.clear()
     monkeypatch.setenv("SPACELANG_DISABLE_NATIVE", "1")
@@ -130,9 +133,10 @@ def test_public_codec_fast_path_invokes_native_and_honors_opt_out(monkeypatch) -
     fallback_program = asm.assemble("CALL 0 1\nHALT\n")
     assert fallback_program.instrs
     disasm.disassemble(fallback_program)
+    disasm.disassemble(fallback_program, annotate=True)
     encoder.encode(fallback_program)
     decoder.decode(_sp_text([17, 10000, 1, 29]))
-    assert calls == ["native"] * 4
+    assert calls == ["native"] * 5
 
 
 def test_assemble_disassemble_encode_decode_corpus_parity() -> None:
@@ -158,13 +162,18 @@ def test_assemble_disassemble_encode_decode_corpus_parity() -> None:
                 assert raw_enc == pure_enc
             else:
                 assert raw_enc[0] == "error"
-        pure_dis = _outcome(disasm._disassemble_python, program)
-        assert _outcome(disasm.disassemble, program) == pure_dis
-        raw_dis = _outcome(native.disassemble_spasm, program)
-        if pure_dis[0] == "ok":
-            assert raw_dis == pure_dis
-        else:
-            assert raw_dis[0] == "error"
+        for annotate in (False, True):
+            pure_dis = _outcome(disasm._disassemble_python, program, annotate=annotate)
+            assert _outcome(disasm.disassemble, program, annotate=annotate) == pure_dis
+            raw_dis = _outcome(native.disassemble_spasm, program, annotate=annotate)
+            if pure_dis[0] == "ok":
+                assert raw_dis == pure_dis
+                if not annotate:
+                    assert "; line=" not in pure_dis[1] and "spaces=" not in pure_dis[1]
+                elif program.instrs:
+                    assert "; line=" in pure_dis[1] and "spaces=" in pure_dis[1]
+            else:
+                assert raw_dis[0] == "error"
         sp_out = _outcome(encoder._encode_python, program, include_names=True)
         if sp_out[0] != "ok":
             continue
@@ -183,6 +192,9 @@ def test_wave2_binops_and_bigint_parity() -> None:
         assert pure.instrs[2].args == [binop_id]
         assert encoder.encode(pure) == encoder._encode_python(pure)
         assert disasm.disassemble(pure) == disasm._disassemble_python(pure)
+        assert disasm.disassemble(pure, annotate=True) == disasm._disassemble_python(
+            pure, annotate=True
+        )
 
     for literal in (
         "1234567890123456789012345678901234567890",
@@ -195,7 +207,10 @@ def test_wave2_binops_and_bigint_parity() -> None:
         assert _program_signature(public) == _program_signature(pure)
         assert _program_signature(native.assemble_spasm(src)) == _program_signature(pure)
         assert _outcome(encoder.encode, pure) == _outcome(encoder._encode_python, pure)
-        assert _outcome(disasm.disassemble, pure) == _outcome(disasm._disassemble_python, pure)
+        for annotate in (False, True):
+            assert _outcome(disasm.disassemble, pure, annotate=annotate) == _outcome(
+                disasm._disassemble_python, pure, annotate=annotate
+            )
 
 
 def test_decode_corpus_and_v1_v2_name_tables_parity() -> None:
@@ -211,6 +226,9 @@ def test_decode_corpus_and_v1_v2_name_tables_parity() -> None:
         if pure[0] == "ok":
             program = decoder._decode_python(source)
             assert disasm.disassemble(program) == disasm._disassemble_python(program)
+            assert disasm.disassemble(program, annotate=True) == disasm._disassemble_python(
+                program, annotate=True
+            )
             assert encoder.encode(program, include_names=True) == encoder._encode_python(
                 program, include_names=True
             )
@@ -255,8 +273,16 @@ def test_unicode_edge_cases_and_surrogate_rejection_parity() -> None:
             instrs=[Instr(OP.PUSH_STR, [len(codes), *codes], line=3), Instr(OP.HALT, [], 4)]
         )
         asm_text = disasm._disassemble_python(program)
+        assert "; line=" not in asm_text
         assert disasm.disassemble(program) == asm_text
-        assert _program_signature(asm.assemble(asm_text)) == _program_signature(program)
+        restored_clean = asm.assemble(asm_text)
+        assert [(int(i.op), list(i.args)) for i in restored_clean.instrs] == [
+            (int(i.op), list(i.args)) for i in program.instrs
+        ]
+        annotated_text = disasm._disassemble_python(program, annotate=True)
+        assert "; line=" in annotated_text
+        assert disasm.disassemble(program, annotate=True) == annotated_text
+        assert _program_signature(asm.assemble(annotated_text)) == _program_signature(program)
         sp_text = encoder._encode_python(program)
         assert encoder.encode(program) == sp_text
         assert _outcome(decoder.decode, sp_text, as_program=True) == _outcome(
@@ -370,8 +396,9 @@ def test_malformed_encode_disassemble_exception_parity() -> None:
                 encoder._encode_python, program, include_names=include_names
             )
     for program in _bad_disasm_programs():
-        pure = _outcome(disasm._disassemble_python, program)
-        assert _outcome(disasm.disassemble, program) == pure, program
+        for annotate in (False, True):
+            pure = _outcome(disasm._disassemble_python, program, annotate=annotate)
+            assert _outcome(disasm.disassemble, program, annotate=annotate) == pure, program
 
 
 def test_legacy_v0_fallback_parity() -> None:
@@ -403,6 +430,37 @@ def test_legacy_v0_fallback_parity() -> None:
         source = path.read_text(encoding="utf-8")
         pure_fixture = _outcome(decoder._decode_python, source, as_program=True)
         assert _outcome(decoder.decode, source, as_program=True) == pure_fixture, path
+
+
+def test_clean_disassembly_default_and_annotation_opt_in() -> None:
+    program = compile_py("print(1 + 2)\n")
+    clean = disasm._disassemble_python(program)
+    annotated = disasm._disassemble_python(program, annotate=True)
+    assert clean and "; line=" not in clean and "spaces=" not in clean
+    assert "; line=" in annotated and "spaces=" in annotated
+
+    assert disasm.disassemble(program) == clean
+    assert disasm.disassemble(program, annotate=True) == annotated
+    assert disasm.disasm(program) == clean
+    assert disasm.disasm(program, annotate=True) == annotated
+    assert native.disassemble_spasm(program) == clean
+    assert native.disassemble_spasm(program, annotate=True) == annotated
+    assert native.annotate_spasm(clean) == disasm._disassemble_python(
+        asm.assemble(clean), annotate=True
+    )
+
+    line_src = (
+        "PUSH_INT 42 ; line=99999999999999999999999 spaces=1,84\n"
+        "HALT ; line=7 spaces=48\n"
+        "PUSH_INT 1 ; line=2147483647 spaces=1,2\n"
+        "PUSH_INT 2 ; line=2147483648 spaces=1,4\n"
+    )
+    pure_lines = [instr.line for instr in asm._assemble_python(line_src).instrs]
+    assert pure_lines == [1, 7, 2147483647, 4, 0]
+    public_program = asm.assemble(line_src)
+    assert [instr.line for instr in public_program.instrs] == pure_lines
+    native_program = native.assemble_spasm(line_src)
+    assert [instr.line for instr in native_program.instrs] == pure_lines
 
 
 def test_strip_spasm_annotations_native_python_parity(monkeypatch) -> None:

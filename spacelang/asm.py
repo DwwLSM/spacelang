@@ -161,7 +161,13 @@ def _split_tokens(text: str, line: int = 0) -> list[str]:
 
 def _annotated_line(raw: str, fallback: int) -> int:
     match = re.search(r";\s*line=(\d+)\s+spaces=[0-9,]+\s*$", raw)
-    return int(match.group(1)) if match else fallback
+    if not match:
+        return fallback
+    digits = match.group(1).lstrip("0") or "0"
+    if len(digits) > 10:
+        return fallback
+    value = int(digits)
+    return value if value <= 0x7FFFFFFF else fallback
 
 
 def _assemble_python(src: str) -> Program:

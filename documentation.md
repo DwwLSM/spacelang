@@ -822,7 +822,7 @@ the live argument parser.
 | --- | --- |
 | `spacelang compile-py SRC DST` | Compile supported Python source to `.sp` or `.spz`. |
 | `spacelang asm SRC DST` | Assemble mnemonic source into encoded program output. |
-| `spacelang disasm SRC [-o OUTPUT]` | Disassemble a `.sp` or `.spz` file to stdout or a file. |
+| `spacelang disasm SRC [-o OUTPUT] [--annotate]` | Disassemble a `.sp` or `.spz` file to clean `.spasm` by default; `--annotate` emits `; line=... spaces=...` comments. |
 | `spacelang run SRC [--engine auto\|py\|cpp]` | Execute a `.sp` or `.spz` program; uses the native engine when built, otherwise the Python engine. |
 | `spacelang pack SRC [DST]` | Gzip a `.sp` file into `.spz`; default destination uses `.spz`. |
 | `spacelang unpack SRC [DST]` | Decompress `.spz`; default destination uses `.sp`. |
@@ -856,7 +856,7 @@ spacelang unpack output.spz
 | `Program`, `Instr`, `OP` | IR program, instruction, and opcode enum. |
 | `NameTable` | Interns names and resolves IDs. |
 | `assemble` | Assembly text to `Program`. |
-| `disassemble`, `disasm` | `Program` to assembly text. |
+| `disassemble`, `disasm` | `Program` to clean assembly text; pass `annotate=True` for `; line=... spaces=...` comments. |
 | `encode` | `Program` to whitespace-only text. |
 | `tokenize` | Whitespace text to `(value, line)` tokens. |
 | `parse` | Tokens to `Program`. |
@@ -1118,8 +1118,8 @@ Editing a pane re-derives the others after a 250 ms pause. The forward
 direction is deterministic (`py` compiles to a program, which disassembles and
 encodes); there is no rule that turns a program back into Python, so editing
 `spasm` or `sp` marks `py` as `stale` and leaves its text untouched. The
-`annotations` button on the assembly pane hides or restores the
-`; line=N spaces=...` comments; the `follow` button keeps the active line of a
+`annotations` button on the assembly pane re-renders and restores the
+opt-in `; line=N spaces=...` comments over clean default `.spasm`; the `follow` button keeps the active line of a
 trace in view; every divider is draggable and remembered, and the settings menu
 switches the panes between stacked and side by side.
 

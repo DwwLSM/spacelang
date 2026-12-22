@@ -12,7 +12,8 @@ import { kernel } from "./spacelang-kernel.js";
 const DEBOUNCE_MS = 250;
 const DERIVATIONS = { py: ["spasm", "sp"], spasm: ["sp"], sp: ["spasm"] };
 const NAMES = ["py", "spasm", "sp"];
-// disassemble() ends every instruction with "; line=4 spaces=17,10".
+// Annotated listings end instructions with "; line=4 spaces=17,10";
+// disassembly is clean by default and annotations are strictly opt-in.
 const ANNOTATION = /[ \t]*; line=\d+ spaces=[0-9,]*(?=\r?$)/;
 
 /** Drop the encoder debug comments from an assembly listing. */
@@ -84,8 +85,26 @@ export class SyncEngine {
       let text = result.texts?.[target];
       if (typeof text !== "string") continue;
       if (target === "spasm") {
+        const clean = stripAnnotations(text);
         this.annotated = text;
-        if (!this.annotations) text = stripAnnotations(text);
+        if (!this.annotations) {
+          if (this.annotated === clean) this.annotated = undefined;
+          text = clean;
+        } else if (this.annotated === clean) {
+          // The conversion paths return clean .spasm by default; only the
+          // explicit Annotations toggle pays for annotated re-rendering.
+          let annotated = null;
+          try {
+            const ann = await kernel.annotate(clean);
+            if (revision !== this.revision[name]) return;
+            if (this.revision[target] !== stamps[target]) continue;
+            if (ann?.ok && typeof ann.text === "string") annotated = ann.text;
+          } catch {
+            // Fall back to clean output when annotation rendering is unavailable.
+          }
+          if (annotated !== null) this.annotated = annotated;
+          text = this.annotations && annotated !== null ? annotated : clean;
+        }
       }
       this.write(target, text);
       this.setState(target, "synced");
@@ -109,23 +128,34 @@ export class SyncEngine {
     const op = ++this.annotationOp;
     const pane = this.panes.spasm;
     const value = pane.value;
+    const plain = stripAnnotations(value);
     if (!annotations) {
-      this.annotated = value;
-      this.write("spasm", stripAnnotations(value));
+      if (plain !== value) {
+        this.annotated = value;
+      } else if (typeof this.annotated === "string" && stripAnnotations(this.annotated) !== plain) {
+        this.annotated = undefined;
+      }
+      this.write("spasm", plain);
       return;
     }
-    if (typeof this.annotated === "string" && stripAnnotations(this.annotated) === value) {
+    if (this.annotated === value && plain !== value) return;
+    if (
+      typeof this.annotated === "string" &&
+      this.annotated !== value &&
+      stripAnnotations(this.annotated) === plain
+    ) {
       this.write("spasm", this.annotated);
       return;
     }
     let result;
     try {
-      result = await kernel.annotate(value);
+      result = await kernel.annotate(plain);
     } catch {
       return;
     }
     if (op !== this.annotationOp || pane.value !== value) return;
     if (result?.ok && typeof result.text === "string") {
+      this.annotated = result.text;
       this.write("spasm", result.text);
     }
   }

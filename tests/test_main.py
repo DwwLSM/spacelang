@@ -51,7 +51,16 @@ def test_compile_run_and_disassemble_commands(tmp_path):
     output = StringIO()
     with redirect_stdout(output):
         assert main(["disasm", str(compiled)]) == 0
-    assert "PUSH_INT 2" in output.getvalue()
+    clean_listing = output.getvalue()
+    assert "PUSH_INT 2" in clean_listing
+    assert "; line=" not in clean_listing and "spaces=" not in clean_listing
+
+    output = StringIO()
+    with redirect_stdout(output):
+        assert main(["disasm", str(compiled), "--annotate"]) == 0
+    annotated_listing = output.getvalue()
+    assert "PUSH_INT 2" in annotated_listing
+    assert "; line=" in annotated_listing and "spaces=" in annotated_listing
 
     output = StringIO()
     with redirect_stdout(output):

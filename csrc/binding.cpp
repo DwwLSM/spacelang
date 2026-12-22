@@ -217,9 +217,27 @@ sp::IrProgram ir_from_py_program(py::handle program, bool need_names, bool need_
             if (n != static_cast<Py_ssize_t>(meta.arity)) throw_fallback("invalid argument count");
             ins.args.reserve(static_cast<std::size_t>(meta.arity));
             for (Py_ssize_t i = 0; i < n; ++i) {
+                py::handle arg_obj = args_seq[i];
                 std::int64_t arg = 0;
-                if (!as_exact_i64(args_seq[i], arg)) throw_fallback("instruction arguments must be integers");
-                ins.args.push_back(arg);
+                if (as_exact_i64(arg_obj, arg)) {
+                    ins.args.push_back(arg);
+                    continue;
+                }
+                if (op == sp::IrOp::PUSH_INT && PyLong_CheckExact(arg_obj.ptr())
+                    && !PyBool_Check(arg_obj.ptr())) {
+                    PyObject* dec_obj = PyObject_Str(arg_obj.ptr());
+                    if (dec_obj == nullptr) throw py::error_already_set();
+                    std::string dec;
+                    const bool ok = as_unicode_utf8(py::handle(dec_obj), dec);
+                    Py_DECREF(dec_obj);
+                    if (!ok) throw_fallback("invalid PUSH_INT integer");
+                    sp::BigInt big = sp::BigInt::from_string(dec, 10);
+                    ins.big_int = std::move(big);
+                    ins.has_big_int = true;
+                    ins.args.push_back(0);
+                    continue;
+                }
+                throw_fallback("instruction arguments must be integers");
             }
         }
         out.instrs.push_back(std::move(ins));
@@ -243,9 +261,9 @@ std::string py_encode_sp(py::handle program, bool include_names, bool auto_compr
     return sp::encode_sp(ir, include_names, auto_compress);
 }
 
-std::string py_disassemble_spasm(py::handle program) {
+std::string py_disassemble_spasm(py::handle program, bool annotate) {
     sp::IrProgram ir = ir_from_py_program(program, true, true);
-    return sp::disassemble_spasm(ir);
+    return sp::disassemble_spasm(ir, annotate);
 }
 
 }  // namespace
@@ -307,7 +325,12 @@ PYBIND11_MODULE(_spacelang_cpp, module) {
         pybind11::arg("include_names") = false,
         pybind11::arg("auto_compress") = false
     );
-    module.def("disassemble_spasm", &py_disassemble_spasm, pybind11::arg("program"));
+    module.def(
+        "disassemble_spasm",
+        &py_disassemble_spasm,
+        pybind11::arg("program"),
+        pybind11::arg("annotate") = false
+    );
     module.def(
         "strip_spasm_annotations",
         [](const std::string& src) { return sp::strip_spasm_annotations(src); },
