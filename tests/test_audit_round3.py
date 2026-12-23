@@ -188,6 +188,7 @@ def test_r3_native_scripts_use_cpp20_and_bootstrap_aot_uses_spc2() -> None:
     for rel in (
         "native/build.sh",
         "native/build.ps1",
+        "native/build_compiler.sh",
         "native/build_compiler.ps1",
         "native/embed.py",
         "tools/bootstrap_check.py",
@@ -242,3 +243,34 @@ def test_wave3b_disasm_injection_surrogates_and_canonical_aot_signature() -> Non
     assert _canonical_ir_signature(p1) == _canonical_ir_signature(p1)
     assert _canonical_ir_signature(p1) != _canonical_ir_signature(p2)
     assert b'"instrs"' in _canonical_ir_signature(p1)
+
+
+def test_wave3_aot_toolchain_fingerprint_delimiter_and_ci_hygiene() -> None:
+    """Wave 3: _aot_toolchain_fingerprint frames every file with NUL; CI runs bootstrap and OIDC PyPI."""
+    from spacelang.aot import driver
+
+    src_fp = inspect.getsource(driver._aot_toolchain_fingerprint)
+    # Both Python source loop and header loop emit a trailing NUL delimiter after read_bytes().
+    assert src_fp.count('h.update(b"\\x00")') >= 4 or src_fp.count("h.update(b'\\x00')") >= 4
+    assert "h.update(fpath.read_bytes())\n            h.update(b\"\\x00\")" in src_fp
+
+    tests_yml = (REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    assert "native-bootstrap:" in tests_yml
+    assert "sh native/build.sh" in tests_yml
+    assert "sh native/build_compiler.sh" in tests_yml
+    assert "tests/test_bootstrap.py" in tests_yml
+    assert "assert skipped == 0" in tests_yml
+
+    for wf_name, env_name in (
+        ("publish-pypi.yml", "pypi"),
+        ("publish-testpypi.yml", "testpypi"),
+    ):
+        wf = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        # id-token: write must be scoped to the publish job (never top-level workflow permissions).
+        top_part, jobs_part = wf.split("jobs:", 1)
+        assert "id-token: write" not in top_part
+        assert "id-token: write" in jobs_part
+        assert f"environment: {env_name}" in jobs_part
+        assert "OIDC Trusted Publishing" in jobs_part
+        assert "secrets." not in "\n".join(line for line in wf.splitlines() if line.strip().startswith("if:"))
+

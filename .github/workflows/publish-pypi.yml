@@ -159,6 +159,10 @@ jobs:
     if: ${{ inputs.publish }}
     needs: [build-wasm, build-sdist, build-wheels]
     runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -197,16 +201,25 @@ jobs:
           python tools/check_distribution.py --require-wasm dist
           python -m twine check dist/*
 
-      - name: Check PyPI publishing secret
+      - name: Determine PyPI authentication mode
+        id: auth
         env:
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          if [ -z "$PYPI_API_TOKEN" ]; then
-            echo "::error::Configure the PYPI_API_TOKEN repository secret before publishing."
-            exit 1
+          if [ -n "$PYPI_API_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+            echo "::warning::Publishing with legacy PYPI_API_TOKEN secret. Configure PyPI OIDC Trusted Publishing for environment 'pypi' and remove PYPI_API_TOKEN before v0.5.0."
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+            echo "Using PyPI OIDC Trusted Publishing (no PYPI_API_TOKEN secret configured)."
           fi
 
-      - name: Publish distributions to PyPI
+      - name: Publish distributions to PyPI (OIDC Trusted Publishing)
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+
+      - name: Publish distributions to PyPI (API token fallback)
+        if: steps.auth.outputs.mode == 'token'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}

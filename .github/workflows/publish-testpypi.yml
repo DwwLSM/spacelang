@@ -10,6 +10,10 @@ jobs:
   publish:
     name: Build and publish package
     runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      contents: read
+      id-token: write
     env:
       CIBW_ARCHS: x86_64
     steps:
@@ -60,16 +64,27 @@ jobs:
           python tools/check_distribution.py --require-wasm dist
           python -m twine check dist/*
 
-      - name: Check TestPyPI publishing secret
+      - name: Determine TestPyPI authentication mode
+        id: auth
         env:
           TEST_PYPI_API_TOKEN: ${{ secrets.TEST_PYPI_API_TOKEN }}
         run: |
-          if [ -z "$TEST_PYPI_API_TOKEN" ]; then
-            echo "::error::Configure the TEST_PYPI_API_TOKEN repository secret before publishing."
-            exit 1
+          if [ -n "$TEST_PYPI_API_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+            echo "::warning::Publishing with legacy TEST_PYPI_API_TOKEN secret. Configure TestPyPI OIDC Trusted Publishing for environment 'testpypi' and remove TEST_PYPI_API_TOKEN before v0.5.0."
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+            echo "Using TestPyPI OIDC Trusted Publishing (no TEST_PYPI_API_TOKEN secret configured)."
           fi
 
-      - name: Publish distributions to TestPyPI
+      - name: Publish distributions to TestPyPI (OIDC Trusted Publishing)
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+      - name: Publish distributions to TestPyPI (API token fallback)
+        if: steps.auth.outputs.mode == 'token'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
