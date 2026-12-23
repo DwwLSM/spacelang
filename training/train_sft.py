@@ -1190,15 +1190,88 @@ def _atomic_swap_entry(tmp: Path, dst: Path) -> None:
         backup.unlink(missing_ok=True)
 
 
+_STALE_SYNC_ARTIFACT_RE = re.compile(r"^\.(.+)\.(tmp|bak)\.(\d+)\.(\d+)$")
+
+
+def cleanup_stale_sync_artifacts(
+    directory: Path,
+    *,
+    active_pids: set[int] | None = None,
+) -> dict[str, int]:
+    """Safely remove stale `.tmp.*`/`.bak.*` sync artifacts and recover orphaned valid backups."""
+    removed = 0
+    restored = 0
+    target_dir = Path(directory)
+    if not target_dir.is_dir():
+        return {"removed": 0, "restored": 0}
+    skip_pids = {os.getpid()} if active_pids is None else set(active_pids)
+    try:
+        entries = list(target_dir.iterdir())
+    except OSError:
+        return {"removed": 0, "restored": 0}
+    for entry in entries:
+        m = _STALE_SYNC_ARTIFACT_RE.match(entry.name)
+        if not m:
+            continue
+        base_name, kind, pid_s, _tid_s = m.groups()
+        try:
+            pid = int(pid_s)
+        except ValueError:
+            continue
+        if pid in skip_pids:
+            continue
+        if entry.is_symlink():
+            try:
+                entry.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+            continue
+        if kind == "bak":
+            dst = target_dir / base_name
+            if not dst.exists():
+                can_restore = entry.is_file() or (entry.is_dir() and _is_valid_checkpoint_dir(entry))
+                if can_restore:
+                    try:
+                        os.replace(entry, dst)
+                        restored += 1
+                        continue
+                    except OSError:
+                        pass
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            pass
+    return {"removed": removed, "restored": restored}
+
+
 def make_preemption_signal_handler(
     preempted_signals: list[int] | None = None,
+    *,
+    flushing_event: threading.Event | None = None,
 ) -> Callable[[int, Any], None]:
-    """Return a lock-free preemption signal handler that defers flush to the main-thread `finally`."""
+    """Return a lock-free preemption signal handler that defers flush to the main-thread `finally`.
+
+    Once ``flushing_event`` is set during final checkpoint drain, repeated ``SIGTERM`` signals
+    are recorded without raising a second ``KeyboardInterrupt`` that would abort the flush.
+    """
+    sigterm = getattr(signal, "SIGTERM", None)
 
     def _handler(signum: int, frame: Any) -> None:
         del frame
         if preempted_signals is not None:
             preempted_signals.append(int(signum))
+        if (
+            flushing_event is not None
+            and flushing_event.is_set()
+            and sigterm is not None
+            and signum == sigterm
+        ):
+            return
         raise KeyboardInterrupt
 
     return _handler
@@ -1226,6 +1299,7 @@ def resolve_local_first_resume(
         return None, info
     trainer_dir = Path(trainer_dir)
     trainer_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_stale_sync_artifacts(trainer_dir)
     chosen: Path | None = None
     if norm.lower() == "auto":
         remote_candidates = [c for c in find_checkpoints(Path(output_dir)) if _is_valid_checkpoint_dir(c)]
@@ -1279,6 +1353,7 @@ class BackgroundCheckpointSyncer:
     ) -> None:
         self.local_dir = Path(local_dir)
         self.remote_dir = Path(remote_dir)
+        cleanup_stale_sync_artifacts(self.remote_dir)
         self._on_error = on_error
         self._queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
         self._cond = threading.Condition()
@@ -3463,10 +3538,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     prev_signal_handlers: dict[Any, Any] = {}
     preempted_signals: list[int] = []
+    flushing_event = threading.Event()
     if checkpoint_syncer is not None:
         # Never acquire `checkpoint_syncer._cond` inside a signal handler (re-entrant deadlock risk);
-        # raise KeyboardInterrupt so the main-thread `finally:` block flushes and closes cleanly.
-        _checkpoint_sync_signal = make_preemption_signal_handler(preempted_signals)
+        # raise KeyboardInterrupt so the main-thread `finally:` block flushes and closes cleanly,
+        # and ignore repeated SIGTERMs once `flushing_event` is set during the final drain.
+        _checkpoint_sync_signal = make_preemption_signal_handler(
+            preempted_signals,
+            flushing_event=flushing_event,
+        )
 
         for sig_name in ("SIGINT", "SIGTERM"):
             sig = getattr(signal, sig_name, None)
@@ -3482,33 +3562,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         train_result = trainer.train(resume_from_checkpoint=trainer_resume_ckpt)
     finally:
-        if aot_controller is not None:
-            aot_controller.detach()
-        if profile_cb is not None:
-            profiler_summary = profile_cb.finish()
-            if profiler_summary is not None:
-                plan["cuda_profiler"]["completed"] = True
-                plan["cuda_profiler"]["summary_path"] = str(profile_summary_path)
-                plan["cuda_profiler"]["top_kernel_count"] = len(profiler_summary.get("kernels", []))
-        if checkpoint_syncer is not None:
-            sync_timeout = 30.0 if preempted_signals else None
-            sync_result = checkpoint_syncer.close(timeout=sync_timeout)
-            if preempted_signals:
-                sync_result["preempted_signals"] = list(preempted_signals)
-            checkpoint_io_plan["sync_result"] = sync_result
-            plan["checkpoint_io"] = dict(checkpoint_io_plan)
-            trainer_state_src = trainer_output_dir / "trainer_state.json"
-            if trainer_state_src.is_file():
+        flushing_event.set()
+        try:
+            if aot_controller is not None:
+                aot_controller.detach()
+            if profile_cb is not None:
+                profiler_summary = profile_cb.finish()
+                if profiler_summary is not None:
+                    plan["cuda_profiler"]["completed"] = True
+                    plan["cuda_profiler"]["summary_path"] = str(profile_summary_path)
+                    plan["cuda_profiler"]["top_kernel_count"] = len(profiler_summary.get("kernels", []))
+            if checkpoint_syncer is not None:
+                sync_timeout = 30.0 if preempted_signals else None
+                sync_result = checkpoint_syncer.close(timeout=sync_timeout)
+                if preempted_signals:
+                    sync_result["preempted_signals"] = list(preempted_signals)
+                checkpoint_io_plan["sync_result"] = sync_result
+                plan["checkpoint_io"] = dict(checkpoint_io_plan)
+                trainer_state_src = trainer_output_dir / "trainer_state.json"
+                if trainer_state_src.is_file():
+                    try:
+                        shutil.copy2(trainer_state_src, args.output_dir / "trainer_state.json")
+                    except OSError:
+                        pass
+            write_json_atomic(args.output_dir / "train_config.json", plan)
+        finally:
+            for sig, handler in prev_signal_handlers.items():
                 try:
-                    shutil.copy2(trainer_state_src, args.output_dir / "trainer_state.json")
-                except OSError:
+                    signal.signal(sig, handler)
+                except (ValueError, OSError):
                     pass
-        write_json_atomic(args.output_dir / "train_config.json", plan)
-        for sig, handler in prev_signal_handlers.items():
-            try:
-                signal.signal(sig, handler)
-            except (ValueError, OSError):
-                pass
 
     if aot_controller is not None:
         aot_schedule = {**aot_schedule, "runtime_stats": aot_controller.stats()}

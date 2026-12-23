@@ -28,6 +28,8 @@ import multiprocessing
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -312,6 +314,14 @@ _CANARY_MAX_MEMORY_BYTES = 512 * 1024 * 1024
 _CANARY_MAX_FILE_BYTES = 1 * 1024 * 1024
 _CANARY_MAX_OPEN_FILES = 64
 _ENV_ALLOW_UNSANDBOXED_CANARY = "SPACELANG_ALLOW_UNSANDBOXED_CANARY"
+_CANARY_SENTINEL_PREFIX = "__SPACELANG_CANARY_OK__:"
+
+_BWRAP_PROBE_CACHE: dict[str, str | None] = {}
+
+
+def _reset_canary_isolation_cache() -> None:
+    """Clear cached Linux bwrap probe results (intended for unit tests)."""
+    _BWRAP_PROBE_CACHE.clear()
 
 
 def _canary_python_executable() -> str:
@@ -323,9 +333,15 @@ def _canary_python_executable() -> str:
     return sys.executable
 
 
-def _build_canary_env(tmp_dir: Path, py_exe: str | None = None) -> dict[str, str]:
+def _build_canary_env(
+    tmp_dir: Path,
+    py_exe: str | None = None,
+    *,
+    bwrap: bool = False,
+) -> dict[str, str]:
     """Build a minimal scrubbed environment for untrusted CPython canary execution."""
-    tmp_s = str(tmp_dir)
+    tmp_s = "/tmp" if bwrap else str(tmp_dir)
+    home_s = "/work" if bwrap else str(tmp_dir)
     env: dict[str, str] = {
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -333,13 +349,13 @@ def _build_canary_env(tmp_dir: Path, py_exe: str | None = None) -> dict[str, str
         "TMPDIR": tmp_s,
         "TEMP": tmp_s,
         "TMP": tmp_s,
-        "HOME": tmp_s,
+        "HOME": home_s,
     }
     if os.name == "nt":
         sysroot = os.environ.get("SYSTEMROOT") or r"C:\Windows"
         windir = os.environ.get("WINDIR") or sysroot
         py_dir = str(Path(py_exe or _canary_python_executable()).resolve().parent)
-        env["USERPROFILE"] = tmp_s
+        env["USERPROFILE"] = home_s
         env["SYSTEMROOT"] = sysroot
         env["WINDIR"] = windir
         env["PATH"] = f"{py_dir};{sysroot}\\System32"
@@ -348,8 +364,83 @@ def _build_canary_env(tmp_dir: Path, py_exe: str | None = None) -> dict[str, str
     return env
 
 
+def _build_linux_bwrap_cmd(
+    bwrap_bin: str,
+    py_exe: str,
+    tmp_dir: Path,
+    *,
+    python_args: Sequence[str] = ("-I", "-S", "-"),
+) -> list[str]:
+    """Build a Linux `bwrap --unshare-all` command with read-only runtime mounts and zero network."""
+    cmd: list[str] = [
+        bwrap_bin,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]
+    ro_candidates: list[Path] = [
+        Path("/usr"),
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/etc/alternatives"),
+        Path("/etc/ld.so.cache"),
+        Path("/etc/ld.so.conf"),
+        Path("/etc/ld.so.conf.d"),
+    ]
+    py_resolved = Path(py_exe).resolve()
+    for extra in (py_resolved.parent.parent, Path(sys.base_prefix).resolve()):
+        if extra.is_dir() and str(extra) not in ("/", "/usr", "/tmp"):
+            ro_candidates.append(extra)
+    seen_ro: set[str] = set()
+    for p in ro_candidates:
+        ps = str(p)
+        if ps in seen_ro or not p.exists():
+            continue
+        seen_ro.add(ps)
+        cmd.extend(["--ro-bind", ps, ps])
+    cmd.extend(["--bind", str(tmp_dir), "/work", "--chdir", "/work", "--", str(py_resolved), *python_args])
+    return cmd
+
+
+def _probe_linux_bwrap(py_exe: str | None = None) -> str | None:
+    """Return usable `bwrap` binary path on Linux if `--unshare-all` succeeds, else `None`."""
+    if not sys.platform.startswith("linux"):
+        return None
+    resolved_py = py_exe or _canary_python_executable()
+    if resolved_py in _BWRAP_PROBE_CACHE:
+        return _BWRAP_PROBE_CACHE[resolved_py]
+    bwrap_bin = shutil.which("bwrap")
+    if not bwrap_bin:
+        _BWRAP_PROBE_CACHE[resolved_py] = None
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="spacelang_bwrap_probe_") as td:
+            cmd = _build_linux_bwrap_cmd(bwrap_bin, resolved_py, Path(td), python_args=("-I", "-S", "-c", ""))
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+                env=_build_canary_env(Path(td), resolved_py, bwrap=True),
+            )
+            usable = bwrap_bin if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        usable = None
+    _BWRAP_PROBE_CACHE[resolved_py] = usable
+    return usable
+
+
 def detect_canary_isolation() -> str | None:
-    """Return active OS-level isolation mode (`posix_rlimits` or `windows_job_object`), or `None`."""
+    """Return active OS-level isolation mode (`linux_bwrap`, `posix_rlimits`, or `windows_job_object`), or `None`."""
     if os.name == "nt":
         try:
             import ctypes
@@ -366,6 +457,8 @@ def detect_canary_isolation() -> str | None:
             return "windows_job_object"
         except Exception:  # noqa: BLE001
             return None
+    if sys.platform.startswith("linux") and _probe_linux_bwrap() is not None:
+        return "linux_bwrap"
     try:
         import resource  # noqa: F401
 
@@ -399,6 +492,8 @@ def _make_posix_canary_preexec(
         _clamp_set(resource.RLIMIT_NOFILE, _CANARY_MAX_OPEN_FILES)
         if hasattr(resource, "RLIMIT_CORE"):
             _clamp_set(resource.RLIMIT_CORE, 0)
+        if hasattr(resource, "RLIMIT_NPROC"):
+            _clamp_set(resource.RLIMIT_NPROC, 0)
         if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
             _clamp_set(resource.RLIMIT_AS, max_memory_bytes)
         elif hasattr(resource, "RLIMIT_DATA"):
@@ -410,9 +505,10 @@ def _make_posix_canary_preexec(
 def _attach_windows_canary_job(
     proc_handle: int,
     *,
+    timeout: float = 4.0,
     max_memory_bytes: int = _CANARY_MAX_MEMORY_BYTES,
 ) -> int | None:
-    """Attach a Windows Job Object enforcing memory, active-process (=1), and kill-on-close limits."""
+    """Attach a Windows Job Object enforcing CPU time, memory, active-process (=1), and kill-on-close limits."""
     import ctypes
     import ctypes.wintypes as wt
 
@@ -464,9 +560,12 @@ def _attach_windows_canary_job(
         return None
     try:
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | PROCESS_MEMORY | ACTIVE_PROCESS | DIE_ON_UNHANDLED_EXCEPTION
-        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x0100 | 0x0008 | 0x0400
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000) | PROCESS_MEMORY (0x0100) |
+        # ACTIVE_PROCESS (0x0008) | DIE_ON_UNHANDLED_EXCEPTION (0x0400) | PROCESS_TIME (0x0002)
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x0100 | 0x0008 | 0x0400 | 0x0002
         info.BasicLimitInformation.ActiveProcessLimit = 1
+        cpu_secs = max(1, int(math.ceil(max(0.5, float(timeout)))) + 1)
+        info.BasicLimitInformation.PerProcessUserTimeLimit = cpu_secs * 10_000_000
         info.ProcessMemoryLimit = int(max_memory_bytes)
         if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
             k32.CloseHandle(job)
@@ -498,6 +597,55 @@ def _close_windows_handle(handle: int | None) -> None:
         pass
 
 
+def _build_canary_wrapper_script(
+    code: str,
+    test_harness: str,
+    nonce: str,
+    *,
+    apply_posix_rlimits: bool = False,
+    timeout: float = 4.0,
+    max_memory_bytes: int = _CANARY_MAX_MEMORY_BYTES,
+) -> str:
+    """Wrap candidate + harness execution and emit an unforgeable nonce only after harness passes."""
+    cpu_limit = max(1, int(math.ceil(max(0.5, float(timeout)))) + 1)
+    rlimit_block = ""
+    if apply_posix_rlimits:
+        rlimit_block = (
+            "    import resource as _r\n"
+            "    def _cset(_id, _soft):\n"
+            "        try:\n"
+            "            _cs, _ch = _r.getrlimit(_id)\n"
+            "            _t = min(_soft, _ch) if _ch != _r.RLIM_INFINITY else _soft\n"
+            "            _r.setrlimit(_id, (_t, _t))\n"
+            "        except (OSError, ValueError):\n"
+            "            pass\n"
+            f"    _cset(_r.RLIMIT_CPU, {cpu_limit})\n"
+            f"    _cset(_r.RLIMIT_FSIZE, {_CANARY_MAX_FILE_BYTES})\n"
+            f"    _cset(_r.RLIMIT_NOFILE, {_CANARY_MAX_OPEN_FILES})\n"
+            "    if hasattr(_r, 'RLIMIT_CORE'):\n"
+            "        _cset(_r.RLIMIT_CORE, 0)\n"
+            "    if hasattr(_r, 'RLIMIT_NPROC'):\n"
+            "        _cset(_r.RLIMIT_NPROC, 0)\n"
+            "    if hasattr(_r, 'RLIMIT_AS'):\n"
+            f"        _cset(_r.RLIMIT_AS, {int(max_memory_bytes)})\n"
+            "    del _r, _cset\n"
+        )
+    sentinel = f"{_CANARY_SENTINEL_PREFIX}{nonce}"
+    return (
+        "def __sp_canary_entry():\n"
+        "    import sys as _s\n"
+        "    _out = _s.__stdout__\n"
+        "    del _s\n"
+        f"{rlimit_block}"
+        "    _ns = {'__name__': '__main__'}\n"
+        f"    exec(compile({code!r}, '<candidate>', 'exec'), _ns)\n"
+        f"    exec(compile({test_harness!r}, '<harness>', 'exec'), _ns)\n"
+        f"    _out.write('\\n' + {sentinel!r} + '\\n')\n"
+        "    _out.flush()\n"
+        "__sp_canary_entry()\n"
+    )
+
+
 def verify_cpython_canary(
     candidate_py: str,
     test_harness: str,
@@ -507,7 +655,6 @@ def verify_cpython_canary(
 ) -> VerifyResult:
     """Verify a general-Python anti-regression canary task in a scrubbed, isolated CPython subprocess."""
     code = extract_code_block(candidate_py, prefer_langs=("python", "py", ""))
-    script = f"{code.rstrip()}\n\n{test_harness.lstrip()}\n"
     opt_in = (
         bool(allow_unsandboxed)
         if allow_unsandboxed is not None
@@ -527,10 +674,20 @@ def verify_cpython_canary(
             reward=0.0,
         )
 
+    nonce = secrets.token_hex(16)
+    expected_marker = f"{_CANARY_SENTINEL_PREFIX}{nonce}"
+    wrapper_script = _build_canary_wrapper_script(
+        code,
+        test_harness,
+        nonce,
+        apply_posix_rlimits=(isolation == "linux_bwrap"),
+        timeout=timeout,
+    )
+
     py_exe = _canary_python_executable()
     with tempfile.TemporaryDirectory(prefix="spacelang_canary_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        env = _build_canary_env(tmp_dir, py_exe)
+        env = _build_canary_env(tmp_dir, py_exe, bwrap=(isolation == "linux_bwrap"))
 
         if isolation == "windows_job_object":
             proc = subprocess.Popen(
@@ -547,7 +704,10 @@ def verify_cpython_canary(
             job_handle: int | None = None
             try:
                 # Attach Job Object BEFORE streaming a single byte of untrusted code to stdin.
-                job_handle = _attach_windows_canary_job(int(proc._handle))  # noqa: SLF001
+                job_handle = _attach_windows_canary_job(
+                    int(proc._handle),  # noqa: SLF001
+                    timeout=timeout,
+                )
                 if job_handle is None and not opt_in:
                     try:
                         proc.kill()
@@ -563,7 +723,7 @@ def verify_cpython_canary(
                         reward=0.0,
                     )
                 try:
-                    stdout, stderr = proc.communicate(input=script, timeout=timeout)
+                    stdout, stderr = proc.communicate(input=wrapper_script, timeout=timeout)
                 except subprocess.TimeoutExpired:
                     try:
                         proc.kill()
@@ -583,7 +743,7 @@ def verify_cpython_canary(
                 _close_windows_handle(job_handle)
         else:
             run_kwargs: dict[str, Any] = {
-                "stdin": subprocess.DEVNULL,
+                "input": wrapper_script,
                 "capture_output": True,
                 "text": True,
                 "encoding": "utf-8",
@@ -593,13 +753,24 @@ def verify_cpython_canary(
                 "timeout": timeout,
                 "check": False,
             }
-            if isolation == "posix_rlimits":
-                run_kwargs["preexec_fn"] = _make_posix_canary_preexec(timeout)
+            if isolation == "linux_bwrap":
+                bwrap_bin = _probe_linux_bwrap(py_exe)
+                if not bwrap_bin:
+                    return VerifyResult(
+                        ok=False,
+                        kind="canary",
+                        engine="cpython",
+                        error="sandbox_unavailable",
+                        detail="bwrap binary became unavailable before executing canary code.",
+                        reward=0.0,
+                    )
+                cmd = _build_linux_bwrap_cmd(bwrap_bin, py_exe, tmp_dir)
+            else:
+                cmd = [py_exe, "-I", "-S", "-"]
+                if isolation == "posix_rlimits":
+                    run_kwargs["preexec_fn"] = _make_posix_canary_preexec(timeout)
             try:
-                proc_res = subprocess.run(
-                    [py_exe, "-I", "-S", "-c", script],
-                    **run_kwargs,
-                )
+                proc_res = subprocess.run(cmd, **run_kwargs)
             except subprocess.TimeoutExpired:
                 return VerifyResult(
                     ok=False,
@@ -613,16 +784,29 @@ def verify_cpython_canary(
             stdout = proc_res.stdout
             stderr = proc_res.stderr
 
-    if returncode == 0:
+    marker_found = expected_marker in (stdout or "")
+    cleaned_stdout = (stdout or "").replace(f"\n{expected_marker}\n", "\n").replace(expected_marker, "")
+
+    if returncode == 0 and marker_found:
         return VerifyResult(
             ok=True,
             kind="canary",
             engine="cpython",
-            stdout=stdout,
+            stdout=cleaned_stdout,
             verification="passed",
             reward=1.0,
         )
-    detail = (stderr or stdout or "").strip().splitlines()
+    if returncode == 0 and not marker_found:
+        return VerifyResult(
+            ok=False,
+            kind="canary",
+            engine="cpython",
+            error="premature_exit",
+            detail="canary exited with code 0 before completing test harness",
+            stdout=cleaned_stdout,
+            reward=0.0,
+        )
+    detail = (stderr or cleaned_stdout or "").strip().splitlines()
     last_line = detail[-1] if detail else f"exit code {returncode}"
     return VerifyResult(
         ok=False,
@@ -630,7 +814,7 @@ def verify_cpython_canary(
         engine="cpython",
         error="test_failed",
         detail=last_line,
-        stdout=stdout,
+        stdout=cleaned_stdout,
         reward=0.0,
     )
 

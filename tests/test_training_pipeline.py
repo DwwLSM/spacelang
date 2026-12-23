@@ -3916,3 +3916,181 @@ def test_wave2_leak_free_grouped_splits_pretokenize_and_dedup_safety(
             idx.close()
 
 
+def test_wave4_canary_nonce_isolation_promotion_gate_baseline_health_and_sft_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """[SEC2-01, SEC2-02, ML2-01..04] Canary nonce + OS isolation, --eval-limit gate, baseline health, SFT SIGTERM/cleanup."""
+    import inspect
+    import os
+    import signal
+    import threading
+
+    # 1. [SEC2-02] Candidate calling os._exit(0) or sys.exit(0) MUST NOT pass canary verification.
+    os_exit_res = verifier.verify_cpython_canary(
+        "import os\nos._exit(0)\n",
+        "assert False, 'harness must not be bypassed'\n",
+    )
+    assert os_exit_res.ok is False and os_exit_res.error == "premature_exit" and os_exit_res.reward == 0.0
+
+    sys_exit_res = verifier.verify_cpython_canary(
+        "import sys\nsys.exit(0)\n",
+        "assert False, 'harness must not be bypassed'\n",
+    )
+    assert sys_exit_res.ok is False and sys_exit_res.error == "premature_exit" and sys_exit_res.reward == 0.0
+
+    # Candidate shadowing print / sys.stdout still passes when test harness succeeds.
+    shadow_res = verifier.verify_cpython_canary(
+        "import io, sys\nprint = lambda *a, **k: None\nsys.stdout = io.StringIO()\ndef f(x): return x + 1\n",
+        "assert f(41) == 42\n",
+    )
+    assert shadow_res.ok is True and shadow_res.reward == 1.0
+    assert verifier._CANARY_SENTINEL_PREFIX not in (shadow_res.stdout or "")
+
+    # 2. [SEC2-01] Verify Linux bwrap command construction, RLIMIT_NPROC in POSIX preexec/wrapper,
+    #    and Windows Job Object PerProcessUserTimeLimit (0x0002).
+    bwrap_cmd = verifier._build_linux_bwrap_cmd("/usr/bin/bwrap", "/usr/bin/python3", tmp_path)
+    assert "--unshare-all" in bwrap_cmd
+    assert "--die-with-parent" in bwrap_cmd
+    assert "--share-net" not in bwrap_cmd
+    assert "--tmpfs" in bwrap_cmd and "/tmp" in bwrap_cmd
+    assert "--chdir" in bwrap_cmd and "/work" in bwrap_cmd
+
+    preexec_src = inspect.getsource(verifier._make_posix_canary_preexec)
+    assert "RLIMIT_NPROC" in preexec_src
+    bwrap_wrapper = verifier._build_canary_wrapper_script("x = 1", "assert x == 1", "abc", apply_posix_rlimits=True)
+    assert "RLIMIT_NPROC" in bwrap_wrapper
+
+    win_job_src = inspect.getsource(verifier._attach_windows_canary_job)
+    assert "0x0002" in win_job_src and "PerProcessUserTimeLimit" in win_job_src
+
+    # 3. [ML2-01] export_gguf rejects combining --eval-limit > 0 with baseline update or promotion.
+    ok_lim, reason_lim = export_gguf.evaluate_export_promotion_gate(
+        stage2_verdict="BLESSED",
+        stage2_ran=True,
+        prior_baseline_exists=False,
+        require_blessed=False,
+        promotion_requested=True,
+        eval_limit=5,
+    )
+    assert ok_lim is False and "--eval-limit=5" in reason_lim
+
+    for promo_args in (
+        ["--eval-limit", "5", "--update-baseline", "--baseline", str(tmp_path / "b.json")],
+        ["--eval-limit", "5", "--push-hf", "dawenwenL/test-repo"],
+        ["--eval-limit", "5", "--drive-release-dir", str(tmp_path / "drive")],
+    ):
+        rc_lim = export_gguf.main([*promo_args, "--dry-run"])
+        assert rc_lim == 2
+        err_out = capsys.readouterr().err
+        assert "blocked_partial_eval_promotion" in err_out
+
+    # 4. [ML2-02] eval_gate --capture-baseline validates health and canary-slice presence before writing.
+    ok_missing_can, reasons_missing_can = eval_gate.validate_baseline_capture(
+        {
+            "total_cases": 10,
+            "spacelang_overall": 0.5,
+            "think_leak_rate": 0.0,
+            "slices": {
+                "mirror_sync": {"passed": 2, "total": 4, "pass_rate": 0.5},
+                "spacelang_codegen": {"passed": 2, "total": 3, "pass_rate": 0.67},
+                "error_repair": {"passed": 1, "total": 3, "pass_rate": 0.33},
+                # canary slices intentionally omitted
+            },
+        }
+    )
+    assert ok_missing_can is False
+    assert any("canary slices missing" in r for r in reasons_missing_can)
+
+    ok_degen, reasons_degen = eval_gate.validate_baseline_capture(
+        {
+            "total_cases": 5,
+            "spacelang_overall": 0.0,
+            "think_leak_rate": 0.0,
+            "slices": {
+                sl: {"passed": 0, "total": 1, "pass_rate": 0.0} for sl in eval_gate.ALL_SLICES
+            },
+        }
+    )
+    assert ok_degen is False and any("degenerate baseline" in r for r in reasons_degen)
+
+    # CLI --capture-baseline with think_leak mock must return 2 and NOT write baseline file!
+    bad_base_path = tmp_path / "unhealthy_baseline.json"
+    rc_bad_base = eval_gate.main(
+        [
+            "--backend",
+            "mock",
+            "--mock-mode",
+            "think_leak",
+            "--capture-baseline",
+            "--baseline",
+            str(bad_base_path),
+            "--limit",
+            "5",
+            "--workers",
+            "1",
+        ]
+    )
+    assert rc_bad_base == 2
+    assert not bad_base_path.exists()
+    _ = capsys.readouterr()
+
+    # 5. [ML2-03] Repeated SIGTERM during final drain (flushing_event set) records signal without raising.
+    preempted: list[int] = []
+    flushing = threading.Event()
+    handler = train_sft.make_preemption_signal_handler(preempted, flushing_event=flushing)
+    sigterm = getattr(signal, "SIGTERM", 15)
+    with pytest.raises(KeyboardInterrupt):
+        handler(sigterm, None)
+    assert preempted == [int(sigterm)]
+
+    flushing.set()
+    # Second SIGTERM while flushing must NOT raise KeyboardInterrupt.
+    handler(sigterm, None)
+    assert preempted == [int(sigterm), int(sigterm)]
+
+    # 6. [ML2-04] cleanup_stale_sync_artifacts deletes orphaned .tmp.*/redundant .bak.*, restores orphaned
+    #    valid .bak.* when dst is missing, and leaves active-PID / normal files untouched.
+    sync_dir = tmp_path / "sync_cleanup"
+    sync_dir.mkdir()
+    dead_pid = 999_999_123
+    cur_pid = os.getpid()
+
+    # Orphaned .tmp dir from dead PID -> removed.
+    stale_tmp = sync_dir / f".checkpoint-100.tmp.{dead_pid}.42"
+    stale_tmp.mkdir()
+    (stale_tmp / "partial.bin").write_bytes(b"123")
+
+    # Active-PID .tmp dir -> MUST be preserved.
+    active_tmp = sync_dir / f".checkpoint-200.tmp.{cur_pid}.99"
+    active_tmp.mkdir()
+    (active_tmp / "live.bin").write_bytes(b"456")
+
+    # Orphaned valid .bak checkpoint with missing dst -> RESTORED to checkpoint-300!
+    orphan_bak = sync_dir / f".checkpoint-300.bak.{dead_pid}.77"
+    orphan_bak.mkdir()
+    (orphan_bak / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
+    (orphan_bak / "trainer_state.json").write_text('{"global_step": 300}', encoding="utf-8")
+
+    # Redundant .bak when dst already exists -> removed.
+    live_dst = sync_dir / "checkpoint-400"
+    live_dst.mkdir()
+    (live_dst / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
+    redundant_bak = sync_dir / f".checkpoint-400.bak.{dead_pid}.88"
+    redundant_bak.mkdir()
+    (redundant_bak / "old.txt").write_text("old", encoding="utf-8")
+
+    # Normal dotfile -> untouched.
+    other_dot = sync_dir / ".keep"
+    other_dot.write_text("ok", encoding="utf-8")
+
+    stats = train_sft.cleanup_stale_sync_artifacts(sync_dir)
+    assert stats == {"removed": 2, "restored": 1}
+    assert not stale_tmp.exists()
+    assert active_tmp.is_dir()
+    assert not orphan_bak.exists() and (sync_dir / "checkpoint-300" / "adapter_config.json").is_file()
+    assert not redundant_bak.exists() and live_dst.is_dir()
+    assert other_dot.is_file()
+
+

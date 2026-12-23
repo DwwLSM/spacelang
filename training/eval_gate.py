@@ -268,6 +268,60 @@ def _generate_hf_or_unsloth(
     return completions
 
 
+def validate_baseline_capture(
+    metrics: Mapping[str, Any],
+    *,
+    max_think_leak: float = 0.01,
+) -> tuple[bool, list[str]]:
+    """Verify basic health and slice/canary completeness before recording a baseline."""
+    reasons: list[str] = []
+    total_cases = int(metrics.get("total_cases") or 0)
+    if total_cases <= 0:
+        reasons.append("baseline capture evaluated 0 cases")
+
+    think_rate = float(metrics.get("think_leak_rate", 0.0))
+    if think_rate > max_think_leak:
+        reasons.append(
+            f"think_leak_rate {think_rate:.4f} exceeds max_think_leak {max_think_leak:.4f}"
+        )
+
+    cand_slices = metrics.get("slices", {})
+    missing_sl = [
+        sl
+        for sl in SPACELANG_SLICE_WEIGHTS
+        if sl not in cand_slices or int((cand_slices.get(sl) or {}).get("total") or 0) <= 0
+    ]
+    if missing_sl:
+        reasons.append(
+            "required SpaceLang slices missing from baseline capture: "
+            + ", ".join(repr(sl) for sl in missing_sl)
+        )
+
+    missing_canaries = [
+        sl
+        for sl in CANARY_SLICES
+        if sl not in cand_slices or int((cand_slices.get(sl) or {}).get("total") or 0) <= 0
+    ]
+    if missing_canaries:
+        reasons.append(
+            "required canary slices missing from baseline capture: "
+            + ", ".join(repr(sl) for sl in missing_canaries)
+        )
+
+    overall = float(metrics.get("spacelang_overall", 0.0))
+    canary_rates = [
+        float((cand_slices.get(sl) or {}).get("pass_rate", 0.0))
+        for sl in CANARY_SLICES
+        if sl in cand_slices
+    ]
+    if total_cases > 0 and overall <= 0.0 and (not canary_rates or all(r <= 0.0 for r in canary_rates)):
+        reasons.append("degenerate baseline: 0.0% pass rate across SpaceLang overall and all canary slices")
+
+    if reasons:
+        return False, reasons
+    return True, ["baseline captured"]
+
+
 def evaluate_blessing(
     metrics: Mapping[str, Any],
     baseline: Mapping[str, Any] | None,
@@ -542,8 +596,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         baseline_data = json.loads(args.baseline.read_text(encoding="utf-8"))
 
     if args.capture_baseline:
-        verdict = "BASELINE"
-        reasons = ["baseline captured"]
+        base_ok, base_reasons = validate_baseline_capture(
+            metrics,
+            max_think_leak=args.max_think_leak,
+        )
+        verdict = "BASELINE" if base_ok else "REJECTED"
+        reasons = base_reasons
     else:
         verdict, reasons = evaluate_blessing(
             metrics,
@@ -571,7 +629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.out is not None:
         write_json_atomic(args.out, report)
-    if args.capture_baseline and args.baseline is not None:
+    if args.capture_baseline and verdict == "BASELINE" and args.baseline is not None:
         write_json_atomic(args.baseline, report)
     elif args.update_baseline and verdict == "BLESSED" and args.baseline is not None:
         write_json_atomic(args.baseline, report)

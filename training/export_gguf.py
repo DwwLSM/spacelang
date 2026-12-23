@@ -113,8 +113,15 @@ def evaluate_export_promotion_gate(
     prior_baseline_exists: bool,
     require_blessed: bool,
     promotion_requested: bool,
+    eval_limit: int = 0,
 ) -> tuple[bool, str]:
     """Fail-closed Stage 2 gate governing baseline overwrites and Drive/HF promotion."""
+    if int(eval_limit or 0) > 0 and promotion_requested:
+        return (
+            False,
+            f"Refusing baseline overwrite or artifact promotion with partial --eval-limit={int(eval_limit)} "
+            "(full golden evaluation is required for promotion)",
+        )
     norm = str(stage2_verdict or "").strip().upper()
     if not stage2_ran:
         if require_blessed:
@@ -411,9 +418,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Validate gates & OPT_SP llama-server parity on CPU")
     args = parser.parse_args(argv)
 
-    # 1. Stage 1 BF16 Blessing Gate check.
+    # 1. Stage 1 BF16 Blessing Gate & partial-eval promotion check.
     prior_baseline_exists = args.baseline is not None and args.baseline.is_file()
     promotion_requested = bool(args.update_baseline or args.drive_release_dir is not None or args.push_hf)
+    if args.eval_limit > 0 and promotion_requested:
+        print(
+            json.dumps(
+                {
+                    "status": "blocked_partial_eval_promotion",
+                    "eval_limit": int(args.eval_limit),
+                    "reason": (
+                        "Refusing to combine --eval-limit > 0 with baseline update or artifact promotion "
+                        "(--update-baseline, --drive-release-dir, --push-hf)."
+                    ),
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
     stage1_ok, stage1_msg, stage1_report = check_stage1_blessed(args.eval_report)
     stage1_verdict_norm = str((stage1_report or {}).get("verdict") or "").strip().upper()
     if args.require_blessed and not stage1_ok:
@@ -595,6 +618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         prior_baseline_exists=prior_baseline_exists,
         require_blessed=bool(args.require_blessed),
         promotion_requested=promotion_requested,
+        eval_limit=int(args.eval_limit),
     )
     if not args.skip_gguf_eval and stage2_rc != 0:
         gate_ok = False
