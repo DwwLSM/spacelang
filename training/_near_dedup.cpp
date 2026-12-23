@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -117,11 +118,13 @@ public:
         shingles_.reserve(2048);
     }
 
-    uint64_t size() const noexcept {
+    uint64_t size() const {
+        std::lock_guard<std::mutex> lock(mu_);
         return static_cast<uint64_t>(doc_offsets_.size() - 1);
     }
 
     bool is_duplicate(const uint8_t* data, size_t len) {
+        std::lock_guard<std::mutex> lock(mu_);
         if (!build_shingles(data, len)) {
             return false;
         }
@@ -130,6 +133,7 @@ public:
     }
 
     bool add(const uint8_t* data, size_t len) {
+        std::lock_guard<std::mutex> lock(mu_);
         if (!build_shingles(data, len)) {
             return false;
         }
@@ -138,8 +142,12 @@ public:
             return false;
         }
 
-        // Guard against 32-bit doc_id / shingle offset overflow on extreme inputs.
-        if (doc_offsets_.size() >= static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 1)) {
+        // Guard against 32-bit doc_id and BucketNode index overflow on extreme inputs.
+        constexpr size_t kMaxIndex = static_cast<size_t>(kNullNode) - 1u;
+        if (doc_offsets_.size() >= kMaxIndex) {
+            return false;
+        }
+        if (bucket_nodes_.size() > kMaxIndex - static_cast<size_t>(bands_)) {
             return false;
         }
         const uint32_t doc_id = static_cast<uint32_t>(doc_offsets_.size() - 1);
@@ -149,7 +157,7 @@ public:
 
         for (uint32_t b = 0; b < bands_; ++b) {
             BucketHead& bh = band_tables_[b][band_keys_[b]];
-            if (bh.count < max_bucket_size_) {
+            if (bh.count < max_bucket_size_ && bucket_nodes_.size() < static_cast<size_t>(kNullNode)) {
                 const uint32_t node_idx = static_cast<uint32_t>(bucket_nodes_.size());
                 bucket_nodes_.push_back(BucketNode{doc_id, bh.head});
                 bh.head = node_idx;
@@ -367,6 +375,9 @@ private:
     // Zero-alloc per-query candidate deduplication.
     std::vector<uint32_t> visited_epoch_;
     uint32_t epoch_ = 0u;
+
+    // Synchronizes shared scratch buffers and index mutations across concurrent callers.
+    mutable std::mutex mu_;
 };
 
 }  // namespace
@@ -383,7 +394,10 @@ ND_EXPORT void* nd_create(
     uint32_t max_bucket_size
 ) {
     try {
-        if (bands == 0 || num_hashes == 0 || (num_hashes % bands) != 0) {
+        if (!std::isfinite(threshold) || threshold <= 0.0 || threshold > 1.0) {
+            return nullptr;
+        }
+        if (ngram == 0 || bands == 0 || num_hashes == 0 || (num_hashes % bands) != 0) {
             return nullptr;
         }
         return new NearDedupEngine(threshold, ngram, num_hashes, bands, max_bucket_size);

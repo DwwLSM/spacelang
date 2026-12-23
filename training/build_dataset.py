@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -85,8 +86,12 @@ def _extract_texts_for_dedup(
         spasm_h = str(rec.get("spasm_hash") or "")
         return user_text, asst_text, ast_h, spasm_h
 
-    code_for_ast = extract_code_block(asst_text, prefer_langs=("python", "py", ""))
-    ast_h = str(rec.get("ast_hash") or (canonical_ast_hash(code_for_ast) if code_for_ast else ""))
+    task_type_raw = str(rec.get("task_type") or "").strip()
+    if task_type_raw in ("spasm_gen", "spasm_chat"):
+        ast_h = str(rec.get("ast_hash") or "")
+    else:
+        code_for_ast = extract_code_block(asst_text, prefer_langs=("python", "py", ""))
+        ast_h = str(rec.get("ast_hash") or (canonical_ast_hash(code_for_ast) if code_for_ast else ""))
     spasm_raw = str(rec.get("target_spasm") or "")
     if not spasm_raw:
         # Also catch fenced ```spasm blocks embedded in user prompts or assistant outputs.
@@ -352,13 +357,27 @@ def build_dataset(
                         continue
 
                 # Within-pool dedup: allow the same program across DIFFERENT tasks (e.g. diff vs repair),
-                # but deduplicate identical (task_type, ast_hash) and near-duplicate conversations.
+                # while deduplicating identical (task_type, code/text) even when `ast_h` is absent.
                 raw_task_type = str(rec.get("task_type") or "").strip()
                 task_type = raw_task_type or ("custom_qa" if force_qa_bucket else bucket)
-                pair_key = f"{task_type}:{ast_h}:{spasm_h}"
-                if ast_h and pair_key in seen_exact_pair:
-                    drops["duplicate_task_ast"] += 1
-                    continue
+                if ast_h:
+                    pair_key = f"{task_type}:ast:{ast_h}:{spasm_h}"
+                    if pair_key in seen_exact_pair:
+                        drops["duplicate_task_ast"] += 1
+                        continue
+                elif spasm_h:
+                    pair_key = f"{task_type}:spasm:{spasm_h}"
+                    if pair_key in seen_exact_pair:
+                        drops["duplicate_exact"] += 1
+                        continue
+                else:
+                    norm_u = " ".join(user_t.split())
+                    norm_a = " ".join(asst_t.split())
+                    text_h = hashlib.sha256(f"{norm_u}\n---\n{norm_a}".encode("utf-8")).hexdigest()[:24]
+                    pair_key = f"{task_type}:text:{text_h}"
+                    if pair_key in seen_exact_pair:
+                        drops["duplicate_exact"] += 1
+                        continue
                 conv_sig = f"{task_type}\n{user_t}\n{asst_t}"
                 if not train_near.add(conv_sig):
                     drops["near_duplicate_train"] += 1
@@ -366,15 +385,34 @@ def build_dataset(
                 seen_exact_pair.add(pair_key)
                 kept += 1
 
+                row_id = str(rec.get("id") or f"ds_{loaded}")
+                if is_qa:
+                    q_key = _normalize_qa_question_key(_extract_user_question_text(user_t))
+                    fallback_grp = (
+                        "qa:" + hashlib.sha256(q_key.encode("utf-8")).hexdigest()[:20]
+                        if q_key
+                        else f"id:{row_id}"
+                    )
+                else:
+                    norm_u_grp = " ".join(user_t.split())
+                    fallback_grp = (
+                        "text:" + hashlib.sha256(norm_u_grp.encode("utf-8")).hexdigest()[:20]
+                        if norm_u_grp
+                        else f"id:{row_id}"
+                    )
+
                 by_bucket[bucket].append(
                     {
-                        "id": str(rec.get("id") or f"ds_{loaded}"),
+                        "id": row_id,
                         "bucket": bucket,
                         "task_type": task_type,
                         "messages": [
                             {"role": str(m["role"]), "content": str(m["content"])}
                             for m in msgs
                         ],
+                        "_ast_h": ast_h,
+                        "_spasm_h": spasm_h,
+                        "_fallback_group": fallback_grp,
                     }
                 )
     finally:
@@ -473,18 +511,13 @@ def build_dataset(
             if not progressed:
                 break
 
-    train_rows: list[dict[str, Any]] = []
-    val_rows: list[dict[str, Any]] = []
-    total_selected = sum(len(v) for v in selected_by_bucket.values())
-    val_budget = min(max_val, max(1, int(round(total_selected * val_ratio)))) if total_selected >= 10 else 0
-
-    for b in BUCKET_ORDER:
-        rows = selected_by_bucket[b]
-        if not rows:
-            continue
-        b_val = min(len(rows) // 5, max(1, int(round(val_budget * (len(rows) / max(1, total_selected)))))) if val_budget > 0 and len(rows) >= 5 else 0
-        val_rows.extend(rows[:b_val])
-        train_rows.extend(rows[b_val:])
+    train_rows, val_rows, split_group_stats = _split_grouped_train_val(
+        selected_by_bucket,
+        val_ratio=val_ratio,
+        max_val=max_val,
+        rng=rng,
+    )
+    total_selected = len(train_rows) + len(val_rows)
 
     rng.shuffle(train_rows)
     rng.shuffle(val_rows)
@@ -528,11 +561,151 @@ def build_dataset(
         "actual_ratios": actual_ratios,
         "train_count": len(train_rows),
         "val_count": len(val_rows),
+        "train_group_count": split_group_stats["train_groups"],
+        "val_group_count": split_group_stats["val_groups"],
         "train_path": str(train_path),
         "val_path": str(val_path),
     }
     write_json_atomic(out_dir / "dataset_manifest.json", manifest)
     return manifest
+
+
+def _split_grouped_train_val(
+    selected_by_bucket: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    val_ratio: float,
+    max_val: int,
+    rng: random.Random,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """Assign entire underlying program groups atomically across all buckets to train or val.
+
+    Two records sharing a non-empty `_ast_h` or `_spasm_h` (even across different buckets
+    such as `mirror_sync`, `spacelang_codegen`, and `error_repair`) are merged via union-find
+    into one atomic group so the same program never leaks across `train.jsonl` and `val.jsonl`.
+    """
+    all_rows: list[dict[str, Any]] = []
+    bucket_totals: Counter[str] = Counter()
+    for b in BUCKET_ORDER:
+        for row in selected_by_bucket.get(b, ()):
+            all_rows.append(row)
+            bucket_totals[b] += 1
+
+    total_selected = len(all_rows)
+    if total_selected == 0:
+        return [], [], {"train_groups": 0, "val_groups": 0}
+
+    parent = list(range(total_selected))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    ast_owner: dict[str, int] = {}
+    spasm_owner: dict[str, int] = {}
+    fallback_owner: dict[str, int] = {}
+    for idx, row in enumerate(all_rows):
+        ast_h = str(row.get("_ast_h") or "")
+        spasm_h = str(row.get("_spasm_h") or "")
+        if ast_h:
+            prev = ast_owner.get(ast_h)
+            if prev is None:
+                ast_owner[ast_h] = idx
+            else:
+                _union(prev, idx)
+        if spasm_h:
+            prev = spasm_owner.get(spasm_h)
+            if prev is None:
+                spasm_owner[spasm_h] = idx
+            else:
+                _union(prev, idx)
+        if not ast_h and not spasm_h:
+            fb = str(row.get("_fallback_group") or f"idx:{idx}")
+            prev = fallback_owner.get(fb)
+            if prev is None:
+                fallback_owner[fb] = idx
+            else:
+                _union(prev, idx)
+
+    grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for idx, row in enumerate(all_rows):
+        grouped[_find(idx)].append(row)
+
+    groups = list(grouped.values())
+    rng.shuffle(groups)
+
+    val_budget = min(max_val, max(1, int(round(total_selected * val_ratio)))) if total_selected >= 10 else 0
+    bucket_soft_cap: dict[str, int] = {}
+    bucket_hard_cap: dict[str, int] = {}
+    for b in BUCKET_ORDER:
+        n_b = bucket_totals[b]
+        bucket_hard_cap[b] = max(0, n_b - 1)
+        if val_budget > 0 and n_b >= 4:
+            bucket_soft_cap[b] = min(
+                max(1, n_b // 4),
+                max(1, int(round(val_budget * (n_b / max(1, total_selected))))),
+            )
+        else:
+            bucket_soft_cap[b] = 0
+
+    val_group_indices: set[int] = set()
+    val_bucket_counts: Counter[str] = Counter()
+    val_total = 0
+
+    if val_budget > 0 and len(groups) >= 2:
+        # Pass 1: respect soft per-bucket caps to keep bucket ratios balanced in val.
+        for g_idx, g in enumerate(groups):
+            if val_total >= val_budget:
+                break
+            if val_total + len(g) > val_budget or len(val_group_indices) + 1 >= len(groups):
+                continue
+            g_counts = Counter(r["bucket"] for r in g)
+            if all(val_bucket_counts[b] + cnt <= bucket_soft_cap[b] for b, cnt in g_counts.items()):
+                val_group_indices.add(g_idx)
+                val_bucket_counts.update(g_counts)
+                val_total += len(g)
+
+        # Pass 2: fill remaining val budget while never emptying any bucket out of train.
+        if val_total < val_budget:
+            for g_idx, g in enumerate(groups):
+                if val_total >= val_budget:
+                    break
+                if g_idx in val_group_indices:
+                    continue
+                if val_total + len(g) > val_budget or len(val_group_indices) + 1 >= len(groups):
+                    continue
+                g_counts = Counter(r["bucket"] for r in g)
+                if all(val_bucket_counts[b] + cnt <= bucket_hard_cap[b] for b, cnt in g_counts.items()):
+                    val_group_indices.add(g_idx)
+                    val_bucket_counts.update(g_counts)
+                    val_total += len(g)
+
+        # Pass 3: if all multi-task groups exceeded val_budget individually, place one small group in val.
+        if val_total == 0:
+            smallest_idx = min(range(len(groups)), key=lambda i: len(groups[i]))
+            if len(groups[smallest_idx]) <= total_selected // 2:
+                val_group_indices.add(smallest_idx)
+
+    def _strip_internal(row: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in row.items() if not k.startswith("_")}
+
+    train_rows: list[dict[str, Any]] = []
+    val_rows: list[dict[str, Any]] = []
+    for g_idx, g in enumerate(groups):
+        target = val_rows if g_idx in val_group_indices else train_rows
+        for row in g:
+            target.append(_strip_internal(row))
+
+    return train_rows, val_rows, {
+        "train_groups": len(groups) - len(val_group_indices),
+        "val_groups": len(val_group_indices),
+    }
 
 
 def push_dataset_to_hf(out_dir: Path, repo_id: str, *, private: bool = True) -> None:
