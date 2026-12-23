@@ -559,3 +559,57 @@ def test_strip_spasm_annotations_native_python_parity(monkeypatch) -> None:
 
     monkeypatch.delenv("SPACELANG_DISABLE_NATIVE", raising=False)
     assert training_common._get_native_strip_spasm() is not None
+
+
+def test_wave4_symbol_validation_int64_name_fallback_and_huge_push_int_encoding() -> None:
+    """[CPP2-02..05] Disasm quote/backslash parity, >INT64_MAX .name fallback, and huge PUSH_INT EncodingError."""
+    from spacelang.errors import EncodingError
+
+    # 1. Single quote rejected, backslash permitted — exact parity between C++ and Python disasm.
+    prog_quote = Program(instrs=[Instr(OP.HALT)], names={"bad'name": 0})
+    pub_q = _outcome(disasm.disassemble, prog_quote)
+    pure_q = _outcome(disasm._disassemble_python, prog_quote)
+    assert pub_q[:2] == pure_q[:2] == ("error", "ValueError")
+    assert "unsafe" in pub_q[2] and "unsafe" in pure_q[2]
+    assert _outcome(native.disassemble_spasm, prog_quote)[:2] == ("error", "ValueError")
+    with pytest.raises(ValueError, match="unsafe"):
+        disasm.disassemble(prog_quote)
+
+    prog_backslash = Program(instrs=[Instr(OP.HALT)], names={"ok\\name": 0})
+    pure_bs = disasm._disassemble_python(prog_backslash)
+    assert disasm.disassemble(prog_backslash) == pure_bs
+    assert native.disassemble_spasm(prog_backslash) == pure_bs
+
+    # 2. .name IDs exceeding INT64_MAX (explicit or auto-assigned after INT64_MAX) fall back cleanly
+    #    to pure Python in assemble(), encode(include_names=True), and disassemble().
+    for src in (
+        ".name a=9223372036854775807\nLOAD_GLOBAL b\nHALT\n",
+        ".name a=9223372036854775808\nLOAD_GLOBAL a\nHALT\n",
+    ):
+        pure_prog = asm._assemble_python(src)
+        pub_prog = asm.assemble(src)
+        assert _program_signature(pub_prog) == _program_signature(pure_prog)
+        assert _outcome(encoder.encode, pub_prog, include_names=True) == _outcome(
+            encoder._encode_python, pure_prog, include_names=True
+        )
+        assert disasm.disassemble(pub_prog) == disasm._disassemble_python(pure_prog)
+
+    # Embedded name table containing a valid positive ID > INT64_MAX encodes identically to Python.
+    big_name_prog = Program(instrs=[Instr(OP.HALT)], names={"huge": (1 << 70)})
+    assert encoder.encode(big_name_prog, include_names=True) == encoder._encode_python(
+        big_name_prog, include_names=True
+    )
+    assert disasm.disassemble(big_name_prog) == disasm._disassemble_python(big_name_prog)
+
+    # Negative name IDs beyond INT64_MIN still raise EncodingError (not fallback).
+    bad_neg_names = Program(instrs=[Instr(OP.HALT)], names={"neg": -(1 << 80)})
+    with pytest.raises(EncodingError, match="invalid name table"):
+        encoder.encode(bad_neg_names, include_names=True)
+
+    # 3. Huge PUSH_INT exceeding CPython's 4300-digit int_max_str_digits raises EncodingError,
+    #    never ValueError from PyObject_Str.
+    huge_prog = Program(instrs=[Instr(OP.PUSH_INT, [10**5000]), Instr(OP.HALT)])
+    with pytest.raises(EncodingError, match="outside int64 range"):
+        encoder.encode(huge_prog)
+    with pytest.raises(EncodingError, match="outside int64 range"):
+        native.encode_sp(huge_prog)

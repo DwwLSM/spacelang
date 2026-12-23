@@ -3124,10 +3124,21 @@ inline Value call_builtin(
 // ------------------------------------------------------------------ spacelang.std Helpers
 
 template <typename T, typename CoerceFn>
-inline void std_append_iterable(std::vector<T>& dst, const Value& iterable, CoerceFn coerce) {
+inline void std_append_iterable(
+    std::vector<T>& dst,
+    const Value& iterable,
+    CoerceFn coerce,
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max()
+) {
+    if (dst.size() > max_seq_len) {
+        throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
+    }
     T* src_ptr = nullptr;
     std::size_t src_len = 0;
     if (std_slice<T>(iterable, src_ptr, src_len)) {
+        if (src_len > max_seq_len - dst.size()) {
+            throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
+        }
         if (src_len > 0) {
             const T* dst_begin = dst.data();
             const T* dst_end = dst_begin + dst.size();
@@ -3145,7 +3156,11 @@ inline void std_append_iterable(std::vector<T>& dst, const Value& iterable, Coer
     Value it = get_iter(iterable);
     Value item;
     std::vector<T> staged;
+    const std::size_t remaining = max_seq_len - dst.size();
     while (iter_next(it, item)) {
+        if (staged.size() >= remaining) {
+            throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
+        }
         staged.push_back(coerce(item));
     }
     dst.insert(dst.end(), staged.begin(), staged.end());
@@ -3163,7 +3178,11 @@ inline Value std_hints_call(const std::string& method, const std::vector<Value>&
     throw Error("unsupported spacelang.std.hints function '" + method + "'");
 }
 
-inline Value std_module_call(const std::string& method, const std::vector<Value>& args) {
+inline Value std_module_call(
+    const std::string& method,
+    const std::vector<Value>& args,
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max()
+) {
     if (method == "IntArray") {
         if (args.empty()) return make_int_array();
         if (args.size() > 2) throw Error(ErrorKind::TypeError, "IntArray() expects at most 2 arguments");
@@ -3174,12 +3193,15 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         if (args[0].tag == Tag::Int) {
             const std::int64_t n = args[0].num.i;
             if (n < 0) throw Error("ValueError: array length must be non-negative");
+            if (static_cast<std::uint64_t>(n) > static_cast<std::uint64_t>(max_seq_len)) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
+            }
             const std::int64_t fill = args.size() == 2 ? as_i64(args[1]) : 0;
             return Value::from_obj(Tag::IntArray, make_rc<IntArrayObj>(static_cast<std::size_t>(n), fill));
         }
         if (args.size() == 2) throw Error("fill value is only accepted with integer length");
         Value out = make_int_array();
-        std_append_iterable<std::int64_t>(as_int_array(out).data, args[0], [](const Value& x) { return as_i64(x); });
+        std_append_iterable<std::int64_t>(as_int_array(out).data, args[0], [](const Value& x) { return as_i64(x); }, max_seq_len);
         return out;
     }
     if (method == "FloatArray") {
@@ -3192,12 +3214,15 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         if (args[0].tag == Tag::Int) {
             const std::int64_t n = args[0].num.i;
             if (n < 0) throw Error("ValueError: array length must be non-negative");
+            if (static_cast<std::uint64_t>(n) > static_cast<std::uint64_t>(max_seq_len)) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
+            }
             const double fill = args.size() == 2 ? as_f64(args[1]) : 0.0;
             return Value::from_obj(Tag::FloatArray, make_rc<FloatArrayObj>(static_cast<std::size_t>(n), fill));
         }
         if (args.size() == 2) throw Error("fill value is only accepted with integer length");
         Value out = make_float_array();
-        std_append_iterable<double>(as_float_array(out).data, args[0], [](const Value& x) { return as_f64(x); });
+        std_append_iterable<double>(as_float_array(out).data, args[0], [](const Value& x) { return as_f64(x); }, max_seq_len);
         return out;
     }
     if (method == "ByteBuffer") {
@@ -3210,12 +3235,15 @@ inline Value std_module_call(const std::string& method, const std::vector<Value>
         if (args[0].tag == Tag::Int) {
             const std::int64_t n = args[0].num.i;
             if (n < 0) throw Error("ValueError: array length must be non-negative");
+            if (static_cast<std::uint64_t>(n) > static_cast<std::uint64_t>(max_seq_len)) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
+            }
             const std::uint8_t fill = args.size() == 2 ? as_u8(args[1]) : 0U;
             return Value::from_obj(Tag::ByteBuffer, make_rc<ByteBufferObj>(static_cast<std::size_t>(n), fill));
         }
         if (args.size() == 2) throw Error("fill value is only accepted with integer length");
         Value out = make_byte_buffer();
-        std_append_iterable<std::uint8_t>(as_byte_buffer(out).data, args[0], [](const Value& x) { return as_u8(x); });
+        std_append_iterable<std::uint8_t>(as_byte_buffer(out).data, args[0], [](const Value& x) { return as_u8(x); }, max_seq_len);
         return out;
     }
     if (method == "FastRng") {
@@ -3612,7 +3640,10 @@ inline Value math_module_call(const std::string& method, const std::vector<Value
 }
 
 inline Value std_callable_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
-    return std_module_call(as_str(cells[0]).text, args);
+    const std::size_t limit = cells.size() >= 2
+        ? static_cast<std::size_t>(as_i64(cells[1]))
+        : std::numeric_limits<std::size_t>::max();
+    return std_module_call(as_str(cells[0]).text, args, limit);
 }
 
 inline Value std_hints_trampoline(const std::vector<Value>& args, const std::vector<Value>& cells) {
@@ -3641,6 +3672,15 @@ inline Value make_variadic_builtin(TrampolineFn fn, std::string name) {
     return Value::from_obj(Tag::Func, std::move(obj));
 }
 
+inline Value make_variadic_builtin_bounded(TrampolineFn fn, std::string name, std::size_t max_seq_len) {
+    auto obj = make_rc<FuncObj>();
+    obj->fn = fn;
+    obj->variadic_builtin = true;
+    obj->cells.push_back(make_str(std::move(name)));
+    obj->cells.push_back(Value::from_int(static_cast<std::int64_t>(max_seq_len)));
+    return Value::from_obj(Tag::Func, std::move(obj));
+}
+
 // ------------------------------------------------------------------ Methods
 
 inline Value call_method(
@@ -3661,7 +3701,7 @@ inline Value call_method(
             if (method == "exit") return call_builtin(30, args);
         }
         if (m == "spacelang.std") {
-            return std_module_call(method, args);
+            return std_module_call(method, args, max_seq_len);
         }
         if (m == "spacelang.std.hints") {
             return std_hints_call(method, args);
@@ -3701,6 +3741,9 @@ inline Value call_method(
             if (method == "append") {
                 if (args.size() != 1) throw Error("append() takes 1 argument");
                 check_unexported();
+                if (arr.data.size() >= max_seq_len) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
+                }
                 arr.data.push_back(coerce(args[0]));
                 return Value::nil();
             }
@@ -3708,7 +3751,7 @@ inline Value call_method(
                 if (args.size() != 1) throw Error("extend() takes 1 argument");
                 check_unexported();
                 using ElemT = typename std::decay_t<decltype(arr.data)>::value_type;
-                std_append_iterable<ElemT>(arr.data, args[0], coerce);
+                std_append_iterable<ElemT>(arr.data, args[0], coerce, max_seq_len);
                 return Value::nil();
             }
             if (method == "pop") {
@@ -3729,8 +3772,15 @@ inline Value call_method(
             if (method == "resize") {
                 if (args.empty() || args.size() > 2) throw Error("resize() takes 1 or 2 arguments");
                 check_unexported();
+                if (args[0].tag == Tag::BigInt) {
+                    if (as_bigint(args[0]).is_negative()) throw Error("ValueError: resize length must be non-negative");
+                    throw Error(ErrorKind::MemoryError, "resource_limit: typed array resize exceeds limit");
+                }
                 const std::int64_t n = as_i64(args[0]);
                 if (n < 0) throw Error("ValueError: resize length must be non-negative");
+                if (static_cast<std::uint64_t>(n) > static_cast<std::uint64_t>(max_seq_len)) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: typed array resize exceeds limit");
+                }
                 auto fv = args.size() == 2 ? coerce(args[1]) : zero_val;
                 arr.data.resize(static_cast<std::size_t>(n), fv);
                 return Value::nil();

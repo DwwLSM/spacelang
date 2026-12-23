@@ -104,6 +104,14 @@ struct CodecError : Error {
           err_msg(std::move(m)) {}
 };
 
+// Subclass of CodecError raised when a `.name` ID exceeds signed int64 range:
+// standalone C++/Wasm catches it cleanly as a ParseError with zero signed
+// overflow UB, while Python bindings fall back to arbitrary-precision `_assemble_python`.
+struct NameIdOverflowError : CodecError {
+    NameIdOverflowError(int line, int ip, std::string m)
+        : CodecError(CodecErrorKind::Parse, line, ip, std::move(m)) {}
+};
+
 enum class IrOp : std::uint8_t {
     NOP = 0,
     PUSH_INT = 1,
@@ -1134,7 +1142,7 @@ inline void validate_spasm_symbol(const std::string& symbol, const char* kind) {
     }
     for (std::uint32_t cp : cps) {
         if (cp < 0x20u || cp == 0x7Fu || is_python_unicode_space(cp)
-            || cp == '=' || cp == '"' || cp == '\\' || cp == ';' || cp == '#'
+            || cp == '=' || cp == '"' || cp == '\'' || cp == ';' || cp == '#'
             || (cp >= 0xD800u && cp <= 0xDFFFu)) {
             throw CodecError(
                 CodecErrorKind::Value,
@@ -1552,7 +1560,13 @@ inline IrProgram assemble_spasm(std::string_view src) {
             throw CodecError(CodecErrorKind::Parse, line_no, 0, "invalid integer literal: " + raw_id);
         }
         std::int64_t id = -1;
-        if (!id_bi.try_to_i64(id) || id < 0 || prog.names.contains(nm) || used_name_ids.contains(id)) {
+        if (id_bi.is_negative()) {
+            throw CodecError(CodecErrorKind::Parse, line_no, 0, "duplicate or negative .name entry");
+        }
+        if (!id_bi.try_to_i64(id)) {
+            throw NameIdOverflowError(line_no, 0, ".name id exceeds int64 range");
+        }
+        if (prog.names.contains(nm) || used_name_ids.contains(id)) {
             throw CodecError(CodecErrorKind::Parse, line_no, 0, "duplicate or negative .name entry");
         }
         prog.names[nm] = id;
@@ -1561,9 +1575,12 @@ inline IrProgram assemble_spasm(std::string_view src) {
         if (id > max_name_id) max_name_id = id;
     }
 
-    auto register_name = [&](const std::string& nm) -> std::int64_t {
+    auto register_name = [&](const std::string& nm, int line_no, int ip) -> std::int64_t {
         const auto it = prog.names.find(nm);
         if (it != prog.names.end()) return it->second;
+        if (max_name_id == std::numeric_limits<std::int64_t>::max()) {
+            throw NameIdOverflowError(line_no, ip, ".name id exceeds int64 range");
+        }
         const std::int64_t nid = ++max_name_id;
         prog.names[nm] = nid;
         prog.name_order.emplace_back(nm, nid);
@@ -1713,6 +1730,13 @@ inline IrProgram assemble_spasm(std::string_view src) {
                         ins.args.push_back(0);
                     } else {
                         if (!bi.try_to_i64(i64)) {
+                            if (kind == IrArgKind::NAME && !bi.is_negative()) {
+                                throw NameIdOverflowError(
+                                    ri.source_line,
+                                    static_cast<int>(ip),
+                                    ".name id exceeds int64 range"
+                                );
+                            }
                             throw CodecError(
                                 CodecErrorKind::Parse,
                                 ri.source_line,
@@ -1737,7 +1761,7 @@ inline IrProgram assemble_spasm(std::string_view src) {
                         ins.args.push_back(i64);
                     }
                 } else if (kind == IrArgKind::NAME) {
-                    ins.args.push_back(register_name(tok));
+                    ins.args.push_back(register_name(tok, ri.source_line, static_cast<int>(ip)));
                 } else {
                     const auto lit = prog.labels.find(tok);
                     if (lit == prog.labels.end()) {

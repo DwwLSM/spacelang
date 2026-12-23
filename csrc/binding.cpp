@@ -157,8 +157,7 @@ void load_names_for_encode(py::handle program, sp::IrProgram& out) {
         if (!as_unicode_utf8(key, name)) {
             throw_fallback("non-UTF-8 name table key");
         }
-        std::int64_t id = 0;
-        if (!as_any_i64(val, id) || id < 0) {
+        if (!PyLong_Check(val)) {
             throw sp::CodecError(
                 sp::CodecErrorKind::Encoding,
                 0,
@@ -166,6 +165,22 @@ void load_names_for_encode(py::handle program, sp::IrProgram& out) {
                 "invalid name table: name table entries must map strings to non-negative integers"
             );
         }
+        int overflow = 0;
+        const long long raw_id = PyLong_AsLongLongAndOverflow(val, &overflow);
+        if (overflow > 0) {
+            // Valid non-negative Python int > INT64_MAX: defer to Python JSON serializer for exact parity.
+            throw_fallback("name table id exceeds int64");
+        }
+        if (overflow < 0 || (raw_id == -1 && PyErr_Occurred()) || raw_id < 0) {
+            PyErr_Clear();
+            throw sp::CodecError(
+                sp::CodecErrorKind::Encoding,
+                0,
+                end_ip,
+                "invalid name table: name table entries must map strings to non-negative integers"
+            );
+        }
+        const std::int64_t id = static_cast<std::int64_t>(raw_id);
         if (out.names.contains(name) || !used_ids.insert(id).second) {
             throw sp::CodecError(
                 sp::CodecErrorKind::Encoding,
@@ -220,7 +235,8 @@ sp::IrProgram ir_from_py_program(
     py::handle program,
     bool need_names,
     bool need_labels,
-    bool strict_encode
+    bool strict_encode,
+    bool auto_compress = false
 ) {
     sp::IrProgram out;
     if (need_names) load_symbol_table(program, "names", out, true);
@@ -360,8 +376,27 @@ sp::IrProgram ir_from_py_program(
                 }
                 if (op == sp::IrOp::PUSH_INT && PyLong_CheckExact(arg_obj.ptr())
                     && !PyBool_Check(arg_obj.ptr())) {
+                    if (strict_encode && !auto_compress) {
+                        throw sp::CodecError(
+                            sp::CodecErrorKind::Encoding,
+                            line_i,
+                            ip,
+                            "PUSH_INT value is outside int64 range"
+                        );
+                    }
                     PyObject* dec_obj = PyObject_Str(arg_obj.ptr());
-                    if (dec_obj == nullptr) throw py::error_already_set();
+                    if (dec_obj == nullptr) {
+                        if (strict_encode && PyErr_ExceptionMatches(PyExc_ValueError)) {
+                            PyErr_Clear();
+                            throw sp::CodecError(
+                                sp::CodecErrorKind::Encoding,
+                                line_i,
+                                ip,
+                                "PUSH_INT value is outside int64 range"
+                            );
+                        }
+                        throw py::error_already_set();
+                    }
                     std::string dec;
                     const bool ok = as_unicode_utf8(py::handle(dec_obj), dec);
                     Py_DECREF(dec_obj);
@@ -371,6 +406,10 @@ sp::IrProgram ir_from_py_program(
                     ins.has_big_int = true;
                     ins.args.push_back(0);
                     continue;
+                }
+                if (PyLong_CheckExact(arg_obj.ptr()) && !PyBool_Check(arg_obj.ptr())) {
+                    // Valid Python int outside int64 range on a non-PUSH_INT opcode: defer to Python for exact diagnostics.
+                    throw_fallback("instruction argument exceeds int64");
                 }
                 if (strict_encode) {
                     throw sp::CodecError(
@@ -398,7 +437,7 @@ py::object py_decode_sp(const std::string& src) {
 }
 
 std::string py_encode_sp(py::handle program, bool include_names, bool auto_compress) {
-    sp::IrProgram ir = ir_from_py_program(program, false, false, true);
+    sp::IrProgram ir = ir_from_py_program(program, false, false, true, auto_compress);
     if (include_names) load_names_for_encode(program, ir);
     return sp::encode_sp(ir, include_names, auto_compress);
 }
@@ -429,6 +468,8 @@ PYBIND11_MODULE(_spacelang_cpp, module) {
         } catch (const NativeFallback& fb) {
             PyErr_SetString(native_fallback_exc.ptr(), fb.what());
         } catch (const sp::LegacyV0Signal& sig) {
+            PyErr_SetString(native_fallback_exc.ptr(), sig.what());
+        } catch (const sp::NameIdOverflowError& sig) {
             PyErr_SetString(native_fallback_exc.ptr(), sig.what());
         } catch (const sp::CodecError& err) {
             if (err.codec_kind == sp::CodecErrorKind::Value) {
