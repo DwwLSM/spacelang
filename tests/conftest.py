@@ -34,8 +34,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-_STANDALONE_HEADER_HASH: str | None = None
-_SPVM_PROBE_HEADER_HASH: str | None = None
+_CPP_HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"})
 
 
 class FastThreadingHTTPServer(ThreadingHTTPServer):
@@ -71,43 +70,53 @@ def _resolve_persistent_cache_root(tmp_path_factory: pytest.TempPathFactory) -> 
     return tmp_path_factory.mktemp("spacelang_aot_cache").resolve()
 
 
+def _relative_file_key(path: Path) -> str:
+    try:
+        return path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _cpp_headers_under(*roots: Path) -> tuple[Path, ...]:
+    """Discover C++ headers recursively under the given roots in stable POSIX order."""
+    paths: set[Path] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            if path.is_file() and path.suffix.lower() in _CPP_HEADER_SUFFIXES:
+                paths.add(path)
+    return tuple(sorted(paths, key=_relative_file_key))
+
+
 def _hash_files(paths: tuple[Path, ...]) -> str:
     h = hashlib.sha256()
     for p in paths:
         if p.is_file():
-            h.update(p.name.encode("utf-8"))
+            h.update(_relative_file_key(p).encode("utf-8"))
             h.update(b"\x00")
             h.update(p.read_bytes())
             h.update(b"\x00")
     return h.hexdigest()
 
 
+def _standalone_input_files() -> tuple[Path, ...]:
+    return _cpp_headers_under(REPO_ROOT / "native", REPO_ROOT / "csrc")
+
+
+def _spvm_probe_input_files() -> tuple[Path, ...]:
+    return (
+        REPO_ROOT / "tests" / "cpp" / "spvm_probe.cpp",
+        *_cpp_headers_under(REPO_ROOT / "csrc", REPO_ROOT / "native"),
+    )
+
+
 def _standalone_header_hash() -> str:
-    global _STANDALONE_HEADER_HASH
-    if _STANDALONE_HEADER_HASH is None:
-        _STANDALONE_HEADER_HASH = _hash_files(
-            (
-                REPO_ROOT / "native" / "aot_runtime_standalone.hpp",
-                REPO_ROOT / "csrc" / "sp_bigint.hpp",
-                REPO_ROOT / "csrc" / "std_kernels.hpp",
-            )
-        )
-    return _STANDALONE_HEADER_HASH
+    return _hash_files(_standalone_input_files())
 
 
 def _spvm_probe_header_hash() -> str:
-    global _SPVM_PROBE_HEADER_HASH
-    if _SPVM_PROBE_HEADER_HASH is None:
-        _SPVM_PROBE_HEADER_HASH = _hash_files(
-            (
-                REPO_ROOT / "tests" / "cpp" / "spvm_probe.cpp",
-                REPO_ROOT / "csrc" / "sp_standalone_vm.hpp",
-                REPO_ROOT / "csrc" / "sp_bigint.hpp",
-                REPO_ROOT / "csrc" / "std_kernels.hpp",
-                REPO_ROOT / "native" / "aot_runtime_standalone.hpp",
-            )
-        )
-    return _SPVM_PROBE_HEADER_HASH
+    return _hash_files(_spvm_probe_input_files())
 
 
 def cached_build_aot(

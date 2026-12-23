@@ -196,6 +196,42 @@ def _packaged_include_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "_include"
 
 
+_CPP_HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"})
+
+
+def _discover_runtime_header_files() -> list[tuple[str, Path]]:
+    """Return deterministic (display_path, path) pairs for local AOT runtime headers.
+
+    Repository checkouts hash every discovered header under ``csrc/`` and
+    ``native/`` so extracted or reorganized headers invalidate caches. Installed
+    wheels fall back to every header packaged in ``spacelang/_include/``.
+    """
+    repo_root = _repo_root()
+    csrc_dir = repo_root / "csrc"
+    native_dir = repo_root / "native"
+    pkg_inc = _packaged_include_dir()
+    if (csrc_dir / "aot_runtime_py.hpp").is_file() or (native_dir / "aot_runtime_standalone.hpp").is_file():
+        roots = [d for d in (csrc_dir, native_dir) if d.is_dir()]
+    elif pkg_inc.is_dir():
+        roots = [pkg_inc]
+    else:
+        roots = [d for d in (csrc_dir, native_dir) if d.is_dir()]
+    found: dict[str, Path] = {}
+    for root in roots:
+        for path in root.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in _CPP_HEADER_SUFFIXES:
+                continue
+            try:
+                key = path.relative_to(repo_root).as_posix()
+            except ValueError:
+                try:
+                    key = path.relative_to(pkg_inc).as_posix()
+                except ValueError:
+                    key = path.name
+            found[key] = path
+    return [(key, found[key]) for key in sorted(found)]
+
+
 def _resolve_runtime_include_dirs(target: str) -> list[Path]:
     """Resolve C++ runtime header directories (editable repo tree first, wheel `_include` fallback)."""
     root = _repo_root()
@@ -504,16 +540,11 @@ def _aot_toolchain_fingerprint(compiler_argv: list[str]) -> bytes:
             h.update(fname.encode("utf-8"))
             h.update(b"\x00")
             h.update(fpath.read_bytes())
-    csrc_dir = _repo_root() / "csrc"
-    pkg_inc = _packaged_include_dir()
-    for hname in ("aot_runtime_py.hpp", "sp_bigint.hpp", "std_kernels.hpp", "std_capi.hpp"):
-        hpath = csrc_dir / hname
-        if not hpath.is_file():
-            hpath = pkg_inc / hname
-        if hpath.is_file():
-            h.update(hname.encode("utf-8"))
-            h.update(b"\x00")
-            h.update(hpath.read_bytes())
+    for hname, hpath in _discover_runtime_header_files():
+        h.update(hname.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(hpath.read_bytes())
+        h.update(b"\x00")
     abi = getattr(sys, "abiflags", "")
     ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
     comp_ver = _compiler_version_string(compiler_argv)
