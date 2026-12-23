@@ -255,15 +255,30 @@ class OverlappedVerifyPipeline:
         self._jobs.append((task_keys, future))
         return len(texts)
 
+    def close(self, *, wait: bool = False, cancel_futures: bool = True) -> None:
+        """Idempotently shut down the background verification executor."""
+        if self._closed:
+            return
+        self._closed = True
+        if cancel_futures:
+            for _keys, fut in self._jobs:
+                fut.cancel()
+        self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def __enter__(self) -> OverlappedVerifyPipeline:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc, tb
+        self.close(wait=(exc_type is None), cancel_futures=(exc_type is not None))
+
     def collect(
         self,
         sorted_items: Sequence[Mapping[str, Any]],
         completed_by_key: Mapping[str, Mapping[str, Any]],
     ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], dict[str, list[Any]]]:
         """Assemble scored results in exact deterministic sorted_items order (sequential parity)."""
-        if not self._closed:
-            self._closed = True
-            self._executor.shutdown(wait=True)
+        self.close(wait=True, cancel_futures=False)
         by_key: dict[str, dict[str, list[Any]]] = {}
         for task_keys, future in self._jobs:
             scored = future.result()
@@ -811,10 +826,12 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
     )
     backend_selected = str(backend_info["selected"])
 
+    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+
     def _load_tokenizer_only() -> Any:
         from transformers import AutoTokenizer  # type: ignore[import-not-found]
 
-        tok = AutoTokenizer.from_pretrained(str(args.model), trust_remote_code=True)
+        tok = AutoTokenizer.from_pretrained(str(args.model), trust_remote_code=trust_remote_code)
         tok = unwrap_text_tokenizer(tok)
         tok.padding_side = "left"
         if tok.pad_token_id is None and tok.eos_token_id is not None:
@@ -853,7 +870,7 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
 
             vllm_kwargs: dict[str, Any] = {
                 "model": str(args.model),
-                "trust_remote_code": True,
+                "trust_remote_code": trust_remote_code,
                 "dtype": "bfloat16" if profile.bf16 else "float16",
                 "max_model_len": int(eff_seq),
                 "gpu_memory_utilization": 0.85,
@@ -937,180 +954,181 @@ def _run_rest_em(args: argparse.Namespace, profile: Any) -> int:
     pending_items = [it for it in sorted_items if it["task_key"] not in completed_by_key]
     resumed_count = len(sorted_items) - len(pending_items)
 
-    verify_pipeline = OverlappedVerifyPipeline(workers=args.workers)
-    resumed_items = [it for it in sorted_items if it["task_key"] in completed_by_key]
-    if resumed_items:
-        verify_pipeline.submit_batch(
-            resumed_items,
-            [completed_by_key[str(it["task_key"])]["completions"] for it in resumed_items],
-        )
-
-    print(
-        f"[rest_em] Round {args.round}: {len(sorted_items)}/{len(tasks)} prompts kept "
-        f"(filtered>{max_prompt_cap}={filter_stats['filtered_over_max_prompt_tokens']}, "
-        f"max_prompt_len={filter_stats['max_kept_prompt_len']}, k={eff_k}, "
-        f"resumed={resumed_count}, pending={len(pending_items)}, "
-        f"free_vram={f'{free_vram_gb:.1f}/{total_vram_gb:.1f} GB' if free_vram_gb is not None else 'n/a'})",
-        file=sys.stderr,
-        flush=True,
-    )
-
-    def _generate_subbatch_hf(sub_items: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
-        batch_texts = [str(it["prompt_text"]) for it in sub_items]
-        enc = None
-        out_ids = None
-        try:
-            enc = tokenizer(
-                batch_texts,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=max_prompt_cap,
+    with OverlappedVerifyPipeline(workers=args.workers) as verify_pipeline:
+        resumed_items = [it for it in sorted_items if it["task_key"] in completed_by_key]
+        if resumed_items:
+            verify_pipeline.submit_batch(
+                resumed_items,
+                [completed_by_key[str(it["task_key"])]["completions"] for it in resumed_items],
             )
-            enc = {k: v.to(model.device) for k, v in enc.items()}
-            prompt_len = int(enc["input_ids"].shape[1])
 
-            with torch.inference_mode():
-                out_ids = model.generate(
-                    **enc,
-                    max_new_tokens=args.max_new_tokens,
-                    do_sample=True,
-                    temperature=args.temperature,
-                    top_p=args.top_p,
-                    num_return_sequences=k_chunk,
-                    use_cache=True,
-                    pad_token_id=tokenizer.pad_token_id,
-                )
-
-            decoded: list[list[str]] = []
-            for local_idx in range(len(sub_items)):
-                item_gens: list[str] = []
-                for k_idx in range(k_chunk):
-                    seq = out_ids[local_idx * k_chunk + k_idx]
-                    gen_text = tokenizer.decode(seq[prompt_len:], skip_special_tokens=True).strip()
-                    item_gens.append(gen_text)
-                decoded.append(item_gens)
-            return decoded
-        finally:
-            if out_ids is not None:
-                del out_ids
-            if enc is not None:
-                del enc
-
-    def _generate_subbatch_vllm(sub_items: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
-        if vllm_llm is None or vllm_sampling_params_cls is None:
-            raise RuntimeError("vLLM rollout engine is not initialized")
-        sampling = vllm_sampling_params_cls(
-            n=int(k_chunk),
-            temperature=float(args.temperature),
-            top_p=float(args.top_p),
-            max_tokens=int(args.max_new_tokens),
+        print(
+            f"[rest_em] Round {args.round}: {len(sorted_items)}/{len(tasks)} prompts kept "
+            f"(filtered>{max_prompt_cap}={filter_stats['filtered_over_max_prompt_tokens']}, "
+            f"max_prompt_len={filter_stats['max_kept_prompt_len']}, k={eff_k}, "
+            f"resumed={resumed_count}, pending={len(pending_items)}, "
+            f"free_vram={f'{free_vram_gb:.1f}/{total_vram_gb:.1f} GB' if free_vram_gb is not None else 'n/a'})",
+            file=sys.stderr,
+            flush=True,
         )
-        batch_texts = [str(it["prompt_text"]) for it in sub_items]
-        outputs = vllm_llm.generate(batch_texts, sampling, lora_request=vllm_lora_request)
-        if len(outputs) != len(sub_items):
-            raise RuntimeError(f"vLLM generate returned {len(outputs)} outputs for batch of {len(sub_items)}")
-        decoded: list[list[str]] = []
-        for out in outputs:
-            gen_list = [str(item.text).strip() for item in (getattr(out, "outputs", None) or [])]
-            if len(gen_list) != int(k_chunk):
-                raise RuntimeError(f"vLLM returned {len(gen_list)} samples for k={k_chunk}")
-            decoded.append(gen_list)
-        return decoded
 
-    _generate_subbatch = _generate_subbatch_vllm if backend_selected == "vllm" else _generate_subbatch_hf
-
-    t_gen_start = time.monotonic()
-    last_log_t = t_gen_start
-    total_oom_recoveries = 0
-    active_bs_cap: int | None = None
-    done_new = 0
-    batch_idx = 0
-
-    remaining_pending = list(pending_items)
-    while remaining_pending:
-        batches = build_length_aware_rest_em_batches(
-            remaining_pending,
-            profile=profile,
-            k_samples=eff_k,
-            requested_batch_size=args.sample_batch_size,
-            free_vram_gb=free_vram_gb,
-            max_new_tokens=args.max_new_tokens,
-            active_bs_cap=active_bs_cap,
-        )
-        batch = batches[0]
-        remaining_pending = remaining_pending[len(batch) :]
-        batch_idx += 1
-
-        comps_per_item, b_meta = generate_rest_em_batch_with_oom_backoff(
-            batch,
-            k_samples=eff_k,
-            generate_fn=_generate_subbatch,
-            on_oom_cleanup=_cuda_cleanup,
-            active_bs_cap=active_bs_cap,
-        )
-        total_oom_recoveries += int(b_meta["oom_recoveries"])
-        if b_meta["new_bs_cap"] is not None:
-            active_bs_cap = int(b_meta["new_bs_cap"])
-
-        appended = append_rest_em_rollout_records(rollouts_path, batch, comps_per_item)
-        for row in appended:
-            completed_by_key[row["task_key"]] = row
-        verify_pipeline.submit_batch(batch, comps_per_item)
-        done_new += len(batch)
-
-        # Periodically reclaim allocator cache (every 8 batches or under high reserved VRAM pressure).
-        high_pressure = False
-        peak_vram_gb = 0.0
-        if torch.cuda.is_available():
+        def _generate_subbatch_hf(sub_items: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
+            batch_texts = [str(it["prompt_text"]) for it in sub_items]
+            enc = None
+            out_ids = None
             try:
-                peak_vram_gb = torch.cuda.max_memory_allocated() / (1024**3)
-                reserved_gb = torch.cuda.memory_reserved() / (1024**3)
-                high_pressure = total_vram_gb > 0.0 and (reserved_gb / total_vram_gb) >= 0.85
-            except Exception:  # noqa: BLE001
-                pass
-        if high_pressure or (batch_idx % 8 == 0):
+                enc = tokenizer(
+                    batch_texts,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=max_prompt_cap,
+                )
+                enc = {k: v.to(model.device) for k, v in enc.items()}
+                prompt_len = int(enc["input_ids"].shape[1])
+
+                with torch.inference_mode():
+                    out_ids = model.generate(
+                        **enc,
+                        max_new_tokens=args.max_new_tokens,
+                        do_sample=True,
+                        temperature=args.temperature,
+                        top_p=args.top_p,
+                        num_return_sequences=k_chunk,
+                        use_cache=True,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
+
+                decoded: list[list[str]] = []
+                for local_idx in range(len(sub_items)):
+                    item_gens: list[str] = []
+                    for k_idx in range(k_chunk):
+                        seq = out_ids[local_idx * k_chunk + k_idx]
+                        gen_text = tokenizer.decode(seq[prompt_len:], skip_special_tokens=True).strip()
+                        item_gens.append(gen_text)
+                    decoded.append(item_gens)
+                return decoded
+            finally:
+                if out_ids is not None:
+                    del out_ids
+                if enc is not None:
+                    del enc
+
+        def _generate_subbatch_vllm(sub_items: Sequence[Mapping[str, Any]], k_chunk: int) -> list[list[str]]:
+            if vllm_llm is None or vllm_sampling_params_cls is None:
+                raise RuntimeError("vLLM rollout engine is not initialized")
+            sampling = vllm_sampling_params_cls(
+                n=int(k_chunk),
+                temperature=float(args.temperature),
+                top_p=float(args.top_p),
+                max_tokens=int(args.max_new_tokens),
+            )
+            batch_texts = [str(it["prompt_text"]) for it in sub_items]
+            outputs = vllm_llm.generate(batch_texts, sampling, lora_request=vllm_lora_request)
+            if len(outputs) != len(sub_items):
+                raise RuntimeError(f"vLLM generate returned {len(outputs)} outputs for batch of {len(sub_items)}")
+            decoded: list[list[str]] = []
+            for out in outputs:
+                gen_list = [str(item.text).strip() for item in (getattr(out, "outputs", None) or [])]
+                if len(gen_list) != int(k_chunk):
+                    raise RuntimeError(f"vLLM returned {len(gen_list)} samples for k={k_chunk}")
+                decoded.append(gen_list)
+            return decoded
+
+        _generate_subbatch = _generate_subbatch_vllm if backend_selected == "vllm" else _generate_subbatch_hf
+
+        t_gen_start = time.monotonic()
+        last_log_t = t_gen_start
+        total_oom_recoveries = 0
+        active_bs_cap: int | None = None
+        done_new = 0
+        batch_idx = 0
+
+        try:
+            remaining_pending = list(pending_items)
+            while remaining_pending:
+                batches = build_length_aware_rest_em_batches(
+                    remaining_pending,
+                    profile=profile,
+                    k_samples=eff_k,
+                    requested_batch_size=args.sample_batch_size,
+                    free_vram_gb=free_vram_gb,
+                    max_new_tokens=args.max_new_tokens,
+                    active_bs_cap=active_bs_cap,
+                )
+                batch = batches[0]
+                remaining_pending = remaining_pending[len(batch) :]
+                batch_idx += 1
+
+                comps_per_item, b_meta = generate_rest_em_batch_with_oom_backoff(
+                    batch,
+                    k_samples=eff_k,
+                    generate_fn=_generate_subbatch,
+                    on_oom_cleanup=_cuda_cleanup,
+                    active_bs_cap=active_bs_cap,
+                )
+                total_oom_recoveries += int(b_meta["oom_recoveries"])
+                if b_meta["new_bs_cap"] is not None:
+                    active_bs_cap = int(b_meta["new_bs_cap"])
+
+                appended = append_rest_em_rollout_records(rollouts_path, batch, comps_per_item)
+                for row in appended:
+                    completed_by_key[row["task_key"]] = row
+                verify_pipeline.submit_batch(batch, comps_per_item)
+                done_new += len(batch)
+
+                # Periodically reclaim allocator cache (every 8 batches or under high reserved VRAM pressure).
+                high_pressure = False
+                peak_vram_gb = 0.0
+                if torch.cuda.is_available():
+                    try:
+                        peak_vram_gb = torch.cuda.max_memory_allocated() / (1024**3)
+                        reserved_gb = torch.cuda.memory_reserved() / (1024**3)
+                        high_pressure = total_vram_gb > 0.0 and (reserved_gb / total_vram_gb) >= 0.85
+                    except Exception:  # noqa: BLE001
+                        pass
+                if high_pressure or (batch_idx % 8 == 0):
+                    _cuda_cleanup()
+
+                now = time.monotonic()
+                if (
+                    done_new == len(pending_items)
+                    or batch_idx == 1
+                    or (now - last_log_t) >= 15.0
+                    or (batch_idx % 10 == 0)
+                ):
+                    elapsed = now - t_gen_start
+                    rate = done_new / max(1e-3, elapsed)
+                    eta_s = (len(pending_items) - done_new) / max(1e-3, rate)
+                    max_b_len = max(int(it["prompt_len"]) for it in batch)
+                    print(
+                        f"[rest_em] {resumed_count + done_new}/{len(sorted_items)} prompts "
+                        f"(new={done_new}/{len(pending_items)}, bs={len(batch)}, "
+                        f"prompt_len<={max_b_len}, peak_vram={peak_vram_gb:.1f} GB, "
+                        f"oom_recoveries={total_oom_recoveries}, elapsed={_format_eta(elapsed)}, "
+                        f"eta={_format_eta(eta_s)})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_log_t = now
+        finally:
+            if backend_selected == "vllm":
+                engine_obj = vllm_llm
+                vllm_llm = None
+                vllm_lora_request = None
+                vllm_sampling_params_cls = None
+                release_vllm_engine(engine_obj)
+                engine_obj = None
+            elif model is not None:
+                del model
+                model = None
             _cuda_cleanup()
 
-        now = time.monotonic()
-        if (
-            done_new == len(pending_items)
-            or batch_idx == 1
-            or (now - last_log_t) >= 15.0
-            or (batch_idx % 10 == 0)
-        ):
-            elapsed = now - t_gen_start
-            rate = done_new / max(1e-3, elapsed)
-            eta_s = (len(pending_items) - done_new) / max(1e-3, rate)
-            max_b_len = max(int(it["prompt_len"]) for it in batch)
-            print(
-                f"[rest_em] {resumed_count + done_new}/{len(sorted_items)} prompts "
-                f"(new={done_new}/{len(pending_items)}, bs={len(batch)}, "
-                f"prompt_len<={max_b_len}, peak_vram={peak_vram_gb:.1f} GB, "
-                f"oom_recoveries={total_oom_recoveries}, elapsed={_format_eta(elapsed)}, "
-                f"eta={_format_eta(eta_s)})",
-                file=sys.stderr,
-                flush=True,
-            )
-            last_log_t = now
-
-    if backend_selected == "vllm":
-        engine_obj = vllm_llm
-        vllm_llm = None
-        vllm_lora_request = None
-        vllm_sampling_params_cls = None
-        release_vllm_engine(engine_obj)
-        engine_obj = None
-    elif model is not None:
-        del model
-        model = None
-    _cuda_cleanup()
-
-    # Assemble overlapped verify results in exact deterministic `sorted_items` order (sequential parity).
-    all_completions, all_tasks_expanded, all_records_expanded, scored = verify_pipeline.collect(
-        sorted_items,
-        completed_by_key,
-    )
+        # Assemble overlapped verify results in exact deterministic `sorted_items` order (sequential parity).
+        all_completions, all_tasks_expanded, all_records_expanded, scored = verify_pipeline.collect(
+            sorted_items,
+            completed_by_key,
+        )
     winner_rows, prompts_solved = select_rest_em_winners(
         all_completions,
         all_records_expanded,
@@ -1515,6 +1533,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-steps", type=int, default=300)
     parser.add_argument("--save-steps", type=int, default=50)
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="Allow execution of custom remote Hugging Face model/tokenizer code (default: False)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Exercise C++20 reward functions on CPU")
     args = parser.parse_args(argv)
 
