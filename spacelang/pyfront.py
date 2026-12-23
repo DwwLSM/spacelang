@@ -137,16 +137,31 @@ class _LocalNameCollector(ast.NodeVisitor):
         self.nonlocal_names: set[str] = set()
         self.loaded_names: set[str] = set()
         self.nested_functions: list[ast.FunctionDef | ast.Lambda] = []
+        self.nested_def_counts: dict[str, int] = {}
+        self.conditional_nested_defs: set[str] = set()
+        self.non_def_assigned_names: set[str] = set()
         self.capturing_comps: list[ast.ListComp | ast.DictComp | ast.SetComp] = []
         self._excluded_loads: set[str] = set()
+        self._conditional_depth = 0
 
     def _bind(self, name: str) -> None:
         if name not in self.names:
             self.names.append(name)
 
+    def _visit_conditional_stmts(self, stmts: list[ast.stmt]) -> None:
+        self._conditional_depth += 1
+        try:
+            for stmt in stmts:
+                self.visit(stmt)
+        finally:
+            self._conditional_depth -= 1
+
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Store):
             self._bind(node.id)
+            self.non_def_assigned_names.add(node.id)
+        elif isinstance(node.ctx, ast.Del):
+            self.non_def_assigned_names.add(node.id)
         elif isinstance(node.ctx, ast.Load) and node.id not in self._excluded_loads:
             self.loaded_names.add(node.id)
 
@@ -158,15 +173,80 @@ class _LocalNameCollector(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            self._bind(alias.asname or alias.name.split(".", 1)[0])
+            bound = alias.asname or alias.name.split(".", 1)[0]
+            self._bind(bound)
+            self.non_def_assigned_names.add(bound)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         for alias in node.names:
             if alias.name != "*":
-                self._bind(alias.asname or alias.name)
+                bound = alias.asname or alias.name
+                self._bind(bound)
+                self.non_def_assigned_names.add(bound)
+
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        self._visit_conditional_stmts(node.body)
+        self._visit_conditional_stmts(node.orelse)
+
+    def visit_While(self, node: ast.While) -> None:
+        self.visit(node.test)
+        self._visit_conditional_stmts(node.body)
+        self._visit_conditional_stmts(node.orelse)
+
+    def visit_For(self, node: ast.For) -> None:
+        self.visit(node.iter)
+        self._conditional_depth += 1
+        try:
+            self.visit(node.target)
+            for stmt in node.body:
+                self.visit(stmt)
+            for stmt in node.orelse:
+                self.visit(stmt)
+        finally:
+            self._conditional_depth -= 1
+
+    def visit_Try(self, node: ast.Try) -> None:
+        self._conditional_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+            for handler in node.handlers:
+                self.visit(handler)
+            for stmt in node.orelse:
+                self.visit(stmt)
+            for stmt in node.finalbody:
+                self.visit(stmt)
+        finally:
+            self._conditional_depth -= 1
+
+    def visit_TryStar(self, node: ast.AST) -> None:
+        self._conditional_depth += 1
+        try:
+            self.generic_visit(node)
+        finally:
+            self._conditional_depth -= 1
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.name:
+            self._bind(node.name)
+            self.non_def_assigned_names.add(node.name)
+        if node.type is not None:
+            self.visit(node.type)
+        self._visit_conditional_stmts(node.body)
+
+    def visit_With(self, node: ast.With) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self.visit(item.optional_vars)
+        self._visit_conditional_stmts(node.body)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._bind(node.name)
+        self.nested_def_counts[node.name] = self.nested_def_counts.get(node.name, 0) + 1
+        if self._conditional_depth > 0:
+            self.conditional_nested_defs.add(node.name)
         for default in node.args.defaults:
             self.visit(default)
         for default in node.args.kw_defaults:
@@ -203,6 +283,7 @@ class _LocalNameCollector(ast.NodeVisitor):
             self.visit(generators[0].iter)
             for wname in _collect_comp_walrus_targets(generators, body_exprs):
                 self._bind(wname)
+                self.non_def_assigned_names.add(wname)
             self.capturing_comps.append(node)
             return
         saved_excluded = self._excluded_loads
@@ -405,6 +486,9 @@ class _FunctionScope:
     free_names: list[str] = field(default_factory=list)
     captured_names: set[str] = field(default_factory=set)
     children: list[_FunctionScope] = field(default_factory=list)
+    unique_nested_defs: dict[str, ast.FunctionDef] = field(default_factory=dict)
+    dynamic_nested_names: set[str] = field(default_factory=set)
+    nonlocal_rebound_names: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -605,19 +689,12 @@ class PyFront:
 
     def _nested_function_for_call(self, name: str) -> ast.FunctionDef | None:
         for scope in reversed(self.function_scope_stack):
-            if isinstance(scope.node, ast.FunctionDef) and scope.node.name == name and name in scope.free_names:
-                return scope.node
             if name in scope.global_names:
                 return None
             if name in scope.local_names:
-                return next(
-                    (
-                        child.node
-                        for child in scope.children
-                        if isinstance(child.node, ast.FunctionDef) and child.node.name == name
-                    ),
-                    None,
-                )
+                if name in scope.dynamic_nested_names:
+                    return None
+                return scope.unique_nested_defs.get(name)
         return None
 
     def _build_function_scope(
@@ -640,6 +717,22 @@ class PyFront:
         local_names = (
             parameter_names | set(collector.names)
         ) - collector.global_names - collector.nonlocal_names
+        dynamic_nested_names = {
+            name
+            for name, count in collector.nested_def_counts.items()
+            if count > 1
+            or name in collector.conditional_nested_defs
+            or name in collector.non_def_assigned_names
+            or name in parameter_names
+        }
+        unique_nested_defs = {
+            child_node.name: child_node
+            for child_node in collector.nested_functions
+            if isinstance(child_node, ast.FunctionDef)
+            and child_node.name in local_names
+            and child_node.name not in dynamic_nested_names
+        }
+        own_nonlocal_rebinds = set(collector.names) & collector.nonlocal_names
         scope = _FunctionScope(
             node=node,
             local_names=local_names,
@@ -647,6 +740,9 @@ class PyFront:
             global_names=collector.global_names,
             nonlocal_names=collector.nonlocal_names,
             loaded_names=collector.loaded_names,
+            unique_nested_defs=unique_nested_defs,
+            dynamic_nested_names=dynamic_nested_names,
+            nonlocal_rebound_names=set(own_nonlocal_rebinds),
         )
         self.function_scopes[id(node)] = scope
 
@@ -674,6 +770,12 @@ class PyFront:
                 elif name not in scope.global_names and self._resolve_enclosing_name(name, ancestors):
                     if name not in scope.free_names:
                         scope.free_names.append(name)
+            for name in child.nonlocal_rebound_names:
+                if name in scope.local_names:
+                    scope.dynamic_nested_names.add(name)
+                    scope.unique_nested_defs.pop(name, None)
+                elif name not in scope.global_names:
+                    scope.nonlocal_rebound_names.add(name)
 
         for comp_node in collector.capturing_comps:
             walrus_targets = _collect_comp_walrus_targets(comp_node.generators, _comp_body_exprs(comp_node))
@@ -693,6 +795,12 @@ class PyFront:
                 elif name not in scope.global_names and self._resolve_enclosing_name(name, ancestors):
                     if name not in scope.free_names:
                         scope.free_names.append(name)
+            for name in child.nonlocal_rebound_names:
+                if name in scope.local_names:
+                    scope.dynamic_nested_names.add(name)
+                    scope.unique_nested_defs.pop(name, None)
+                elif name not in scope.global_names:
+                    scope.nonlocal_rebound_names.add(name)
 
         return scope
 

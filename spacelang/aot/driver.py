@@ -540,6 +540,7 @@ def _aot_toolchain_fingerprint(compiler_argv: list[str]) -> bytes:
             h.update(fname.encode("utf-8"))
             h.update(b"\x00")
             h.update(fpath.read_bytes())
+            h.update(b"\x00")
     for hname, hpath in _discover_runtime_header_files():
         h.update(hname.encode("utf-8"))
         h.update(b"\x00")
