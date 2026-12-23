@@ -79,11 +79,60 @@ def check_stage1_blessed(eval_report_path: Path | None) -> tuple[bool, str, dict
         return False, "missing --eval-report for --require-blessed gate", None
     if not eval_report_path.is_file():
         return False, f"eval report not found: {eval_report_path}", None
-    report = json.loads(eval_report_path.read_text(encoding="utf-8-sig"))
+    try:
+        report = json.loads(eval_report_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return False, f"unreadable or invalid eval report {eval_report_path}: {exc}", None
+    if not isinstance(report, dict):
+        return False, f"eval report is not a JSON object: {eval_report_path}", None
     verdict = str(report.get("verdict") or "")
     if verdict != "BLESSED":
         return False, f"Stage 1 verdict is {verdict!r} (required 'BLESSED')", report
     return True, "Stage 1 BLESSED verified", report
+
+
+def _discover_exported_gguf(export_dir: Path, quant: str) -> Path:
+    """Locate an exported `.gguf` strictly within this run's export directories (never CWD)."""
+    search_dirs = [export_dir, export_dir.parent / f"{export_dir.name}_gguf"]
+    found: list[Path] = []
+    for d in search_dirs:
+        if d.is_dir():
+            found.extend(sorted(d.glob("*.gguf"), key=lambda p: p.stat().st_mtime, reverse=True))
+    preferred = [p for p in found if quant.lower() in p.name.lower()]
+    if preferred:
+        return _finalize_gguf_path(preferred[0], export_dir, quant)
+    if found:
+        return _finalize_gguf_path(found[0], export_dir, quant)
+    raise FileNotFoundError(f"GGUF export finished but no .gguf file was found under {export_dir}")
+
+
+def evaluate_export_promotion_gate(
+    *,
+    stage2_verdict: str | None,
+    stage2_ran: bool,
+    prior_baseline_exists: bool,
+    require_blessed: bool,
+    promotion_requested: bool,
+) -> tuple[bool, str]:
+    """Fail-closed Stage 2 gate governing baseline overwrites and Drive/HF promotion."""
+    norm = str(stage2_verdict or "").strip().upper()
+    if not stage2_ran:
+        if require_blessed:
+            return False, "Stage 2 GGUF evaluation was skipped while --require-blessed is enabled"
+        if promotion_requested:
+            return False, "Refusing baseline overwrite or artifact promotion when Stage 2 GGUF evaluation was skipped"
+        return True, "local debug export only (Stage 2 skipped, no promotion requested)"
+    if prior_baseline_exists or require_blessed:
+        if norm == "BLESSED":
+            return True, "Stage 2 BLESSED verified"
+        return (
+            False,
+            f"Stage 2 verdict is {stage2_verdict!r}; required 'BLESSED' "
+            f"(prior_baseline_exists={prior_baseline_exists}, require_blessed={require_blessed})",
+        )
+    if norm in ("BLESSED", "BASELINE"):
+        return True, f"Stage 2 {norm} verified for fresh baseline bootstrap"
+    return False, f"Stage 2 verdict is {stage2_verdict!r}; refusing baseline overwrite and release promotion"
 
 
 def _http_chat_probe(
@@ -273,19 +322,9 @@ def _export_gguf_weights(
     except Exception:  # noqa: BLE001
         pass
 
-    # Locate the produced GGUF file (Unsloth writes into export_dir or export_dir_gguf)
+    # Locate the produced GGUF strictly inside this run's export directories (never Path.cwd())
     # and rename it to the canonical SpaceLang filename before Stage 2 eval & HF upload.
-    search_dirs = [export_dir, export_dir.parent / f"{export_dir.name}_gguf", Path.cwd()]
-    found: list[Path] = []
-    for d in search_dirs:
-        if d.is_dir():
-            found.extend(sorted(d.glob("*.gguf"), key=lambda p: p.stat().st_mtime, reverse=True))
-    preferred = [p for p in found if quant.lower() in p.name.lower()]
-    if preferred:
-        return _finalize_gguf_path(preferred[0], export_dir, quant)
-    if found:
-        return _finalize_gguf_path(found[0], export_dir, quant)
-    raise FileNotFoundError(f"GGUF export finished but no .gguf file was found under {export_dir}")
+    return _discover_exported_gguf(export_dir, quant)
 
 
 def _upload_gguf_to_hf(
@@ -373,7 +412,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     # 1. Stage 1 BF16 Blessing Gate check.
+    prior_baseline_exists = args.baseline is not None and args.baseline.is_file()
+    promotion_requested = bool(args.update_baseline or args.drive_release_dir is not None or args.push_hf)
     stage1_ok, stage1_msg, stage1_report = check_stage1_blessed(args.eval_report)
+    stage1_verdict_norm = str((stage1_report or {}).get("verdict") or "").strip().upper()
     if args.require_blessed and not stage1_ok:
         print(
             json.dumps(
@@ -387,6 +429,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if not args.dry_run:
+        if prior_baseline_exists and not stage1_ok:
+            print(
+                json.dumps(
+                    {
+                        "status": "blocked_stage1_existing_baseline",
+                        "prior_baseline_exists": True,
+                        "reason": stage1_msg,
+                    },
+                    indent=2,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        if args.eval_report is not None and stage1_verdict_norm not in ("BLESSED", "BASELINE"):
+            print(
+                json.dumps(
+                    {
+                        "status": "blocked_stage1",
+                        "reason": stage1_msg,
+                    },
+                    indent=2,
+                ),
+                file=sys.stderr,
+            )
+            return 2
 
     discovered_bin = _discover_llama_server_bin(args.llama_server_bin)
     canonical_name = canonical_gguf_filename(args.quant)
@@ -446,6 +514,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     stage2_report_path = args.export_dir / "eval_report_gguf_q4_k_m.json"
     smoke_info: dict[str, Any] = {"skipped": True}
     stage2_verdict = "SKIPPED"
+    stage2_report: dict[str, Any] = {}
+    stage2_rc = 0
 
     # 3. Stage 2 Live `llama-server` Smoke + Quantized Blessing Gate.
     if not args.skip_gguf_eval:
@@ -502,35 +572,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--out",
                 str(stage2_report_path),
             ]
-            if args.baseline is not None and args.baseline.is_file():
+            if prior_baseline_exists and args.baseline is not None:
                 gate_argv.extend(["--baseline", str(args.baseline)])
             if args.eval_limit > 0:
                 gate_argv.extend(["--limit", str(args.eval_limit)])
             if args.workers is not None:
                 gate_argv.extend(["--workers", str(args.workers)])
 
-            rc = eval_gate.main(gate_argv)
-            stage2_report = json.loads(stage2_report_path.read_text(encoding="utf-8"))
+            stage2_rc = eval_gate.main(gate_argv)
+            try:
+                loaded_report = json.loads(stage2_report_path.read_text(encoding="utf-8-sig"))
+                stage2_report = loaded_report if isinstance(loaded_report, dict) else {}
+            except (OSError, ValueError):
+                stage2_report = {}
             stage2_verdict = str(stage2_report.get("verdict") or "REJECTED")
-            if args.require_blessed and (rc != 0 or stage2_verdict != "BLESSED"):
-                print(
-                    json.dumps(
-                        {
-                            "status": "blocked_stage2_quantized_regression",
-                            "stage2_verdict": stage2_verdict,
-                            "reasons": stage2_report.get("reasons"),
-                            "gguf_path": str(gguf_path),
-                            "stage2_report": str(stage2_report_path),
-                        },
-                        indent=2,
-                    ),
-                    file=sys.stderr,
-                )
-                return 2
         finally:
             mgr.stop()
 
-    # 4. Promote blessed GGUF to Drive, baseline, and optional private HF repo.
+    gate_ok, gate_reason = evaluate_export_promotion_gate(
+        stage2_verdict=stage2_verdict,
+        stage2_ran=not args.skip_gguf_eval,
+        prior_baseline_exists=prior_baseline_exists,
+        require_blessed=bool(args.require_blessed),
+        promotion_requested=promotion_requested,
+    )
+    if not args.skip_gguf_eval and stage2_rc != 0:
+        gate_ok = False
+        gate_reason = f"Stage 2 eval_gate returned exit code {stage2_rc} (verdict={stage2_verdict!r})"
+
+    # 4. Write release manifest; promote ONLY when the fail-closed Stage 2 gate passes.
     release_manifest: dict[str, Any] = {
         "schema_version": 1,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -541,35 +611,58 @@ def main(argv: Sequence[str] | None = None) -> int:
         "stage1_eval_report": str(args.eval_report) if args.eval_report else None,
         "stage2_eval_report": str(stage2_report_path) if stage2_report_path.is_file() else None,
         "stage2_verdict": stage2_verdict,
+        "promoted": False,
+        "gate_reason": gate_reason,
         "smoke": smoke_info,
         "opt_sp_command": f'spacelang-opt-sp --local-ai --local-ai-model "{gguf_path}"',
     }
     manifest_path = args.export_dir / "release_manifest.json"
     write_json_atomic(manifest_path, release_manifest)
 
-    if args.update_baseline and args.baseline is not None and stage2_report_path.is_file():
-        args.baseline.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(stage2_report_path, args.baseline)
-        release_manifest["baseline_updated"] = str(args.baseline)
-
-    if args.drive_release_dir is not None:
-        dest_dir = args.drive_release_dir / args.release_tag
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(gguf_path, dest_dir / gguf_path.name)
-        for rep in (args.eval_report, stage2_report_path, manifest_path):
-            if rep is not None and rep.is_file():
-                shutil.copy2(rep, dest_dir / rep.name)
-        release_manifest["drive_release_dir"] = str(dest_dir)
-
-    if args.push_hf:
-        reports = [p for p in (args.eval_report, stage2_report_path, manifest_path) if p is not None and p.is_file()]
-        release_manifest["hf_upload"] = _upload_gguf_to_hf(
-            gguf_path=gguf_path,
-            reports=reports,
-            repo_id=args.push_hf,
-            private=not args.public,
-            tag=args.release_tag,
+    if not gate_ok:
+        print(
+            json.dumps(
+                {
+                    "status": "blocked_stage2_quantized_regression",
+                    "stage2_verdict": stage2_verdict,
+                    "reason": gate_reason,
+                    "reasons": stage2_report.get("reasons"),
+                    "gguf_path": str(gguf_path),
+                    "stage2_report": str(stage2_report_path) if stage2_report_path.is_file() else None,
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
         )
+        return 2
+
+    if not args.skip_gguf_eval:
+        if args.update_baseline and args.baseline is not None and stage2_report_path.is_file():
+            args.baseline.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(stage2_report_path, args.baseline)
+            release_manifest["baseline_updated"] = str(args.baseline)
+            release_manifest["promoted"] = True
+
+        if args.drive_release_dir is not None:
+            dest_dir = args.drive_release_dir / args.release_tag
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(gguf_path, dest_dir / gguf_path.name)
+            for rep in (args.eval_report, stage2_report_path, manifest_path):
+                if rep is not None and rep.is_file():
+                    shutil.copy2(rep, dest_dir / rep.name)
+            release_manifest["drive_release_dir"] = str(dest_dir)
+            release_manifest["promoted"] = True
+
+        if args.push_hf:
+            reports = [p for p in (args.eval_report, stage2_report_path, manifest_path) if p is not None and p.is_file()]
+            release_manifest["hf_upload"] = _upload_gguf_to_hf(
+                gguf_path=gguf_path,
+                reports=reports,
+                repo_id=args.push_hf,
+                private=not args.public,
+                tag=args.release_tag,
+            )
+            release_manifest["promoted"] = True
 
     write_json_atomic(manifest_path, release_manifest)
     print(json.dumps(release_manifest, indent=2))

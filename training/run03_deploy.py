@@ -142,9 +142,15 @@ def work_paths(work_dir: Path, baseline_path: Path | None = None) -> dict[str, P
     }
 
 
-def export_requires_blessed(stage1_verdict: str | None) -> bool:
-    """Strict Stage 1/2 gating is enabled only when the selected report is BLESSED."""
-    return str(stage1_verdict or "").strip().upper() == "BLESSED"
+def export_requires_blessed(
+    stage1_verdict: str | None,
+    *,
+    baseline_exists: bool = False,
+) -> bool:
+    """Fail closed unless this is an explicit fresh BASELINE bootstrap with no prior baseline."""
+    if baseline_exists:
+        return True
+    return str(stage1_verdict or "").strip().upper() != "BASELINE"
 
 
 def _read_eval_report_verdict(report_path: Path | str | None) -> str | None:
@@ -214,6 +220,7 @@ def build_commands(
     load_in_4bit_spec: str = "auto",
     baseline_path: Path | None = None,
     stage1_verdict: str | None = None,
+    baseline_exists: bool | None = None,
     effective_batch_size: int = RUN03_EFFECTIVE_BATCH_SIZE,
     save_steps: int = RUN03_SAVE_STEPS,
     eval_steps: int = RUN03_EVAL_STEPS,
@@ -354,8 +361,9 @@ def build_commands(
     if post_rl_adapter != sft_adapter:
         eval_cmds.append(_eval_cmd(sft_adapter, p["eval_dir"] / "eval_report_sft.json"))
 
-    # ---- export (strict --require-blessed only when Stage 1 verdict is BLESSED;
-    # fresh BASELINE runs export once without it to seed blessed_baseline.json)
+    # ---- export (fail-closed: always pass --require-blessed whenever a prior baseline exists
+    # or Stage 1 verdict is anything other than explicit fresh BASELINE bootstrap)
+    eff_baseline_exists = p["baseline"].is_file() if baseline_exists is None else bool(baseline_exists)
     export_cmd = [
         py, _script("export_gguf.py"),
         "--adapter", str(post_rl_adapter),
@@ -367,7 +375,7 @@ def build_commands(
         "--update-baseline",
         "--release-tag", Path(work_dir).name,
     ]
-    if export_requires_blessed(stage1_verdict):
+    if export_requires_blessed(stage1_verdict, baseline_exists=eff_baseline_exists):
         export_cmd.append("--require-blessed")
     if push_hf:
         export_cmd.extend(["--push-hf", push_hf])
@@ -920,43 +928,59 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 cmd = list(stage_cmds[0])
                 adapter = status.get("export_adapter") or status.get("artifacts", {}).get("export_adapter")
                 report = status.get("eval_report_path") or status.get("artifacts", {}).get("eval_report_path")
+                if not report:
+                    report = cmd[cmd.index("--eval-report") + 1]
                 if adapter:
                     cmd[cmd.index("--adapter") + 1] = str(adapter)
                 if report:
                     cmd[cmd.index("--eval-report") + 1] = str(report)
                 stage1_verdict = _read_eval_report_verdict(report)
-                strict_gate = export_requires_blessed(stage1_verdict)
-                cmd = [token for token in cmd if token not in ("--require-blessed", "--no-require-blessed")]
-                if strict_gate:
-                    cmd.append("--require-blessed")
-                else:
-                    print(
-                        f"[run03] Stage 1 verdict is {stage1_verdict!r}; exporting without --require-blessed "
-                        "(fresh baseline export seeds blessed_baseline.json).",
-                        flush=True,
-                    )
+                norm_verdict = str(stage1_verdict or "").strip().upper()
+                baseline_exists = p["baseline"].is_file()
                 status["stage1_verdict"] = stage1_verdict
-                log_path = p["logs_dir"] / "export.log"
-                stage_doc["log"] = str(log_path)
-
-                def _on_start_exp(proc: subprocess.Popen[str]) -> None:
-                    stage_doc["command"] = cmd
-                    stage_doc["pid"] = proc.pid
-                    status["active_command"] = cmd
-                    status["active_pid"] = proc.pid
-                    _write_status(p["status"], status)
-
-                def _on_poll_exp(proc: subprocess.Popen[str]) -> None:
-                    stage_doc["pid"] = proc.pid
-                    _write_status(p["status"], status)
-
-                rc = _run_logged_command(cmd, log_path=log_path, on_start=_on_start_exp, on_poll=_on_poll_exp)
-                if rc != 0:
+                if norm_verdict not in ("BLESSED", "BASELINE") or (
+                    baseline_exists and norm_verdict != "BLESSED"
+                ):
+                    reason = (
+                        f"[run03] Stage export blocked (fail-closed): Stage 1 verdict is {stage1_verdict!r} "
+                        f"(baseline_exists={baseline_exists}, eval_report={report})."
+                    )
+                    print(reason, file=sys.stderr, flush=True)
+                    stage_doc["error"] = reason
                     stage_failed = True
-                    fail_rc = rc
+                    fail_rc = 2
                 else:
-                    status["gguf_path"] = str(p["gguf"])
-                    status["artifacts"]["gguf_path"] = str(p["gguf"])
+                    strict_gate = export_requires_blessed(stage1_verdict, baseline_exists=baseline_exists)
+                    cmd = [token for token in cmd if token not in ("--require-blessed", "--no-require-blessed")]
+                    if strict_gate:
+                        cmd.append("--require-blessed")
+                    else:
+                        print(
+                            f"[run03] Stage 1 verdict is {stage1_verdict!r} with no prior baseline; "
+                            "exporting fresh baseline bootstrap (Stage 2 eval still enforced).",
+                            flush=True,
+                        )
+                    log_path = p["logs_dir"] / "export.log"
+                    stage_doc["log"] = str(log_path)
+
+                    def _on_start_exp(proc: subprocess.Popen[str]) -> None:
+                        stage_doc["command"] = cmd
+                        stage_doc["pid"] = proc.pid
+                        status["active_command"] = cmd
+                        status["active_pid"] = proc.pid
+                        _write_status(p["status"], status)
+
+                    def _on_poll_exp(proc: subprocess.Popen[str]) -> None:
+                        stage_doc["pid"] = proc.pid
+                        _write_status(p["status"], status)
+
+                    rc = _run_logged_command(cmd, log_path=log_path, on_start=_on_start_exp, on_poll=_on_poll_exp)
+                    if rc != 0:
+                        stage_failed = True
+                        fail_rc = rc
+                    else:
+                        status["gguf_path"] = str(p["gguf"])
+                        status["artifacts"]["gguf_path"] = str(p["gguf"])
             else:
                 for idx, cmd in enumerate(stage_cmds):
                     log_name = f"{stage}.log" if len(stage_cmds) == 1 else f"{stage}_{idx}.log"
@@ -1029,6 +1053,7 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
     selected_stages = list(STAGES) if args.stage == "all" else [args.stage]
     p = work_paths(work_dir, baseline_override)
     stage1_verdict_preview = _read_eval_report_verdict(p["eval_dir"] / "eval_report.json")
+    baseline_exists = p["baseline"].is_file()
     all_commands = build_commands(
         work_dir=work_dir,
         profile=profile,
@@ -1049,6 +1074,7 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         load_in_4bit_spec=args.load_in_4bit,
         baseline_path=baseline_override,
         stage1_verdict=stage1_verdict_preview,
+        baseline_exists=baseline_exists,
         effective_batch_size=args.effective_batch_size,
         save_steps=args.save_steps,
         eval_steps=args.eval_steps,
@@ -1064,9 +1090,12 @@ def build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         "work_dir": str(work_dir.resolve()),
         "status_path": str(p["status"].resolve()),
         "baseline_path": str(p["baseline"]),
+        "baseline_exists": baseline_exists,
         "baseline_argument": str(args.baseline) if getattr(args, "baseline", None) is not None else None,
         "stage1_verdict_preview": stage1_verdict_preview,
-        "export_requires_blessed": export_requires_blessed(stage1_verdict_preview),
+        "export_requires_blessed": export_requires_blessed(
+            stage1_verdict_preview, baseline_exists=baseline_exists
+        ),
         "pretokenized_dir": str(p["pretok_dir"] / f"max{profile.sft_max_seq_length}"),
         "awaiting_artifacts": {
             "dataset_dir": str(p["dataset_dir"]),
