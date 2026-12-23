@@ -23,12 +23,14 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass
 import inspect
 import json
+import math
 import multiprocessing
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -306,52 +308,329 @@ def verify_mirror_equivalence(
     )
 
 
+_CANARY_MAX_MEMORY_BYTES = 512 * 1024 * 1024
+_CANARY_MAX_FILE_BYTES = 1 * 1024 * 1024
+_CANARY_MAX_OPEN_FILES = 64
+_ENV_ALLOW_UNSANDBOXED_CANARY = "SPACELANG_ALLOW_UNSANDBOXED_CANARY"
+
+
+def _canary_python_executable() -> str:
+    """Return a direct Python interpreter executable (bypassing Windows venv launcher stub)."""
+    if os.name == "nt":
+        base_exe = getattr(sys, "_base_executable", None)
+        if base_exe and Path(base_exe).is_file():
+            return str(Path(base_exe).resolve())
+    return sys.executable
+
+
+def _build_canary_env(tmp_dir: Path, py_exe: str | None = None) -> dict[str, str]:
+    """Build a minimal scrubbed environment for untrusted CPython canary execution."""
+    tmp_s = str(tmp_dir)
+    env: dict[str, str] = {
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "TMPDIR": tmp_s,
+        "TEMP": tmp_s,
+        "TMP": tmp_s,
+        "HOME": tmp_s,
+    }
+    if os.name == "nt":
+        sysroot = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+        windir = os.environ.get("WINDIR") or sysroot
+        py_dir = str(Path(py_exe or _canary_python_executable()).resolve().parent)
+        env["USERPROFILE"] = tmp_s
+        env["SYSTEMROOT"] = sysroot
+        env["WINDIR"] = windir
+        env["PATH"] = f"{py_dir};{sysroot}\\System32"
+    else:
+        env["PATH"] = "/usr/bin:/bin"
+    return env
+
+
+def detect_canary_isolation() -> str | None:
+    """Return active OS-level isolation mode (`posix_rlimits` or `windows_job_object`), or `None`."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            for fn in (
+                "CreateJobObjectW",
+                "SetInformationJobObject",
+                "AssignProcessToJobObject",
+                "CloseHandle",
+            ):
+                if not hasattr(k32, fn):
+                    return None
+            return "windows_job_object"
+        except Exception:  # noqa: BLE001
+            return None
+    try:
+        import resource  # noqa: F401
+
+        return "posix_rlimits"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _make_posix_canary_preexec(
+    timeout: float,
+    max_memory_bytes: int = _CANARY_MAX_MEMORY_BYTES,
+) -> Any:
+    import resource
+
+    cpu_limit = max(1, int(math.ceil(max(0.5, float(timeout)))) + 1)
+
+    def _apply() -> None:
+        def _clamp_set(res_id: int, soft: int) -> None:
+            try:
+                _cur_soft, cur_hard = resource.getrlimit(res_id)
+                if cur_hard != resource.RLIM_INFINITY:
+                    target = min(soft, cur_hard)
+                else:
+                    target = soft
+                resource.setrlimit(res_id, (target, target))
+            except (OSError, ValueError):
+                pass
+
+        _clamp_set(resource.RLIMIT_CPU, cpu_limit)
+        _clamp_set(resource.RLIMIT_FSIZE, _CANARY_MAX_FILE_BYTES)
+        _clamp_set(resource.RLIMIT_NOFILE, _CANARY_MAX_OPEN_FILES)
+        if hasattr(resource, "RLIMIT_CORE"):
+            _clamp_set(resource.RLIMIT_CORE, 0)
+        if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
+            _clamp_set(resource.RLIMIT_AS, max_memory_bytes)
+        elif hasattr(resource, "RLIMIT_DATA"):
+            _clamp_set(resource.RLIMIT_DATA, max_memory_bytes)
+
+    return _apply
+
+
+def _attach_windows_canary_job(
+    proc_handle: int,
+    *,
+    max_memory_bytes: int = _CANARY_MAX_MEMORY_BYTES,
+) -> int | None:
+    """Attach a Windows Job Object enforcing memory, active-process (=1), and kill-on-close limits."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wt.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wt.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wt.DWORD),
+            ("SchedulingClass", wt.DWORD),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+    k32.CreateJobObjectW.restype = wt.HANDLE
+    k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+    k32.SetInformationJobObject.restype = wt.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+    k32.AssignProcessToJobObject.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CloseHandle.restype = wt.BOOL
+
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    try:
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | PROCESS_MEMORY | ACTIVE_PROCESS | DIE_ON_UNHANDLED_EXCEPTION
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x0100 | 0x0008 | 0x0400
+        info.BasicLimitInformation.ActiveProcessLimit = 1
+        info.ProcessMemoryLimit = int(max_memory_bytes)
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
+            return None
+        if not k32.AssignProcessToJobObject(job, wt.HANDLE(int(proc_handle))):
+            k32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:  # noqa: BLE001
+        try:
+            k32.CloseHandle(job)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
+def _close_windows_handle(handle: int | None) -> None:
+    if not handle:
+        return
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        k32.CloseHandle(wt.HANDLE(int(handle)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def verify_cpython_canary(
     candidate_py: str,
     test_harness: str,
     *,
     timeout: float = 4.0,
+    allow_unsandboxed: bool | None = None,
 ) -> VerifyResult:
-    """Verify a general-Python anti-regression canary task in an isolated CPython subprocess."""
+    """Verify a general-Python anti-regression canary task in a scrubbed, isolated CPython subprocess."""
     code = extract_code_block(candidate_py, prefer_langs=("python", "py", ""))
     script = f"{code.rstrip()}\n\n{test_harness.lstrip()}\n"
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-S", "-c", script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
+    opt_in = (
+        bool(allow_unsandboxed)
+        if allow_unsandboxed is not None
+        else (os.environ.get(_ENV_ALLOW_UNSANDBOXED_CANARY, "").strip().lower() in ("1", "true", "yes"))
+    )
+    isolation = detect_canary_isolation()
+    if isolation is None and not opt_in:
         return VerifyResult(
             ok=False,
             kind="canary",
             engine="cpython",
-            error="timeout",
-            detail=f"canary timed out after {timeout:.1f}s",
+            error="sandbox_unavailable",
+            detail=(
+                "No OS-level canary isolation is available on this host "
+                f"(set {_ENV_ALLOW_UNSANDBOXED_CANARY}=1 or allow_unsandboxed=True to opt in explicitly)."
+            ),
             reward=0.0,
         )
-    if proc.returncode == 0:
+
+    py_exe = _canary_python_executable()
+    with tempfile.TemporaryDirectory(prefix="spacelang_canary_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        env = _build_canary_env(tmp_dir, py_exe)
+
+        if isolation == "windows_job_object":
+            proc = subprocess.Popen(
+                [py_exe, "-I", "-S", "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(tmp_dir),
+                env=env,
+            )
+            job_handle: int | None = None
+            try:
+                # Attach Job Object BEFORE streaming a single byte of untrusted code to stdin.
+                job_handle = _attach_windows_canary_job(int(proc._handle))  # noqa: SLF001
+                if job_handle is None and not opt_in:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return VerifyResult(
+                        ok=False,
+                        kind="canary",
+                        engine="cpython",
+                        error="sandbox_unavailable",
+                        detail="Failed to attach Windows Job Object limits before executing canary code.",
+                        reward=0.0,
+                    )
+                try:
+                    stdout, stderr = proc.communicate(input=script, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.communicate(timeout=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return VerifyResult(
+                        ok=False,
+                        kind="canary",
+                        engine="cpython",
+                        error="timeout",
+                        detail=f"canary timed out after {timeout:.1f}s",
+                        reward=0.0,
+                    )
+                returncode = proc.returncode
+            finally:
+                _close_windows_handle(job_handle)
+        else:
+            run_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "cwd": str(tmp_dir),
+                "env": env,
+                "timeout": timeout,
+                "check": False,
+            }
+            if isolation == "posix_rlimits":
+                run_kwargs["preexec_fn"] = _make_posix_canary_preexec(timeout)
+            try:
+                proc_res = subprocess.run(
+                    [py_exe, "-I", "-S", "-c", script],
+                    **run_kwargs,
+                )
+            except subprocess.TimeoutExpired:
+                return VerifyResult(
+                    ok=False,
+                    kind="canary",
+                    engine="cpython",
+                    error="timeout",
+                    detail=f"canary timed out after {timeout:.1f}s",
+                    reward=0.0,
+                )
+            returncode = proc_res.returncode
+            stdout = proc_res.stdout
+            stderr = proc_res.stderr
+
+    if returncode == 0:
         return VerifyResult(
             ok=True,
             kind="canary",
             engine="cpython",
-            stdout=proc.stdout,
+            stdout=stdout,
             verification="passed",
             reward=1.0,
         )
-    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-    last_line = detail[-1] if detail else f"exit code {proc.returncode}"
+    detail = (stderr or stdout or "").strip().splitlines()
+    last_line = detail[-1] if detail else f"exit code {returncode}"
     return VerifyResult(
         ok=False,
         kind="canary",
         engine="cpython",
         error="test_failed",
         detail=last_line,
-        stdout=proc.stdout,
+        stdout=stdout,
         reward=0.0,
     )
 
@@ -770,8 +1049,6 @@ class BatchVerifierPool:
         n = len(items)
         if n == 0:
             return []
-        if self.max_workers == 1:
-            return [_worker_dispatch(item) for item in items]
 
         timeout_s = max(0.1, float(hard_timeout))
         results: list[dict[str, Any] | None] = [None] * n
@@ -935,24 +1212,24 @@ def verify_batch(
     hard_timeout: float = DEFAULT_HARD_TIMEOUT,
     max_tasks_per_child: int = DEFAULT_MAX_TASKS_PER_CHILD,
     pool: BatchVerifierPool | None = None,
+    in_process: bool = False,
 ) -> list[dict[str, Any]]:
     """Verify a batch of tasks safely across persistent isolated worker processes.
 
-    Falls back to in-process execution when `workers == 1` or `len(items) <= 4`
-    (unless an explicit `pool` is supplied). Reuses a persistent worker pool across
-    calls with `max_tasks_per_child` recycling and kills/recovers hung workers cleanly.
+    Always preserves process isolation and `hard_timeout` enforcement — including for
+    small batches (`<= 4` items) and `workers == 1` — unless `in_process=True` is
+    explicitly requested by trusted callers.
     """
     n = len(items)
     if n == 0:
         return []
+    if in_process:
+        return [_worker_dispatch(item) for item in items]
     if pool is not None:
         return pool.run(items, hard_timeout=hard_timeout)
 
     cpu_count = os.cpu_count() or 2
     max_workers = max(1, workers if workers is not None else min(cpu_count, 8))
-    if max_workers == 1 or n <= 4:
-        return [_worker_dispatch(item) for item in items]
-
     shared = get_shared_verifier_pool(
         workers=max_workers,
         max_tasks_per_child=max_tasks_per_child,

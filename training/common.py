@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -942,14 +944,30 @@ class NearDedupIndex:
         max_bucket_size: int = 512,
         backend: str = "auto",
     ) -> None:
-        assert num_hashes % bands == 0
-        self.threshold = float(threshold)
-        self.ngram = int(ngram)
-        self.num_hashes = int(num_hashes)
-        self.bands = int(bands)
-        self.rows_per_band = self.num_hashes // self.bands
-        self.max_bucket_size = int(max_bucket_size)
+        thr = float(threshold)
+        if not math.isfinite(thr) or thr <= 0.0 or thr > 1.0:
+            raise ValueError(f"NearDedupIndex threshold must be finite and in (0.0, 1.0]; got {threshold!r}")
+        ng = int(ngram)
+        nh = int(num_hashes)
+        bd = int(bands)
+        mbs = int(max_bucket_size)
+        if ng <= 0:
+            raise ValueError(f"NearDedupIndex ngram must be >= 1; got {ngram!r}")
+        if nh <= 0 or bd <= 0 or (nh % bd) != 0:
+            raise ValueError(
+                f"NearDedupIndex requires positive num_hashes ({nh}) divisible by positive bands ({bd})"
+            )
+        if mbs < 0:
+            raise ValueError(f"NearDedupIndex max_bucket_size must be >= 0; got {max_bucket_size!r}")
 
+        self.threshold = thr
+        self.ngram = ng
+        self.num_hashes = nh
+        self.bands = bd
+        self.rows_per_band = self.num_hashes // self.bands
+        self.max_bucket_size = mbs
+
+        self._lock = threading.Lock()
         self._native_lib: Any = None
         self._handle: Any = None
         self.backend_name = "python"
@@ -991,10 +1009,17 @@ class NearDedupIndex:
             self._buckets = [defaultdict(list) for _ in range(self.bands)]
 
     def close(self) -> None:
-        handle = getattr(self, "_handle", None)
-        lib = getattr(self, "_native_lib", None)
-        if handle is not None and lib is not None:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                handle = getattr(self, "_handle", None)
+                lib = getattr(self, "_native_lib", None)
+                self._handle = None
+        else:
+            handle = getattr(self, "_handle", None)
+            lib = getattr(self, "_native_lib", None)
             self._handle = None
+        if handle is not None and lib is not None:
             try:
                 lib.nd_destroy(handle)
             except Exception:  # noqa: BLE001
@@ -1028,79 +1053,82 @@ class NearDedupIndex:
         return keys
 
     def is_duplicate(self, text: str) -> bool:
-        if self._handle is not None:
-            raw = text.encode("utf-8")
-            rc = int(self._native_lib.nd_is_duplicate(self._handle, raw, len(raw)))
-            if rc < 0:
-                raise RuntimeError("native NearDedupIndex.is_duplicate failed")
-            return rc == 1
+        with self._lock:
+            if self._handle is not None:
+                raw = text.encode("utf-8")
+                rc = int(self._native_lib.nd_is_duplicate(self._handle, raw, len(raw)))
+                if rc < 0:
+                    raise RuntimeError("native NearDedupIndex.is_duplicate failed")
+                return rc == 1
 
-        shingles = _token_shingles(text, self.ngram)
-        if not shingles:
+            shingles = _token_shingles(text, self.ngram)
+            if not shingles:
+                return False
+            sig = self._signature(shingles)
+            candidates: set[int] = set()
+            for band_idx, key in enumerate(self._band_keys(sig)):
+                hits = self._buckets[band_idx].get(key)
+                if hits:
+                    candidates.update(hits)
+            len_a = len(shingles)
+            for doc_id in candidates:
+                other = self._shingles[doc_id]
+                len_b = len(other)
+                min_len = len_a if len_a < len_b else len_b
+                max_len = len_b if len_a < len_b else len_a
+                if min_len < self.threshold * max_len - 1e-12:
+                    continue
+                inter = len(shingles & other)
+                union = len_a + len_b - inter
+                if union > 0 and (inter / union) >= self.threshold:
+                    return True
             return False
-        sig = self._signature(shingles)
-        candidates: set[int] = set()
-        for band_idx, key in enumerate(self._band_keys(sig)):
-            hits = self._buckets[band_idx].get(key)
-            if hits:
-                candidates.update(hits)
-        len_a = len(shingles)
-        for doc_id in candidates:
-            other = self._shingles[doc_id]
-            len_b = len(other)
-            min_len = len_a if len_a < len_b else len_b
-            max_len = len_b if len_a < len_b else len_a
-            if min_len < self.threshold * max_len - 1e-12:
-                continue
-            inter = len(shingles & other)
-            union = len_a + len_b - inter
-            if union > 0 and (inter / union) >= self.threshold:
-                return True
-        return False
 
     def add(self, text: str) -> bool:
         """Insert `text` if not a near-duplicate. Returns True if inserted, False if duplicate."""
-        if self._handle is not None:
-            raw = text.encode("utf-8")
-            rc = int(self._native_lib.nd_add(self._handle, raw, len(raw)))
-            if rc < 0:
-                raise RuntimeError("native NearDedupIndex.add failed")
-            return rc == 1
+        with self._lock:
+            if self._handle is not None:
+                raw = text.encode("utf-8")
+                rc = int(self._native_lib.nd_add(self._handle, raw, len(raw)))
+                if rc < 0:
+                    raise RuntimeError("native NearDedupIndex.add failed")
+                return rc == 1
 
-        shingles = _token_shingles(text, self.ngram)
-        if not shingles:
-            return False
-        sig = self._signature(shingles)
-        candidates: set[int] = set()
-        keys = self._band_keys(sig)
-        for band_idx, key in enumerate(keys):
-            hits = self._buckets[band_idx].get(key)
-            if hits:
-                candidates.update(hits)
-        len_a = len(shingles)
-        for doc_id in candidates:
-            other = self._shingles[doc_id]
-            len_b = len(other)
-            min_len = len_a if len_a < len_b else len_b
-            max_len = len_b if len_a < len_b else len_a
-            if min_len < self.threshold * max_len - 1e-12:
-                continue
-            inter = len(shingles & other)
-            union = len_a + len_b - inter
-            if union > 0 and (inter / union) >= self.threshold:
+            shingles = _token_shingles(text, self.ngram)
+            if not shingles:
                 return False
-        doc_id = len(self._shingles)
-        self._shingles.append(shingles)
-        for band_idx, key in enumerate(keys):
-            bucket = self._buckets[band_idx][key]
-            if self.max_bucket_size == 0 or len(bucket) < self.max_bucket_size:
-                bucket.append(doc_id)
-        return True
+            sig = self._signature(shingles)
+            candidates: set[int] = set()
+            keys = self._band_keys(sig)
+            for band_idx, key in enumerate(keys):
+                hits = self._buckets[band_idx].get(key)
+                if hits:
+                    candidates.update(hits)
+            len_a = len(shingles)
+            for doc_id in candidates:
+                other = self._shingles[doc_id]
+                len_b = len(other)
+                min_len = len_a if len_a < len_b else len_b
+                max_len = len_b if len_a < len_b else len_a
+                if min_len < self.threshold * max_len - 1e-12:
+                    continue
+                inter = len(shingles & other)
+                union = len_a + len_b - inter
+                if union > 0 and (inter / union) >= self.threshold:
+                    return False
+            doc_id = len(self._shingles)
+            self._shingles.append(shingles)
+            for band_idx, key in enumerate(keys):
+                bucket = self._buckets[band_idx][key]
+                if self.max_bucket_size == 0 or len(bucket) < self.max_bucket_size:
+                    bucket.append(doc_id)
+            return True
 
     def __len__(self) -> int:
-        if self._handle is not None:
-            return int(self._native_lib.nd_len(self._handle))
-        return len(self._shingles)
+        with self._lock:
+            if self._handle is not None:
+                return int(self._native_lib.nd_len(self._handle))
+            return len(self._shingles)
 
 
 

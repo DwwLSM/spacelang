@@ -1129,6 +1129,81 @@ def plan_checkpoint_io(
     return plan
 
 
+CHECKPOINT_COMPLETE_MARKER = ".spacelang_ckpt_complete"
+
+
+def _write_checkpoint_complete_marker(ckpt_dir: Path, *, source: str) -> None:
+    marker = ckpt_dir / CHECKPOINT_COMPLETE_MARKER
+    payload = {
+        "schema_version": 1,
+        "complete": True,
+        "source": str(source),
+        "written_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    marker.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _has_checkpoint_complete_marker(ckpt_dir: Path) -> bool:
+    return (ckpt_dir / CHECKPOINT_COMPLETE_MARKER).is_file()
+
+
+def _is_valid_checkpoint_dir(ckpt_dir: Path, *, require_marker: bool = False) -> bool:
+    if not ckpt_dir.is_dir():
+        return False
+    if _has_checkpoint_complete_marker(ckpt_dir):
+        return True
+    if require_marker:
+        return False
+    state_path = ckpt_dir / "trainer_state.json"
+    if not state_path.is_file():
+        return False
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict)
+
+
+def _atomic_swap_entry(tmp: Path, dst: Path) -> None:
+    """Replace `dst` with `tmp` safely without deleting prior valid `dst` before swap succeeds."""
+    if not dst.exists():
+        os.replace(tmp, dst)
+        return
+    backup = dst.with_name(f".{dst.name}.bak.{os.getpid()}.{threading.get_ident()}")
+    if backup.exists():
+        if backup.is_dir():
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            backup.unlink(missing_ok=True)
+    os.replace(dst, backup)
+    try:
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.replace(backup, dst)
+        except OSError:
+            pass
+        raise
+    if backup.is_dir():
+        shutil.rmtree(backup, ignore_errors=True)
+    else:
+        backup.unlink(missing_ok=True)
+
+
+def make_preemption_signal_handler(
+    preempted_signals: list[int] | None = None,
+) -> Callable[[int, Any], None]:
+    """Return a lock-free preemption signal handler that defers flush to the main-thread `finally`."""
+
+    def _handler(signum: int, frame: Any) -> None:
+        del frame
+        if preempted_signals is not None:
+            preempted_signals.append(int(signum))
+        raise KeyboardInterrupt
+
+    return _handler
+
+
 def _checkpoint_step(path: Path) -> int:
     m = _CKPT_RE.match(path.name)
     return int(m.group(1)) if m else -1
@@ -1141,14 +1216,21 @@ def resolve_local_first_resume(
 ) -> tuple[str | None, dict[str, Any]]:
     """Resolve the checkpoint for trainer.train, staging remote checkpoints into local NVMe."""
     norm = (spec or "auto").strip()
-    info: dict[str, Any] = {"spec": norm, "source": None, "staged": False}
+    info: dict[str, Any] = {
+        "spec": norm,
+        "source": None,
+        "staged": False,
+        "restaged_incomplete": False,
+    }
     if not norm or norm.lower() in ("none", "false", "0"):
         return None, info
     trainer_dir = Path(trainer_dir)
     trainer_dir.mkdir(parents=True, exist_ok=True)
     chosen: Path | None = None
     if norm.lower() == "auto":
-        candidates = find_checkpoints(Path(output_dir)) + find_checkpoints(trainer_dir)
+        remote_candidates = [c for c in find_checkpoints(Path(output_dir)) if _is_valid_checkpoint_dir(c)]
+        local_candidates = [c for c in find_checkpoints(trainer_dir) if _is_valid_checkpoint_dir(c)]
+        candidates = remote_candidates + local_candidates
         if candidates:
             chosen = max(candidates, key=_checkpoint_step)
     else:
@@ -1165,13 +1247,22 @@ def resolve_local_first_resume(
         info["source"] = str(chosen)
         return str(chosen), info
     dest = trainer_dir / chosen.name
-    if not dest.is_dir():
-        tmp = trainer_dir / f".{chosen.name}.tmp.{os.getpid()}"
+    needs_stage = not dest.is_dir() or not _has_checkpoint_complete_marker(dest)
+    if needs_stage:
+        was_incomplete = dest.is_dir()
+        tmp = trainer_dir / f".{chosen.name}.tmp.{os.getpid()}.{threading.get_ident()}"
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(chosen, tmp)
-        os.replace(tmp, dest)
+        try:
+            shutil.copytree(chosen, tmp)
+            _write_checkpoint_complete_marker(tmp, source=str(chosen))
+            _atomic_swap_entry(tmp, dest)
+        except Exception:
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            raise
         info["staged"] = True
+        info["restaged_incomplete"] = was_incomplete
     info["source"] = str(chosen)
     return str(dest), info
 
@@ -1179,9 +1270,16 @@ def resolve_local_first_resume(
 class BackgroundCheckpointSyncer:
     """Copy local NVMe checkpoint dirs to Drive/network output in a background thread."""
 
-    def __init__(self, *, local_dir: Path, remote_dir: Path) -> None:
+    def __init__(
+        self,
+        *,
+        local_dir: Path,
+        remote_dir: Path,
+        on_error: Callable[[str, Exception], None] | None = None,
+    ) -> None:
         self.local_dir = Path(local_dir)
         self.remote_dir = Path(remote_dir)
+        self._on_error = on_error
         self._queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
         self._cond = threading.Condition()
         self._pending = 0
@@ -1201,22 +1299,26 @@ class BackgroundCheckpointSyncer:
     def _copy_entry(self, src: Path, name: str) -> None:
         self.remote_dir.mkdir(parents=True, exist_ok=True)
         dst = self.remote_dir / name
-        tmp = self.remote_dir / f".{name}.tmp.{os.getpid()}"
+        tmp = self.remote_dir / f".{name}.tmp.{os.getpid()}.{threading.get_ident()}"
         if tmp.exists():
             if tmp.is_dir():
                 shutil.rmtree(tmp, ignore_errors=True)
             else:
-                tmp.unlink()
-        if src.is_dir():
-            shutil.copytree(src, tmp)
-        else:
-            shutil.copy2(src, tmp)
-        if dst.exists():
-            if dst.is_dir():
-                shutil.rmtree(dst, ignore_errors=True)
+                tmp.unlink(missing_ok=True)
+        try:
+            if src.is_dir():
+                shutil.copytree(src, tmp)
+                _write_checkpoint_complete_marker(tmp, source=str(src))
             else:
-                dst.unlink()
-        os.replace(tmp, dst)
+                shutil.copy2(src, tmp)
+            _atomic_swap_entry(tmp, dst)
+        except Exception:
+            if tmp.exists():
+                if tmp.is_dir():
+                    shutil.rmtree(tmp, ignore_errors=True)
+                else:
+                    tmp.unlink(missing_ok=True)
+            raise
 
     def _worker(self) -> None:
         while True:
@@ -1232,6 +1334,16 @@ class BackgroundCheckpointSyncer:
                 except Exception as exc:  # noqa: BLE001
                     with self._cond:
                         self._errors.append(f"{name}: {exc}")
+                    print(
+                        f"[checkpoint_sync] ERROR syncing {name} -> {self.remote_dir}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if self._on_error is not None:
+                        try:
+                            self._on_error(name, exc)
+                        except Exception:  # noqa: BLE001
+                            pass
             finally:
                 with self._cond:
                     if item is not None:
@@ -1259,8 +1371,8 @@ class BackgroundCheckpointSyncer:
                 "errors": list(self._errors),
             }
 
-    def close(self) -> dict[str, Any]:
-        result = self.flush()
+    def close(self, timeout: float | None = None) -> dict[str, Any]:
+        result = self.flush(timeout=timeout)
         if not self._closed:
             self._closed = True
             self._queue.put(None)
@@ -3270,8 +3382,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         class _LocalFirstCheckpointSyncCallback(TrainerCallback):
+            def __init__(self) -> None:
+                self._seen_error_count = 0
+
             def on_save(self, args_: Any, state: Any, control: Any, **kwargs: Any) -> Any:
                 del kwargs
+                errs = checkpoint_syncer.errors
+                if len(errs) > self._seen_error_count:
+                    new_errs = errs[self._seen_error_count :]
+                    self._seen_error_count = len(errs)
+                    print(
+                        f"[checkpoint_sync] WARNING: {len(new_errs)} prior background sync failure(s): "
+                        + "; ".join(new_errs),
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 submit_checkpoint_step(
                     checkpoint_syncer,
                     Path(args_.output_dir),
@@ -3337,13 +3462,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         ).attach()
 
     prev_signal_handlers: dict[Any, Any] = {}
+    preempted_signals: list[int] = []
     if checkpoint_syncer is not None:
-        def _checkpoint_sync_signal(signum: int, frame: Any) -> None:
-            del signum, frame
-            try:
-                checkpoint_syncer.flush(timeout=30.0)
-            finally:
-                raise KeyboardInterrupt
+        # Never acquire `checkpoint_syncer._cond` inside a signal handler (re-entrant deadlock risk);
+        # raise KeyboardInterrupt so the main-thread `finally:` block flushes and closes cleanly.
+        _checkpoint_sync_signal = make_preemption_signal_handler(preempted_signals)
 
         for sig_name in ("SIGINT", "SIGTERM"):
             sig = getattr(signal, sig_name, None)
@@ -3368,7 +3491,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plan["cuda_profiler"]["summary_path"] = str(profile_summary_path)
                 plan["cuda_profiler"]["top_kernel_count"] = len(profiler_summary.get("kernels", []))
         if checkpoint_syncer is not None:
-            sync_result = checkpoint_syncer.close()
+            sync_timeout = 30.0 if preempted_signals else None
+            sync_result = checkpoint_syncer.close(timeout=sync_timeout)
+            if preempted_signals:
+                sync_result["preempted_signals"] = list(preempted_signals)
             checkpoint_io_plan["sync_result"] = sync_result
             plan["checkpoint_io"] = dict(checkpoint_io_plan)
             trainer_state_src = trainer_output_dir / "trainer_state.json"

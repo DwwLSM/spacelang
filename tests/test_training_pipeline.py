@@ -2117,8 +2117,8 @@ def test_run03_deploy_dry_run_orchestration(
     export_cmd = cmds["export"][0]
     assert export_cmd[export_cmd.index("--quant") + 1] == "Q4_K_M"
     assert export_cmd[export_cmd.index("--push-hf") + 1] == "dawenwenL/test-gguf"
-    # Fresh work dir has no BLESSED Stage 1 report yet -> export must not require --require-blessed.
-    assert "--require-blessed" not in export_cmd
+    # Fresh work dir has no Stage 1 eval report yet -> fail-closed keeps --require-blessed.
+    assert "--require-blessed" in export_cmd
 
     mon = plan["monitor"]
     assert mon["local_url"] == "http://127.0.0.1:8765"
@@ -2318,22 +2318,23 @@ def test_monitor_server_endpoints_fault_tolerant(tmp_path: Path) -> None:
 def test_followup_fresh_baseline_export_and_baseline_argument(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert run03_deploy.export_requires_blessed("BASELINE") is False
-    assert run03_deploy.export_requires_blessed(None) is False
-    assert run03_deploy.export_requires_blessed("REJECTED") is False
+    assert run03_deploy.export_requires_blessed("BASELINE", baseline_exists=False) is False
+    assert run03_deploy.export_requires_blessed("BASELINE", baseline_exists=True) is True
+    assert run03_deploy.export_requires_blessed(None) is True
+    assert run03_deploy.export_requires_blessed("REJECTED") is True
     assert run03_deploy.export_requires_blessed("BLESSED") is True
     assert run03_deploy.export_requires_blessed("blessed") is True
 
     work = tmp_path / "run03"
-    # Fresh deployment (no eval report yet): omit --require-blessed.
+    # Fresh deployment (no eval report yet): fail closed with --require-blessed.
     rc = run03_deploy.main(["--dry-run", "--stage", "export", "--work-dir", str(work)])
     assert rc == 0
     plan_fresh = json.loads(capsys.readouterr().out)
     assert plan_fresh["baseline_path"] == str(work / "blessed_baseline.json")
-    assert plan_fresh["export_requires_blessed"] is False
-    assert "--require-blessed" not in plan_fresh["commands"]["export"][0]
+    assert plan_fresh["export_requires_blessed"] is True
+    assert "--require-blessed" in plan_fresh["commands"]["export"][0]
 
-    # Stage 1 verdict BASELINE (fresh baseline) -> export without --require-blessed.
+    # Stage 1 verdict BASELINE with NO prior baseline file -> fresh bootstrap omits --require-blessed.
     eval_dir = work / "eval"
     eval_dir.mkdir(parents=True)
     (eval_dir / "eval_report.json").write_text(
@@ -2343,7 +2344,19 @@ def test_followup_fresh_baseline_export_and_baseline_argument(
     assert rc == 0
     plan_base = json.loads(capsys.readouterr().out)
     assert plan_base["stage1_verdict_preview"] == "BASELINE"
+    assert plan_base["baseline_exists"] is False
     assert "--require-blessed" not in plan_base["commands"]["export"][0]
+
+    # Stage 1 verdict BASELINE when a prior baseline ALREADY exists -> fail closed (--require-blessed).
+    existing_baseline = work / "blessed_baseline.json"
+    existing_baseline.write_text(json.dumps({"verdict": "BASELINE"}), encoding="utf-8")
+    rc = run03_deploy.main(["--dry-run", "--stage", "export", "--work-dir", str(work)])
+    assert rc == 0
+    plan_base_with_prior = json.loads(capsys.readouterr().out)
+    assert plan_base_with_prior["baseline_exists"] is True
+    assert plan_base_with_prior["export_requires_blessed"] is True
+    assert "--require-blessed" in plan_base_with_prior["commands"]["export"][0]
+    existing_baseline.unlink()
 
     # Stage 1 verdict BLESSED -> keep strict --require-blessed.
     (eval_dir / "eval_report.json").write_text(
@@ -3195,4 +3208,711 @@ def test_lossless_grpo_rollout_backend_and_overlapped_verify(
     assert comps == ["a", "b", "c"]
     assert scored_y["equivalence"] == [1.0, 1.0, 1.0]
     assert call_sizes == [2, 1]
+
+
+def test_wave2_fail_closed_export_deploy_and_eval_gate_missing_slices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. eval_gate.run_evaluation must NOT silently renormalize missing required slices.
+    partial_cases = [
+        {
+            "id": "m1",
+            "slice": "mirror_sync",
+            "task_type": "mirror_diff",
+            "target_spasm": "PUSH_INT 1\nCALL_BUILTIN 0 1\nHALT\n",
+        },
+        {
+            "id": "c1",
+            "slice": "spacelang_codegen",
+            "task_type": "spacelang_codegen",
+            "expected_stdout": "7",
+        },
+    ]
+    partial_comps = ["print(1)\n", "print(7)\n"]
+    metrics, _ = eval_gate.run_evaluation(partial_cases, partial_comps, workers=1)
+    assert metrics["missing_slices"] == ["error_repair"]
+    # 0.45 * 1.0 + 0.30 * 1.0 + 0.25 * 0.0 == 0.75 (NOT renormalized to 1.0!)
+    assert metrics["spacelang_overall"] == pytest.approx(0.75)
+
+    verdict_no_base, reasons_no_base = eval_gate.evaluate_blessing(metrics, None)
+    assert verdict_no_base == "REJECTED"
+    assert any("error_repair" in r and "missing" in r for r in reasons_no_base)
+
+    # Missing canary slice present in baseline must also be REJECTED.
+    full_base = {
+        "metrics": {
+            "spacelang_overall": 0.50,
+            "think_leak_rate": 0.0,
+            "slices": {
+                "mirror_sync": {"pass_rate": 0.5},
+                "spacelang_codegen": {"pass_rate": 0.5},
+                "error_repair": {"pass_rate": 0.5},
+                "general_python_canary": {"pass_rate": 0.9},
+                "spacelang_qa_canary": {"pass_rate": 0.9},
+            },
+        }
+    }
+    cand_missing_canary = {
+        "spacelang_overall": 0.95,
+        "think_leak_rate": 0.0,
+        "slices": {
+            "mirror_sync": {"pass_rate": 0.95},
+            "spacelang_codegen": {"pass_rate": 0.95},
+            "error_repair": {"pass_rate": 0.95},
+            "general_python_canary": {"pass_rate": 0.95},
+            # spacelang_qa_canary intentionally omitted!
+        },
+    }
+    verdict_mc, reasons_mc = eval_gate.evaluate_blessing(cand_missing_canary, full_base)
+    assert verdict_mc == "REJECTED"
+    assert any("spacelang_qa_canary" in r and "missing" in r for r in reasons_mc)
+
+    # 2. export_gguf._discover_exported_gguf never picks stray .gguf files from Path.cwd().
+    stray_cwd = tmp_path / "cwd_with_stray"
+    stray_cwd.mkdir()
+    (stray_cwd / "stray.q4_k_m.gguf").write_bytes(b"STRAY")
+    empty_export = tmp_path / "empty_export"
+    empty_export.mkdir()
+    monkeypatch.chdir(stray_cwd)
+    with pytest.raises(FileNotFoundError):
+        export_gguf._discover_exported_gguf(empty_export, "q4_k_m")
+
+    # 3. export_gguf.main fails closed on REJECTED Stage 2 (even without --require-blessed)
+    #    and on --skip-gguf-eval when promotion/baseline update is requested.
+    gguf_file = tmp_path / "model.Q4_K_M.gguf"
+    gguf_file.write_bytes(b"GGUF_BYTES")
+    stage1_ok_path = tmp_path / "stage1_blessed.json"
+    stage1_ok_path.write_text(json.dumps({"verdict": "BLESSED"}), encoding="utf-8")
+    baseline_file = tmp_path / "blessed_baseline.json"
+    orig_baseline = json.dumps({"verdict": "BLESSED", "marker": "ORIGINAL_BASELINE"})
+    baseline_file.write_text(orig_baseline, encoding="utf-8")
+    drive_dir = tmp_path / "drive_releases"
+    hf_calls: list[dict[str, Any]] = []
+
+    class _FakeCfg:
+        def availability(self) -> tuple[bool, str]:
+            return True, "ok"
+
+    class _FakeMgr:
+        def __init__(self, cfg: Any) -> None:
+            self.cfg = cfg
+
+        def start(self, *, wait: bool = True, timeout: float = 10.0) -> dict[str, Any]:
+            del wait, timeout
+            return {"state": "ready"}
+
+        def active_endpoint(self) -> tuple[str, str, str]:
+            return "http://127.0.0.1:9999/v1", "k", "m"
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(export_gguf, "resolve_local_ai_config", lambda **_kw: _FakeCfg())
+    monkeypatch.setattr(export_gguf, "LocalAIManager", _FakeMgr)
+    monkeypatch.setattr(export_gguf, "_run_llama_server_smoke", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(
+        export_gguf,
+        "_upload_gguf_to_hf",
+        lambda **kw: hf_calls.append(kw) or {"uploaded": True},
+    )
+
+    def _fake_eval_rejected(argv: Sequence[str]) -> int:
+        out_p = Path(argv[argv.index("--out") + 1])
+        out_p.write_text(json.dumps({"verdict": "REJECTED", "reasons": ["regressed"]}), encoding="utf-8")
+        return 2
+
+    monkeypatch.setattr(export_gguf.eval_gate, "main", _fake_eval_rejected)
+
+    exp_rej = tmp_path / "exp_rejected"
+    rc_rej = export_gguf.main(
+        [
+            "--gguf-in",
+            str(gguf_file),
+            "--eval-report",
+            str(stage1_ok_path),
+            "--baseline",
+            str(baseline_file),
+            "--export-dir",
+            str(exp_rej),
+            "--update-baseline",
+            "--drive-release-dir",
+            str(drive_dir),
+            "--push-hf",
+            "dawenwenL/test-repo",
+            "--release-tag",
+            "rej-tag",
+            "--no-require-blessed",
+        ]
+    )
+    _ = capsys.readouterr()
+    assert rc_rej == 2
+    assert baseline_file.read_text(encoding="utf-8") == orig_baseline
+    assert not (drive_dir / "rej-tag").exists()
+    assert hf_calls == []
+
+    # --skip-gguf-eval refuses baseline overwrite and Drive/HF promotion.
+    exp_skip = tmp_path / "exp_skip"
+    rc_skip = export_gguf.main(
+        [
+            "--gguf-in",
+            str(gguf_file),
+            "--eval-report",
+            str(stage1_ok_path),
+            "--baseline",
+            str(baseline_file),
+            "--export-dir",
+            str(exp_skip),
+            "--skip-gguf-eval",
+            "--update-baseline",
+            "--drive-release-dir",
+            str(drive_dir),
+            "--release-tag",
+            "skip-tag",
+        ]
+    )
+    _ = capsys.readouterr()
+    assert rc_skip == 2
+    assert baseline_file.read_text(encoding="utf-8") == orig_baseline
+    assert not (drive_dir / "skip-tag").exists()
+
+    # Stage 1 REJECTED blocks export even with no prior baseline.
+    stage1_rej = tmp_path / "stage1_rej.json"
+    stage1_rej.write_text(json.dumps({"verdict": "REJECTED"}), encoding="utf-8")
+    rc_s1 = export_gguf.main(
+        [
+            "--gguf-in",
+            str(gguf_file),
+            "--eval-report",
+            str(stage1_rej),
+            "--export-dir",
+            str(tmp_path / "exp_s1_rej"),
+        ]
+    )
+    _ = capsys.readouterr()
+    assert rc_s1 == 2
+
+    # Stage 2 BLESSED promotes cleanly.
+    def _fake_eval_blessed(argv: Sequence[str]) -> int:
+        out_p = Path(argv[argv.index("--out") + 1])
+        out_p.write_text(json.dumps({"verdict": "BLESSED", "marker": "NEW_BLESSED"}), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(export_gguf.eval_gate, "main", _fake_eval_blessed)
+    exp_ok = tmp_path / "exp_ok"
+    rc_ok = export_gguf.main(
+        [
+            "--gguf-in",
+            str(gguf_file),
+            "--eval-report",
+            str(stage1_ok_path),
+            "--baseline",
+            str(baseline_file),
+            "--export-dir",
+            str(exp_ok),
+            "--update-baseline",
+            "--drive-release-dir",
+            str(drive_dir),
+            "--push-hf",
+            "dawenwenL/test-repo",
+            "--release-tag",
+            "ok-tag",
+        ]
+    )
+    _ = capsys.readouterr()
+    assert rc_ok == 0
+    assert json.loads(baseline_file.read_text(encoding="utf-8"))["marker"] == "NEW_BLESSED"
+    assert (drive_dir / "ok-tag" / gguf_file.name).is_file()
+    assert len(hf_calls) == 1
+
+    # 4. run03_deploy.run_pipeline export stage fails closed on REJECTED / missing / corrupt verdicts.
+    spawned_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        run03_deploy,
+        "_run_logged_command",
+        lambda cmd, **_kw: spawned_cmds.append(list(cmd)) or 0,
+    )
+    for case_name, report_body, make_baseline in (
+        ("missing_report", None, False),
+        ("rejected_report", json.dumps({"verdict": "REJECTED"}), False),
+        ("corrupt_report", "{not valid json", False),
+        ("baseline_with_existing", json.dumps({"verdict": "BASELINE"}), True),
+    ):
+        w = tmp_path / f"deploy_{case_name}"
+        (w / "eval").mkdir(parents=True)
+        if report_body is not None:
+            (w / "eval" / "eval_report.json").write_text(report_body, encoding="utf-8")
+        if make_baseline:
+            (w / "blessed_baseline.json").write_text(json.dumps({"verdict": "BLESSED"}), encoding="utf-8")
+        rc_dep = run03_deploy.main(["--stage", "export", "--work-dir", str(w), "--gpu-profile", "cpu"])
+        _ = capsys.readouterr()
+        assert rc_dep == 2, f"expected fail-closed rc=2 for {case_name}"
+    assert spawned_cmds == [], f"export_gguf.py must not launch on blocked verdicts: {spawned_cmds}"
+
+
+def test_wave2_sft_preemption_atomic_sync_resume_marker_and_grpo_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Preemption signal handler never acquires syncer locks (no re-entrant deadlock).
+    remote = tmp_path / "remote_sft"
+    local = tmp_path / "local_sft"
+    local.mkdir()
+    syncer = train_sft.BackgroundCheckpointSyncer(local_dir=local, remote_dir=remote)
+    signals_seen: list[int] = []
+    handler = train_sft.make_preemption_signal_handler(signals_seen)
+    try:
+        with syncer._cond:  # noqa: SLF001 — simulate main thread holding syncer lock when signal arrives
+            with pytest.raises(KeyboardInterrupt):
+                handler(15, None)
+        assert signals_seen == [15]
+    finally:
+        syncer.close(timeout=5.0)
+
+    # 2. BackgroundCheckpointSyncer preserves prior valid remote checkpoint if replacement fails
+    #    and surfaces sync errors promptly via stderr + callback.
+    prior_remote = remote / "checkpoint-50"
+    prior_remote.mkdir(parents=True)
+    (prior_remote / "weights.bin").write_bytes(b"PRIOR_VALID")
+    (prior_remote / "trainer_state.json").write_text("{}", encoding="utf-8")
+
+    local_new = local / "checkpoint-50"
+    local_new.mkdir(parents=True)
+    (local_new / "weights.bin").write_bytes(b"NEW_CANDIDATE")
+
+    orig_replace = train_sft.os.replace
+    fail_once = {"armed": True}
+
+    def _flaky_replace(src: Any, dst: Any) -> None:
+        if fail_once["armed"] and Path(src).name.startswith(".checkpoint-50.tmp.") and Path(dst) == prior_remote:
+            fail_once["armed"] = False
+            raise OSError("simulated Drive swap failure")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(train_sft.os, "replace", _flaky_replace)
+    callback_errors: list[str] = []
+    syncer2 = train_sft.BackgroundCheckpointSyncer(
+        local_dir=local,
+        remote_dir=remote,
+        on_error=lambda name, exc: callback_errors.append(f"{name}:{exc}"),
+    )
+    try:
+        syncer2.submit(local_new, "checkpoint-50")
+        res_fail = syncer2.flush(timeout=10.0)
+        err_out = capsys.readouterr().err
+        assert res_fail["flushed"] is True
+        assert len(res_fail["errors"]) == 1
+        assert len(callback_errors) == 1
+        assert "ERROR syncing checkpoint-50" in err_out
+        # Prior valid remote checkpoint MUST remain intact!
+        assert (prior_remote / "weights.bin").read_bytes() == b"PRIOR_VALID"
+    finally:
+        syncer2.close(timeout=5.0)
+
+    # 3. resolve_local_first_resume verifies completion marker and re-stages incomplete local dirs,
+    #    and skips corrupt local higher-step dirs lacking trainer_state.json/marker.
+    remote_r = tmp_path / "resume_remote"
+    local_r = tmp_path / "resume_local"
+    (remote_r / "checkpoint-100").mkdir(parents=True)
+    (remote_r / "checkpoint-100" / "trainer_state.json").write_text('{"global_step": 100}', encoding="utf-8")
+    (remote_r / "checkpoint-100" / "adapter.bin").write_bytes(b"GOOD_WEIGHTS")
+
+    # Simulate an interrupted partial local staging dir (missing CHECKPOINT_COMPLETE_MARKER)
+    # AND a corrupt higher-step local dir missing both trainer_state.json and marker.
+    (local_r / "checkpoint-100").mkdir(parents=True)
+    (local_r / "checkpoint-100" / "adapter.bin").write_bytes(b"TRUNCATED")
+    (local_r / "checkpoint-999").mkdir(parents=True)  # corrupt/empty dir
+
+    resumed_path, r_info = train_sft.resolve_local_first_resume(remote_r, local_r, "auto")
+    assert resumed_path == str(local_r / "checkpoint-100")
+    assert r_info["staged"] is True
+    assert r_info["restaged_incomplete"] is True
+    assert (local_r / "checkpoint-100" / "adapter.bin").read_bytes() == b"GOOD_WEIGHTS"
+    assert (local_r / "checkpoint-100" / train_sft.CHECKPOINT_COMPLETE_MARKER).is_file()
+
+    # Second call now finds the completion marker and reuses without re-staging.
+    resumed_again, r_info2 = train_sft.resolve_local_first_resume(remote_r, local_r, "auto")
+    assert resumed_again == resumed_path
+    assert r_info2["staged"] is False
+    assert r_info2["restaged_incomplete"] is False
+
+    # 4. OverlappedVerifyPipeline cleans up executor on exception/OOM & trust_remote_code defaults False.
+    with pytest.raises(RuntimeError, match="simulated OOM"):
+        with train_grpo.OverlappedVerifyPipeline(workers=1) as pipe:
+            pipe_ref = pipe
+            raise RuntimeError("simulated OOM")
+    assert pipe_ref._closed is True  # noqa: SLF001
+    pipe_ref.close()  # idempotent
+
+    grpo_src = (common.TRAINING_DIR / "train_grpo.py").read_text(encoding="utf-8")
+    assert "trust_remote_code=True" not in grpo_src
+    assert '"trust_remote_code": True' not in grpo_src
+
+
+def test_wave2_verifier_isolation_small_batch_and_monitor_security(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    # 1. verify_cpython_canary scrubs secret env vars, isolates cwd, enforces OS limits,
+    #    and fails closed when isolation is unavailable unless explicitly opted in.
+    monkeypatch.setenv("HF_TOKEN", "hf_wave2_sentinel_secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk_wave2_sentinel_secret")
+    monkeypatch.delenv(verifier._ENV_ALLOW_UNSANDBOXED_CANARY, raising=False)  # noqa: SLF001
+
+    repo_root_s = str(common.REPO_ROOT.resolve())
+    canary_probe = verifier.verify_cpython_canary(
+        "import os, pathlib\n"
+        "assert 'HF_TOKEN' not in os.environ, 'HF_TOKEN leaked'\n"
+        "assert 'OPENAI_API_KEY' not in os.environ, 'OPENAI_API_KEY leaked'\n"
+        f"assert str(pathlib.Path.cwd().resolve()) != {repo_root_s!r}, 'cwd not isolated'\n",
+        "print('isolated_ok')",
+    )
+    assert canary_probe.ok is True and "isolated_ok" in (canary_probe.stdout or ""), canary_probe
+
+    if os.name == "nt":
+        # Windows Job Object ActiveProcessLimit=1 must block child process creation.
+        spawn_probe = verifier.verify_cpython_canary(
+            "import subprocess, sys\n"
+            "blocked = False\n"
+            "try:\n"
+            "    subprocess.run([sys.executable, '-I', '-S', '-c', 'pass'], check=True)\n"
+            "except OSError:\n"
+            "    blocked = True\n"
+            "assert blocked, 'child process spawn was not blocked by Job Object'\n",
+            "print('job_blocked')",
+        )
+        assert spawn_probe.ok is True and "job_blocked" in (spawn_probe.stdout or ""), spawn_probe
+
+    # Fail closed when no OS isolation is detected.
+    monkeypatch.setattr(verifier, "detect_canary_isolation", lambda: None)
+    blocked_res = verifier.verify_cpython_canary("x = 1\n", "assert x == 1")
+    assert blocked_res.ok is False and blocked_res.error == "sandbox_unavailable"
+
+    # Explicit opt-in still runs with scrubbed env & isolated cwd.
+    opt_in_res = verifier.verify_cpython_canary("x = 1\n", "assert x == 1", allow_unsandboxed=True)
+    assert opt_in_res.ok is True
+
+    # 2. Small batches (<= 4 items, even with workers=1) still run in isolated worker pool
+    #    and enforce hard_timeout without hanging the caller.
+    small_items = [
+        {"op": "python", "py_src": "print(11)\n", "expected_stdout": "11"},
+        {"op": "_sleep", "seconds": 5.0},
+    ]
+    small_out = verifier.verify_batch(small_items, workers=1, hard_timeout=0.4)
+    assert small_out[0]["ok"] is True
+    assert small_out[1]["ok"] is False and small_out[1]["error"] == "hard_timeout"
+
+    # 3. Monitor server: zero innerHTML sinks in INDEX_HTML + clamped ?limit= on telemetry & logs.
+    assert ".innerHTML" not in monitor_server.INDEX_HTML
+    assert "innerHTML" not in monitor_server.INDEX_HTML
+
+    run_dir = tmp_path / "mon_run"
+    (run_dir / "sft").mkdir(parents=True)
+    (run_dir / "logs").mkdir(parents=True)
+    (run_dir / "sft" / "telemetry.jsonl").write_text('{"step": 1, "loss": 1.0}\n', encoding="utf-8")
+    (run_dir / "logs" / "sft.log").write_text("hello\n", encoding="utf-8")
+
+    seen_limits: dict[str, int] = {}
+    orig_load_tel = monitor_server.load_telemetry
+    orig_tail_logs = monitor_server.tail_logs
+
+    def _spy_tel(rd: Path, *, limit: int = 2000) -> list[dict[str, Any]]:
+        seen_limits["telemetry"] = limit
+        return orig_load_tel(rd, limit=limit)
+
+    def _spy_logs(rd: Path, *, limit: int = 200) -> dict[str, Any]:
+        seen_limits["logs"] = limit
+        return orig_tail_logs(rd, limit=limit)
+
+    monkeypatch.setattr(monitor_server, "load_telemetry", _spy_tel)
+    monkeypatch.setattr(monitor_server, "tail_logs", _spy_logs)
+    app = monitor_server.create_app(run_dir=run_dir)
+    sc_t, _, _ = asgi_request(app, "GET", "/api/telemetry?limit=999999999")
+    sc_l, _, _ = asgi_request(app, "GET", "/api/logs?limit=999999999")
+    assert sc_t == 200 and sc_l == 200
+    assert seen_limits["telemetry"] == monitor_server.MAX_TELEMETRY_LIMIT
+    assert seen_limits["logs"] == monitor_server.MAX_LOG_LIMIT
+    assert monitor_server.load_telemetry(run_dir, limit=999999999) == [{"step": 1, "loss": 1.0}]
+
+    # Verify embedded dashboard JS parses cleanly when node is available.
+    import re as _re
+    import shutil as _shutil
+    import subprocess as _sp
+
+    node_bin = _shutil.which("node")
+    if node_bin:
+        m = _re.search(r"<script>(.*?)</script>", monitor_server.INDEX_HTML, _re.DOTALL)
+        assert m is not None
+        js_file = tmp_path / "monitor_script.js"
+        js_file.write_text(m.group(1), encoding="utf-8")
+        chk = _sp.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, chk.stderr
+
+
+def test_wave2_leak_free_grouped_splits_pretokenize_and_dedup_safety(
+    tmp_path: Path,
+) -> None:
+    # 1. Cross-bucket program-grouped train/val split + exact dedup when ast_hash is absent.
+    pool_path = tmp_path / "grouped_pool.jsonl"
+    qa_path = tmp_path / "qa_dups.jsonl"
+    rows: list[dict[str, Any]] = []
+    for i in range(20):
+        ast_h = f"prog_ast_{i}"
+        spasm_h = f"prog_spasm_{i}"
+        rows.append(
+            {
+                "id": f"m_{i}",
+                "bucket": "mirror_sync",
+                "task_type": "mirror_diff",
+                "ast_hash": ast_h,
+                "spasm_hash": spasm_h,
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"Sync mirror program_alpha_{i} computing offset {i * 17 + 3}."},
+                    {"role": "assistant", "content": f"v_{i} = {i * 17 + 3}\nprint(v_{i})"},
+                ],
+            }
+        )
+        # Linked by ast_hash across spacelang_codegen bucket.
+        rows.append(
+            {
+                "id": f"c_{i}",
+                "bucket": "spacelang_codegen",
+                "task_type": "python_codegen",
+                "ast_hash": ast_h,
+                "spasm_hash": "",
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"Implement SpaceLang routine beta_{i} returning value {i * 19 + 5}."},
+                    {"role": "assistant", "content": f"def beta_{i}():\n    return {i * 19 + 5}"},
+                ],
+            }
+        )
+        # Linked ONLY by spasm_hash (empty ast_hash!) across error_repair bucket.
+        rows.append(
+            {
+                "id": f"e_{i}",
+                "bucket": "error_repair",
+                "task_type": "spasm_gen",
+                "ast_hash": "",
+                "spasm_hash": spasm_h,
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"Fix SPASM mismatch gamma_{i} for kernel constant {i * 23 + 11}."},
+                    {"role": "assistant", "content": f"```spasm\nPUSH_INT {i * 23 + 11}\nCALL_BUILTIN 0 1\nHALT\n```"},
+                ],
+            }
+        )
+    # Add an exact duplicate with empty ast_hash (spasm_gen) — must be caught by exact dedup!
+    rows.append(
+        {
+            "id": "e_dup_spasm",
+            "bucket": "error_repair",
+            "task_type": "spasm_gen",
+            "ast_hash": "",
+            "spasm_hash": "prog_spasm_0",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Completely reworded prompt for exact same spasm hash 0."},
+                {"role": "assistant", "content": "```spasm\nPUSH_INT 11\nCALL_BUILTIN 0 1\nHALT\n```"},
+            ],
+        }
+    )
+    common.write_jsonl_atomic(pool_path, rows)
+
+    # Exact duplicate Q&A records (both ast_hash and spasm_hash absent).
+    qa_rows = [
+        {
+            "id": "qa_1",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "What does PUSH_INT do in SpaceLang bytecode?"},
+                {"role": "assistant", "content": "PUSH_INT pushes a signed integer onto the VM operand stack."},
+            ],
+        },
+        {
+            "id": "qa_1_dup",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "What   does  PUSH_INT  do in SpaceLang bytecode?"},
+                {"role": "assistant", "content": "PUSH_INT pushes a signed integer onto the VM operand stack."},
+            ],
+        },
+    ]
+    common.write_jsonl_atomic(qa_path, qa_rows)
+
+    out_dir = tmp_path / "grouped_out"
+    manifest = build_dataset.build_dataset(
+        inputs=[pool_path],
+        qa_inputs=[qa_path],
+        golden_path=tmp_path / "no_golden.jsonl",
+        out_dir=out_dir,
+        mix_spec="38,24,18,14,6",
+        target_total=0,
+        val_ratio=0.20,
+        max_val=50,
+        max_chars=24_000,
+        near_threshold=0.95,
+        seed=2026,
+        strict_mix=False,
+        progress_interval=0.0,
+    )
+    assert manifest["drops"].get("duplicate_exact", 0) >= 2
+    train_out = common.load_jsonl(out_dir / "train.jsonl")
+    val_out = common.load_jsonl(out_dir / "val.jsonl")
+    assert len(train_out) > 0 and len(val_out) > 0
+    # Ensure no internal _* keys leaked into output files.
+    for rec in train_out + val_out:
+        assert not any(k.startswith("_") for k in rec)
+    # Map every row ID back to its program index (0..19) and assert ZERO cross-split overlap!
+    def _prog_ids(split_rows: Sequence[dict[str, Any]]) -> set[str]:
+        ids: set[str] = set()
+        for r in split_rows:
+            rid = str(r["id"])
+            if rid.startswith(("m_", "c_", "e_")):
+                ids.add(rid.split("_", 1)[1])
+        return ids
+
+    train_progs = _prog_ids(train_out)
+    val_progs = _prog_ids(val_out)
+    assert len(val_progs) >= 1 and len(train_progs) >= 1
+    assert train_progs.isdisjoint(val_progs), f"train/val program leakage: {train_progs & val_progs}"
+
+    # 2. pretokenize full-file SHA-256 detects mid-file edits + legacy head_tail compatibility.
+    mid_file = tmp_path / "mid_edit.jsonl"
+    mid_file.write_bytes(b"A" * 70_000 + b"M" * 40_000 + b"Z" * 70_000)
+    fp_a = pretokenize.fingerprint_source_file(mid_file)
+    legacy_ht = pretokenize._legacy_head_tail_sha256(mid_file)  # noqa: SLF001
+    # Flip 1 byte strictly in the middle (outside both 64 KB head and 64 KB tail!).
+    mid_file.write_bytes(b"A" * 70_000 + b"M" * 20_000 + b"X" + b"M" * 19_999 + b"Z" * 70_000)
+    fp_b = pretokenize.fingerprint_source_file(mid_file)
+    assert fp_a["size"] == fp_b["size"]
+    assert fp_a["sha256"] != fp_b["sha256"]
+    assert fp_a["head_tail_sha256"] != fp_b["head_tail_sha256"]
+
+    mf_new = pretokenize.build_aot_manifest(
+        model="unsloth/Qwen3.5-4B",
+        tokenizer_vocab_size=100,
+        eos_token_id=2,
+        pad_token_id=2,
+        max_seq_length=4096,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        train_source=fp_a,
+        val_source=None,
+        train_lengths=[128],
+    )
+    res_stale = pretokenize.validate_aot_manifest_detailed(
+        mf_new,
+        model="unsloth/Qwen3.5-4B",
+        max_seq_length=4096,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        train_file=mid_file,
+    )
+    assert res_stale["ok"] is False
+    assert any("content fingerprint mismatch" in r for r in res_stale["reasons"])
+
+    # Legacy manifest with head_tail_sha256 only still validates with a warning.
+    mf_legacy = dict(mf_new)
+    mf_legacy["train_source"] = {"name": mid_file.name, "size": fp_b["size"], "head_tail_sha256": legacy_ht}
+    res_leg = pretokenize.validate_aot_manifest_detailed(
+        mf_legacy,
+        model="unsloth/Qwen3.5-4B",
+        max_seq_length=4096,
+        mask_prior_assistant_turns=True,
+        packing=False,
+        train_file=mid_file,
+    )
+    assert res_leg["ok"] is True
+    assert any("head_tail_sha256" in w for w in res_leg["warnings"])
+
+    # 3. Streaming chunked packing never calls ds.to_list().
+    class _NoMaterializeDataset:
+        def __init__(self, items: list[dict[str, Any]]) -> None:
+            self._items = items
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def to_list(self) -> list[dict[str, Any]]:
+            raise AssertionError("ds.to_list() must not be called during chunked packing")
+
+        def __getitem__(self, key: slice) -> dict[str, list[Any]]:
+            sub = self._items[key]
+            return {
+                "input_ids": [r["input_ids"] for r in sub],
+                "labels": [r["labels"] for r in sub],
+            }
+
+    raw_tok_rows = [
+        {"input_ids": [1, 2, 3, 4], "labels": [-100, -100, 3, 4]},
+        {"input_ids": [5, 6, 7], "labels": [-100, 6, 7]},
+        {"input_ids": [8, 9, 10, 11, 12], "labels": [-100, 9, 10, 11, 12]},
+        {"input_ids": [13, 14], "labels": [13, 14]},
+        {"input_ids": [15, 16, 17, 18], "labels": [-100, 16, 17, 18]},
+    ]
+    packed_stream = list(
+        pretokenize.iter_packed_dataset_chunks(
+            _NoMaterializeDataset(raw_tok_rows),
+            max_seq_length=8,
+            chunk_size=3,
+        )
+    )
+    assert sum(len(p["input_ids"]) for p in packed_stream) == sum(len(r["input_ids"]) for r in raw_tok_rows)
+    assert all(len(p["input_ids"]) <= 8 for p in packed_stream)
+
+    # 4. NearDedupIndex threshold validation + C++ ABI nd_create validation + thread safety.
+    for bad_thr in (float("nan"), float("inf"), float("-inf"), 0.0, -0.25, 1.01):
+        with pytest.raises(ValueError):
+            common.NearDedupIndex(threshold=bad_thr, backend="python")
+    with pytest.raises(ValueError):
+        common.NearDedupIndex(threshold=0.7, ngram=0, backend="python")
+    with pytest.raises(ValueError):
+        common.NearDedupIndex(threshold=0.7, num_hashes=10, bands=3, backend="python")
+
+    from training._near_dedup_loader import load_native_near_dedup
+
+    native_lib = load_native_near_dedup(force_reload=True)
+    backends_to_test = ["python"]
+    if native_lib is not None:
+        backends_to_test.append("cpp")
+        for bad_thr in (float("nan"), float("inf"), 0.0, -0.1, 1.5):
+            assert native_lib.nd_create(bad_thr, 5, 64, 16, 512) is None
+        assert native_lib.nd_create(0.7, 0, 64, 16, 512) is None
+        assert native_lib.nd_create(0.7, 5, 64, 0, 512) is None
+
+    # Concurrent add / is_duplicate / len stress test across threads.
+    from concurrent.futures import ThreadPoolExecutor
+
+    for backend in backends_to_test:
+        idx = common.NearDedupIndex(threshold=0.8, backend=backend)
+        try:
+            docs = [
+                f"def unique_func_{i}(x, y): return x * {i + 3} + y * {i + 7} + {i * 13}"
+                for i in range(60)
+            ]
+
+            def _worker(t_id: int) -> int:
+                added = 0
+                for j, doc in enumerate(docs):
+                    if (j + t_id) % 2 == 0:
+                        if idx.add(doc):
+                            added += 1
+                    else:
+                        _ = idx.is_duplicate(doc)
+                        _ = len(idx)
+                return added
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                totals = list(ex.map(_worker, range(8)))
+            assert sum(totals) == len(idx) == len(docs)
+            assert all(idx.is_duplicate(doc) for doc in docs)
+        finally:
+            idx.close()
+
 

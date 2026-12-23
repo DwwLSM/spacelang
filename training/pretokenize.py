@@ -24,7 +24,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
@@ -47,6 +47,8 @@ DEFAULT_AOT_BUCKET_SPECS: tuple[tuple[str, int, int], ...] = (
     ("L", 4097, 8192),
 )
 _FINGERPRINT_CHUNK_BYTES = 64 * 1024
+_HASH_STREAM_CHUNK_BYTES = 1024 * 1024
+PACK_CHUNK_SIZE = 8192
 _CANARY_CONVERSATION: tuple[dict[str, str], ...] = (
     {"role": "system", "content": "SpaceLang AOT tokenizer canary."},
     {"role": "user", "content": "def f(x): return x + 1"},
@@ -57,10 +59,9 @@ _CANARY_CONVERSATION: tuple[dict[str, str], ...] = (
 # ------------------------------------------------------------------ Pure CPU Manifest & Buckets
 
 
-def fingerprint_source_file(path: Path) -> dict[str, Any]:
-    """Compute a fast O(1) source fingerprint (`size` + head/tail 64 KB SHA-256)."""
-    st = path.stat()
-    size = int(st.st_size)
+def _legacy_head_tail_sha256(path: Path) -> str:
+    """Legacy head+tail 64 KB digest used solely to validate pre-Wave 2 AOT manifests."""
+    size = int(path.stat().st_size)
     h = hashlib.sha256()
     h.update(f"size={size}\n".encode("ascii"))
     with path.open("rb") as fh:
@@ -71,10 +72,27 @@ def fingerprint_source_file(path: Path) -> dict[str, Any]:
             h.update(b"\n--tail--\n")
             fh.seek(size - _FINGERPRINT_CHUNK_BYTES)
             h.update(fh.read(_FINGERPRINT_CHUNK_BYTES))
+    return h.hexdigest()
+
+
+def fingerprint_source_file(path: Path) -> dict[str, Any]:
+    """Compute a streaming full-file SHA-256 source fingerprint (collision-free across mid-file edits)."""
+    st = path.stat()
+    size = int(st.st_size)
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_HASH_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
     return {
         "name": path.name,
         "size": size,
-        "head_tail_sha256": h.hexdigest(),
+        "sha256": digest,
+        "head_tail_sha256": digest,
+        "hash_mode": "full_sha256",
     }
 
 
@@ -370,8 +388,19 @@ def validate_aot_manifest_detailed(
                 f"{label} size mismatch: manifest={expected.get('size')} vs file={actual['size']}"
             )
             return
-        if str(expected.get("head_tail_sha256") or "") != actual["head_tail_sha256"]:
-            reasons.append(f"{label} content fingerprint mismatch ({src_path.name})")
+        expected_full = expected.get("sha256")
+        if expected_full:
+            if str(expected_full) != actual["sha256"]:
+                reasons.append(f"{label} content fingerprint mismatch ({src_path.name})")
+            return
+        expected_legacy = str(expected.get("head_tail_sha256") or "")
+        if expected_legacy:
+            if expected_legacy != actual["sha256"] and expected_legacy != _legacy_head_tail_sha256(src_path):
+                reasons.append(f"{label} content fingerprint mismatch ({src_path.name})")
+            else:
+                warnings.append(
+                    f"legacy {label} fingerprint uses head_tail_sha256 only; re-run pretokenize.py for full-file SHA-256"
+                )
 
     _check_source("train_source", train_file, manifest.get("train_source"))
     _check_source("val_source", val_file, manifest.get("val_source"))
@@ -432,6 +461,55 @@ def _save_dataset_atomic(ds: Any, target_dir: Path) -> None:
         os.replace(tmp_dir, target_dir)
 
 
+def iter_packed_dataset_chunks(
+    ds: Any,
+    *,
+    max_seq_length: int,
+    chunk_size: int = PACK_CHUNK_SIZE,
+) -> Iterator[dict[str, Any]]:
+    """Stream bin-packed examples from an Arrow dataset in bounded chunks without `ds.to_list()`."""
+    from training.train_sft import pack_tokenized_examples
+
+    n = len(ds)
+    step = max(1, int(chunk_size))
+    for start in range(0, n, step):
+        end = min(n, start + step)
+        batch = ds[start:end]
+        if isinstance(batch, Mapping):
+            ids_col = batch["input_ids"]
+            lbl_col = batch["labels"]
+            chunk_rows = [
+                {"input_ids": ids, "labels": lbls}
+                for ids, lbls in zip(ids_col, lbl_col)
+            ]
+        else:
+            chunk_rows = list(batch)
+        for packed_row in pack_tokenized_examples(chunk_rows, max_seq_length=max_seq_length):
+            yield packed_row
+
+
+def pack_tokenized_dataset(
+    ds: Any,
+    *,
+    max_seq_length: int,
+    chunk_size: int = PACK_CHUNK_SIZE,
+) -> Any:
+    """Materialize a packed Hugging Face Arrow `Dataset` via streaming generator (low peak RAM)."""
+    from datasets import Dataset  # type: ignore[import-not-found]
+
+    if len(ds) == 0:
+        return Dataset.from_dict({"input_ids": [], "labels": [], "position_ids": [], "length": []})
+
+    def _gen() -> Iterator[dict[str, Any]]:
+        yield from iter_packed_dataset_chunks(
+            ds,
+            max_seq_length=max_seq_length,
+            chunk_size=chunk_size,
+        )
+
+    return Dataset.from_generator(_gen)
+
+
 def _pretokenize_split(
     path: Path,
     *,
@@ -447,7 +525,6 @@ def _pretokenize_split(
     from training.train_sft import (
         _map_tokenize_batch,
         finalize_tokenized_dataset,
-        pack_tokenized_examples,
     )
 
     t0 = time.monotonic()
@@ -500,8 +577,7 @@ def _pretokenize_split(
     ds, trunc_stats = finalize_tokenized_dataset(ds)
 
     if pack:
-        packed_rows = pack_tokenized_examples(ds.to_list(), max_seq_length=max_seq_length)
-        ds = Dataset.from_list(packed_rows)
+        ds = pack_tokenized_dataset(ds, max_seq_length=max_seq_length)
 
     lengths = [int(x) for x in ds["length"]] if len(ds) > 0 and "length" in ds.column_names else []
     elapsed = time.monotonic() - t0

@@ -285,6 +285,14 @@ def evaluate_blessing(
             f"think_leak_rate {think_rate:.4f} exceeds max_think_leak {max_think_leak:.4f}"
         )
 
+    cand_slices = metrics.get("slices", {})
+    missing_required = [sl for sl in SPACELANG_SLICE_WEIGHTS if sl not in cand_slices]
+    if missing_required:
+        reasons.append(
+            "required slices missing from candidate evaluation: "
+            + ", ".join(repr(sl) for sl in missing_required)
+        )
+
     if baseline is None:
         return ("REJECTED", reasons) if reasons else ("BLESSED", ["no prior baseline; candidate meets hygiene checks"])
 
@@ -298,7 +306,6 @@ def evaluate_blessing(
             f"is below required min_gain {min_gain:+.4f}"
         )
 
-    cand_slices = metrics.get("slices", {})
     base_slices = base_metrics.get("slices", {})
     for sl in SPACELANG_SLICE_WEIGHTS:
         if sl in cand_slices and sl in base_slices:
@@ -311,7 +318,11 @@ def evaluate_blessing(
                 )
 
     for canary_sl in CANARY_SLICES:
-        if canary_sl in cand_slices and canary_sl in base_slices:
+        if canary_sl in base_slices and canary_sl not in cand_slices:
+            reasons.append(
+                f"canary slice {canary_sl!r} present in baseline is missing from candidate evaluation"
+            )
+        elif canary_sl in cand_slices and canary_sl in base_slices:
             c_can = float(cand_slices[canary_sl]["pass_rate"])
             b_can = float(base_slices[canary_sl]["pass_rate"])
             if b_can - c_can > max_canary_drop + 1e-9:
@@ -412,17 +423,20 @@ def run_evaluation(
     }
 
     weighted_num = 0.0
-    weighted_den = 0.0
+    missing_slices: list[str] = []
     for sl, w in SPACELANG_SLICE_WEIGHTS.items():
         if sl in slices_out:
             weighted_num += w * slices_out[sl]["pass_rate"]
-            weighted_den += w
-    spacelang_overall = round(weighted_num / weighted_den, 4) if weighted_den > 0 else 0.0
+        else:
+            missing_slices.append(sl)
+    total_weight = sum(SPACELANG_SLICE_WEIGHTS.values())
+    spacelang_overall = round(weighted_num / total_weight, 4) if total_weight > 0 else 0.0
     total_n = max(1, len(cases))
 
     metrics = {
         "total_cases": len(cases),
         "spacelang_overall": spacelang_overall,
+        "missing_slices": missing_slices,
         "mirror_exact_rate": round(exact_matches / max(1, mirror_total), 4) if mirror_total else 0.0,
         "think_leak_rate": round(think_leaks / total_n, 4),
         "fence_violation_rate": round(fence_violations / total_n, 4),
