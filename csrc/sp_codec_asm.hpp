@@ -55,9 +55,53 @@ inline constexpr std::int64_t CLOSURE_FLAG_KWARGS = 2;
 inline constexpr std::int64_t CLOSURE_FLAG_LEGACY = 4;
 
 // Thrown when input uses legacy v0 wire format or v0-only `.spasm` mnemonics so
-// browser `/studio` transparently falls back to the Pyodide Worker.
+// browser `/studio` and Python wrappers transparently fall back to `compat_v0`.
 struct LegacyV0Signal : std::runtime_error {
     explicit LegacyV0Signal(const std::string& msg) : std::runtime_error(msg) {}
+};
+
+enum class CodecErrorKind : std::uint8_t {
+    Lex,
+    Parse,
+    Encoding,
+    Value,
+};
+
+// Structured domain error inheriting `sp::Error` so Wasm/standalone callers
+// keep catching `const sp::Error&` unchanged while Python pybind11 bindings
+// translate directly to `LexError` / `ParseError` / `EncodingError` / `ValueError`.
+struct CodecError : Error {
+    CodecErrorKind codec_kind;
+    int err_line = 0;
+    int err_ip = 0;
+    bool has_line = false;
+    bool has_ip = false;
+    std::string err_msg;
+
+    static std::string format_what(CodecErrorKind k, bool has_l, int l, const std::string& m) {
+        if (k == CodecErrorKind::Value) return m;
+        const char* prefix = (k == CodecErrorKind::Lex)
+            ? "LexError"
+            : (k == CodecErrorKind::Parse ? "ParseError" : "EncodingError");
+        if (has_l) {
+            return std::string(prefix) + "(line=" + std::to_string(l) + "): " + m;
+        }
+        return std::string(prefix) + ": " + m;
+    }
+
+    CodecError(CodecErrorKind k, std::string m)
+        : Error(ErrorKind::ValueError, format_what(k, false, 0, m)),
+          codec_kind(k),
+          err_msg(std::move(m)) {}
+
+    CodecError(CodecErrorKind k, int line, int ip, std::string m)
+        : Error(ErrorKind::ValueError, format_what(k, true, line, m)),
+          codec_kind(k),
+          err_line(line),
+          err_ip(ip),
+          has_line(true),
+          has_ip(true),
+          err_msg(std::move(m)) {}
 };
 
 enum class IrOp : std::uint8_t {
@@ -305,9 +349,21 @@ inline void rebuild_program_tables(IrProgram& prog) {
     for (std::size_t pos = 0; pos < def_ips.size(); ++pos) {
         const std::size_t def_ip = def_ips[pos];
         const std::int64_t fid = prog.instrs[def_ip].args.empty() ? -1 : prog.instrs[def_ip].args[0];
-        if (fid < 0) throw Error(ErrorKind::ValueError, "ParseError: DEF func_id must be >= 0");
+        if (fid < 0) {
+            throw CodecError(
+                CodecErrorKind::Parse,
+                prog.instrs[def_ip].line,
+                static_cast<int>(def_ip),
+                "DEF func_id must be >= 0"
+            );
+        }
         if (prog.funcs.contains(fid)) {
-            throw Error(ErrorKind::ValueError, "ParseError: duplicate DEF func_id " + std::to_string(fid));
+            throw CodecError(
+                CodecErrorKind::Parse,
+                prog.instrs[def_ip].line,
+                static_cast<int>(def_ip),
+                "duplicate DEF func_id " + std::to_string(fid)
+            );
         }
         std::size_t end_ip = (pos + 1 < def_ips.size()) ? def_ips[pos + 1] : prog.instrs.size();
         std::size_t last_ret = std::string::npos;
@@ -343,7 +399,7 @@ inline void rebuild_program_tables(IrProgram& prog) {
             pending.push_back({idx, expected, c_ip, f_ip});
         } else if (ins.op == IrOp::END_TRY) {
             if (pending.empty()) {
-                throw Error(ErrorKind::ValueError, "ParseError: END_TRY without TRY");
+                throw CodecError(CodecErrorKind::Parse, ins.line, static_cast<int>(idx), "END_TRY without TRY");
             }
             pending.back().remaining_ends -= 1;
             if (pending.back().remaining_ends == 0) {
@@ -360,30 +416,84 @@ inline void rebuild_program_tables(IrProgram& prog) {
         }
     }
     if (!pending.empty()) {
-        throw Error(ErrorKind::ValueError, "ParseError: TRY without END_TRY");
+        const int last_line = prog.instrs.empty() ? 0 : prog.instrs.back().line;
+        throw CodecError(
+            CodecErrorKind::Parse,
+            last_line,
+            static_cast<int>(prog.instrs.size()),
+            "TRY without END_TRY"
+        );
     }
+}
+
+inline std::size_t decode_utf8_cp_at(std::string_view text, std::size_t pos, std::uint32_t& cp) noexcept {
+    const auto b0 = static_cast<unsigned char>(text[pos]);
+    const std::size_t n = text.size();
+    if (b0 < 0x80u) {
+        cp = b0;
+        return 1;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < n) {
+        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
+        if ((b1 & 0xC0u) == 0x80u) {
+            cp = (static_cast<std::uint32_t>(b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+            return 2;
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < n) {
+        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
+        const auto b2 = static_cast<unsigned char>(text[pos + 2]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            cp = (static_cast<std::uint32_t>(b0 & 0x0Fu) << 12)
+               | (static_cast<std::uint32_t>(b1 & 0x3Fu) << 6)
+               | (b2 & 0x3Fu);
+            return 3;
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < n) {
+        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
+        const auto b2 = static_cast<unsigned char>(text[pos + 2]);
+        const auto b3 = static_cast<unsigned char>(text[pos + 3]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            cp = (static_cast<std::uint32_t>(b0 & 0x07u) << 18)
+               | (static_cast<std::uint32_t>(b1 & 0x3Fu) << 12)
+               | (static_cast<std::uint32_t>(b2 & 0x3Fu) << 6)
+               | (b3 & 0x3Fu);
+            return 4;
+        }
+    }
+    cp = b0;
+    return 1;
+}
+
+inline std::vector<std::string_view> split_python_lines(std::string_view src) {
+    std::vector<std::string_view> lines;
+    if (src.empty()) return lines;
+    const std::size_t n = src.size();
+    std::size_t start = 0;
+    std::size_t i = 0;
+    while (i < n) {
+        std::uint32_t cp = 0;
+        const std::size_t adv = decode_utf8_cp_at(src, i, cp);
+        const bool boundary = cp == '\n' || cp == '\r' || cp == 0x0Bu || cp == 0x0Cu
+            || (cp >= 0x1Cu && cp <= 0x1Eu) || cp == 0x85u || cp == 0x2028u || cp == 0x2029u;
+        if (boundary) {
+            lines.push_back(src.substr(start, i - start));
+            if (cp == '\r' && i + adv < n && src[i + adv] == '\n') {
+                i += adv + 1;
+            } else {
+                i += adv;
+            }
+            start = i;
+        } else {
+            i += adv;
+        }
+    }
+    if (start < n) lines.push_back(src.substr(start, n - start));
+    return lines;
 }
 
 // ------------------------------------------------------------------ .sp v1/v2 Decoder
 
-inline IrProgram decode_sp(std::string_view src) {
-    std::vector<std::int64_t> values;
-    const std::span<const std::uint8_t> bytes{
-        reinterpret_cast<const std::uint8_t*>(src.data()), src.size()};
-    if (!std_k::lex_sp_ascii(bytes, values)) {
-        std::size_t line_no = 1;
-        for (std::size_t idx = 0; idx < src.size(); ++idx) {
-            if (src[idx] == '\n') {
-                ++line_no;
-            } else if (src[idx] == '\r' && idx + 1 < src.size() && src[idx + 1] == '\n') {
-                ++idx;
-                ++line_no;
-            } else if (src[idx] != ' ') {
-                break;
-            }
-        }
-        throw Error(ErrorKind::ValueError, "LexError(line=" + std::to_string(line_no) + "): invalid character in .sp source");
-    }
+inline IrProgram decode_sp_tokens(const std::vector<std::int64_t>& values) {
     IrProgram prog;
     if (values.empty()) {
         return prog;
@@ -392,51 +502,96 @@ inline IrProgram decode_sp(std::string_view src) {
         throw LegacyV0Signal("legacy v0 .sp stream requires compat_v0 fallback");
     }
     if (values.size() < 2) {
-        throw Error(ErrorKind::ValueError, "ParseError: truncated SpaceLang format header");
+        throw CodecError(CodecErrorKind::Parse, 1, 0, "truncated SpaceLang format header");
     }
     const std::int64_t version = values[1];
     if (version != 1 && version != 2) {
-        throw Error(ErrorKind::ValueError, "ParseError: unsupported SpaceLang format version " + std::to_string(version));
+        throw CodecError(
+            CodecErrorKind::Parse,
+            2,
+            1,
+            "unsupported SpaceLang format version " + std::to_string(version)
+        );
     }
 
     auto take_nonneg = [&](std::size_t& idx, int line_no) -> std::int64_t {
         if (idx >= values.size()) {
-            throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): missing integer argument");
+            throw CodecError(
+                CodecErrorKind::Parse,
+                line_no,
+                static_cast<int>(idx),
+                "missing integer argument"
+            );
         }
         const std::int64_t v = values[idx++];
         if (v < 0) {
-            throw Error(ErrorKind::ValueError, "ParseError: arguments must be non-negative integers");
+            throw CodecError(
+                CodecErrorKind::Parse,
+                line_no,
+                static_cast<int>(idx - 1),
+                "arguments must be non-negative integers"
+            );
         }
         return v;
     };
 
     std::size_t i = 2;
     while (i < values.size()) {
+        const int op_index = static_cast<int>(i);
         const std::int64_t op_code = values[i];
         const int op_line = static_cast<int>(i + 1);
         ++i;
         if (op_code == NAME_TABLE_MARKER) {
             if (prog.instrs.empty() || prog.instrs.back().op != IrOp::HALT) {
-                throw Error(ErrorKind::ValueError, "ParseError: embedded name table must follow HALT");
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    op_line,
+                    op_index,
+                    "embedded name table must follow HALT"
+                );
             }
             const std::int64_t len = take_nonneg(i, op_line);
-            if (static_cast<std::size_t>(len) != values.size() - i) {
-                throw Error(ErrorKind::ValueError, "ParseError: invalid embedded name table length");
+            if (static_cast<std::uint64_t>(len) != static_cast<std::uint64_t>(values.size() - i)) {
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    op_line,
+                    op_index,
+                    "invalid embedded name table length"
+                );
             }
             std::string json_text;
             json_text.reserve(static_cast<std::size_t>(len));
             for (std::size_t k = i; k < values.size(); ++k) {
-                if (values[k] < 0 || values[k] > 0x10FFFF) {
-                    throw Error(ErrorKind::ValueError, "ParseError: invalid character in embedded name table");
+                if (values[k] < 0 || values[k] > 0x10FFFF || (values[k] >= 0xD800 && values[k] <= 0xDFFF)) {
+                    throw CodecError(
+                        CodecErrorKind::Parse,
+                        op_line,
+                        op_index,
+                        "invalid embedded name table: invalid Unicode scalar value"
+                    );
                 }
                 append_utf8_cp(json_text, static_cast<std::uint32_t>(values[k]));
             }
             prog.name_order.clear();
-            prog.names = parse_name_table_json(json_text, &prog.name_order);
+            try {
+                prog.names = parse_name_table_json(json_text, &prog.name_order);
+            } catch (const Error& err) {
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    op_line,
+                    op_index,
+                    std::string("invalid embedded name table: ") + err.what()
+                );
+            }
             break;
         }
         if (op_code < 0 || op_code >= 49) {
-            throw Error(ErrorKind::ValueError, "ParseError: unknown opcode " + std::to_string(op_code));
+            throw CodecError(
+                CodecErrorKind::Parse,
+                op_line,
+                op_index,
+                "unknown opcode " + std::to_string(op_code)
+            );
         }
         const IrOpcodeMeta& meta = kIrOpcodeTable[op_code];
         const std::int64_t ip = static_cast<std::int64_t>(prog.instrs.size());
@@ -446,26 +601,46 @@ inline IrProgram decode_sp(std::string_view src) {
 
         if (meta.op == IrOp::PUSH_STR) {
             const std::int64_t len = take_nonneg(i, op_line);
-            if (i + static_cast<std::size_t>(len) > values.size()) {
-                throw Error(ErrorKind::ValueError, "ParseError: incomplete PUSH_STR payload");
+            if (static_cast<std::uint64_t>(len) > static_cast<std::uint64_t>(values.size() - i)) {
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    op_line,
+                    op_index,
+                    "incomplete PUSH_STR payload"
+                );
             }
             if (version == 2) {
                 ins.str_payload.reserve(static_cast<std::size_t>(len));
                 for (std::int64_t k = 0; k < len; ++k) {
                     const std::int64_t bv = values[i++];
                     if (bv < 0 || bv > 255) {
-                        throw Error(ErrorKind::ValueError, "ParseError: PUSH_STR UTF-8 byte out of range 0..255");
+                        throw CodecError(
+                            CodecErrorKind::Parse,
+                            op_line,
+                            op_index,
+                            "PUSH_STR UTF-8 byte " + std::to_string(bv) + " out of range 0..255"
+                        );
                     }
                     ins.str_payload.push_back(static_cast<char>(static_cast<unsigned char>(bv)));
                 }
                 if (!validate_and_decode_utf8(ins.str_payload)) {
-                    throw Error(ErrorKind::ValueError, "ParseError: invalid UTF-8 in PUSH_STR");
+                    throw CodecError(
+                        CodecErrorKind::Parse,
+                        op_line,
+                        op_index,
+                        "invalid UTF-8 in PUSH_STR"
+                    );
                 }
             } else {
                 for (std::int64_t k = 0; k < len; ++k) {
                     const std::int64_t cp = values[i++];
                     if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-                        throw Error(ErrorKind::ValueError, "ParseError: invalid Unicode scalar value in v1 PUSH_STR");
+                        throw CodecError(
+                            CodecErrorKind::Parse,
+                            op_line,
+                            op_index,
+                            "invalid Unicode scalar value " + std::to_string(cp) + " in v1 PUSH_STR"
+                        );
                     }
                     append_utf8_cp(ins.str_payload, static_cast<std::uint32_t>(cp));
                 }
@@ -480,7 +655,12 @@ inline IrProgram decode_sp(std::string_view src) {
                 } else if (kind == IrArgKind::JUMP) {
                     const std::int64_t target = ip + decode_zigzag_i64(static_cast<std::uint64_t>(raw));
                     if (target < 0) {
-                        throw Error(ErrorKind::ValueError, "ParseError: relative jump target cannot be negative");
+                        throw CodecError(
+                            CodecErrorKind::Parse,
+                            op_line,
+                            op_index,
+                            "relative jump target " + std::to_string(target) + " cannot be negative"
+                        );
                     }
                     ins.args.push_back(target);
                 } else if (kind == IrArgKind::OPT_JUMP) {
@@ -489,7 +669,12 @@ inline IrProgram decode_sp(std::string_view src) {
                     } else {
                         const std::int64_t target = ip + decode_zigzag_i64(static_cast<std::uint64_t>(raw));
                         if (target <= 0) {
-                            throw Error(ErrorKind::ValueError, "ParseError: relative TRY handler target must be positive");
+                            throw CodecError(
+                                CodecErrorKind::Parse,
+                                op_line,
+                                op_index,
+                                "relative TRY handler target " + std::to_string(target) + " must be positive"
+                            );
                         }
                         ins.args.push_back(target);
                     }
@@ -505,20 +690,98 @@ inline IrProgram decode_sp(std::string_view src) {
     return prog;
 }
 
+inline IrProgram decode_sp(std::string_view src) {
+    std::vector<std::int64_t> values;
+    const std::span<const std::uint8_t> bytes{
+        reinterpret_cast<const std::uint8_t*>(src.data()), src.size()};
+    if (!std_k::lex_sp_ascii(bytes, values)) {
+        // Mirror `spacelang/lexer.py`: CRLF normalizes to LF; stray CR reports
+        // `stray carriage return` before scanning other characters.
+        std::size_t cr_line = 1;
+        std::size_t cr_cp_idx = 0;
+        for (std::size_t idx = 0; idx < src.size();) {
+            if (src[idx] == '\r') {
+                if (idx + 1 < src.size() && src[idx + 1] == '\n') {
+                    idx += 2;
+                    ++cr_line;
+                    ++cr_cp_idx;
+                } else {
+                    throw CodecError(
+                        CodecErrorKind::Lex,
+                        static_cast<int>(cr_line),
+                        static_cast<int>(cr_cp_idx),
+                        "stray carriage return"
+                    );
+                }
+            } else {
+                std::uint32_t cp = 0;
+                const std::size_t adv = decode_utf8_cp_at(src, idx, cp);
+                if (cp == '\n') ++cr_line;
+                idx += adv;
+                ++cr_cp_idx;
+            }
+        }
+        std::size_t line_no = 1;
+        std::size_t cp_idx = 0;
+        for (std::size_t idx = 0; idx < src.size();) {
+            if (src[idx] == ' ') {
+                ++idx;
+                ++cp_idx;
+            } else if (src[idx] == '\n') {
+                ++idx;
+                ++line_no;
+                ++cp_idx;
+            } else if (src[idx] == '\r' && idx + 1 < src.size() && src[idx + 1] == '\n') {
+                idx += 2;
+                ++line_no;
+                ++cp_idx;
+            } else {
+                std::uint32_t cp = 0;
+                (void)decode_utf8_cp_at(src, idx, cp);
+                throw CodecError(
+                    CodecErrorKind::Lex,
+                    static_cast<int>(line_no),
+                    static_cast<int>(cp_idx),
+                    "invalid character: " + std::to_string(cp)
+                );
+            }
+        }
+        throw CodecError(CodecErrorKind::Lex, static_cast<int>(line_no), static_cast<int>(cp_idx), "invalid character in .sp source");
+    }
+    return decode_sp_tokens(values);
+}
+
 // ------------------------------------------------------------------ .sp v2 Encoder
 
 inline std::vector<std::int64_t> encode_v2_instruction_tokens(const IrInstr& ins, std::int64_t ip) {
     const std::uint8_t op_id = static_cast<std::uint8_t>(ins.op);
-    if (op_id >= 49) throw Error(ErrorKind::ValueError, "EncodingError: unknown opcode");
+    if (op_id >= 49) {
+        throw CodecError(
+            CodecErrorKind::Encoding,
+            ins.line,
+            static_cast<int>(ip),
+            "unknown opcode " + std::to_string(op_id)
+        );
+    }
     const IrOpcodeMeta& meta = kIrOpcodeTable[op_id];
 
     if (ins.op == IrOp::PUSH_STR) {
         std::vector<std::uint32_t> cps;
         if (!validate_and_decode_utf8(ins.str_payload, &cps)) {
-            throw Error(ErrorKind::ValueError, "EncodingError: invalid UTF-8 in PUSH_STR");
+            throw CodecError(
+                CodecErrorKind::Encoding,
+                ins.line,
+                static_cast<int>(ip),
+                "invalid UTF-8 in PUSH_STR"
+            );
         }
         if (cps.size() > SP_MAX_STRING_CHUNK) {
-            throw Error(ErrorKind::ValueError, "EncodingError: PUSH_STR length exceeds 1000");
+            throw CodecError(
+                CodecErrorKind::Encoding,
+                ins.line,
+                static_cast<int>(ip),
+                "PUSH_STR length exceeds " + std::to_string(SP_MAX_STRING_CHUNK)
+            );
         }
         std::vector<std::int64_t> toks;
         toks.reserve(2 + ins.str_payload.size());
@@ -531,10 +794,20 @@ inline std::vector<std::int64_t> encode_v2_instruction_tokens(const IrInstr& ins
     }
 
     if (ins.has_big_int) {
-        throw Error(ErrorKind::ValueError, "EncodingError: PUSH_INT value exceeds MAX_LINE");
+        throw CodecError(
+            CodecErrorKind::Encoding,
+            ins.line,
+            static_cast<int>(ip),
+            "PUSH_INT value is outside int64 range"
+        );
     }
     if (ins.args.size() != meta.arity) {
-        throw Error(ErrorKind::ValueError, "EncodingError: invalid argument count");
+        throw CodecError(
+            CodecErrorKind::Encoding,
+            ins.line,
+            static_cast<int>(ip),
+            std::string("invalid argument count for ") + meta.name
+        );
     }
 
     std::vector<std::int64_t> toks;
@@ -546,21 +819,45 @@ inline std::vector<std::int64_t> encode_v2_instruction_tokens(const IrInstr& ins
         if (kind == IrArgKind::ZIGZAG_INT) {
             toks.push_back(static_cast<std::int64_t>(encode_zigzag_u64(arg)));
         } else if (kind == IrArgKind::JUMP) {
-            if (arg < 0) throw Error(ErrorKind::ValueError, "EncodingError: negative jump target");
+            if (arg < 0) {
+                throw CodecError(
+                    CodecErrorKind::Encoding,
+                    ins.line,
+                    static_cast<int>(ip),
+                    "negative argument " + std::to_string(arg) + " not allowed"
+                );
+            }
             toks.push_back(static_cast<std::int64_t>(encode_zigzag_u64(arg - ip)));
         } else if (kind == IrArgKind::OPT_JUMP) {
-            if (arg < 0) throw Error(ErrorKind::ValueError, "EncodingError: negative TRY target");
+            if (arg < 0) {
+                throw CodecError(
+                    CodecErrorKind::Encoding,
+                    ins.line,
+                    static_cast<int>(ip),
+                    "negative argument " + std::to_string(arg) + " not allowed"
+                );
+            }
             if (arg == 0) {
                 toks.push_back(0);
             } else {
                 if (arg == ip) {
-                    throw Error(ErrorKind::ValueError, "EncodingError: TRY handler target cannot equal TRY index");
+                    throw CodecError(
+                        CodecErrorKind::Encoding,
+                        ins.line,
+                        static_cast<int>(ip),
+                        "TRY handler target cannot equal TRY instruction index"
+                    );
                 }
                 toks.push_back(static_cast<std::int64_t>(encode_zigzag_u64(arg - ip)));
             }
         } else {
             if (arg < 0) {
-                throw Error(ErrorKind::ValueError, "EncodingError: negative argument");
+                throw CodecError(
+                    CodecErrorKind::Encoding,
+                    ins.line,
+                    static_cast<int>(ip),
+                    "negative argument " + std::to_string(arg) + " not allowed"
+                );
             }
             toks.push_back(arg);
         }
@@ -624,7 +921,8 @@ inline IrProgram compress_large_ints(const IrProgram& prog) {
     bool needs_compress = false;
     for (const auto& ins : prog.instrs) {
         if (ins.op == IrOp::PUSH_INT) {
-            if (ins.has_big_int || encode_zigzag_u64(ins.args[0]) > static_cast<std::uint64_t>(SP_MAX_LINE)) {
+            if (ins.has_big_int
+                || (!ins.args.empty() && encode_zigzag_u64(ins.args[0]) > static_cast<std::uint64_t>(SP_MAX_LINE))) {
                 needs_compress = true;
                 break;
             }
@@ -641,7 +939,8 @@ inline IrProgram compress_large_ints(const IrProgram& prog) {
         old_to_new[i] = static_cast<std::int64_t>(out.instrs.size());
         const auto& ins = prog.instrs[i];
         if (ins.op == IrOp::PUSH_INT
-            && (ins.has_big_int || encode_zigzag_u64(ins.args[0]) > static_cast<std::uint64_t>(SP_MAX_LINE))) {
+            && (ins.has_big_int
+                || (!ins.args.empty() && encode_zigzag_u64(ins.args[0]) > static_cast<std::uint64_t>(SP_MAX_LINE)))) {
             const BigInt v = ins.has_big_int ? ins.big_int : BigInt::from_i64(ins.args[0]);
             emit_compressed_int(out.instrs, v, ins.line);
         } else {
@@ -652,27 +951,27 @@ inline IrProgram compress_large_ints(const IrProgram& prog) {
 
     for (auto& ins : out.instrs) {
         const auto& meta = kIrOpcodeTable[static_cast<std::uint8_t>(ins.op)];
-        for (std::uint8_t a = 0; a < meta.arity; ++a) {
+        for (std::uint8_t a = 0; a < meta.arity && a < ins.args.size(); ++a) {
             if (meta.kinds[a] == IrArgKind::JUMP) {
                 const std::int64_t tgt = ins.args[a];
-                if (tgt >= 0 && static_cast<std::size_t>(tgt) < old_to_new.size()) {
+                if (tgt >= 0 && static_cast<std::uint64_t>(tgt) < static_cast<std::uint64_t>(old_to_new.size())) {
                     ins.args[a] = old_to_new[static_cast<std::size_t>(tgt)];
                 }
             } else if (meta.kinds[a] == IrArgKind::OPT_JUMP && ins.args[a] > 0) {
                 const std::int64_t tgt = ins.args[a];
-                if (static_cast<std::size_t>(tgt) < old_to_new.size()) {
+                if (static_cast<std::uint64_t>(tgt) < static_cast<std::uint64_t>(old_to_new.size())) {
                     ins.args[a] = old_to_new[static_cast<std::size_t>(tgt)];
                 }
             }
         }
     }
     for (const auto& kv : prog.labels) {
-        if (kv.second >= 0 && static_cast<std::size_t>(kv.second) < old_to_new.size()) {
+        if (kv.second >= 0 && static_cast<std::uint64_t>(kv.second) < static_cast<std::uint64_t>(old_to_new.size())) {
             out.labels[kv.first] = old_to_new[static_cast<std::size_t>(kv.second)];
         }
     }
     for (auto& kv : out.label_order) {
-        if (kv.second >= 0 && static_cast<std::size_t>(kv.second) < old_to_new.size()) {
+        if (kv.second >= 0 && static_cast<std::uint64_t>(kv.second) < static_cast<std::uint64_t>(old_to_new.size())) {
             kv.second = old_to_new[static_cast<std::size_t>(kv.second)];
         }
     }
@@ -709,19 +1008,24 @@ inline std::string encode_sp(const IrProgram& program, bool include_names = true
     }
 
     std::string out;
-    auto emit_tok = [&](std::int64_t v) {
+    auto emit_tok = [&](std::int64_t v, int err_line, int err_ip) {
         if (v < 0 || v > SP_MAX_LINE) {
-            throw Error(ErrorKind::ValueError, "EncodingError: token exceeds MAX_LINE (65535)");
+            throw CodecError(
+                CodecErrorKind::Encoding,
+                err_line,
+                err_ip,
+                "token exceeds MAX_LINE (" + std::to_string(SP_MAX_LINE) + ")"
+            );
         }
         out.append(static_cast<std::size_t>(v), ' ');
         out.push_back('\n');
     };
 
-    emit_tok(SP_MAGIC_PREFIX);
-    emit_tok(SP_FORMAT_VERSION);
+    emit_tok(SP_MAGIC_PREFIX, 0, 0);
+    emit_tok(SP_FORMAT_VERSION, 0, 0);
     for (std::size_t ip = 0; ip < work.instrs.size(); ++ip) {
         const auto toks = encode_v2_instruction_tokens(work.instrs[ip], static_cast<std::int64_t>(ip));
-        for (std::int64_t t : toks) emit_tok(t);
+        for (std::int64_t t : toks) emit_tok(t, work.instrs[ip].line, static_cast<int>(ip));
     }
 
     if (include_names && !work.names.empty()) {
@@ -734,7 +1038,12 @@ inline std::string encode_sp(const IrProgram& program, bool include_names = true
             name_json.push_back('"');
             std::vector<std::uint32_t> cps;
             if (!validate_and_decode_utf8(kv.first, &cps)) {
-                throw Error(ErrorKind::ValueError, "EncodingError: invalid UTF-8 in name table");
+                throw CodecError(
+                    CodecErrorKind::Encoding,
+                    0,
+                    static_cast<int>(work.instrs.size()),
+                    "invalid UTF-8 in name table"
+                );
             }
             for (std::uint32_t cp : cps) {
                 if (cp == '"') name_json += "\\\"";
@@ -762,11 +1071,17 @@ inline std::string encode_sp(const IrProgram& program, bool include_names = true
         }
         name_json.push_back('}');
         if (static_cast<std::int64_t>(name_json.size()) > SP_MAX_LINE) {
-            throw Error(ErrorKind::ValueError, "EncodingError: embedded name table exceeds 65535 characters");
+            throw CodecError(
+                CodecErrorKind::Encoding,
+                0,
+                static_cast<int>(work.instrs.size()),
+                "embedded name table exceeds " + std::to_string(SP_MAX_LINE) + " characters"
+            );
         }
-        emit_tok(NAME_TABLE_MARKER);
-        emit_tok(static_cast<std::int64_t>(name_json.size()));
-        for (unsigned char ch : name_json) emit_tok(static_cast<std::int64_t>(ch));
+        const int end_ip = static_cast<int>(work.instrs.size());
+        emit_tok(NAME_TABLE_MARKER, 0, end_ip);
+        emit_tok(static_cast<std::int64_t>(name_json.size()), 0, end_ip);
+        for (unsigned char ch : name_json) emit_tok(static_cast<std::int64_t>(ch), 0, end_ip);
     }
     return out;
 }
@@ -811,18 +1126,18 @@ inline bool is_python_unicode_space(std::uint32_t cp) noexcept {
 
 inline void validate_spasm_symbol(const std::string& symbol, const char* kind) {
     if (symbol.empty()) {
-        throw Error(ErrorKind::ValueError, std::string("invalid empty ") + kind + " in program table");
+        throw CodecError(CodecErrorKind::Value, std::string("invalid empty ") + kind + " in program table");
     }
     std::vector<std::uint32_t> cps;
     if (!validate_and_decode_utf8(symbol, &cps)) {
-        throw Error(ErrorKind::ValueError, std::string("unsafe ") + kind + " cannot be represented in .spasm");
+        throw CodecError(CodecErrorKind::Value, std::string("unsafe ") + kind + " cannot be represented in .spasm");
     }
     for (std::uint32_t cp : cps) {
         if (cp < 0x20u || cp == 0x7Fu || is_python_unicode_space(cp)
             || cp == '=' || cp == '"' || cp == '\\' || cp == ';' || cp == '#'
             || (cp >= 0xD800u && cp <= 0xDFFFu)) {
-            throw Error(
-                ErrorKind::ValueError,
+            throw CodecError(
+                CodecErrorKind::Value,
                 std::string("unsafe ") + kind + " cannot be represented in .spasm"
             );
         }
@@ -839,7 +1154,14 @@ inline void append_token_decimal(std::string& out, bool& first, const std::strin
 // disassembler annotations stay byte-identical to the Python reference.
 inline std::string format_spasm_spaces(const IrInstr& ins, std::int64_t ip) {
     const std::uint8_t op_id = static_cast<std::uint8_t>(ins.op);
-    if (op_id >= 49) throw Error(ErrorKind::ValueError, "EncodingError: unknown opcode");
+    if (op_id >= 49) {
+        throw CodecError(
+            CodecErrorKind::Encoding,
+            ins.line,
+            static_cast<int>(ip),
+            "unknown opcode " + std::to_string(op_id)
+        );
+    }
     const IrOpcodeMeta& meta = kIrOpcodeTable[op_id];
     std::string out;
     bool first = true;
@@ -853,10 +1175,20 @@ inline std::string format_spasm_spaces(const IrInstr& ins, std::int64_t ip) {
     if (ins.op == IrOp::PUSH_STR) {
         std::vector<std::uint32_t> cps;
         if (!validate_and_decode_utf8(ins.str_payload, &cps)) {
-            throw Error(ErrorKind::ValueError, "EncodingError: invalid UTF-8 in PUSH_STR");
+            throw CodecError(
+                CodecErrorKind::Encoding,
+                ins.line,
+                static_cast<int>(ip),
+                "invalid UTF-8 in PUSH_STR"
+            );
         }
         if (cps.size() > SP_MAX_STRING_CHUNK) {
-            throw Error(ErrorKind::ValueError, "EncodingError: PUSH_STR length exceeds 1000");
+            throw CodecError(
+                CodecErrorKind::Encoding,
+                ins.line,
+                static_cast<int>(ip),
+                "PUSH_STR length exceeds " + std::to_string(SP_MAX_STRING_CHUNK)
+            );
         }
         emit_u64(static_cast<std::uint64_t>(op_id));
         emit_u64(static_cast<std::uint64_t>(ins.str_payload.size()));
@@ -865,10 +1197,20 @@ inline std::string format_spasm_spaces(const IrInstr& ins, std::int64_t ip) {
     }
 
     if (ins.has_big_int) {
-        throw Error(ErrorKind::ValueError, "EncodingError: PUSH_INT value is outside int64 range");
+        throw CodecError(
+            CodecErrorKind::Encoding,
+            ins.line,
+            static_cast<int>(ip),
+            "PUSH_INT value is outside int64 range"
+        );
     }
     if (ins.args.size() != static_cast<std::size_t>(meta.arity)) {
-        throw Error(ErrorKind::ValueError, "EncodingError: invalid argument count");
+        throw CodecError(
+            CodecErrorKind::Encoding,
+            ins.line,
+            static_cast<int>(ip),
+            std::string("invalid argument count for ") + meta.name
+        );
     }
     emit_u64(static_cast<std::uint64_t>(op_id));
     for (std::uint8_t a = 0; a < meta.arity; ++a) {
@@ -877,23 +1219,46 @@ inline std::string format_spasm_spaces(const IrInstr& ins, std::int64_t ip) {
         if (kind == IrArgKind::ZIGZAG_INT) {
             emit_u64(encode_zigzag_u64(arg));
         } else if (kind == IrArgKind::JUMP) {
-            if (arg < 0) throw Error(ErrorKind::ValueError, "EncodingError: negative argument not allowed");
+            if (arg < 0) {
+                throw CodecError(
+                    CodecErrorKind::Encoding,
+                    ins.line,
+                    static_cast<int>(ip),
+                    "negative argument " + std::to_string(arg) + " not allowed"
+                );
+            }
             emit_u64(encode_zigzag_u64(arg - ip));
         } else if (kind == IrArgKind::OPT_JUMP) {
-            if (arg < 0) throw Error(ErrorKind::ValueError, "EncodingError: negative argument not allowed");
+            if (arg < 0) {
+                throw CodecError(
+                    CodecErrorKind::Encoding,
+                    ins.line,
+                    static_cast<int>(ip),
+                    "negative argument " + std::to_string(arg) + " not allowed"
+                );
+            }
             if (arg == 0) {
                 emit_i64(0);
             } else {
                 if (arg == ip) {
-                    throw Error(
-                        ErrorKind::ValueError,
-                        "EncodingError: TRY handler target cannot equal TRY instruction index"
+                    throw CodecError(
+                        CodecErrorKind::Encoding,
+                        ins.line,
+                        static_cast<int>(ip),
+                        "TRY handler target cannot equal TRY instruction index"
                     );
                 }
                 emit_u64(encode_zigzag_u64(arg - ip));
             }
         } else {
-            if (arg < 0) throw Error(ErrorKind::ValueError, "EncodingError: negative argument not allowed");
+            if (arg < 0) {
+                throw CodecError(
+                    CodecErrorKind::Encoding,
+                    ins.line,
+                    static_cast<int>(ip),
+                    "negative argument " + std::to_string(arg) + " not allowed"
+                );
+            }
             emit_i64(arg);
         }
     }
@@ -962,44 +1327,6 @@ inline std::string disassemble_spasm(const IrProgram& prog, bool annotate = fals
     return out;
 }
 
-inline std::size_t decode_utf8_cp_at(std::string_view text, std::size_t pos, std::uint32_t& cp) noexcept {
-    const auto b0 = static_cast<unsigned char>(text[pos]);
-    const std::size_t n = text.size();
-    if (b0 < 0x80u) {
-        cp = b0;
-        return 1;
-    }
-    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < n) {
-        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
-        if ((b1 & 0xC0u) == 0x80u) {
-            cp = (static_cast<std::uint32_t>(b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
-            return 2;
-        }
-    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < n) {
-        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
-        const auto b2 = static_cast<unsigned char>(text[pos + 2]);
-        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
-            cp = (static_cast<std::uint32_t>(b0 & 0x0Fu) << 12)
-               | (static_cast<std::uint32_t>(b1 & 0x3Fu) << 6)
-               | (b2 & 0x3Fu);
-            return 3;
-        }
-    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < n) {
-        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
-        const auto b2 = static_cast<unsigned char>(text[pos + 2]);
-        const auto b3 = static_cast<unsigned char>(text[pos + 3]);
-        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
-            cp = (static_cast<std::uint32_t>(b0 & 0x07u) << 18)
-               | (static_cast<std::uint32_t>(b1 & 0x3Fu) << 12)
-               | (static_cast<std::uint32_t>(b2 & 0x3Fu) << 6)
-               | (b3 & 0x3Fu);
-            return 4;
-        }
-    }
-    cp = b0;
-    return 1;
-}
-
 inline std::vector<std::string> split_spasm_tokens(std::string_view text, int line_no) {
     std::vector<std::string> tokens;
     const std::size_t n = text.size();
@@ -1019,7 +1346,7 @@ inline std::vector<std::string> split_spasm_tokens(std::string_view text, int li
             while (i < n) {
                 if (text[i] == '\\') {
                     if (i + 1 >= n) {
-                        throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): unterminated string literal");
+                        throw CodecError(CodecErrorKind::Parse, line_no, 0, "unterminated string literal");
                     }
                     i += 2;
                     continue;
@@ -1032,7 +1359,7 @@ inline std::vector<std::string> split_spasm_tokens(std::string_view text, int li
                 ++i;
             }
             if (!closed) {
-                throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): unterminated string literal");
+                throw CodecError(CodecErrorKind::Parse, line_no, 0, "unterminated string literal");
             }
             tokens.emplace_back(text.substr(start, i - start));
             continue;
@@ -1051,7 +1378,7 @@ inline std::vector<std::string> split_spasm_tokens(std::string_view text, int li
 
 inline std::string parse_spasm_string_literal(std::string_view tok, int line_no) {
     if (tok.size() < 2 || tok.front() != tok.back() || (tok.front() != '"' && tok.front() != '\'')) {
-        throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): invalid string literal");
+        throw CodecError(CodecErrorKind::Parse, line_no, 0, "invalid string literal: " + std::string(tok));
     }
     const std::string_view val = tok.substr(1, tok.size() - 2);
     auto hex_d = [](char c) -> int {
@@ -1060,14 +1387,26 @@ inline std::string parse_spasm_string_literal(std::string_view tok, int line_no)
         if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
         return -1;
     };
-    auto read_hex = [&](std::size_t pos, std::size_t count) -> std::uint32_t {
+    auto read_hex = [&](std::size_t pos, std::size_t count, const char* esc_name) -> std::uint32_t {
         if (pos + count > val.size()) {
-            throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): invalid hex escape");
+            throw CodecError(
+                CodecErrorKind::Parse,
+                line_no,
+                0,
+                std::string("invalid ") + esc_name + " escape in string literal: " + std::string(tok)
+            );
         }
         std::uint32_t v = 0;
         for (std::size_t k = 0; k < count; ++k) {
             const int d = hex_d(val[pos + k]);
-            if (d < 0) throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): invalid hex escape");
+            if (d < 0) {
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    line_no,
+                    0,
+                    std::string("invalid ") + esc_name + " escape in string literal: " + std::string(tok)
+                );
+            }
             v = (v << 4) | static_cast<std::uint32_t>(d);
         }
         return v;
@@ -1082,7 +1421,12 @@ inline std::string parse_spasm_string_literal(std::string_view tok, int line_no)
             continue;
         }
         if (i + 1 >= val.size()) {
-            throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): unterminated escape");
+            throw CodecError(
+                CodecErrorKind::Parse,
+                line_no,
+                0,
+                "unterminated escape in string literal: " + std::string(tok)
+            );
         }
         const char e = val[i + 1];
         if (e == 'n') { out.push_back('\n'); i += 2; }
@@ -1090,10 +1434,32 @@ inline std::string parse_spasm_string_literal(std::string_view tok, int line_no)
         else if (e == 't') { out.push_back('\t'); i += 2; }
         else if (e == '\\') { out.push_back('\\'); i += 2; }
         else if (e == '"' || e == '\'') { out.push_back(e); i += 2; }
-        else if (e == 'x') { append_utf8_cp(out, read_hex(i + 2, 2)); i += 4; }
-        else if (e == 'u') { append_utf8_cp(out, read_hex(i + 2, 4)); i += 6; }
-        else if (e == 'U') { append_utf8_cp(out, read_hex(i + 2, 8)); i += 10; }
-        else { out.push_back(e); i += 2; }
+        else if (e == 'x') { append_utf8_cp(out, read_hex(i + 2, 2, "\\x")); i += 4; }
+        else if (e == 'u') {
+            const std::uint32_t cp = read_hex(i + 2, 4, "\\u");
+            if (cp >= 0xD800u && cp <= 0xDFFFu) {
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    line_no,
+                    0,
+                    "invalid Unicode scalar value in \\u escape: " + std::string(tok)
+                );
+            }
+            append_utf8_cp(out, cp);
+            i += 6;
+        } else if (e == 'U') {
+            const std::uint32_t cp = read_hex(i + 2, 8, "\\U");
+            if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    line_no,
+                    0,
+                    "invalid Unicode scalar value in \\U escape: " + std::string(tok)
+                );
+            }
+            append_utf8_cp(out, cp);
+            i += 10;
+        } else { out.push_back(e); i += 2; }
     }
     return out;
 }
@@ -1120,29 +1486,26 @@ inline int extract_annotated_line(std::string_view raw, int fallback) {
         while (p < n && std::isdigit(static_cast<unsigned char>(raw[p]))) ++p;
         if (p == d_start) continue;
         std::int64_t val = 0;
+        bool overflowed = false;
         for (std::size_t k = d_start; k < p; ++k) {
             const int d = raw[k] - '0';
             if (val > (std::numeric_limits<int>::max() - d) / 10) {
-                // Match the unified Python/Wasm/C++ 32-bit signed annotation line
-                // contract: oversized line= values fall back to the source line.
-                return fallback;
+                overflowed = true;
+                break;
             }
             val = val * 10 + d;
         }
         if (!skip_ws(p)) continue;
         if (raw.substr(p, 7) != "spaces=") continue;
         p += 7;
-        if (p >= n) continue;
-        bool valid_spaces = true;
-        for (std::size_t k = p; k < n; ++k) {
-            const char c = raw[k];
-            if (!((c >= '0' && c <= '9') || c == ',')) {
-                valid_spaces = false;
-                break;
-            }
-        }
-        if (!valid_spaces) continue;
-        return static_cast<int>(val);
+        const std::size_t sp_start = p;
+        while (p < n && ((raw[p] >= '0' && raw[p] <= '9') || raw[p] == ',')) ++p;
+        if (p == sp_start) continue;
+        skip_ws(p);
+        if (p != n) continue;
+        // Match the unified Python/Wasm/C++ 32-bit signed annotation line
+        // contract: oversized line= values fall back to the source line.
+        return overflowed ? fallback : static_cast<int>(val);
     }
     return fallback;
 }
@@ -1162,18 +1525,7 @@ inline IrProgram assemble_spasm(std::string_view src) {
         2000, 2001, 3000, 4000, 5000,
     };
 
-    std::vector<std::string_view> lines;
-    {
-        std::size_t start = 0;
-        for (std::size_t i = 0; i <= src.size(); ++i) {
-            if (i == src.size() || src[i] == '\n') {
-                std::size_t end = i;
-                if (end > start && src[end - 1] == '\r') --end;
-                lines.push_back(src.substr(start, end - start));
-                start = i + 1;
-            }
-        }
-    }
+    const std::vector<std::string_view> lines = split_python_lines(src);
 
     IrProgram prog;
     std::unordered_set<std::int64_t> used_name_ids;
@@ -1189,13 +1541,19 @@ inline IrProgram assemble_spasm(std::string_view src) {
         if (head != ".name") continue;
         const std::size_t eq = toks.size() == 2 ? toks[1].find('=') : std::string::npos;
         if (toks.size() != 2 || eq == std::string::npos || eq == 0 || eq + 1 >= toks[1].size()) {
-            throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): invalid .name syntax");
+            throw CodecError(CodecErrorKind::Parse, line_no, 0, "invalid .name syntax; expected .name NAME=ID");
         }
         const std::string nm = toks[1].substr(0, eq);
-        const BigInt id_bi = BigInt::from_string(toks[1].substr(eq + 1), 0);
+        const std::string raw_id = toks[1].substr(eq + 1);
+        BigInt id_bi;
+        try {
+            id_bi = BigInt::from_string(raw_id, 0);
+        } catch (const Error&) {
+            throw CodecError(CodecErrorKind::Parse, line_no, 0, "invalid integer literal: " + raw_id);
+        }
         std::int64_t id = -1;
         if (!id_bi.try_to_i64(id) || id < 0 || prog.names.contains(nm) || used_name_ids.contains(id)) {
-            throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): duplicate or negative .name entry");
+            throw CodecError(CodecErrorKind::Parse, line_no, 0, "duplicate or negative .name entry");
         }
         prog.names[nm] = id;
         prog.name_order.emplace_back(nm, id);
@@ -1236,10 +1594,15 @@ inline IrProgram assemble_spasm(std::string_view src) {
         if (low == ".name") continue;
         if (low == ".label") {
             if (toks.size() != 2) {
-                throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): invalid label syntax");
+                throw CodecError(CodecErrorKind::Parse, line_no, 0, "invalid label syntax");
             }
             if (prog.labels.contains(toks[1])) {
-                throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): duplicate label " + toks[1]);
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    line_no,
+                    static_cast<int>(parsed.size()),
+                    "duplicate label: " + toks[1]
+                );
             }
             const std::int64_t label_ip = static_cast<std::int64_t>(parsed.size());
             prog.labels[toks[1]] = label_ip;
@@ -1248,7 +1611,12 @@ inline IrProgram assemble_spasm(std::string_view src) {
         }
         if (low == ".enddef") {
             if (toks.size() != 1) {
-                throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): invalid .enddef syntax");
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    line_no,
+                    static_cast<int>(parsed.size()),
+                    "invalid .enddef syntax"
+                );
             }
             enddefs.emplace_back(parsed.size(), line_no);
             continue;
@@ -1261,7 +1629,7 @@ inline IrProgram assemble_spasm(std::string_view src) {
         }
         const auto op_it = kByName.find(mnem);
         if (op_it == kByName.end()) {
-            throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): unknown mnemonic: " + mnem);
+            throw CodecError(CodecErrorKind::Parse, line_no, 0, "unknown mnemonic: " + mnem);
         }
         const IrOp op = op_it->second;
         const IrOpcodeMeta& meta = kIrOpcodeTable[static_cast<std::uint8_t>(op)];
@@ -1272,7 +1640,7 @@ inline IrProgram assemble_spasm(std::string_view src) {
 
         if (op == IrOp::PUSH_STR) {
             if (toks.size() < 2) {
-                throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): PUSH_STR requires a string literal");
+                throw CodecError(CodecErrorKind::Parse, line_no, 0, "PUSH_STR requires a string literal");
             }
             for (std::size_t t = 1; t < toks.size(); ++t) {
                 const auto& tok = toks[t];
@@ -1280,10 +1648,15 @@ inline IrProgram assemble_spasm(std::string_view src) {
                     ri.str_payload += parse_spasm_string_literal(tok, line_no);
                     ri.has_str = true;
                 } else {
-                    const BigInt cp_bi = BigInt::from_string(tok, 0);
+                    BigInt cp_bi;
+                    try {
+                        cp_bi = BigInt::from_string(tok, 0);
+                    } catch (const Error&) {
+                        throw CodecError(CodecErrorKind::Parse, line_no, 0, "invalid codepoint in PUSH_STR: " + tok);
+                    }
                     std::int64_t cp = -1;
-                    if (!cp_bi.try_to_i64(cp) || cp < 0 || cp > 0x10FFFF) {
-                        throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): invalid codepoint in PUSH_STR");
+                    if (!cp_bi.try_to_i64(cp) || cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                        throw CodecError(CodecErrorKind::Parse, line_no, 0, "invalid Unicode scalar value in PUSH_STR");
                     }
                     append_utf8_cp(ri.str_payload, static_cast<std::uint32_t>(cp));
                 }
@@ -1296,12 +1669,12 @@ inline IrProgram assemble_spasm(std::string_view src) {
                 throw LegacyV0Signal("legacy v0 3-arg MAKE_CLOSURE requires compat_v0 fallback");
             }
             if (toks.size() - 1 != meta.arity) {
-                throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): invalid argument count for " + mnem);
+                throw CodecError(CodecErrorKind::Parse, line_no, 0, "invalid argument count for " + mnem);
             }
             for (std::size_t t = 1; t < toks.size(); ++t) {
                 const auto& tok = toks[t];
                 if (tok.size() >= 2 && (tok.front() == '"' || tok.front() == '\'') && tok.back() == tok.front()) {
-                    throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(line_no) + "): string literal allowed only for PUSH_STR");
+                    throw CodecError(CodecErrorKind::Parse, line_no, 0, "string literal allowed only for PUSH_STR");
                 }
                 ri.raw_args.push_back(tok);
             }
@@ -1340,10 +1713,20 @@ inline IrProgram assemble_spasm(std::string_view src) {
                         ins.args.push_back(0);
                     } else {
                         if (!bi.try_to_i64(i64)) {
-                            throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(ri.source_line) + "): argument exceeds int64");
+                            throw CodecError(
+                                CodecErrorKind::Parse,
+                                ri.source_line,
+                                static_cast<int>(ip),
+                                "argument exceeds int64"
+                            );
                         }
                         if (i64 < 0 && ri.op != IrOp::PUSH_INT) {
-                            throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(ri.source_line) + "): negative argument not allowed");
+                            throw CodecError(
+                                CodecErrorKind::Parse,
+                                ri.source_line,
+                                static_cast<int>(ip),
+                                "negative argument " + std::to_string(i64) + " not allowed for " + meta.name
+                            );
                         }
                         if (ri.op == IrOp::DEF && a == 0 && i64 >= 10000) {
                             throw LegacyV0Signal("legacy v0 DEF func_id >= 10000 requires compat_v0 fallback");
@@ -1358,7 +1741,12 @@ inline IrProgram assemble_spasm(std::string_view src) {
                 } else {
                     const auto lit = prog.labels.find(tok);
                     if (lit == prog.labels.end()) {
-                        throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(ri.source_line) + "): undefined label: " + tok);
+                        throw CodecError(
+                            CodecErrorKind::Parse,
+                            ri.source_line,
+                            static_cast<int>(ip),
+                            "undefined label: " + tok
+                        );
                     }
                     ins.args.push_back(lit->second);
                 }
@@ -1385,7 +1773,12 @@ inline IrProgram assemble_spasm(std::string_view src) {
         std::unordered_set<std::size_t> seen;
         for (const auto& [marker_ip, ln] : enddefs) {
             if (!valid_ends.contains(marker_ip) || seen.contains(marker_ip)) {
-                throw Error(ErrorKind::ValueError, "ParseError(line=" + std::to_string(ln) + "): misplaced .enddef directive");
+                throw CodecError(
+                    CodecErrorKind::Parse,
+                    ln,
+                    static_cast<int>(marker_ip),
+                    ".enddef does not match a DEF boundary"
+                );
             }
             seen.insert(marker_ip);
         }
@@ -1398,33 +1791,6 @@ inline IrProgram assemble_spasm(std::string_view src) {
     }
     rebuild_program_tables(prog);
     return prog;
-}
-
-inline std::vector<std::string_view> split_python_lines(std::string_view src) {
-    std::vector<std::string_view> lines;
-    if (src.empty()) return lines;
-    const std::size_t n = src.size();
-    std::size_t start = 0;
-    std::size_t i = 0;
-    while (i < n) {
-        std::uint32_t cp = 0;
-        const std::size_t adv = decode_utf8_cp_at(src, i, cp);
-        const bool boundary = cp == '\n' || cp == '\r' || cp == 0x0Bu || cp == 0x0Cu
-            || (cp >= 0x1Cu && cp <= 0x1Eu) || cp == 0x85u || cp == 0x2028u || cp == 0x2029u;
-        if (boundary) {
-            lines.push_back(src.substr(start, i - start));
-            if (cp == '\r' && i + adv < n && src[i + adv] == '\n') {
-                i += adv + 1;
-            } else {
-                i += adv;
-            }
-            start = i;
-        } else {
-            i += adv;
-        }
-    }
-    if (start < n) lines.push_back(src.substr(start, n - start));
-    return lines;
 }
 
 inline std::string rstrip_python_whitespace(std::string_view s) {

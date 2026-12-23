@@ -439,19 +439,41 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
         }
         if (method == "issubset" || method == "issuperset" || method == "isdisjoint") {
             if (args.size() != 1) throw Error(ErrorKind::TypeError, method + "() takes exactly 1 argument");
-            Value rhs_set = make_set();
-            Value it = get_iter(args[0]);
-            Value item;
-            while (iter_next(it, item)) set_add(as_set(rhs_set), item);
+            Value owned_rhs;
+            const SetObj* rhs_ptr = nullptr;
+            if (args[0].tag == Tag::Set) {
+                rhs_ptr = &as_set(args[0]);
+                if (rhs_ptr->items.size() > max_seq_len) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: set operation exceeds limit");
+                }
+            } else {
+                owned_rhs = make_set();
+                auto& rhs_obj = as_set(owned_rhs);
+                Value it = get_iter(args[0]);
+                Value item;
+                std::size_t seen = 0;
+                while (iter_next(it, item)) {
+                    if (seen >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set operation exceeds limit");
+                    }
+                    ++seen;
+                    if (!set_contains(rhs_obj, item) && rhs_obj.items.size() >= max_seq_len) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                    }
+                    set_add(rhs_obj, item);
+                }
+                rhs_ptr = &rhs_obj;
+            }
+            const SetObj& rhs = *rhs_ptr;
             if (method == "issubset") {
-                for (const auto& x : s.items) if (!set_contains(as_set(rhs_set), x)) return Value::from_bool(false);
+                for (const auto& x : s.items) if (!set_contains(rhs, x)) return Value::from_bool(false);
                 return Value::from_bool(true);
             }
             if (method == "issuperset") {
-                for (const auto& x : as_set(rhs_set).items) if (!set_contains(s, x)) return Value::from_bool(false);
+                for (const auto& x : rhs.items) if (!set_contains(s, x)) return Value::from_bool(false);
                 return Value::from_bool(true);
             }
-            for (const auto& x : s.items) if (set_contains(as_set(rhs_set), x)) return Value::from_bool(false);
+            for (const auto& x : s.items) if (set_contains(rhs, x)) return Value::from_bool(false);
             return Value::from_bool(true);
         }
     }
@@ -520,11 +542,19 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
         }
         if (method == "zfill") {
             if (args.size() != 1) throw Error(ErrorKind::TypeError, "str.zfill() takes 1 argument");
+            if (args[0].tag == Tag::BigInt) {
+                if (as_bigint(args[0]).is_negative()) return recv;
+                throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+            }
             const std::int64_t width = as_i64(args[0]);
-            const auto cp_len = static_cast<std::int64_t>(utf8_codepoint_len(text));
-            if (width <= cp_len) return recv;
-            const std::size_t pad = static_cast<std::size_t>(width - cp_len);
-            if (text.size() + pad > max_seq_len) throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+            const std::uint64_t cp_len = static_cast<std::uint64_t>(utf8_codepoint_len(text));
+            if (width <= 0 || static_cast<std::uint64_t>(width) <= cp_len) return recv;
+            const std::uint64_t pad64 = static_cast<std::uint64_t>(width) - cp_len;
+            if (text.size() > max_seq_len
+                || pad64 > static_cast<std::uint64_t>(max_seq_len - text.size())) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+            }
+            const std::size_t pad = static_cast<std::size_t>(pad64);
             if (!text.empty() && (text[0] == '+' || text[0] == '-')) {
                 return make_str(std::string(1, text[0]) + std::string(pad, '0') + text.substr(1));
             }
@@ -648,7 +678,7 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
         && static_cast<std::uint64_t>(args[0].num.i) > static_cast<std::uint64_t>(max_seq_len)) {
         throw Error(ErrorKind::MemoryError, "resource_limit: typed array resize exceeds limit");
     }
-    return call_method(recv, method, args);
+    return call_method(recv, method, args, max_seq_len);
 }
 
 inline const char* trace_type_name(const Value& v) noexcept {
@@ -1821,17 +1851,26 @@ private:
                                 check_seq_repeat_limit(rhs, lhs);
                             }
                         } else if (op_id == 1 || op_id == 23) {
-                            if (lhs.tag == Tag::Str && rhs.tag == Tag::Str
-                                && as_str(lhs).text.size() + as_str(rhs).text.size() > config.max_seq_len) {
-                                throw Error(ErrorKind::MemoryError, "resource_limit: string concatenation exceeds limit");
+                            if (lhs.tag == Tag::Str && rhs.tag == Tag::Str) {
+                                const std::size_t lsz = as_str(lhs).text.size();
+                                const std::size_t rsz = as_str(rhs).text.size();
+                                if (lsz > config.max_seq_len || rsz > config.max_seq_len - lsz) {
+                                    throw Error(ErrorKind::MemoryError, "resource_limit: string concatenation exceeds limit");
+                                }
                             }
-                            if (lhs.tag == Tag::List && rhs.tag == Tag::List
-                                && as_list(lhs).items.size() + as_list(rhs).items.size() > config.max_seq_len) {
-                                throw Error(ErrorKind::MemoryError, "resource_limit: list concatenation exceeds limit");
+                            if (lhs.tag == Tag::List && rhs.tag == Tag::List) {
+                                const std::size_t lsz = as_list(lhs).items.size();
+                                const std::size_t rsz = as_list(rhs).items.size();
+                                if (lsz > config.max_seq_len || rsz > config.max_seq_len - lsz) {
+                                    throw Error(ErrorKind::MemoryError, "resource_limit: list concatenation exceeds limit");
+                                }
                             }
-                            if (lhs.tag == Tag::Tuple && rhs.tag == Tag::Tuple
-                                && as_tuple(lhs).items.size() + as_tuple(rhs).items.size() > config.max_seq_len) {
-                                throw Error(ErrorKind::MemoryError, "resource_limit: tuple concatenation exceeds limit");
+                            if (lhs.tag == Tag::Tuple && rhs.tag == Tag::Tuple) {
+                                const std::size_t lsz = as_tuple(lhs).items.size();
+                                const std::size_t rsz = as_tuple(rhs).items.size();
+                                if (lsz > config.max_seq_len || rsz > config.max_seq_len - lsz) {
+                                    throw Error(ErrorKind::MemoryError, "resource_limit: tuple concatenation exceeds limit");
+                                }
                             }
                         }
                         push_val(binop(op_id, lhs, rhs, false, config.max_seq_len));
@@ -1876,24 +1915,33 @@ private:
                     }
 
                     case IrOp::BUILD_LIST: {
-                        const auto count = static_cast<std::size_t>(ins.args[0]);
-                        if (count > config.max_seq_len) throw Error(ErrorKind::MemoryError, "resource_limit: list size exceeds limit");
+                        const std::int64_t raw_count = ins.args[0];
+                        if (raw_count < 0 || static_cast<std::uint64_t>(raw_count) > static_cast<std::uint64_t>(config.max_seq_len)) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: list size exceeds limit");
+                        }
+                        const auto count = static_cast<std::size_t>(raw_count);
                         push_val(make_list(collect_args(count)));
                         ip += 1;
                         break;
                     }
 
                     case IrOp::BUILD_TUPLE: {
-                        const auto count = static_cast<std::size_t>(ins.args[0]);
-                        if (count > config.max_seq_len) throw Error(ErrorKind::MemoryError, "resource_limit: tuple size exceeds limit");
+                        const std::int64_t raw_count = ins.args[0];
+                        if (raw_count < 0 || static_cast<std::uint64_t>(raw_count) > static_cast<std::uint64_t>(config.max_seq_len)) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: tuple size exceeds limit");
+                        }
+                        const auto count = static_cast<std::size_t>(raw_count);
                         push_val(make_tuple(collect_args(count)));
                         ip += 1;
                         break;
                     }
 
                     case IrOp::BUILD_DICT: {
-                        const auto count = static_cast<std::size_t>(ins.args[0]);
-                        if (count > config.max_seq_len) throw Error(ErrorKind::MemoryError, "resource_limit: dict size exceeds limit");
+                        const std::int64_t raw_count = ins.args[0];
+                        if (raw_count < 0 || static_cast<std::uint64_t>(raw_count) > static_cast<std::uint64_t>(config.max_seq_len)) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: dict size exceeds limit");
+                        }
+                        const auto count = static_cast<std::size_t>(raw_count);
                         std::vector<std::pair<Value, Value>> pairs;
                         pairs.reserve(count);
                         for (std::size_t i = 0; i < count; ++i) {
@@ -1903,15 +1951,18 @@ private:
                         }
                         std::reverse(pairs.begin(), pairs.end());
                         Value d = make_dict();
-                        for (auto& kv : pairs) dict_set(as_dict(d), kv.first, std::move(kv.second));
+                        for (auto& kv : pairs) dict_set(as_dict(d), kv.first, std::move(kv.second), config.max_seq_len);
                         push_val(std::move(d));
                         ip += 1;
                         break;
                     }
 
                     case IrOp::BUILD_SET: {
-                        const auto count = static_cast<std::size_t>(ins.args[0]);
-                        if (count > config.max_seq_len) throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                        const std::int64_t raw_count = ins.args[0];
+                        if (raw_count < 0 || static_cast<std::uint64_t>(raw_count) > static_cast<std::uint64_t>(config.max_seq_len)) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+                        }
+                        const auto count = static_cast<std::size_t>(raw_count);
                         push_val(make_set_from(collect_args(count)));
                         ip += 1;
                         break;
@@ -1927,16 +1978,22 @@ private:
                     }
 
                     case IrOp::CONCAT: {
-                        const auto count = static_cast<std::size_t>(ins.args[0]);
+                        const std::int64_t raw_count = ins.args[0];
+                        if (raw_count < 0 || static_cast<std::uint64_t>(raw_count) > static_cast<std::uint64_t>(config.max_seq_len)) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: concat exceeds limit");
+                        }
+                        const auto count = static_cast<std::size_t>(raw_count);
                         auto parts = collect_args(count);
                         std::size_t total = 0;
                         for (const auto& p : parts) {
-                            if (p.tag == Tag::Str) total += as_str(p).text.size();
-                            else if (p.tag == Tag::List) total += as_list(p).items.size();
-                            else if (p.tag == Tag::Tuple) total += as_tuple(p).items.size();
-                            if (total > config.max_seq_len) {
+                            std::size_t part_sz = 0;
+                            if (p.tag == Tag::Str) part_sz = as_str(p).text.size();
+                            else if (p.tag == Tag::List) part_sz = as_list(p).items.size();
+                            else if (p.tag == Tag::Tuple) part_sz = as_tuple(p).items.size();
+                            if (part_sz > config.max_seq_len || total > config.max_seq_len - part_sz) {
                                 throw Error(ErrorKind::MemoryError, "resource_limit: concat exceeds limit");
                             }
+                            total += part_sz;
                         }
                         push_val(concat_values(parts));
                         ip += 1;
@@ -1985,7 +2042,7 @@ private:
                         Value key = pop_val("index key");
                         Value container = pop_val("index container");
                         Value value = pop_val("index value");
-                        index_set(container, key, std::move(value));
+                        index_set(container, key, std::move(value), config.max_seq_len);
                         ip += 1;
                         break;
                     }
@@ -2008,7 +2065,14 @@ private:
                     }
 
                     case IrOp::UNPACK_SEQUENCE: {
-                        const auto count = static_cast<std::size_t>(ins.args[0]);
+                        const std::int64_t raw_count = ins.args[0];
+                        if (raw_count < 0
+                            || static_cast<std::uint64_t>(raw_count) > static_cast<std::uint64_t>(config.max_seq_len)
+                            || (config.max_stack_depth > 0
+                                && static_cast<std::uint64_t>(raw_count) > static_cast<std::uint64_t>(config.max_stack_depth))) {
+                            throw Error(ErrorKind::MemoryError, "resource_limit: unpack count exceeds limit");
+                        }
+                        const auto count = static_cast<std::size_t>(raw_count);
                         Value seq = pop_val("unpack value");
                         auto items = unpack_sequence(seq, count);
                         for (std::size_t i = items.size(); i > 0; --i) {
@@ -2027,7 +2091,7 @@ private:
 
                     case IrOp::FOR_ITER: {
                         const std::int64_t target = ins.args[0];
-                        if (target < 0 || static_cast<std::size_t>(target) >= n_instrs) {
+                        if (target < 0 || static_cast<std::uint64_t>(target) >= static_cast<std::uint64_t>(n_instrs)) {
                             throw Error(ErrorKind::RuntimeError, "JumpOutOfRange: jump target out of range");
                         }
                         if (stack.empty()) {
@@ -2168,7 +2232,7 @@ private:
 
                     case IrOp::JMP: {
                         const std::int64_t target = ins.args[0];
-                        if (target < 0 || static_cast<std::size_t>(target) >= n_instrs) {
+                        if (target < 0 || static_cast<std::uint64_t>(target) >= static_cast<std::uint64_t>(n_instrs)) {
                             throw Error(ErrorKind::RuntimeError, "JumpOutOfRange: jump target out of range");
                         }
                         ip = static_cast<std::size_t>(target);
@@ -2177,7 +2241,7 @@ private:
 
                     case IrOp::JZ: {
                         const std::int64_t target = ins.args[0];
-                        if (target < 0 || static_cast<std::size_t>(target) >= n_instrs) {
+                        if (target < 0 || static_cast<std::uint64_t>(target) >= static_cast<std::uint64_t>(n_instrs)) {
                             throw Error(ErrorKind::RuntimeError, "JumpOutOfRange: jump target out of range");
                         }
                         Value cond = pop_val("condition");
@@ -2187,7 +2251,7 @@ private:
 
                     case IrOp::JNZ: {
                         const std::int64_t target = ins.args[0];
-                        if (target < 0 || static_cast<std::size_t>(target) >= n_instrs) {
+                        if (target < 0 || static_cast<std::uint64_t>(target) >= static_cast<std::uint64_t>(n_instrs)) {
                             throw Error(ErrorKind::RuntimeError, "JumpOutOfRange: jump target out of range");
                         }
                         Value cond = pop_val("condition");
@@ -2198,8 +2262,8 @@ private:
                     case IrOp::TRY: {
                         const std::int64_t c_ip = ins.args[0];
                         const std::int64_t f_ip = ins.args[1];
-                        if ((c_ip != 0 && (c_ip < 0 || static_cast<std::size_t>(c_ip) >= n_instrs))
-                            || (f_ip != 0 && (f_ip < 0 || static_cast<std::size_t>(f_ip) >= n_instrs))) {
+                        if ((c_ip != 0 && (c_ip < 0 || static_cast<std::uint64_t>(c_ip) >= static_cast<std::uint64_t>(n_instrs)))
+                            || (f_ip != 0 && (f_ip < 0 || static_cast<std::uint64_t>(f_ip) >= static_cast<std::uint64_t>(n_instrs)))) {
                             throw Error(ErrorKind::RuntimeError, "JumpOutOfRange: try target out of range");
                         }
                         const auto eit = program.try_end_by_ip.find(exec_ip);

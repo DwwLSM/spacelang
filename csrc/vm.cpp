@@ -2708,9 +2708,10 @@ pybind11::object VM::run_impl(
                     ++ip;
                     break;
                 }
-                const auto rhs = pop("rhs");
+                auto rhs = pop("rhs");
                 const auto lhs = pop("lhs");
                 if constexpr (Sandboxed) {
+                    check_sandbox_list_iadd(lhs, rhs, sandbox->max_seq_len);
                     check_sandbox_binary_op(23, lhs, rhs, int_bit_length_fn_.ptr(), sandbox->max_power_exp, sandbox->max_seq_len, sandbox->max_int_bits);
                 }
                 auto computed = numeric_binary(23, lhs, rhs);

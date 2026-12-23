@@ -150,6 +150,12 @@ void check_sandbox_binary_op(
     std::uint64_t max_int_bits
 );
 
+void check_sandbox_list_iadd(
+    const Value& left,
+    Value& right,
+    std::size_t max_seq_len
+);
+
 pybind11::object check_sandbox_method_call(
     const std::string& method_name,
     const pybind11::object& receiver,

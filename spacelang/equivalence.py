@@ -2172,8 +2172,19 @@ class SafeVM(PythonVM):
 
     def _guard_binary_op(self, instr: Instr) -> None:
         if instr.args and len(self.stack) >= 2:
+            op_id = int(instr.args[0])
+            if op_id == BinOp.IADD and isinstance(self.stack[-2], list):
+                left_len = len(self.stack[-2])
+                if left_len > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit")
+                budget = self._max_seq_len - left_len
+                self.stack[-1] = _check_and_materialize_iterable(
+                    self.stack[-1],
+                    budget,
+                    "sequence concatenation",
+                )
             _check_python_binary_op(
-                int(instr.args[0]),
+                op_id,
                 self.stack[-2],
                 self.stack[-1],
                 max_power_exp=self._max_power_exp,

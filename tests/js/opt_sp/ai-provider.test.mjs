@@ -1046,3 +1046,127 @@ test("Wave 3B: unload() aborts in-flight chatStream() cleanly before exiting the
   assert.equal(streamResult.text, "part-");
   assert.deepEqual(events, ["stream_aborted", "worker_exit"]);
 });
+
+test("Wave 1 [FE-01]: concurrent loadBrowserAI during activateServerAI/connectCustomEndpoint unload keeps state and prefs consistent", async () => {
+  // Helper: fake engine with controllable unload() barrier so we can interleave mode switches.
+  function makeDeferredEngine() {
+    let loaded = true;
+    let releaseUnload = null;
+    const unloadStarted = new Promise((resolve) => {
+      releaseUnload = { markStarted: resolve, release: null };
+    });
+    const engine = {
+      isLoaded: () => loaded,
+      probe: async () => ({
+        webgpu: { supported: true, tier: "supported", detail: "Mock GPU" },
+        resolved: null,
+        cache: { cached: true, sizeBytes: 1234 },
+        estimatedBytes: 1234,
+      }),
+      load: async () => {
+        loaded = true;
+        return {
+          model: { label: "SpaceLang-Qwen3.5-4B", sizeBytes: 1234 },
+          webgpu: { supported: true, tier: "supported" },
+          backend: { backend: "webgpu" },
+          diagnostics: [],
+        };
+      },
+      cancelLoad: () => {},
+      unload: () => new Promise((resolve) => {
+        releaseUnload.markStarted();
+        releaseUnload.release = () => {
+          loaded = false;
+          resolve();
+        };
+      }),
+      getBackendSummary: () => ({ backend: "webgpu" }),
+      getDiagnostics: () => [],
+    };
+    return { engine, unloadStarted, release: () => releaseUnload.release?.() };
+  }
+
+  // Case 1: ASGI mode — activateServerAI starts unloading Browser AI, user clicks loadBrowserAI before unload resolves.
+  {
+    const localMap = new Map();
+    const sessionMap = new Map();
+    const localStorage = {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => localMap.set(k, String(v)),
+      removeItem: (k) => localMap.delete(k),
+    };
+    const sessionStorage = {
+      getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+      setItem: (k, v) => sessionMap.set(k, String(v)),
+      removeItem: (k) => sessionMap.delete(k),
+    };
+    const { engine, unloadStarted, release } = makeDeferredEngine();
+    let statusFetched = false;
+    const provider = createAIProvider({
+      staticMode: false,
+      browserEngine: engine,
+      getControlTokenFn: () => "tok",
+      fetchServerStatus: async () => {
+        statusFetched = true;
+        return { key_present: true, model: "ServerModel", local_ai: { state: "ready" } };
+      },
+      localStorageImpl: localStorage,
+      sessionStorageImpl: sessionStorage,
+    });
+
+    const serverPromise = provider.activateServerAI({ action: "use" });
+    await unloadStarted;
+    const browserPromise = provider.loadBrowserAI();
+    release();
+
+    const [serverRes, browserRes] = await Promise.all([serverPromise, browserPromise]);
+    assert.equal(serverRes.ok, false);
+    assert.equal(serverRes.error, "cancelled");
+    assert.equal(browserRes.ok, true);
+    assert.equal(statusFetched, false);
+    assert.equal(provider.getState().activeMode, "browser");
+    assert.equal(provider.getState().status, "ready");
+    assert.equal(provider.getState().prefs.preferredMode, "browser");
+    assert.equal(JSON.parse(localStorage.getItem("opt-sp-ai-loader")).preferredMode, "browser");
+  }
+
+  // Case 2: Static mode — connectCustomEndpoint starts unloading Browser AI, user clicks loadBrowserAI before unload resolves.
+  {
+    const localMap = new Map();
+    const sessionMap = new Map();
+    const localStorage = {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => localMap.set(k, String(v)),
+      removeItem: (k) => localMap.delete(k),
+    };
+    const sessionStorage = {
+      getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+      setItem: (k, v) => sessionMap.set(k, String(v)),
+      removeItem: (k) => sessionMap.delete(k),
+    };
+    const { engine, unloadStarted, release } = makeDeferredEngine();
+    const provider = createAIProvider({
+      staticMode: true,
+      browserEngine: engine,
+      localStorageImpl: localStorage,
+      sessionStorageImpl: sessionStorage,
+    });
+
+    const customPromise = provider.connectCustomEndpoint({
+      baseUrl: "http://127.0.0.1:8080/v1",
+      model: "CustomModel",
+    });
+    await unloadStarted;
+    const browserPromise = provider.loadBrowserAI();
+    release();
+
+    const [customRes, browserRes] = await Promise.all([customPromise, browserPromise]);
+    assert.equal(customRes.ok, false);
+    assert.equal(customRes.error, "cancelled");
+    assert.equal(browserRes.ok, true);
+    assert.equal(provider.getState().activeMode, "browser");
+    assert.equal(provider.getState().status, "ready");
+    assert.equal(provider.getState().prefs.preferredMode, "browser");
+    assert.equal(JSON.parse(localStorage.getItem("opt-sp-ai-loader")).preferredMode, "browser");
+  }
+});

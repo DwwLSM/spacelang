@@ -1115,6 +1115,39 @@ def test_cpp_vm_rejects_lone_surrogates_in_push_str() -> None:
 
 
 @pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_list_iadd_bounds_unsized_and_infinite_iterables(engine: str) -> None:
+    """`list +=` on unsized/infinite iterables must enforce max_seq_len before unbounded growth."""
+    from spacelang.equivalence import SandboxConfig, select_backend
+
+    backend = select_backend(engine)
+    prog = compile_py("def f(it):\n    a = [1, 2]\n    a += it\n    return a\n")
+    cfg = SandboxConfig(max_seq_len=16, max_steps=10_000, max_seconds=1.0)
+
+    def infinite_gen():
+        while True:
+            yield 1
+
+    # Infinite generator must abort with resource_limit immediately without OOM/hang.
+    inf_out = backend.call_function(prog, 0, [infinite_gen()], config=cfg)
+    assert inf_out.ok is False and inf_out.abort_code == "resource_limit", (engine, inf_out)
+
+    # Unsized range_iterator exceeding remaining budget (14) must abort with resource_limit.
+    iter_out = backend.call_function(prog, 0, [iter(range(10**9))], config=cfg)
+    assert iter_out.ok is False and iter_out.abort_code == "resource_limit", (engine, iter_out)
+
+    # Generator fitting within remaining budget succeeds with exact elements.
+    ok_out = backend.call_function(prog, 0, [(i for i in range(5))], config=cfg)
+    assert ok_out.ok is True and ok_out.return_value == [1, 2, 0, 1, 2, 3, 4], (engine, ok_out)
+
+    # Non-iterable RHS still raises CPython TypeError cleanly (wrapped by VM with error_cause='TypeError').
+    bad_out = backend.call_function(prog, 0, [42], config=cfg)
+    assert bad_out.ok is False and bad_out.abort_code is None and bad_out.error_cause == "TypeError", (
+        engine,
+        bad_out,
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
 def test_batch1_immutable_closure_and_for_iter_non_iterator_safety(engine: str) -> None:
     from spacelang.equivalence import select_backend
     from spacelang.ir import Instr, OP, Program

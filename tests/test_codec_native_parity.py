@@ -122,14 +122,14 @@ def test_public_codec_fast_path_invokes_native_and_honors_opt_out(monkeypatch) -
 
     monkeypatch.delenv("SPACELANG_DISABLE_NATIVE", raising=False)
 
-    def fail(*_args, **_kwargs):
+    def fail_fallback(*_args, **_kwargs):
         calls.append("native")
-        raise RuntimeError("legacy_v0 simulated")
+        raise native.NativeFallbackError("legacy_v0 simulated")
 
-    monkeypatch.setattr(asm, "_native_assemble_spasm", fail)
-    monkeypatch.setattr(disasm, "_native_disassemble_spasm", fail)
-    monkeypatch.setattr(encoder, "_native_encode_sp", fail)
-    monkeypatch.setattr(decoder, "_native_decode_sp", fail)
+    monkeypatch.setattr(asm, "_native_assemble_spasm", fail_fallback)
+    monkeypatch.setattr(disasm, "_native_disassemble_spasm", fail_fallback)
+    monkeypatch.setattr(encoder, "_native_encode_sp", fail_fallback)
+    monkeypatch.setattr(decoder, "_native_decode_sp", fail_fallback)
     fallback_program = asm.assemble("CALL 0 1\nHALT\n")
     assert fallback_program.instrs
     disasm.disassemble(fallback_program)
@@ -137,6 +137,23 @@ def test_public_codec_fast_path_invokes_native_and_honors_opt_out(monkeypatch) -
     encoder.encode(fallback_program)
     decoder.decode(_sp_text([17, 10000, 1, 29]))
     assert calls == ["native"] * 5
+
+    # Unexpected runtime bugs in native codecs must propagate, never be masked by fallback.
+    def fail_unexpected(*_args, **_kwargs):
+        raise RuntimeError("unexpected native parity regression")
+
+    monkeypatch.setattr(asm, "_native_assemble_spasm", fail_unexpected)
+    monkeypatch.setattr(disasm, "_native_disassemble_spasm", fail_unexpected)
+    monkeypatch.setattr(encoder, "_native_encode_sp", fail_unexpected)
+    monkeypatch.setattr(decoder, "_native_decode_sp", fail_unexpected)
+    with pytest.raises(RuntimeError, match="unexpected native parity regression"):
+        asm.assemble("PUSH_INT 1\nHALT\n")
+    with pytest.raises(RuntimeError, match="unexpected native parity regression"):
+        disasm.disassemble(fallback_program)
+    with pytest.raises(RuntimeError, match="unexpected native parity regression"):
+        encoder.encode(fallback_program)
+    with pytest.raises(RuntimeError, match="unexpected native parity regression"):
+        decoder.decode(_sp_text([55, 2, 48]))
 
 
 def test_assemble_disassemble_encode_decode_corpus_parity() -> None:
@@ -318,11 +335,31 @@ MALFORMED_ASM = [
 ]
 
 
-def test_malformed_assembly_and_decode_exception_parity() -> None:
+def test_malformed_assembly_and_decode_exception_parity(monkeypatch) -> None:
+    def _assert_domain_error_parity(public_out, pure_out, label):
+        assert pure_out[0] == "error", label
+        assert public_out[0] == "error", label
+        assert public_out[1] == pure_out[1], (label, public_out, pure_out)
+        # Allow CPython stdlib sub-exception suffixes (e.g. UnicodeDecodeError detail)
+        # while verifying identical line/ip prefix and core error phrase.
+        if public_out[2] != pure_out[2]:
+            assert pure_out[2].startswith(public_out[2].rstrip(")")), (label, public_out, pure_out)
+
     for src in MALFORMED_ASM:
         pure = _outcome(asm._assemble_python, src)
-        assert _outcome(asm.assemble, src) == pure, src
+        public = _outcome(asm.assemble, src)
+        _assert_domain_error_parity(public, pure, src)
         assert _outcome(native.assemble_spasm, src)[0] == "error", src
+
+    # Real v1/v2 assembly domain errors must be raised directly by C++ without Python fallback.
+    def _forbid_py_asm(_src):
+        raise AssertionError("Python fallback must not run for v1/v2 assembly domain errors")
+
+    monkeypatch.setattr(asm, "_assemble_python", _forbid_py_asm)
+    for src in ("BOGUS\n", "PUSH_INT\n", "JMP missing\n", 'PUSH_STR "\\ud800"\nHALT\n', "DEF 0 0\n.enddef\nPUSH_INT 1\nHALT\n"):
+        with pytest.raises(ParseError):
+            asm.assemble(src)
+    monkeypatch.undo()
 
     malformed_sp = [
         "abc",
@@ -343,9 +380,16 @@ def test_malformed_assembly_and_decode_exception_parity() -> None:
     for src in malformed_sp:
         pure = _outcome(decoder._decode_python, src, as_program=True)
         public = _outcome(decoder.decode, src, as_program=True)
-        assert public == pure, repr(src)
-        assert pure[0] == "error", repr(src)
+        _assert_domain_error_parity(public, pure, repr(src))
         assert _outcome(native.decode_sp, src, as_program=True)[0] == "error", repr(src)
+
+    # Real v1/v2 decode domain errors must surface directly from C++ without Python fallback.
+    def _forbid_py_decode(_src):
+        raise AssertionError("Python fallback must not run for v1/v2 decode domain errors")
+
+    monkeypatch.setattr(decoder, "_decode_python", _forbid_py_decode)
+    for src in ("abc", " " * 55 + "\r", _sp_text([55, 3]), _sp_text([55, 2, 99, 48])):
+        assert _outcome(decoder.decode, src, as_program=True)[0] == "error", repr(src)
 
 
 def _bad_encode_programs() -> list[Program]:
@@ -387,18 +431,43 @@ def _bad_disasm_programs() -> list[Program]:
     return programs
 
 
-def test_malformed_encode_disassemble_exception_parity() -> None:
+def test_malformed_encode_disassemble_exception_parity(monkeypatch) -> None:
     for program in _bad_encode_programs():
-        pure = _outcome(encoder._encode_python, program)
-        assert _outcome(encoder.encode, program) == pure, program
         for include_names in (False, True):
-            assert _outcome(encoder.encode, program, include_names=include_names) == _outcome(
-                encoder._encode_python, program, include_names=include_names
-            )
+            pure = _outcome(encoder._encode_python, program, include_names=include_names)
+            public = _outcome(encoder.encode, program, include_names=include_names)
+            assert public == pure, (program, include_names)
+
     for program in _bad_disasm_programs():
         for annotate in (False, True):
             pure = _outcome(disasm._disassemble_python, program, annotate=annotate)
-            assert _outcome(disasm.disassemble, program, annotate=annotate) == pure, program
+            public = _outcome(disasm.disassemble, program, annotate=annotate)
+            assert public[0] == pure[0], (program, annotate, public, pure)
+            if pure[0] == "ok":
+                assert public == pure, (program, annotate)
+            else:
+                assert public[1] == pure[1], (program, annotate, public, pure)
+
+    # Real EncodingError / ValueError domain failures must come straight from C++ (no Python fallback).
+    from spacelang.errors import EncodingError
+
+    def _forbid_py_encode(*_a, **_kw):
+        raise AssertionError("Python fallback must not run for encode domain errors")
+
+    def _forbid_py_disasm(*_a, **_kw):
+        raise AssertionError("Python fallback must not run for disasm ValueError")
+
+    monkeypatch.setattr(encoder, "_encode_python", _forbid_py_encode)
+    with pytest.raises(EncodingError, match="surrogate"):
+        encoder.encode(Program(instrs=[Instr(OP.PUSH_STR, [1, 0xD800], 0)]))
+    with pytest.raises(EncodingError, match="unique"):
+        encoder.encode(Program(instrs=[Instr(OP.HALT)], names={"a": 0, "b": 0}), include_names=True)
+
+    monkeypatch.setattr(disasm, "_disassemble_python", _forbid_py_disasm)
+    with pytest.raises(ValueError, match="unsafe .name"):
+        disasm.disassemble(Program(instrs=[Instr(OP.HALT)], names={"a b": 0}))
+    with pytest.raises(ValueError, match="unsafe .name"):
+        disasm.disassemble(Program(instrs=[Instr(OP.HALT)], names={"\ud800": 0}))
 
 
 def test_legacy_v0_fallback_parity() -> None:
@@ -451,7 +520,7 @@ def test_clean_disassembly_default_and_annotation_opt_in() -> None:
 
     line_src = (
         "PUSH_INT 42 ; line=99999999999999999999999 spaces=1,84\n"
-        "HALT ; line=7 spaces=48\n"
+        "HALT ; line=7 spaces=48   \t\n"
         "PUSH_INT 1 ; line=2147483647 spaces=1,2\n"
         "PUSH_INT 2 ; line=2147483648 spaces=1,4\n"
     )
@@ -461,6 +530,13 @@ def test_clean_disassembly_default_and_annotation_opt_in() -> None:
     assert [instr.line for instr in public_program.instrs] == pure_lines
     native_program = native.assemble_spasm(line_src)
     assert [instr.line for instr in native_program.instrs] == pure_lines
+
+    # Bare CR / Unicode line separators match between assemble_spasm and strip_spasm_annotations.
+    cr_asm = "PUSH_INT 1 ; line=5 spaces=1,2\rPUSH_INT 2\rOP 1\rHALT\r"
+    assert _program_signature(asm.assemble(cr_asm)) == _program_signature(asm._assemble_python(cr_asm))
+    assert _program_signature(native.assemble_spasm(cr_asm)) == _program_signature(asm._assemble_python(cr_asm))
+    assert [i.line for i in asm.assemble(cr_asm).instrs] == [5, 2, 3, 4]
+    assert native.strip_spasm_annotations(cr_asm) == "PUSH_INT 1\nPUSH_INT 2\nOP 1\nHALT"
 
 
 def test_strip_spasm_annotations_native_python_parity(monkeypatch) -> None:

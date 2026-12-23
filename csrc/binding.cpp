@@ -1,6 +1,9 @@
+#include <cstdio>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -13,9 +16,13 @@ namespace py = pybind11;
 
 namespace {
 
+struct NativeFallback : std::runtime_error {
+    explicit NativeFallback(const std::string& msg) : std::runtime_error(msg) {}
+};
+
 inline void throw_fallback(const char* msg) {
     PyErr_Clear();
-    throw py::value_error(msg);
+    throw NativeFallback(msg);
 }
 
 inline bool as_exact_i64(py::handle obj, std::int64_t& out) noexcept {
@@ -122,20 +129,50 @@ void load_names_for_encode(py::handle program, sp::IrProgram& out) {
     if (truthy < 0) throw py::error_already_set();
     if (!truthy) return;
     if (!PyDict_Check(names_obj.ptr())) throw_fallback("custom name table mapping unsupported");
+    const int end_ip = static_cast<int>(
+        out.instrs.empty() || out.instrs.back().op != sp::IrOp::HALT
+            ? out.instrs.size() + 1
+            : out.instrs.size()
+    );
     py::dict d = py::reinterpret_borrow<py::dict>(names_obj);
+    std::unordered_set<std::int64_t> used_ids;
+    used_ids.reserve(static_cast<std::size_t>(PyDict_Size(d.ptr())));
     Py_ssize_t pos = 0;
     PyObject* key = nullptr;
     PyObject* val = nullptr;
     while (PyDict_Next(d.ptr(), &pos, &key, &val)) {
-        std::string name;
-        if (!as_unicode_utf8(key, name)) throw_fallback("invalid name table key");
-        std::int64_t id = 0;
-        if (PyBool_Check(val) || !as_any_i64(val, id) || id < 0) {
-            throw_fallback("invalid name table id");
+        if (PyBool_Check(val)) {
+            // Python `NameTable` accepts bool (subclass of int); defer to Python serializer.
+            throw_fallback("bool name table id");
         }
-        if (out.names.contains(name)) throw_fallback("duplicate name table key");
-        for (const auto& kv : out.name_order) {
-            if (kv.second == id) throw_fallback("duplicate name table id");
+        if (!PyUnicode_Check(key)) {
+            throw sp::CodecError(
+                sp::CodecErrorKind::Encoding,
+                0,
+                end_ip,
+                "invalid name table: name table entries must map strings to non-negative integers"
+            );
+        }
+        std::string name;
+        if (!as_unicode_utf8(key, name)) {
+            throw_fallback("non-UTF-8 name table key");
+        }
+        std::int64_t id = 0;
+        if (!as_any_i64(val, id) || id < 0) {
+            throw sp::CodecError(
+                sp::CodecErrorKind::Encoding,
+                0,
+                end_ip,
+                "invalid name table: name table entries must map strings to non-negative integers"
+            );
+        }
+        if (out.names.contains(name) || !used_ids.insert(id).second) {
+            throw sp::CodecError(
+                sp::CodecErrorKind::Encoding,
+                0,
+                end_ip,
+                "invalid name table: name table names and IDs must be unique"
+            );
         }
         out.names[name] = id;
         out.name_order.emplace_back(name, id);
@@ -150,9 +187,21 @@ void load_symbol_table(py::handle program, const char* attr, sp::IrProgram& out,
     Py_ssize_t pos = 0;
     PyObject* key = nullptr;
     PyObject* val = nullptr;
+    const char* kind = is_names ? ".name" : ".label";
     while (PyDict_Next(d.ptr(), &pos, &key, &val)) {
+        if (!PyUnicode_Check(key)) {
+            throw sp::CodecError(
+                sp::CodecErrorKind::Value,
+                std::string("invalid empty ") + kind + " in program table"
+            );
+        }
         std::string sym;
-        if (!as_unicode_utf8(key, sym)) throw_fallback("invalid symbol table key");
+        if (!as_unicode_utf8(key, sym)) {
+            throw sp::CodecError(
+                sp::CodecErrorKind::Value,
+                std::string("unsafe ") + kind + " cannot be represented in .spasm"
+            );
+        }
         std::int64_t idx = 0;
         if (PyBool_Check(val) || !as_any_i64(val, idx)) {
             throw_fallback("invalid symbol table value");
@@ -167,25 +216,42 @@ void load_symbol_table(py::handle program, const char* attr, sp::IrProgram& out,
     }
 }
 
-sp::IrProgram ir_from_py_program(py::handle program, bool need_names, bool need_labels) {
+sp::IrProgram ir_from_py_program(
+    py::handle program,
+    bool need_names,
+    bool need_labels,
+    bool strict_encode
+) {
     sp::IrProgram out;
+    if (need_names) load_symbol_table(program, "names", out, true);
+    if (need_labels) load_symbol_table(program, "labels", out, false);
     py::object instrs_obj = py::getattr(program, "instrs");
     if (!PyIter_Check(instrs_obj.ptr()) && !PySequence_Check(instrs_obj.ptr())) {
         throw_fallback("program.instrs is not iterable");
     }
+    int ip = 0;
     for (py::handle item : py::reinterpret_borrow<py::iterable>(instrs_obj)) {
         py::object op_obj = py::getattr(item, "op");
         py::object args_obj = py::getattr(item, "args");
         py::object line_obj = py::getattr(item, "line");
-        std::int64_t op_v = 0;
-        if (!as_any_i64(op_obj, op_v) || op_v < 0 || op_v >= 49) {
-            throw_fallback("invalid instruction opcode");
-        }
         std::int64_t line_v = 0;
         if (PyBool_Check(line_obj.ptr()) || !as_any_i64(line_obj, line_v)
             || line_v < std::numeric_limits<int>::min()
             || line_v > std::numeric_limits<int>::max()) {
             throw_fallback("invalid instruction line");
+        }
+        const int line_i = static_cast<int>(line_v);
+        std::int64_t op_v = 0;
+        if (!as_any_i64(op_obj, op_v) || op_v < 0 || op_v >= 49) {
+            if (strict_encode) {
+                throw sp::CodecError(
+                    sp::CodecErrorKind::Encoding,
+                    line_i,
+                    ip,
+                    "unknown opcode " + py::str(op_obj).cast<std::string>()
+                );
+            }
+            throw_fallback("invalid instruction opcode");
         }
         if (!PySequence_Check(args_obj.ptr())) throw_fallback("instruction args must be a sequence");
         py::sequence args_seq = py::reinterpret_borrow<py::sequence>(args_obj);
@@ -193,28 +259,97 @@ sp::IrProgram ir_from_py_program(py::handle program, bool need_names, bool need_
         const sp::IrOpcodeMeta& meta = sp::kIrOpcodeTable[static_cast<std::size_t>(op_v)];
         sp::IrInstr ins;
         ins.op = op;
-        ins.line = static_cast<int>(line_v);
+        ins.line = line_i;
         if (op == sp::IrOp::PUSH_STR) {
             const Py_ssize_t n = args_seq.size();
-            if (n < 1) throw_fallback("PUSH_STR requires a length");
+            if (n < 1) {
+                if (strict_encode) {
+                    throw sp::CodecError(sp::CodecErrorKind::Encoding, line_i, ip, "PUSH_STR requires a length");
+                }
+                throw_fallback("PUSH_STR requires a length");
+            }
             std::int64_t count = 0;
-            if (!as_exact_i64(args_seq[0], count)) throw_fallback("PUSH_STR length must be an integer");
-            if (count < 0 || count > static_cast<std::int64_t>(sp::SP_MAX_STRING_CHUNK)) {
+            if (!as_exact_i64(args_seq[0], count)) {
+                if (strict_encode) {
+                    throw sp::CodecError(
+                        sp::CodecErrorKind::Encoding,
+                        line_i,
+                        ip,
+                        "PUSH_STR length must be an integer"
+                    );
+                }
+                throw_fallback("PUSH_STR length must be an integer");
+            }
+            if (count < 0) {
+                if (strict_encode) {
+                    throw sp::CodecError(
+                        sp::CodecErrorKind::Encoding,
+                        line_i,
+                        ip,
+                        "PUSH_STR length may not be negative"
+                    );
+                }
+                throw_fallback("PUSH_STR negative length");
+            }
+            if (n - 1 != count) {
+                if (strict_encode) {
+                    throw sp::CodecError(
+                        sp::CodecErrorKind::Encoding,
+                        line_i,
+                        ip,
+                        "PUSH_STR payload length mismatch"
+                    );
+                }
+                throw_fallback("PUSH_STR payload length mismatch");
+            }
+            if (count > static_cast<std::int64_t>(sp::SP_MAX_STRING_CHUNK)) {
+                if (strict_encode) {
+                    throw sp::CodecError(
+                        sp::CodecErrorKind::Encoding,
+                        line_i,
+                        ip,
+                        "PUSH_STR length exceeds " + std::to_string(sp::SP_MAX_STRING_CHUNK)
+                    );
+                }
                 throw_fallback("invalid PUSH_STR length");
             }
-            if (n - 1 != count) throw_fallback("PUSH_STR payload length mismatch");
             ins.str_payload.reserve(static_cast<std::size_t>(count));
             for (Py_ssize_t i = 1; i < n; ++i) {
                 std::int64_t cp = 0;
-                if (!as_exact_i64(args_seq[i], cp)) throw_fallback("PUSH_STR code point must be an integer");
-                if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                if (!as_exact_i64(args_seq[i], cp) || cp < 0 || cp > 0x10FFFF) {
+                    if (strict_encode) {
+                        throw sp::CodecError(
+                            sp::CodecErrorKind::Encoding,
+                            line_i,
+                            ip,
+                            "PUSH_STR code points must be between 0 and 1114111"
+                        );
+                    }
                     throw_fallback("invalid PUSH_STR code point");
+                }
+                if (cp >= 0xD800 && cp <= 0xDFFF) {
+                    if (strict_encode) {
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), "PUSH_STR code point U+%04X is a lone surrogate", static_cast<unsigned>(cp));
+                        throw sp::CodecError(sp::CodecErrorKind::Encoding, line_i, ip, buf);
+                    }
+                    throw_fallback("surrogate PUSH_STR code point");
                 }
                 sp::append_utf8_cp(ins.str_payload, static_cast<std::uint32_t>(cp));
             }
         } else {
             const Py_ssize_t n = args_seq.size();
-            if (n != static_cast<Py_ssize_t>(meta.arity)) throw_fallback("invalid argument count");
+            if (n != static_cast<Py_ssize_t>(meta.arity)) {
+                if (strict_encode) {
+                    throw sp::CodecError(
+                        sp::CodecErrorKind::Encoding,
+                        line_i,
+                        ip,
+                        std::string("invalid argument count for ") + meta.name
+                    );
+                }
+                throw_fallback("invalid argument count");
+            }
             ins.args.reserve(static_cast<std::size_t>(meta.arity));
             for (Py_ssize_t i = 0; i < n; ++i) {
                 py::handle arg_obj = args_seq[i];
@@ -237,13 +372,20 @@ sp::IrProgram ir_from_py_program(py::handle program, bool need_names, bool need_
                     ins.args.push_back(0);
                     continue;
                 }
+                if (strict_encode) {
+                    throw sp::CodecError(
+                        sp::CodecErrorKind::Encoding,
+                        line_i,
+                        ip,
+                        "instruction arguments must be integers"
+                    );
+                }
                 throw_fallback("instruction arguments must be integers");
             }
         }
         out.instrs.push_back(std::move(ins));
+        ++ip;
     }
-    if (need_names) load_symbol_table(program, "names", out, true);
-    if (need_labels) load_symbol_table(program, "labels", out, false);
     return out;
 }
 
@@ -256,19 +398,25 @@ py::object py_decode_sp(const std::string& src) {
 }
 
 std::string py_encode_sp(py::handle program, bool include_names, bool auto_compress) {
-    sp::IrProgram ir = ir_from_py_program(program, false, false);
+    sp::IrProgram ir = ir_from_py_program(program, false, false, true);
     if (include_names) load_names_for_encode(program, ir);
     return sp::encode_sp(ir, include_names, auto_compress);
 }
 
 std::string py_disassemble_spasm(py::handle program, bool annotate) {
-    sp::IrProgram ir = ir_from_py_program(program, true, true);
+    sp::IrProgram ir = ir_from_py_program(program, true, true, false);
     return sp::disassemble_spasm(ir, annotate);
 }
 
 }  // namespace
 
 PYBIND11_MODULE(_spacelang_cpp, module) {
+    static pybind11::exception<NativeFallback> native_fallback_exc(
+        module,
+        "NativeFallbackError",
+        PyExc_RuntimeError
+    );
+
     pybind11::register_exception_translator([](std::exception_ptr ptr) {
         try {
             if (ptr) {
@@ -277,6 +425,27 @@ PYBIND11_MODULE(_spacelang_cpp, module) {
         } catch (const spacelang::SandboxAbort& abort) {
             const auto errors = pybind11::module_::import("spacelang.errors");
             const auto exc = errors.attr("SandboxAbort")(abort.code, abort.what());
+            PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(exc.ptr())), exc.ptr());
+        } catch (const NativeFallback& fb) {
+            PyErr_SetString(native_fallback_exc.ptr(), fb.what());
+        } catch (const sp::LegacyV0Signal& sig) {
+            PyErr_SetString(native_fallback_exc.ptr(), sig.what());
+        } catch (const sp::CodecError& err) {
+            if (err.codec_kind == sp::CodecErrorKind::Value) {
+                PyErr_SetString(PyExc_ValueError, err.err_msg.c_str());
+                return;
+            }
+            const auto errors = pybind11::module_::import("spacelang.errors");
+            const char* cls_name = (err.codec_kind == sp::CodecErrorKind::Lex)
+                ? "LexError"
+                : (err.codec_kind == sp::CodecErrorKind::Parse ? "ParseError" : "EncodingError");
+            pybind11::object exc = err.has_line
+                ? errors.attr(cls_name)(
+                    pybind11::arg("line") = err.err_line,
+                    pybind11::arg("ip") = err.err_ip,
+                    pybind11::arg("msg") = err.err_msg
+                )
+                : errors.attr(cls_name)(pybind11::arg("msg") = err.err_msg);
             PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(exc.ptr())), exc.ptr());
         }
     });
