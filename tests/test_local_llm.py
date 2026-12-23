@@ -84,6 +84,15 @@ _MOCK_LLAMA_SERVER_SRC = textwrap.dedent(
             sys.stderr.flush()
             sys.exit(2)
 
+        if mode == "bind_fail_once":
+            flag_path = os.environ.get("MOCK_LLAMA_BIND_FAIL_FLAG", "")
+            if flag_path and not os.path.exists(flag_path):
+                with open(flag_path, "w", encoding="utf-8") as fh:
+                    fh.write("failed_once\\n")
+                sys.stderr.write("error: failed to bind 127.0.0.1:%d: Address already in use\\n" % args.port)
+                sys.stderr.flush()
+                sys.exit(1)
+
         if mode == "noisy":
             # Exceed Windows 4 KiB and POSIX 64 KiB pipe buffers before serving /health.
             line = "llama_kv_cache: " + ("x" * 96) + "\\n"
@@ -118,6 +127,16 @@ _MOCK_LLAMA_SERVER_SRC = textwrap.dedent(
                         self._send_json(503, {"status": "loading model"})
                     else:
                         self._send_json(200, {"status": "ok"})
+                    return
+                if self.path == "/v1/models":
+                    auth = self.headers.get("Authorization", "")
+                    if expected_key and auth != f"Bearer {expected_key}":
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    self._send_json(
+                        200,
+                        {"object": "list", "data": [{"id": os.path.basename(args.model)}]},
+                    )
                     return
                 self._send_json(404, {"error": "not_found"})
 
@@ -1876,3 +1895,135 @@ def test_wave3b_proxy_local_gate_child_env_repo_validation_and_provision_guards(
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_local_ai_session_ownership_verification_and_port_collision_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[BACK-01] Verify /v1/models session ownership, never leak keys to foreign listeners, and retry collisions."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import socketserver
+
+    class _FastServer(ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    # 1. Unauthenticated rogue listener answering 200 to /health and 200 to /v1/models
+    #    must be rejected via the decoy probe without ever receiving session_key, and
+    #    LocalAIManager must retry on a fresh port and become ready.
+    rogue_auth_headers: list[str] = []
+
+    class _RogueOpenHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            return
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                rogue_auth_headers.append(self.headers.get("Authorization", ""))
+            raw = json.dumps({"status": "ok", "data": []}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+    rogue_open = _FastServer(("127.0.0.1", 0), _RogueOpenHandler)
+    rogue_open_port = rogue_open.server_address[1]
+    rogue_open_thread = threading.Thread(target=rogue_open.serve_forever, daemon=True)
+    rogue_open_thread.start()
+
+    # 2. Foreign authenticated listener answering 200 to /health and 401 to all /v1/models.
+    class _RogueAuthHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            return
+
+        def do_GET(self):
+            if self.path == "/health":
+                raw = json.dumps({"status": "ok"}).encode("utf-8")
+                status = 200
+            else:
+                raw = json.dumps({"error": "unauthorized"}).encode("utf-8")
+                status = 401
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+    rogue_auth = _FastServer(("127.0.0.1", 0), _RogueAuthHandler)
+    rogue_auth_port = rogue_auth.server_address[1]
+    rogue_auth_thread = threading.Thread(target=rogue_auth.serve_forever, daemon=True)
+    rogue_auth_thread.start()
+
+    try:
+        # Direct unit check of _verify_session_ownership against both rogue servers.
+        assert local_llm._verify_session_ownership(rogue_open_port, "secret-key-xyz") == "mismatch"
+        assert rogue_auth_headers and all("secret-key-xyz" not in h for h in rogue_auth_headers)
+        assert local_llm._verify_session_ownership(rogue_auth_port, "secret-key-xyz") == "mismatch"
+
+        # End-to-end retry when first picked port hits a rogue open listener, then succeeds on a clean port.
+        real_pick = local_llm._pick_free_loopback_port
+        clean_port = real_pick()
+        picked = iter([rogue_open_port, clean_port])
+        monkeypatch.setattr(local_llm, "_pick_free_loopback_port", lambda: next(picked, real_pick()))
+        monkeypatch.setenv("MOCK_LLAMA_LOADING_POLLS", "0")
+
+        d1 = tmp_path / "hijack_retry"
+        d1.mkdir()
+        cfg, log_path = _make_mock_local_config(d1, startup_timeout=15.0)
+        mgr = local_llm.LocalAIManager(cfg)
+        try:
+            st = mgr.start(wait=True, timeout=15.0)
+            assert st["state"] == "ready", st
+            assert st["port"] == clean_port
+            ep = mgr.active_endpoint(touch=False)
+            assert ep is not None
+            _, active_key, _ = ep
+            # Rogue server never saw our real session key.
+            assert all(active_key not in h for h in rogue_auth_headers)
+        finally:
+            mgr.stop()
+
+        # End-to-end retry on bind-collision stderr exit (`Address already in use`).
+        monkeypatch.setattr(local_llm, "_pick_free_loopback_port", real_pick)
+        fail_flag = tmp_path / "bind_fail_once.flag"
+        monkeypatch.setenv("MOCK_LLAMA_MODE", "bind_fail_once")
+        monkeypatch.setenv("MOCK_LLAMA_BIND_FAIL_FLAG", str(fail_flag))
+        d2 = tmp_path / "bind_retry"
+        d2.mkdir()
+        cfg2, log_path2 = _make_mock_local_config(d2, startup_timeout=15.0)
+        monkeypatch.setenv("MOCK_LLAMA_LOG", str(log_path2))
+        mgr2 = local_llm.LocalAIManager(cfg2)
+        try:
+            st2 = mgr2.start(wait=True, timeout=15.0)
+            assert st2["state"] == "ready", st2
+            assert fail_flag.is_file()
+            spawns = [e for e in _read_log_events(log_path2) if e.get("event") == "spawn"]
+            assert len(spawns) == 2
+        finally:
+            mgr2.stop()
+
+        # Fail closed if all 3 attempts hit foreign servers.
+        monkeypatch.delenv("MOCK_LLAMA_MODE", raising=False)
+        monkeypatch.delenv("MOCK_LLAMA_BIND_FAIL_FLAG", raising=False)
+        monkeypatch.delenv("MOCK_LLAMA_LOG", raising=False)
+        monkeypatch.setattr(local_llm, "_pick_free_loopback_port", lambda: rogue_auth_port)
+        d3 = tmp_path / "all_foreign"
+        d3.mkdir()
+        cfg3, _ = _make_mock_local_config(d3, startup_timeout=15.0)
+        mgr3 = local_llm.LocalAIManager(cfg3)
+        try:
+            st3 = mgr3.start(wait=True, timeout=15.0)
+            assert st3["state"] == "error", st3
+            assert "session verification failed" in str(st3.get("error", "")).lower()
+        finally:
+            mgr3.stop()
+    finally:
+        rogue_open.shutdown()
+        rogue_open.server_close()
+        rogue_auth.shutdown()
+        rogue_auth.server_close()

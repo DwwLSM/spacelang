@@ -775,10 +775,14 @@ export function createAIProvider({
         message: "Server AI requires running the local OPT_SP server (`spacelang-opt-sp`).",
       };
     }
+    const opGen = ++browserLoadGen;
+    activeBrowserGen = 0;
+    abortServerPoll();
     if (engine.isLoaded() || state.activeMode === "browser") {
-      browserLoadGen += 1;
-      activeBrowserGen = 0;
       await engine.unload();
+      if (opGen !== browserLoadGen) {
+        return { ok: false, error: "cancelled", message: "Cancelled." };
+      }
       if (state.activeMode === "browser") {
         state.activeMode = "none";
         state.status = "idle";
@@ -787,9 +791,11 @@ export function createAIProvider({
       }
     }
     updatePrefs({ preferredMode: "server" });
-    abortServerPoll();
 
     const info = await fetchServerStatus(getHeaders()).catch(() => null);
+    if (opGen !== browserLoadGen) {
+      return { ok: false, error: "cancelled", message: "Cancelled." };
+    }
     applyServerStatusInfo(info);
     if (!info) {
       state.status = "error";
@@ -835,7 +841,7 @@ export function createAIProvider({
       const launchRes = shouldProvision
         ? await serverControl.provision(token, { signal: controller.signal })
         : await serverControl.start(token, { signal: controller.signal });
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || opGen !== browserLoadGen) {
         return { ok: false, error: "cancelled" };
       }
       if (!launchRes.ok) {
@@ -855,13 +861,13 @@ export function createAIProvider({
         timeoutMs: 90_000,
         signal: controller.signal,
         onProgress: (progInfo) => {
-          if (progInfo) {
+          if (progInfo && opGen === browserLoadGen) {
             applyServerStatusInfo(progInfo);
             emit();
           }
         },
       });
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || opGen !== browserLoadGen) {
         return { ok: false, error: "cancelled" };
       }
       if (!waitRes.ok) {
@@ -902,10 +908,14 @@ export function createAIProvider({
   async function connectCustomEndpoint({ baseUrl, model, apiKey = "" } = {}) {
     const cleanUrl = normaliseOpenAIBaseUrl(baseUrl);
     const cleanModel = String(model || "").trim() || "SpaceLang-Qwen3.5-4B";
+    const opGen = ++browserLoadGen;
+    activeBrowserGen = 0;
+    abortServerPoll();
     if (engine.isLoaded() || state.activeMode === "browser") {
-      browserLoadGen += 1;
-      activeBrowserGen = 0;
       await engine.unload();
+      if (opGen !== browserLoadGen) {
+        return { ok: false, error: "cancelled", message: "Cancelled." };
+      }
     }
     state.browserBackend = null;
     updatePrefs({

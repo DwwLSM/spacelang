@@ -190,10 +190,23 @@ def test_wave3b_build_pages_safe_output_guard_workflows_and_dist_wasm(tmp_path):
     from tools import check_distribution
 
     # 1. build_pages refuses destructive output directories without touching repository files.
-    for bad_out in (Path("."), build_pages.ROOT, build_pages.ROOT.parent, Path.home(), build_pages.STATIC):
+    for bad_out in (
+        Path("."),
+        build_pages.ROOT,
+        build_pages.ROOT.parent,
+        Path.home(),
+        build_pages.STATIC,
+        build_pages.STATIC / "js",
+        build_pages.ROOT / "csrc",
+        build_pages.ROOT / "tests",
+        build_pages.ROOT / ".git",
+    ):
         with pytest.raises(ValueError, match="Refusing to overwrite"):
             build_pages.build_pages(bad_out, require_wasm=False, sync_static=False)
     assert (build_pages.ROOT / "pyproject.toml").is_file()
+    assert (build_pages.STATIC / "js" / "app.js").is_file()
+    assert (build_pages.ROOT / "csrc" / "vm.cpp").is_file()
+    assert build_pages._validate_safe_output_dir(build_pages.DEFAULT_OUTPUT) == build_pages.DEFAULT_OUTPUT.resolve()
 
     # 2. _pages.default_runtime_config rejects untrusted Wllama CDN origins.
     with pytest.raises(ValueError, match="Untrusted Wllama"):
