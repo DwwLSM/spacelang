@@ -350,6 +350,7 @@ print(msg, big)
     assert conv_py["ok"]
     sp_src = conv_py["texts"]["sp"]
     spasm_src = conv_py["texts"]["spasm"]
+    assert "; line=" not in spasm_src and "spaces=" not in spasm_src
 
     # sp -> spasm matches Python web_bridge.convert(..., "sp")
     cpp_sp_to_spasm = _probe(spvm_probe, "convert", "sp", sp_src)
@@ -364,8 +365,9 @@ print(msg, big)
     assert run_roundtrip["ok"]
     assert run_roundtrip["output"] == "hello 世界 🚀 123456789012345678901234567890\n"
 
-    # annotate matches web_bridge.annotate
-    stripped = "\n".join(line.split(";")[0].rstrip() for line in spasm_src.splitlines()) + "\n"
+    # annotate matches web_bridge.annotate (clean .spasm input, annotations opt-in)
+    stripped = spasm_src
+    assert "; line=" not in stripped
     cpp_ann = _probe(spvm_probe, "annotate", "asm", stripped)
     py_ann = annotate(stripped)
     assert cpp_ann["ok"] and py_ann["ok"]

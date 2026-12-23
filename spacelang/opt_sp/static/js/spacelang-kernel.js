@@ -430,6 +430,7 @@ export const kernel = {
 
   /**
    * Convert one representation into every deterministically derivable one.
+   * `.spasm` output is clean by default; call `annotate()` to opt into comments.
    */
   async convert(source, src) {
     if (src === "py") {

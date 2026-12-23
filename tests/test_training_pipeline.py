@@ -1486,8 +1486,9 @@ def test_track_a_strip_spasm_annotations_quote_safe_and_gen_synthetic() -> None:
 
     # 2. gen_synthetic produces 100% clean spasm_gen targets & respects --annotated-input-ratio.
     py_src = 's = "a;b"\nprint(s)\n'
-    ann_spasm = disassemble(compile_py(py_src))
+    ann_spasm = disassemble(compile_py(py_src), annotate=True)
     assert "; line=" in ann_spasm
+    assert "; line=" not in disassemble(compile_py(py_src))
     studio_sys = chat_system_prompt("studio")
     editor_sys = chat_system_prompt("editor")
 
@@ -2727,6 +2728,7 @@ def test_wave2_binop_and_golden_anti_drift() -> None:
                 assert "- Binary `OP <code>` (1..34):" in content, case["id"]
         if case.get("target_spasm"):
             compiled = disassemble(compile_py(str(case["reference"]))).strip()
+            assert "; line=" not in compiled
             stored = str(case["target_spasm"]).strip()
             assert common.strip_spasm_annotations(compiled) == common.strip_spasm_annotations(stored), case["id"]
         scored = verifier.score_completion_reward(str(case.get("reference") or ""), case)

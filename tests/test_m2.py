@@ -34,6 +34,7 @@ def test_disasm_roundtrip_for_mnemonics():
     assert ".label loop" in text
     assert "PUSH_INT 2" in text
     assert "HALT" in text
+    assert "; line=" not in text and "spaces=" not in text
 
 
 def test_disassembly_preserves_source_lines_spaces_names_and_labels():
@@ -48,9 +49,17 @@ def test_disassembly_preserves_source_lines_spaces_names_and_labels():
         labels={"start": 0},
     )
 
-    listing = disasm(program)
-    restored = assemble(listing)
+    clean = disasm(program)
+    assert "; line=" not in clean and "spaces=" not in clean
+    restored_clean = assemble(clean)
+    assert restored_clean.names == program.names
+    assert restored_clean.labels == program.labels
+    assert [(int(instr.op), list(instr.args)) for instr in restored_clean.instrs] == [
+        (int(instr.op), list(instr.args)) for instr in program.instrs
+    ]
 
+    listing = disasm(program, annotate=True)
+    restored = assemble(listing)
     assert restored.names == program.names
     assert restored.labels == program.labels
     assert [(instr.op, instr.args, instr.line) for instr in restored.instrs] == [
@@ -151,7 +160,7 @@ def test_enddef_must_match_function_boundary():
     )
     assert len(program.instrs) == 4
     assert program.funcs == {0: (1, 3)}
-    restored = assemble(disasm(program))
+    restored = assemble(disasm(program, annotate=True))
     assert restored.funcs == program.funcs
     assert [(instr.op, instr.args, instr.line) for instr in restored.instrs] == [
         (instr.op, instr.args, instr.line) for instr in program.instrs

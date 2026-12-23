@@ -31,8 +31,11 @@ TEST(StandaloneVMTest, AssembleEncodeDecodeRoundTripAndUtf8) {
 
     const std::string dis = sp::disassemble_spasm(p2);
     EXPECT_NE(dis.find(".name msg=0"), std::string::npos);
-    EXPECT_NE(dis.find("; line="), std::string::npos);
-    EXPECT_NE(dis.find("spaces="), std::string::npos);
+    EXPECT_EQ(dis.find("; line="), std::string::npos);
+    EXPECT_EQ(dis.find("spaces="), std::string::npos);
+    const std::string annotated = sp::disassemble_spasm(p2, true);
+    EXPECT_NE(annotated.find("; line="), std::string::npos);
+    EXPECT_NE(annotated.find("spaces="), std::string::npos);
 
     const std::string run_json = sp::vm_run_json(sp_src, "sp");
     EXPECT_NE(run_json.find("\"ok\":true"), std::string::npos);
@@ -622,11 +625,17 @@ TEST(StandaloneVMTest, AnnotatedLineOverflowFallsBackSafely) {
     // Oversized `; line=<digits>` annotation must not trigger signed integer overflow UB.
     const std::string asm_src =
         "PUSH_INT 42 ; line=99999999999999999999999 spaces=1,84\n"
-        "HALT ; line=7 spaces=48\n";
+        "HALT ; line=7 spaces=48\n"
+        "PUSH_INT 2147483647 ; line=2147483647 spaces=1,10\n"
+        "PUSH_INT 2147483648 ; line=2147483648 spaces=1,10\n"
+        "HALT ; line=9 spaces=48\n";
     sp::IrProgram prog = sp::assemble_spasm(asm_src);
-    ASSERT_EQ(prog.instrs.size(), 2u);
+    ASSERT_EQ(prog.instrs.size(), 5u);
     EXPECT_EQ(prog.instrs[0].line, 1);  // fell back cleanly to 1-based source line
     EXPECT_EQ(prog.instrs[1].line, 7);
+    EXPECT_EQ(prog.instrs[2].line, 2147483647);
+    EXPECT_EQ(prog.instrs[3].line, 4);  // 32-bit overflow falls back to source line
+    EXPECT_EQ(prog.instrs[4].line, 9);
 }
 
 }  // namespace

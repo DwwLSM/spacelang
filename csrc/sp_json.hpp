@@ -15,6 +15,8 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "sp_bigint.hpp"
 
@@ -84,7 +86,10 @@ public:
 };
 
 // Strict flat JSON object parser for SpaceLang embedded name tables: `{"x":0,"y":1}`.
-inline std::map<std::string, std::int64_t> parse_name_table_json(std::string_view src) {
+inline std::map<std::string, std::int64_t> parse_name_table_json(
+    std::string_view src,
+    std::vector<std::pair<std::string, std::int64_t>>* out_order = nullptr
+) {
     std::size_t i = 0;
     const std::size_t n = src.size();
     auto skip_ws = [&]() {
@@ -213,6 +218,7 @@ inline std::map<std::string, std::int64_t> parse_name_table_json(std::string_vie
             }
             out[k] = id;
             seen_ids[id] = k;
+            if (out_order != nullptr) out_order->emplace_back(k, id);
             skip_ws();
             if (i < n && src[i] == ',') {
                 ++i;

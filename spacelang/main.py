@@ -91,6 +91,11 @@ def _build_parser() -> argparse.ArgumentParser:
     disasm_command = commands.add_parser("disasm", help="disassemble a .sp or .spz program")
     disasm_command.add_argument("src", type=Path)
     disasm_command.add_argument("-o", "--output", type=Path)
+    disasm_command.add_argument(
+        "--annotate",
+        action="store_true",
+        help="emit ; line=... spaces=... annotations in the .spasm output",
+    )
 
     run_command = commands.add_parser("run", help="run a .sp or .spz program")
     run_command.add_argument("src", type=Path)
@@ -135,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "disasm":
-        output = disassemble(_load_program(args.src))
+        output = disassemble(_load_program(args.src), annotate=args.annotate)
         if args.output is None:
             sys.stdout.write(output)
         else:

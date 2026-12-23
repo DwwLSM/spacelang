@@ -12,3 +12,12 @@ import spacelang._spacelang_cpp
 
 def test_native_extension_is_present() -> None:
     assert spacelang._spacelang_cpp.VM is not None
+    for name in (
+        "assemble_spasm",
+        "disassemble_spasm",
+        "encode_sp",
+        "decode_sp",
+        "annotate_spasm",
+        "strip_spasm_annotations",
+    ):
+        assert callable(getattr(spacelang._spacelang_cpp, name))

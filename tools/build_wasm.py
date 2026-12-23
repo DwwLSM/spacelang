@@ -18,15 +18,19 @@ WASM_OUT_DIR = ROOT / "spacelang" / "opt_sp" / "static" / "wasm"
 WASM_MJS = WASM_OUT_DIR / "spacelang_vm.mjs"
 WASM_BIN = WASM_OUT_DIR / "spacelang_vm.wasm"
 WASM_MANIFEST = WASM_OUT_DIR / "manifest.json"
-WASM_INPUT_HEADERS = (
-    ROOT / "wasm" / "spvm_wasm.cpp",
-    ROOT / "csrc" / "sp_standalone_vm.hpp",
-    ROOT / "csrc" / "sp_codec_asm.hpp",
-    ROOT / "csrc" / "sp_json.hpp",
-    ROOT / "csrc" / "sp_bigint.hpp",
-    ROOT / "csrc" / "std_kernels.hpp",
-    ROOT / "native" / "aot_runtime_standalone.hpp",
-)
+_CPP_HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"})
+
+
+def _wasm_input_files() -> tuple[Path, ...]:
+    """Discover the Wasm entry source and every local C++ header in stable order."""
+    paths: set[Path] = {WASM_SRC}
+    for root in (ROOT / "wasm", ROOT / "csrc", ROOT / "native"):
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            if path.is_file() and path.suffix.lower() in _CPP_HEADER_SUFFIXES:
+                paths.add(path)
+    return tuple(sorted(paths, key=lambda path: path.relative_to(ROOT).as_posix()))
 
 
 def _sha256_file(path: Path) -> str:
@@ -39,7 +43,7 @@ def _sha256_file(path: Path) -> str:
 
 def _source_fingerprint() -> str:
     digest = hashlib.sha256()
-    for path in WASM_INPUT_HEADERS:
+    for path in _wasm_input_files():
         digest.update(path.relative_to(ROOT).as_posix().encode("utf-8"))
         digest.update(b"\0")
         digest.update(path.read_bytes())

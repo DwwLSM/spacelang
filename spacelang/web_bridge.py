@@ -134,11 +134,13 @@ def canon(program) -> list[tuple[int, tuple]]:
     return result
 
 
-def convert(source: str, src: str) -> dict[str, Any]:
+def convert(source: str, src: str, *, annotate: bool = False) -> dict[str, Any]:
     """Convert one representation into every deterministically derivable one.
 
     Returns ``{"ok": bool, "texts": {kind: text}, "error": str | None}``. A
     ``py`` destination never appears: it has no rule-based implementation.
+    Disassembly is clean `.spasm` by default; pass ``annotate=True`` (or use
+    :func:`annotate`) to emit ``; line=... spaces=...`` comments.
     """
     if src not in _SOURCE_KINDS:
         return {"ok": False, "texts": {}, "error": f"unknown source kind {src!r}"}
@@ -174,7 +176,7 @@ def convert(source: str, src: str) -> dict[str, Any]:
                 texts["sp"] = encode(compressed, include_names=True)
                 program = compressed
         if src != "spasm":
-            texts["spasm"] = disassemble(program)
+            texts["spasm"] = disassemble(program, annotate=annotate)
     except Exception as exc:
         return {"ok": False, "texts": {}, "error": _format_error(exc)}
     return {"ok": True, "texts": texts, "error": None}
@@ -183,12 +185,12 @@ def convert(source: str, src: str) -> dict[str, Any]:
 def annotate(spasm_src: str) -> dict[str, Any]:
     """Re-render assembly with the ``; line=... spaces=...`` annotations.
 
-    ``disassemble`` always appends the encoded token values as a trailing
-    comment; the studio can hide them, and needs a way to bring them back
-    without recompiling from a higher-level source.
+    ``disassemble`` is clean by default; the studio's explicit Annotations
+    toggle uses this helper to re-render annotated listings without
+    recompiling from a higher-level source.
     """
     try:
-        text = disassemble(assemble(spasm_src))
+        text = disassemble(assemble(spasm_src), annotate=True)
     except Exception as exc:
         return {"ok": False, "text": None, "error": _format_error(exc)}
     return {"ok": True, "text": text, "error": None}

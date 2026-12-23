@@ -1250,6 +1250,7 @@ def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
             data = json.loads(resp.read().decode("utf-8"))
         assert data["ok"] is True
         assert "PUSH_INT" in data["texts"]["spasm"]
+        assert "; line=" not in data["texts"]["spasm"] and "spaces=" not in data["texts"]["spasm"]
         assert data["texts"]["sp"].startswith(" " * 55 + "\n")
 
         # 3. Compile syntax error returns ok=False cleanly

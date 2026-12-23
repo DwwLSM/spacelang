@@ -24,6 +24,7 @@ def test_py_to_spasm_and_sp_roundtrip():
     assert result["ok"] is True
     texts = result["texts"]
     assert texts["spasm"].strip()
+    assert "; line=" not in texts["spasm"] and "spaces=" not in texts["spasm"]
     # .sp is whitespace by definition: runs of spaces, one token per line.
     assert texts["sp"]
     assert set(texts["sp"]) <= {" ", "\n"}
@@ -137,15 +138,19 @@ def test_canon_ignores_line_numbers():
 
 
 def test_annotate_restores_encoder_comments():
-    asm = _asm()
-    assert "; line=" in asm
-    plain = "\n".join(line.split(" ; line=")[0] for line in asm.split("\n"))
-    assert "; line=" not in plain
+    clean = _asm()
+    assert clean.strip()
+    assert "; line=" not in clean and "spaces=" not in clean
 
-    result = annotate(plain)
+    result = annotate(clean)
     assert result["ok"] is True
-    assert "; line=" in result["text"]
-    assert canon(assemble(result["text"])) == canon(assemble(asm))
+    assert "; line=" in result["text"] and "spaces=" in result["text"]
+    assert canon(assemble(result["text"])) == canon(assemble(clean))
+
+    explicit = convert(PY_SOURCE, "py", annotate=True)
+    assert explicit["ok"] is True
+    assert "; line=" in explicit["texts"]["spasm"]
+    assert canon(assemble(explicit["texts"]["spasm"])) == canon(assemble(clean))
 
 
 def test_annotate_reports_bad_assembly():
