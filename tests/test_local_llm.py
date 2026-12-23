@@ -2027,3 +2027,120 @@ def test_local_ai_session_ownership_verification_and_port_collision_retry(
         rogue_open.server_close()
         rogue_auth.shutdown()
         rogue_auth.server_close()
+
+
+def test_wave4_local_ai_pid_ownership_models_schema_and_nonblocking_single_flight_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[BACK2-01, BACK2-02] Verify OS-level PID check, OpenAI /v1/models schema, and non-blocking start_async."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import socketserver
+
+    class _FastServer(ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    # 1. [BACK2-01] OS-level PID ownership detects our own listener vs a foreign PID,
+    #    and rejects a foreign-PID listener BEFORE sending the real session_key.
+    seen_headers: list[str] = []
+
+    class _BadSchemaHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            return
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            seen_headers.append(auth)
+            if auth == "Bearer expected-secret":
+                # 200 OK JSON dict, but missing OpenAI-shaped `"data": [...]` list!
+                raw = json.dumps({"status": "ok"}).encode("utf-8")
+                status = 200
+            else:
+                raw = json.dumps({"error": "unauthorized"}).encode("utf-8")
+                status = 401
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = _FastServer(("127.0.0.1", 0), _BadSchemaHandler)
+    srv_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # Real OS check on this host: our own PID owns srv_port, a bogus PID does not.
+        own_check = local_llm._check_loopback_port_owner(srv_port, os.getpid())
+        foreign_check = local_llm._check_loopback_port_owner(srv_port, 999_999_991)
+        if own_check is not None:
+            assert own_check is True
+            assert foreign_check is False
+
+        # Foreign PID mismatch short-circuits BEFORE any HTTP request or session_key leak.
+        seen_headers.clear()
+        monkeypatch.setattr(local_llm, "_check_loopback_port_owner", lambda p, pid: False)
+        assert (
+            local_llm._verify_session_ownership(srv_port, "expected-secret", expected_pid=12345)
+            == "mismatch"
+        )
+        assert seen_headers == []
+
+        # Even when PID matches, a non-OpenAI /v1/models payload (missing `data` list) is rejected.
+        monkeypatch.setattr(local_llm, "_check_loopback_port_owner", lambda p, pid: True)
+        assert (
+            local_llm._verify_session_ownership(srv_port, "expected-secret", expected_pid=os.getpid())
+            == "mismatch"
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. [BACK2-02] start_async() must NOT hold _lock across slow spawn waits, and concurrent
+    #    start_async() calls during spawn/retry must never spawn a second sidecar process.
+    monkeypatch.undo()
+    spawn_entered = threading.Event()
+    release_spawn = threading.Event()
+    spawn_count = {"n": 0}
+    orig_spawn = local_llm.LocalAIManager._spawn_process_on_port
+
+    def _slow_spawn(self, gen, port, session_key):
+        spawn_count["n"] += 1
+        spawn_entered.set()
+        release_spawn.wait(timeout=5.0)
+        return orig_spawn(self, gen, port, session_key)
+
+    monkeypatch.setattr(local_llm.LocalAIManager, "_spawn_process_on_port", _slow_spawn)
+    monkeypatch.setenv("MOCK_LLAMA_LOADING_POLLS", "0")
+    d = tmp_path / "nonblocking_start"
+    d.mkdir()
+    cfg, _ = _make_mock_local_config(d, startup_timeout=15.0)
+    mgr = local_llm.LocalAIManager(cfg)
+    try:
+        t0 = time.monotonic()
+        st0 = mgr.start_async()
+        dt_start = time.monotonic() - t0
+        assert st0["state"] == "starting"
+        assert dt_start < 1.0, f"start_async() blocked for {dt_start:.2f}s"
+
+        assert spawn_entered.wait(timeout=3.0)
+        # While _spawn_process_on_port is blocked, status_dict() and duplicate start_async()
+        # must return immediately without waiting on spawn and without triggering a second spawn.
+        t_poll = time.monotonic()
+        st_mid = mgr.status_dict()
+        st_dup = mgr.start_async()
+        assert time.monotonic() - t_poll < 0.5
+        assert st_mid["state"] == "starting"
+        assert st_dup["state"] == "starting"
+
+        release_spawn.set()
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and mgr.status_dict()["state"] == "starting":
+            time.sleep(0.05)
+        st_final = mgr.status_dict()
+        assert st_final["state"] == "ready", st_final
+        assert spawn_count["n"] == 1
+    finally:
+        release_spawn.set()
+        mgr.stop()

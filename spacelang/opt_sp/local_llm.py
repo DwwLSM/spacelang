@@ -37,6 +37,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 from threading import Event, Lock, RLock, Thread, Timer
@@ -430,13 +431,279 @@ def _probe_models_request(port: int, auth_header: str, timeout: float = 1.5) -> 
             pass
 
 
-def _verify_session_ownership(port: int, session_key: str, timeout: float = 1.5) -> str:
+def _process_tree_pids(root_pid: int) -> set[int]:
+    """Return ``{root_pid}`` plus any descendant PIDs (handles Windows venv launcher stubs)."""
+    pids: set[int] = {int(root_pid)}
+    if root_pid <= 0:
+        return pids
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            class _PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", wintypes.LONG),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            # TH32CS_SNAPPROCESS = 0x2; INVALID_HANDLE_VALUE = -1
+            snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+            if not snap or int(snap) == (ctypes.c_void_p(-1).value or -1):
+                return pids
+            children_by_parent: dict[int, list[int]] = {}
+            try:
+                entry = _PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                if k32.Process32FirstW(snap, ctypes.byref(entry)):
+                    while True:
+                        children_by_parent.setdefault(int(entry.th32ParentProcessID), []).append(
+                            int(entry.th32ProcessID)
+                        )
+                        if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                            break
+            finally:
+                k32.CloseHandle(snap)
+            queue = [int(root_pid)]
+            while queue:
+                cur = queue.pop()
+                for child in children_by_parent.get(cur, ()):
+                    if child not in pids:
+                        pids.add(child)
+                        queue.append(child)
+        except Exception:  # noqa: BLE001
+            pass
+        return pids
+
+    if sys.platform.startswith("linux"):
+        queue = [int(root_pid)]
+        while queue:
+            cur = queue.pop()
+            task_dir = Path(f"/proc/{cur}/task")
+            try:
+                for tid_dir in task_dir.iterdir():
+                    children_file = tid_dir / "children"
+                    try:
+                        raw = children_file.read_text(encoding="ascii", errors="ignore")
+                    except OSError:
+                        continue
+                    for tok in raw.split():
+                        try:
+                            cpid = int(tok)
+                        except ValueError:
+                            continue
+                        if cpid not in pids:
+                            pids.add(cpid)
+                            queue.append(cpid)
+            except OSError:
+                pass
+        return pids
+
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["ps", "-eo", "pid=,ppid="],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                children_by_parent_mac: dict[int, list[int]] = {}
+                for line in proc.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2:
+                        try:
+                            cpid = int(parts[0])
+                            ppid = int(parts[1])
+                        except ValueError:
+                            continue
+                        children_by_parent_mac.setdefault(ppid, []).append(cpid)
+                queue = [int(root_pid)]
+                while queue:
+                    cur = queue.pop()
+                    for child in children_by_parent_mac.get(cur, ()):
+                        if child not in pids:
+                            pids.add(child)
+                            queue.append(child)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return pids
+
+
+def _check_loopback_port_owner(port: int, expected_pid: int) -> bool | None:
+    """Confirm via OS socket tables whether ``expected_pid`` (or a child) listens on ``port``.
+
+    Returns ``True`` if owned by ``expected_pid``'s process tree, ``False`` if a foreign
+    process owns the listening socket on ``port``, or ``None`` if OS inspection is unavailable.
+    """
+    if port <= 0 or expected_pid <= 0:
+        return None
+    allowed_pids = _process_tree_pids(expected_pid)
+
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+                _fields_ = [
+                    ("dwState", wintypes.DWORD),
+                    ("dwLocalAddr", wintypes.DWORD),
+                    ("dwLocalPort", wintypes.DWORD),
+                    ("dwRemoteAddr", wintypes.DWORD),
+                    ("dwRemotePort", wintypes.DWORD),
+                    ("dwOwningPid", wintypes.DWORD),
+                ]
+
+            iphlpapi = ctypes.windll.iphlpapi
+            iphlpapi.GetExtendedTcpTable.argtypes = [
+                wintypes.LPVOID,
+                ctypes.POINTER(wintypes.DWORD),
+                wintypes.BOOL,
+                wintypes.ULONG,
+                ctypes.c_int,
+                wintypes.ULONG,
+            ]
+            iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
+
+            # AF_INET = 2; TCP_TABLE_OWNER_PID_LISTENER = 3; ERROR_INSUFFICIENT_BUFFER = 122
+            buf_size = wintypes.DWORD(0)
+            rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(buf_size), False, 2, 3, 0)
+            if rc not in (0, 122) or buf_size.value < 4:
+                return None
+            buf = ctypes.create_string_buffer(buf_size.value)
+            rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(buf_size), False, 2, 3, 0)
+            if rc != 0:
+                return None
+            num_entries = struct.unpack_from("<I", buf.raw, 0)[0]
+            row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
+            owners: set[int] = set()
+            for idx in range(num_entries):
+                offset = 4 + idx * row_size
+                if offset + row_size > buf_size.value:
+                    break
+                row = _MIB_TCPROW_OWNER_PID.from_buffer_copy(buf.raw, offset)
+                if row.dwState != 2:  # MIB_TCP_STATE_LISTEN
+                    continue
+                local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
+                if local_port != port:
+                    continue
+                local_ip = socket.inet_ntoa(struct.pack("<I", row.dwLocalAddr))
+                if local_ip in ("127.0.0.1", "0.0.0.0"):
+                    owners.add(int(row.dwOwningPid))
+            if not owners:
+                return None
+            return bool(owners & allowed_pids)
+        except Exception:  # noqa: BLE001
+            return None
+
+    if sys.platform.startswith("linux"):
+        try:
+            inodes: set[str] = set()
+            hex_port = f"{port:04X}"
+            for proc_net_path, valid_addrs in (
+                (Path("/proc/net/tcp"), ("0100007F", "00000000")),
+                (
+                    Path("/proc/net/tcp6"),
+                    (
+                        "0000000000000000FFFF00000100007F",
+                        "00000000000000000000000000000000",
+                    ),
+                ),
+            ):
+                if not proc_net_path.is_file():
+                    continue
+                lines = proc_net_path.read_text(encoding="ascii", errors="ignore").splitlines()[1:]
+                for line in lines:
+                    cols = line.split()
+                    if len(cols) < 10 or cols[3] != "0A":  # TCP_LISTEN
+                        continue
+                    addr_hex, _, port_hex = cols[1].partition(":")
+                    if port_hex.upper() == hex_port and addr_hex.upper() in valid_addrs:
+                        inodes.add(cols[9])
+            if not inodes:
+                return None
+            for pid in allowed_pids:
+                fd_dir = Path(f"/proc/{pid}/fd")
+                try:
+                    for fd_entry in fd_dir.iterdir():
+                        try:
+                            target = os.readlink(fd_entry)
+                        except OSError:
+                            continue
+                        if target.startswith("socket:[") and target.endswith("]"):
+                            if target[8:-1] in inodes:
+                                return True
+                except OSError:
+                    continue
+            return False
+        except OSError:
+            return None
+
+    if sys.platform == "darwin":
+        lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else None)
+        if not lsof_bin:
+            return None
+        try:
+            proc = subprocess.run(
+                [lsof_bin, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode not in (0, 1):
+                return None
+            owners_mac: set[int] = set()
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    owners_mac.add(int(line))
+            if not owners_mac:
+                return None
+            return bool(owners_mac & allowed_pids)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    return None
+
+
+def _verify_session_ownership(
+    port: int,
+    session_key: str,
+    timeout: float = 1.5,
+    *,
+    expected_pid: int | None = None,
+) -> str:
     """Verify the server listening on ``port`` belongs to this session's ``LLAMA_API_KEY``.
 
     Returns ``'ok'``, ``'loading'``, ``'mismatch'``, or ``'down'``.
-    First challenges with a random decoy Bearer token so an unauthenticated
-    foreign server is detected and rejected without ever receiving ``session_key``.
+    Checks OS-level listening-port PID ownership (when supported) and challenges with a
+    decoy Bearer token before ever sending ``session_key``, then requires an OpenAI-shaped
+    ``/v1/models`` JSON payload (``{"data": [...]}``).
     """
+    if expected_pid is not None:
+        pid_ok = _check_loopback_port_owner(port, expected_pid)
+        if pid_ok is False:
+            return "mismatch"
+
     decoy_status, _ = _probe_models_request(
         port,
         f"Bearer invalid-{secrets.token_hex(8)}",
@@ -460,13 +727,14 @@ def _verify_session_ownership(port: int, session_key: str, timeout: float = 1.5)
         return "loading"
     if real_status != 200:
         return "mismatch"
-    if real_body:
-        try:
-            parsed = json.loads(real_body.decode("utf-8", errors="replace"))
-        except ValueError:
-            return "mismatch"
-        if not isinstance(parsed, dict):
-            return "mismatch"
+    if not real_body:
+        return "mismatch"
+    try:
+        parsed = json.loads(real_body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return "mismatch"
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("data"), list):
+        return "mismatch"
     return "ok"
 
 
@@ -1003,57 +1271,49 @@ class LocalAIManager:
         return proc, job, owner, reader, None
 
     def start_async(self) -> dict[str, Any]:
-        """Idempotently begin starting ``llama-server`` in the background."""
+        """Idempotently begin starting ``llama-server`` in the background without holding ``_lock`` across spawn."""
+        old_job = None
         with self._lock:
             self._reconcile_live_process_locked()
             if not self._configured:
                 return self.status_dict()
-            if self._state in ("starting", "ready") and self._proc is not None and self._proc.poll() is None:
+            # Single-flight guard: never launch a duplicate sidecar while starting (including
+            # during port-collision retries when `_proc` is transiently None) or provisioning.
+            if self._state in ("starting", "downloading_binary", "downloading_model"):
+                return self.status_dict()
+            if self._state == "ready" and self._proc is not None and self._proc.poll() is None:
                 return self.status_dict()
 
-            # Clean up any leftover handle from a previous crashed run before spawning.
             old_job = self._job_handle
             self._job_handle = None
-            _close_windows_job_object(old_job)
             self._cancel_idle_timer_locked()
             with self._log_lock:
                 self._log_ring.clear()
 
-            next_gen = self._generation + 1
-            port = _pick_free_loopback_port()
-            session_key = secrets.token_urlsafe(24)
-            proc, job, owner, reader, spawn_error = self._spawn_process_on_port(
-                next_gen,
-                port,
-                session_key,
-            )
-            if spawn_error is not None or proc is None:
-                self._state = "error"
-                self._error = spawn_error or "Failed to spawn llama-server"
-                return self.status_dict()
-
-            self._generation = next_gen
+            self._generation += 1
             gen = self._generation
-            self._proc = proc
-            self._job_handle = job
-            self._owner_thread = owner
-            self._reader_thread = reader
-            self._port = port
-            self._session_key = session_key
+            self._proc = None
+            self._owner_thread = None
+            self._reader_thread = None
+            self._port = None
+            self._session_key = None
             self._state = "starting"
             self._error = None
             self._error_code = None
             self._ready_event = Event()
 
             poller = Thread(
-                target=self._poll_until_ready,
-                args=(gen, proc, port, session_key),
+                target=self._start_and_poll,
+                args=(gen,),
                 name=f"spacelang-local-ai-health-{gen}",
                 daemon=True,
             )
-            poller.start()
             self._startup_thread = poller
-            return self.status_dict()
+            snapshot = self.status_dict()
+            poller.start()
+
+        _close_windows_job_object(old_job)
+        return snapshot
 
     def start(self, *, wait: bool = True, timeout: float | None = None) -> dict[str, Any]:
         status = self.start_async()
@@ -1064,136 +1324,141 @@ class LocalAIManager:
         ev.wait(timeout=wait_limit)
         return self.status_dict()
 
-    def _retry_spawn_on_fresh_port(
-        self,
-        gen: int,
-        old_proc: subprocess.Popen[bytes],
-    ) -> tuple[subprocess.Popen[bytes], int, str] | None:
-        old_job = None
-        old_reader = None
-        old_owner = None
-        with self._lock:
-            if self._generation != gen:
-                return None
-            old_job = self._job_handle
-            old_reader = self._reader_thread
-            old_owner = self._owner_thread
-            self._proc = None
-            self._job_handle = None
-            self._reader_thread = None
-            self._owner_thread = None
-            self._port = None
-            self._session_key = None
+    def _detach_attempt_handles_locked(self) -> tuple[Any, Thread | None, Thread | None]:
+        old_job = self._job_handle
+        old_reader = self._reader_thread
+        old_owner = self._owner_thread
+        self._proc = None
+        self._job_handle = None
+        self._reader_thread = None
+        self._owner_thread = None
+        self._port = None
+        self._session_key = None
+        return old_job, old_reader, old_owner
 
-        self._terminate_process(old_proc, old_reader, old_job, old_owner)
-
-        with self._log_lock:
-            self._log_ring.clear()
-        new_port = _pick_free_loopback_port()
-        new_key = secrets.token_urlsafe(24)
-        new_proc, new_job, new_owner, new_reader, spawn_error = self._spawn_process_on_port(
-            gen,
-            new_port,
-            new_key,
-        )
-        if spawn_error is not None or new_proc is None:
-            with self._lock:
-                if self._generation == gen:
-                    self._cancel_idle_timer_locked()
-                    self._state = "error"
-                    self._error = spawn_error or "Failed to respawn llama-server after port collision"
-                    self._ready_event.set()
-            return None
-
-        with self._lock:
-            if self._generation != gen:
-                # Generation was cancelled/stopped while respawning; tear down immediately.
-                pass
-            else:
-                self._proc = new_proc
-                self._job_handle = new_job
-                self._owner_thread = new_owner
-                self._reader_thread = new_reader
-                self._port = new_port
-                self._session_key = new_key
-                return new_proc, new_port, new_key
-
-        self._terminate_process(new_proc, new_reader, new_job, new_owner)
-        return None
-
-    def _poll_until_ready(
-        self,
-        gen: int,
-        proc: subprocess.Popen[bytes],
-        port: int,
-        session_key: str,
-    ) -> None:
+    def _start_and_poll(self, gen: int) -> None:
         deadline = time.monotonic() + self.config.startup_timeout
-        attempt = 1
+        active_proc: subprocess.Popen[bytes] | None = None
         try:
-            while time.monotonic() < deadline:
+            for attempt in range(1, _MAX_PORT_RETRIES + 1):
                 with self._lock:
                     if self._generation != gen:
                         self._ready_event.set()
                         return
-                rc = proc.poll()
-                if rc is not None:
-                    reader = self._reader_thread
-                    if reader is not None and reader.is_alive():
-                        reader.join(timeout=0.5)
-                    tail = self._stderr_tail(10)
-                    if attempt < _MAX_PORT_RETRIES and _is_port_bind_collision(tail):
-                        respawned = self._retry_spawn_on_fresh_port(gen, proc)
-                        if respawned is None:
-                            return
-                        proc, port, session_key = respawned
-                        attempt += 1
-                        continue
-                    detail = f": {tail[-1]}" if tail else ""
-                    self._fail_generation(gen, proc, f"llama-server exited with code {rc}{detail}")
+                with self._log_lock:
+                    self._log_ring.clear()
+                port = _pick_free_loopback_port()
+                session_key = secrets.token_urlsafe(24)
+
+                # Spawn strictly outside `self._lock` so status polls and stop() never block.
+                proc, job, owner, reader, spawn_error = self._spawn_process_on_port(
+                    gen,
+                    port,
+                    session_key,
+                )
+                if spawn_error is not None or proc is None:
+                    self._fail_generation(gen, None, spawn_error or "Failed to spawn llama-server")
                     return
 
-                probe = _probe_health(port)
-                if probe == "ok":
-                    # Confirm our spawned child is still alive and owns this loopback port
-                    # before trusting `/health` (prevents port-TOCTOU hijacking).
-                    ownership = "mismatch" if proc.poll() is not None else _verify_session_ownership(port, session_key)
-                    if ownership == "ok" and proc.poll() is None:
-                        with self._lock:
-                            if self._generation != gen:
-                                self._ready_event.set()
-                                return
-                            self._state = "ready"
-                            self._error = None
-                            self._last_activity = time.monotonic()
-                            self._arm_idle_watchdog_locked(gen)
+                cancelled_during_spawn = False
+                with self._lock:
+                    if self._generation != gen:
+                        cancelled_during_spawn = True
+                    else:
+                        self._proc = proc
+                        self._job_handle = job
+                        self._owner_thread = owner
+                        self._reader_thread = reader
+                        self._port = port
+                        self._session_key = session_key
+                        active_proc = proc
+                if cancelled_during_spawn:
+                    self._terminate_process(proc, reader, job, owner)
+                    return
+
+                retry_next_port = False
+                while time.monotonic() < deadline:
+                    with self._lock:
+                        if self._generation != gen:
                             self._ready_event.set()
+                            return
+                        cur_reader = self._reader_thread
+
+                    rc = proc.poll()
+                    if rc is not None:
+                        if cur_reader is not None and cur_reader.is_alive():
+                            cur_reader.join(timeout=0.5)
+                        tail = self._stderr_tail(10)
+                        if attempt < _MAX_PORT_RETRIES and _is_port_bind_collision(tail):
+                            with self._lock:
+                                if self._generation != gen:
+                                    self._ready_event.set()
+                                    return
+                                old_job, old_reader, old_owner = self._detach_attempt_handles_locked()
+                            self._terminate_process(proc, old_reader, old_job, old_owner)
+                            active_proc = None
+                            retry_next_port = True
+                            break
+                        detail = f": {tail[-1]}" if tail else ""
+                        self._fail_generation(gen, proc, f"llama-server exited with code {rc}{detail}")
                         return
-                    if ownership == "mismatch":
-                        if attempt < _MAX_PORT_RETRIES:
-                            respawned = self._retry_spawn_on_fresh_port(gen, proc)
-                            if respawned is None:
-                                return
-                            proc, port, session_key = respawned
-                            attempt += 1
-                            continue
-                        self._fail_generation(
-                            gen,
-                            proc,
-                            f"Port {port} answered by an unrecognized local server (session verification failed)",
+
+                    probe = _probe_health(port)
+                    if probe == "ok":
+                        # Confirm our spawned child is still alive, owns this loopback port at OS level,
+                        # and proves knowledge of our per-session LLAMA_API_KEY via /v1/models.
+                        ownership = (
+                            "mismatch"
+                            if proc.poll() is not None
+                            else _verify_session_ownership(port, session_key, expected_pid=proc.pid)
                         )
-                        return
-                time.sleep(_HEALTH_POLL_INTERVAL)
+                        if ownership == "ok" and proc.poll() is None:
+                            with self._lock:
+                                if self._generation != gen:
+                                    self._ready_event.set()
+                                    return
+                                self._state = "ready"
+                                self._error = None
+                                self._last_activity = time.monotonic()
+                                self._arm_idle_watchdog_locked(gen)
+                                self._ready_event.set()
+                            return
+                        if ownership == "mismatch":
+                            if attempt < _MAX_PORT_RETRIES:
+                                with self._lock:
+                                    if self._generation != gen:
+                                        self._ready_event.set()
+                                        return
+                                    old_job, old_reader, old_owner = self._detach_attempt_handles_locked()
+                                self._terminate_process(proc, old_reader, old_job, old_owner)
+                                active_proc = None
+                                retry_next_port = True
+                                break
+                            self._fail_generation(
+                                gen,
+                                proc,
+                                f"Port {port} answered by an unrecognized local server (session verification failed)",
+                            )
+                            return
+                    time.sleep(_HEALTH_POLL_INTERVAL)
+
+                if not retry_next_port:
+                    self._fail_generation(
+                        gen,
+                        proc,
+                        f"llama-server did not become ready within {int(self.config.startup_timeout)}s",
+                    )
+                    return
 
             self._fail_generation(
                 gen,
-                proc,
+                active_proc,
                 f"llama-server did not become ready within {int(self.config.startup_timeout)}s",
             )
         except Exception as exc:  # noqa: BLE001
-            self._fail_generation(gen, proc, f"llama-server health poller failed: {exc}")
+            self._fail_generation(gen, active_proc, f"llama-server health poller failed: {exc}")
 
-    def _fail_generation(self, gen: int, proc: subprocess.Popen[bytes], message: str) -> None:
+    def _fail_generation(self, gen: int, proc: subprocess.Popen[bytes] | None, message: str) -> None:
         job = None
         reader = None
         owner = None
@@ -1214,7 +1479,10 @@ class LocalAIManager:
             owner = self._owner_thread
             self._owner_thread = None
             self._ready_event.set()
-        self._terminate_process(proc, reader, job, owner)
+        if proc is not None:
+            self._terminate_process(proc, reader, job, owner)
+        else:
+            _close_windows_job_object(job)
 
     def _stop_internal(self, expected_gen: int | None = None) -> None:
         proc = None

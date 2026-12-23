@@ -96,12 +96,13 @@ export class SyncEngine {
           let annotated = null;
           try {
             const ann = await kernel.annotate(clean);
-            if (revision !== this.revision[name]) return;
-            if (this.revision[target] !== stamps[target]) continue;
             if (ann?.ok && typeof ann.text === "string") annotated = ann.text;
           } catch {
             // Fall back to clean output when annotation rendering is unavailable.
           }
+          // Re-check revisions after annotate() settles on BOTH success and error paths.
+          if (revision !== this.revision[name]) return;
+          if (this.revision[target] !== stamps[target]) continue;
           if (annotated !== null) this.annotated = annotated;
           text = this.annotations && annotated !== null ? annotated : clean;
         }
@@ -153,7 +154,7 @@ export class SyncEngine {
     } catch {
       return;
     }
-    if (op !== this.annotationOp || pane.value !== value) return;
+    if (op !== this.annotationOp || !this.annotations || pane.value !== value) return;
     if (result?.ok && typeof result.text === "string") {
       this.annotated = result.text;
       this.write("spasm", result.text);

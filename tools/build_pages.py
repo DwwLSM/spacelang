@@ -82,7 +82,11 @@ _PROTECTED_REPO_DIRS: frozenset[str] = frozenset(
 
 
 def _has_git_tracked_files(repo_root: Path, candidate: Path) -> bool:
-    """Return True when ``candidate`` under ``repo_root`` contains any git-tracked paths."""
+    """Return True when ``candidate`` under ``repo_root`` contains any git-tracked paths.
+
+    Fails closed (returns True) when ``.git`` is present and ``git ls-files`` fails or times out,
+    preventing destructive cleanup when tracked status cannot be verified.
+    """
     if not (repo_root / ".git").exists():
         return False
     try:
@@ -100,8 +104,10 @@ def _has_git_tracked_files(repo_root: Path, candidate: Path) -> bool:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0 and bool(proc.stdout.strip())
+        return True
+    if proc.returncode != 0:
+        return True
+    return bool(proc.stdout.strip())
 
 
 def _validate_safe_output_dir(output_dir: Path) -> Path:
@@ -124,7 +130,7 @@ def _validate_safe_output_dir(output_dir: Path) -> Path:
         raise ValueError(f"Refusing to overwrite OPT_SP static source tree as --output: {out}")
     if out.is_relative_to(repo_root):
         rel_parts = out.relative_to(repo_root).parts
-        if rel_parts and rel_parts[0] in _PROTECTED_REPO_DIRS:
+        if rel_parts and rel_parts[0].lower() in _PROTECTED_REPO_DIRS:
             raise ValueError(f"Refusing to overwrite protected repository directory as --output: {out}")
         if _has_git_tracked_files(repo_root, out):
             raise ValueError(f"Refusing to overwrite tracked repository subdirectory as --output: {out}")

@@ -1308,6 +1308,7 @@ export function createBrowserAIEngine({
       };
       return {
         ok: true,
+        loadGen: myGen,
         model: loadedModel,
         webgpu: loadedWithWebGPU,
         backend: summary,

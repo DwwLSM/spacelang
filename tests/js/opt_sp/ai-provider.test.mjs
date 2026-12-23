@@ -1170,3 +1170,213 @@ test("Wave 1 [FE-01]: concurrent loadBrowserAI during activateServerAI/connectCu
     assert.equal(JSON.parse(localStorage.getItem("opt-sp-ai-loader")).preferredMode, "browser");
   }
 });
+
+test("Wave 4 [FE2-01..04]: fatal crash after prior Custom/Server activation, stopOrCancelServerAI concurrency, and preflight gen guard", async () => {
+  // 1. [FE2-01] Provider switched to Custom (bumping provider browserLoadGen to 1), then loaded Browser AI
+  //    (provider browserLoadGen=2, while engine internal loadGen=1). A fatal crash emitted by engine.onFatalError
+  //    with engine loadGen=1 MUST transition provider state to error (not get dropped by cross-module gen mismatch).
+  {
+    let engineOnFatal = null;
+    let loaded = false;
+    const realLikeEngine = {
+      isLoaded: () => loaded,
+      probe: async () => ({
+        webgpu: { supported: true, tier: "webgpu", detail: "Mock GPU" },
+        resolved: null,
+        cache: { cached: false, sizeBytes: 0 },
+        estimatedBytes: 1000,
+      }),
+      load: async () => {
+        loaded = true;
+        return {
+          ok: true,
+          loadGen: 1,
+          model: { label: "SpaceLang-Qwen3.5-4B", sizeBytes: 1000 },
+          webgpu: true,
+          backend: { backend: "webgpu" },
+          diagnostics: [],
+        };
+      },
+      cancelLoad: () => {},
+      unload: async () => { loaded = false; },
+      chatStream: async () => {
+        loaded = false;
+        const err = new Error("WebGPU device lost");
+        err.code = "browser_ai_oom";
+        err.fatal = true;
+        err.loadGen = 1;
+        engineOnFatal?.(err);
+        throw err;
+      },
+      getBackendSummary: () => ({ backend: "webgpu" }),
+      getDiagnostics: () => ["[error] device lost"],
+    };
+
+    // Exercise createAIProvider's internal engine-callback path via a real createBrowserAIEngine instance.
+    class CrashingWllama {
+      constructor(_paths, cfg) { this.cfg = cfg; }
+      isSupportWebGPU() { return true; }
+      isMultithread() { return false; }
+      getNumThreads() { return 1; }
+      isModelLoaded() { return true; }
+      async loadModelFromUrl() {
+        this.cfg.logger.debug("load_tensors: offloaded 33/33 layers to GPU");
+      }
+      async createChatCompletion() {
+        this.cfg.logger.error("ggml_webgpu: Device lost!");
+        const e = new Error("(ABORT) Aborted()");
+        e.name = "RuntimeError";
+        throw e;
+      }
+      async exit() {}
+    }
+
+    const provider = createAIProvider({
+      staticMode: true,
+      browserEngine: null,
+      fetchImpl: async () => ({ ok: false, status: 404, text: async () => "", json: async () => ({}) }),
+      localStorageImpl: makeMemoryStorage(),
+      sessionStorageImpl: makeMemoryStorage(),
+    });
+    // Also test direct custom->browser with mock engine whose loadGen=1 while provider browserLoadGen=2.
+    const provider2 = createAIProvider({
+      staticMode: true,
+      browserEngine: realLikeEngine,
+      fetchImpl: async () => ({ ok: false, status: 404, text: async () => "", json: async () => ({}) }),
+      localStorageImpl: makeMemoryStorage(),
+      sessionStorageImpl: makeMemoryStorage(),
+    });
+    await provider2.connectCustomEndpoint({ baseUrl: "http://127.0.0.1:8080/v1", model: "local" });
+    const loadRes = await provider2.loadBrowserAI();
+    assert.equal(loadRes.ok, true);
+    assert.equal(provider2.getState().activeMode, "browser");
+
+    await assert.rejects(
+      () => provider2.streamChat({ page: "studio", messages: [{ role: "user", content: "hi" }] }),
+      (err) => err?.fatal === true,
+    );
+    assert.equal(provider2.getState().activeMode, "none");
+    assert.equal(provider2.getState().status, "error");
+    assert.match(provider2.getState().error, /WebGPU device lost/);
+
+    // Same scenario with real createBrowserAIEngine (where onFatalError is wired internally by createAIProvider).
+    let capturedOnFatal = null;
+    const wiredEngine = createBrowserAIEngine({
+      nav: {
+        userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+        gpu: {
+          requestAdapter: async () => ({
+            info: { description: "Test GPU" },
+            features: new Set(["shader-f16"]),
+            limits: { maxBufferSize: 2 * 1024 * 1024 * 1024, maxStorageBufferBindingSize: 1024 * 1024 * 1024 },
+          }),
+        },
+      },
+      env: { WebAssembly: { Suspending: () => {} } },
+      importWllama: async () => ({ Wllama: CrashingWllama }),
+      fetchImpl: async () => ({ ok: false, status: 404 }),
+      onFatalError: (err) => { capturedOnFatal = err; },
+    });
+    const provider3 = createAIProvider({
+      staticMode: true,
+      browserEngine: wiredEngine,
+      fetchImpl: async () => ({ ok: false, status: 404, text: async () => "", json: async () => ({}) }),
+      localStorageImpl: makeMemoryStorage(),
+      sessionStorageImpl: makeMemoryStorage(),
+    });
+    await provider3.connectCustomEndpoint({ baseUrl: "http://127.0.0.1:8080/v1", model: "local" });
+    await provider3.loadBrowserAI();
+    await assert.rejects(
+      () => provider3.streamChat({ page: "studio", messages: [{ role: "user", content: "hi" }] }),
+      (err) => err?.fatal === true,
+    );
+    assert.ok(capturedOnFatal !== null && capturedOnFatal.loadGen === 1);
+    assert.equal(provider3.getState().activeMode, "none");
+    assert.equal(provider3.getState().status, "error");
+    provider.dispose();
+  }
+
+  // 2. [FE2-03] Concurrent loadBrowserAI while stopOrCancelServerAI is awaiting stop()
+  //    must NOT be clobbered to idle when stop() resolves.
+  {
+    let resolveStop;
+    const stopStarted = new Promise((r) => {
+      resolveStop = { mark: r, done: null };
+    });
+    const provider = createAIProvider({
+      staticMode: false,
+      browserEngine: makeFakeBrowserEngine(),
+      getControlTokenFn: () => "tok-abc",
+      fetchServerStatus: async () => ({
+        key_present: false,
+        local_ai: { state: "stopped", configured: true },
+      }),
+      serverControl: {
+        start: async () => ({ ok: true }),
+        stop: () => new Promise((resolve) => {
+          resolveStop.mark();
+          resolveStop.done = () => resolve({ ok: true });
+        }),
+        provision: async () => ({ ok: true }),
+        cancelProvision: async () => ({ ok: true }),
+        waitForReady: async () => ({ ok: true }),
+        refinePy: async () => ({ ok: true }),
+      },
+      localStorageImpl: makeMemoryStorage(),
+      sessionStorageImpl: makeMemoryStorage(),
+    });
+
+    const stopP = provider.stopOrCancelServerAI();
+    await stopStarted;
+    const loadP = provider.loadBrowserAI();
+    resolveStop.done();
+
+    await Promise.all([stopP, loadP]);
+    assert.equal(provider.getState().activeMode, "browser");
+    assert.equal(provider.getState().status, "ready");
+  }
+
+  // 3. [FE2-02] Switching mode during streamChat preflight (loadPromptBundle) aborts stale browser dispatch.
+  {
+    let releasePromptFetch;
+    const promptFetchStarted = new Promise((r) => {
+      releasePromptFetch = { mark: r, done: null };
+    });
+    let chatDispatched = 0;
+    const fakeEngine = makeFakeBrowserEngine();
+    const origChat = fakeEngine.chatStream;
+    fakeEngine.chatStream = async (...args) => {
+      chatDispatched += 1;
+      return origChat(...args);
+    };
+
+    const provider = createAIProvider({
+      staticMode: true,
+      browserEngine: fakeEngine,
+      fetchImpl: (url) => {
+        if (String(url).includes("ai-prompts.json")) {
+          return new Promise((resolve) => {
+            releasePromptFetch.mark();
+            releasePromptFetch.done = () => resolve({ ok: false, status: 404, text: async () => "", json: async () => ({}) });
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404, text: async () => "", json: async () => ({}) });
+      },
+      localStorageImpl: makeMemoryStorage(),
+      sessionStorageImpl: makeMemoryStorage(),
+    });
+
+    await provider.loadBrowserAI();
+    const chatP = provider.streamChat({
+      page: "studio",
+      messages: [{ role: "user", content: "hello" }],
+    });
+    await promptFetchStarted;
+    await provider.unloadBrowserAI();
+    releasePromptFetch.done();
+
+    const chatRes = await chatP;
+    assert.equal(chatRes.aborted, true);
+    assert.equal(chatDispatched, 0);
+  }
+});

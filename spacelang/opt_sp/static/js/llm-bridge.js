@@ -388,31 +388,35 @@ export function createLocalAIPromptController({
   };
 
   const awaitReadyAndSync = async (controller, modelName) => {
-    const waitRes = await waitForReady({
-      fetchStatus,
-      headers: getHeaders() ?? {},
-      intervalMs: pollIntervalMs,
-      timeoutMs: pollTimeoutMs,
-      signal: controller.signal,
-      onProgress: (info) => {
-        if (controller.signal.aborted) return;
-        const name = info?.local_ai?.model_name || modelName;
-        activeModelName = name;
-        if (info?.local_ai?.state === "starting") {
-          render({
-            visible: true,
-            kind: "starting",
-            modelName: name,
-            message: name
-              ? `Starting local 4B AI (${name})\u2026`
-              : "Starting local 4B AI\u2026",
-          });
-        }
-      },
-    });
-    if (pollController === controller) {
-      pollController = null;
-      starting = false;
+    let waitRes;
+    try {
+      waitRes = await waitForReady({
+        fetchStatus,
+        headers: getHeaders() ?? {},
+        intervalMs: pollIntervalMs,
+        timeoutMs: pollTimeoutMs,
+        signal: controller.signal,
+        onProgress: (info) => {
+          if (controller.signal.aborted) return;
+          const name = info?.local_ai?.model_name || modelName;
+          activeModelName = name;
+          if (info?.local_ai?.state === "starting") {
+            render({
+              visible: true,
+              kind: "starting",
+              modelName: name,
+              message: name
+                ? `Starting local 4B AI (${name})\u2026`
+                : "Starting local 4B AI\u2026",
+            });
+          }
+        },
+      });
+    } finally {
+      if (pollController === controller) {
+        pollController = null;
+        starting = false;
+      }
     }
     if (controller.signal.aborted || waitRes.error === "cancelled") {
       return { ok: false, error: "cancelled" };
@@ -498,38 +502,37 @@ export function createLocalAIPromptController({
       modelName,
       message: `Starting local 4B AI (${modelName})\u2026`,
     });
-    const startRes = await startSidecar({ signal: controller.signal });
-    if (controller.signal.aborted || startRes?.error === "cancelled") {
+    try {
+      const startRes = await startSidecar({ signal: controller.signal });
+      if (controller.signal.aborted || startRes?.error === "cancelled") {
+        return { ok: false, error: "cancelled" };
+      }
+      if (!startRes?.ok) {
+        render({
+          visible: true,
+          kind: "error",
+          modelName: startRes?.local_ai?.model_name || modelName,
+          error: startRes?.message || describeError(startRes || { error: "local_ai_failed" }),
+          canRetry: true,
+        });
+        return startRes ?? { ok: false, error: "local_ai_failed" };
+      }
+      if (startRes.local_ai?.state === "ready") {
+        if (pollController === controller) {
+          pollController = null;
+          starting = false;
+        }
+        render({ visible: false });
+        await onStartSync();
+        return { ok: true, local_ai: startRes.local_ai };
+      }
+      return await awaitReadyAndSync(controller, startRes.local_ai?.model_name || modelName);
+    } finally {
       if (pollController === controller) {
         pollController = null;
         starting = false;
       }
-      return { ok: false, error: "cancelled" };
     }
-    if (!startRes?.ok) {
-      if (pollController === controller) {
-        pollController = null;
-        starting = false;
-      }
-      render({
-        visible: true,
-        kind: "error",
-        modelName: startRes?.local_ai?.model_name || modelName,
-        error: startRes?.message || describeError(startRes || { error: "local_ai_failed" }),
-        canRetry: true,
-      });
-      return startRes ?? { ok: false, error: "local_ai_failed" };
-    }
-    if (startRes.local_ai?.state === "ready") {
-      if (pollController === controller) {
-        pollController = null;
-        starting = false;
-      }
-      render({ visible: false });
-      await onStartSync();
-      return { ok: true, local_ai: startRes.local_ai };
-    }
-    return awaitReadyAndSync(controller, startRes.local_ai?.model_name || modelName);
   };
 
   const dismiss = () => {
