@@ -216,8 +216,13 @@ def discover_runs(run_dir: Path | None, runs_root: Path | None) -> dict[str, Pat
     return runs
 
 
+MAX_TELEMETRY_LIMIT = 10_000
+MAX_LOG_LIMIT = 5_000
+
+
 def load_telemetry(run_dir: Path, *, limit: int = 2000) -> list[dict[str, Any]]:
-    return _tail_jsonl(run_dir / "sft" / "telemetry.jsonl", limit=max(1, int(limit)))
+    clamped = max(1, min(int(limit), MAX_TELEMETRY_LIMIT))
+    return _tail_jsonl(run_dir / "sft" / "telemetry.jsonl", limit=clamped)
 
 
 def load_trainer_state(run_dir: Path) -> dict[str, Any]:
@@ -512,6 +517,7 @@ def create_app(*, run_dir: Path | None = None, runs_root: Path | None = None) ->
             limit = int(request.query_params.get("limit", "2000"))
         except ValueError:
             limit = 2000
+        limit = max(1, min(limit, MAX_TELEMETRY_LIMIT))
         return JSONResponse({"run": run_path.name, "records": load_telemetry(run_path, limit=limit)})
 
     def api_evals(request: Any) -> JSONResponse:
@@ -528,6 +534,7 @@ def create_app(*, run_dir: Path | None = None, runs_root: Path | None = None) ->
             limit = int(request.query_params.get("limit", "200"))
         except ValueError:
             limit = 200
+        limit = max(1, min(limit, MAX_LOG_LIMIT))
         payload = tail_logs(run_path, limit=limit)
         return JSONResponse({"run": run_path.name, **payload})
 
@@ -688,6 +695,29 @@ INDEX_HTML = r"""<!doctype html>
     return pts;
   }
 
+  function el(tag, attrs, text) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        if (k === "className") node.className = attrs[k];
+        else node.setAttribute(k, attrs[k]);
+      });
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function svgEl(tag, attrs, text) {
+    var node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        node.setAttribute(k, String(attrs[k]));
+      });
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
   function drawChart(containerId, records, series, opts) {
     opts = opts || {};
     var host = $(containerId);
@@ -695,7 +725,7 @@ INDEX_HTML = r"""<!doctype html>
     var allPts = [];
     for (var s = 0; s < series.length; s++) allPts = allPts.concat(pointsFor(records, series[s].key));
     if (allPts.length === 0) {
-      host.innerHTML = '<div class="chart-empty">Waiting for telemetry…</div>';
+      host.replaceChildren(el("div", { className: "chart-empty" }, "Waiting for telemetry\u2026"));
       return;
     }
     var W = 360, H = 150, L = 46, R = 8, T = 8, B = 20;
@@ -710,22 +740,52 @@ INDEX_HTML = r"""<!doctype html>
     function px(x) { return L + (x - xmin) / (xmax - xmin) * (W - L - R); }
     function py(y) { return T + (1 - (y - ymin) / (ymax - ymin)) * (H - T - B); }
 
-    var html = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img">';
+    var svg = svgEl("svg", {
+      class: "chart",
+      viewBox: "0 0 " + W + " " + H,
+      preserveAspectRatio: "none",
+      role: "img"
+    });
     for (var g = 0; g <= 3; g++) {
       var gy = T + (g / 3) * (H - T - B);
       var val = ymax - (g / 3) * (ymax - ymin);
-      html += '<line x1="' + L + '" y1="' + gy.toFixed(1) + '" x2="' + (W - R) + '" y2="' + gy.toFixed(1) + '" stroke="#30363d" stroke-width="0.6"/>';
-      html += '<text x="' + (L - 4) + '" y="' + (gy + 3).toFixed(1) + '" fill="#8b949e" font-size="8.5" text-anchor="end">' + (opts.fmt ? opts.fmt(val) : val.toPrecision(3)) + '</text>';
+      svg.appendChild(svgEl("line", {
+        x1: L,
+        y1: gy.toFixed(1),
+        x2: W - R,
+        y2: gy.toFixed(1),
+        stroke: "#30363d",
+        "stroke-width": "0.6"
+      }));
+      svg.appendChild(svgEl("text", {
+        x: L - 4,
+        y: (gy + 3).toFixed(1),
+        fill: "#8b949e",
+        "font-size": "8.5",
+        "text-anchor": "end"
+      }, opts.fmt ? opts.fmt(val) : val.toPrecision(3)));
     }
-    html += '<text x="' + (W - R) + '" y="' + (H - 3) + '" fill="#8b949e" font-size="8.5" text-anchor="end">step ' + xmax + '</text>';
+    svg.appendChild(svgEl("text", {
+      x: W - R,
+      y: H - 3,
+      fill: "#8b949e",
+      "font-size": "8.5",
+      "text-anchor": "end"
+    }, "step " + xmax));
     for (var j = 0; j < series.length; j++) {
       var pts = pointsFor(records, series[j].key);
       if (!pts.length) continue;
       var d = pts.map(function (p, i) { return (i === 0 ? "M" : "L") + px(p.x).toFixed(1) + " " + py(p.y).toFixed(1); }).join(" ");
-      html += '<path d="' + d + '" fill="none" stroke="' + series[j].color + '" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>';
+      svg.appendChild(svgEl("path", {
+        d: d,
+        fill: "none",
+        stroke: series[j].color,
+        "stroke-width": "1.6",
+        "stroke-linejoin": "round",
+        "stroke-linecap": "round"
+      }));
     }
-    html += '</svg>';
-    host.innerHTML = html;
+    host.replaceChildren(svg);
   }
 
   function renderCharts(records) {
@@ -768,44 +828,91 @@ INDEX_HTML = r"""<!doctype html>
 
   function renderRollout(r) {
     var box = $("rolloutBox");
-    if (!r) { box.innerHTML = '<div class="empty">No ReST^EM progress yet.</div>'; return; }
-    var parts = [];
-    parts.push("<div><strong>Round " + r.round + "</strong> — " + r.completed_prompts + " prompt rollouts checkpointed</div>");
+    if (!r) {
+      box.replaceChildren(el("div", { className: "empty" }, "No ReST^EM progress yet."));
+      return;
+    }
+    var frag = document.createDocumentFragment();
+    var head = el("div");
+    head.appendChild(el("strong", null, "Round " + String(r.round)));
+    head.appendChild(document.createTextNode(" \u2014 " + String(r.completed_prompts) + " prompt rollouts checkpointed"));
+    frag.appendChild(head);
     if (r.stats) {
       var s = r.stats;
-      parts.push('<div class="meta" style="margin-top:6px">prompts_sampled: ' + s.prompts_sampled + ' | solved: ' + s.prompts_solved + ' (' + fmtPct(s.solve_rate) + ') | verified_winners: ' + s.verified_winners + ' | anchor_rows: ' + s.anchor_rows_mixed + ' | OOM recoveries: ' + s.oom_recoveries + '</div>');
+      var meta = el("div", { className: "meta" },
+        "prompts_sampled: " + String(s.prompts_sampled) +
+        " | solved: " + String(s.prompts_solved) + " (" + fmtPct(s.solve_rate) + ")" +
+        " | verified_winners: " + String(s.verified_winners) +
+        " | anchor_rows: " + String(s.anchor_rows_mixed) +
+        " | OOM recoveries: " + String(s.oom_recoveries)
+      );
+      meta.style.marginTop = "6px";
+      frag.appendChild(meta);
     }
-    box.innerHTML = parts.join("");
+    box.replaceChildren(frag);
   }
 
   function renderEvals(reports) {
     var summary = $("evalSummary"), table = $("evalTable");
     if (!reports || !reports.length) {
-      summary.innerHTML = '<div class="empty">No eval report yet.</div>'; table.innerHTML = ""; state.report = null; return;
+      summary.replaceChildren(el("div", { className: "empty" }, "No eval report yet."));
+      table.replaceChildren();
+      state.report = null;
+      return;
     }
     state.report = reports[0];
-    var rows = reports.map(function (r) {
-      var cells = ["<td><strong>" + (r.stage || "-") + "</strong><br><span class='meta'>" + (r.name || "") + "</span></td>",
-                   "<td class='verdict-" + (r.verdict || "") + "'>" + (r.verdict || "-") + "</td>"];
+    var frag = document.createDocumentFragment();
+    var headRow = el("tr");
+    headRow.appendChild(el("th", null, "Report"));
+    headRow.appendChild(el("th", null, "Verdict"));
+    for (var h = 0; h < scoreKeys.length; h++) {
+      headRow.appendChild(el("th", null, scoreKeys[h]));
+    }
+    frag.appendChild(headRow);
+
+    reports.forEach(function (r) {
+      var tr = el("tr");
+      var repTd = el("td");
+      repTd.appendChild(el("strong", null, r.stage || "-"));
+      repTd.appendChild(el("br"));
+      repTd.appendChild(el("span", { className: "meta" }, r.name || ""));
+      tr.appendChild(repTd);
+
+      var verdictStr = String(r.verdict || "");
+      var verdictClass = (verdictStr === "BLESSED" || verdictStr === "REJECTED" || verdictStr === "BASELINE")
+        ? ("verdict-" + verdictStr)
+        : "";
+      tr.appendChild(el("td", verdictClass ? { className: verdictClass } : null, verdictStr || "-"));
+
       for (var i = 0; i < scoreKeys.length; i++) {
         var k = scoreKeys[i], v = r[k];
+        var td = el("td");
         if (typeof v === "number" && isFinite(v)) {
           var pct = Math.max(0, Math.min(100, v * 100));
-          cells.push("<td><div>" + fmtPct(v) + "</div><div class='bar-track'><div class='bar-fill' style='width:" + pct.toFixed(1) + "%;background:" + (k === "think_leak_rate" ? (v > 0.01 ? "#f85149" : "#3fb950") : "#3fb950") + "'></div></div></td>");
+          td.appendChild(el("div", null, fmtPct(v)));
+          var track = el("div", { className: "bar-track" });
+          var fill = el("div", { className: "bar-fill" });
+          fill.style.width = pct.toFixed(1) + "%";
+          fill.style.background = (k === "think_leak_rate" ? (v > 0.01 ? "#f85149" : "#3fb950") : "#3fb950");
+          track.appendChild(fill);
+          td.appendChild(track);
         } else {
-          cells.push("<td>-</td>");
+          td.textContent = "-";
         }
+        tr.appendChild(td);
       }
-      return "<tr>" + cells.join("") + "</tr>";
-    }).join("");
-    var head = "<tr><th>Report</th><th>Verdict</th>" + scoreKeys.map(function (k) { return "<th>" + k + "</th>"; }).join("") + "</tr>";
-    table.innerHTML = head + rows;
+      frag.appendChild(tr);
+    });
+    table.replaceChildren(frag);
+
     var latest = reports[0];
-    summary.innerHTML = "";
-    var line = document.createElement("div");
-    line.className = "meta";
-    line.textContent = "Latest: " + (latest.stage || "-") + " | verdict " + (latest.verdict || "-") + " | " + (latest.adapter || latest.model || "") + (latest.reasons && latest.reasons.length ? " | " + latest.reasons.join("; ") : "");
-    summary.appendChild(line);
+    var line = el("div", { className: "meta" },
+      "Latest: " + (latest.stage || "-") +
+      " | verdict " + (latest.verdict || "-") +
+      " | " + (latest.adapter || latest.model || "") +
+      (latest.reasons && latest.reasons.length ? " | " + latest.reasons.join("; ") : "")
+    );
+    summary.replaceChildren(line);
   }
 
   function renderLogs(logs) {
@@ -836,7 +943,7 @@ INDEX_HTML = r"""<!doctype html>
   function loadRuns() {
     return getJSON("/api/runs").then(function (data) {
       var sel = $("runSelect"), runs = data.runs || [];
-      sel.innerHTML = "";
+      sel.replaceChildren();
       if (!runs.length) {
         var opt = document.createElement("option"); opt.value = ""; opt.textContent = "(no runs)"; sel.appendChild(opt);
       }
