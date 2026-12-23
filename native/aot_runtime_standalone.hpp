@@ -1730,13 +1730,21 @@ inline Value* dict_find(DictObj& d, const Value& key) {
     return nullptr;
 }
 
-inline void dict_set(DictObj& d, const Value& key, Value val) {
+inline void dict_set(
+    DictObj& d,
+    const Value& key,
+    Value val,
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max()
+) {
     ensure_hashable(key);
     for (auto& kv : d.items) {
         if (dict_key_equal(kv.first, key)) {
             kv.second = std::move(val);
             return;
         }
+    }
+    if (d.items.size() >= max_seq_len) {
+        throw Error(ErrorKind::MemoryError, "resource_limit: dict size exceeds limit");
     }
     d.items.emplace_back(key, std::move(val));
 }
@@ -2141,9 +2149,14 @@ inline Value index_get(const Value& obj, const Value& key) {
     throw Error("object is not subscriptable");
 }
 
-inline void index_set(const Value& obj, const Value& key, Value val) {
+inline void index_set(
+    const Value& obj,
+    const Value& key,
+    Value val,
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max()
+) {
     if (obj.tag == Tag::Dict) {
-        dict_set(as_dict(obj), key, std::move(val));
+        dict_set(as_dict(obj), key, std::move(val), max_seq_len);
         return;
     }
     if (obj.tag == Tag::List) {
@@ -2155,13 +2168,34 @@ inline void index_set(const Value& obj, const Value& key, Value val) {
             Value it = get_iter(val);
             std::vector<Value> repl;
             Value item;
-            while (iter_next(it, item)) repl.push_back(std::move(item));
             if (step == 1) {
-                items.erase(items.begin() + start, items.begin() + std::max(start, stop));
+                const std::int64_t end = std::max(start, stop);
+                const std::size_t erased = static_cast<std::size_t>(end - start);
+                const std::size_t base_len = items.size() - erased;
+                if (base_len > max_seq_len) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: list size exceeds limit");
+                }
+                const std::size_t repl_limit = max_seq_len - base_len;
+                while (iter_next(it, item)) {
+                    if (repl.size() >= repl_limit) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: list size exceeds limit");
+                    }
+                    repl.push_back(std::move(item));
+                }
+                items.erase(items.begin() + start, items.begin() + end);
                 items.insert(items.begin() + start, repl.begin(), repl.end());
                 return;
             }
             const std::uint64_t count = range_count_u64(start, stop, step);
+            if (count > static_cast<std::uint64_t>(max_seq_len)) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: list size exceeds limit");
+            }
+            while (iter_next(it, item)) {
+                if (repl.size() >= max_seq_len) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: list size exceeds limit");
+                }
+                repl.push_back(std::move(item));
+            }
             std::vector<std::size_t> positions;
             positions.reserve(static_cast<std::size_t>(count));
             std::int64_t cur = start;
@@ -3609,7 +3643,12 @@ inline Value make_variadic_builtin(TrampolineFn fn, std::string name) {
 
 // ------------------------------------------------------------------ Methods
 
-inline Value call_method(const Value& recv, const std::string& method, const std::vector<Value>& args) {
+inline Value call_method(
+    const Value& recv,
+    const std::string& method,
+    const std::vector<Value>& args,
+    std::size_t max_seq_len = std::numeric_limits<std::size_t>::max()
+) {
     if (recv.tag == Tag::Module) {
         const std::string& m = as_module(recv).name;
         if (m == "math") {
@@ -3759,6 +3798,9 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         auto& items = as_list(recv).items;
         if (method == "append") {
             if (args.size() != 1) throw Error("list.append() takes exactly one argument");
+            if (items.size() >= max_seq_len) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+            }
             items.push_back(args[0]);
             return Value::nil();
         }
@@ -3773,11 +3815,14 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         }
         if (method == "extend") {
             if (args.size() != 1) throw Error("list.extend() takes exactly one argument");
-            list_extend(recv, args[0]);
+            list_extend(recv, args[0], max_seq_len);
             return Value::nil();
         }
         if (method == "insert") {
             if (args.size() != 2) throw Error("list.insert() takes 2 arguments");
+            if (items.size() >= max_seq_len) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: list length exceeds limit");
+            }
             std::int64_t idx = as_i64(args[0]);
             const auto len = static_cast<std::int64_t>(items.size());
             if (idx < 0) idx += len;
@@ -3954,11 +3999,25 @@ inline Value call_method(const Value& recv, const std::string& method, const std
             Value item;
             std::string out;
             bool first = true;
+            std::size_t seen = 0;
             while (iter_next(it, item)) {
+                if (seen >= max_seq_len) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+                }
+                ++seen;
                 if (item.tag != Tag::Str) throw Error("str.join() expects str elements");
-                if (!first) out += text;
+                const std::string& piece = as_str(item).text;
+                if (!first) {
+                    if (text.size() > max_seq_len || out.size() > max_seq_len - text.size()) {
+                        throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+                    }
+                    out += text;
+                }
                 first = false;
-                out += as_str(item).text;
+                if (piece.size() > max_seq_len || out.size() > max_seq_len - piece.size()) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+                }
+                out += piece;
             }
             return make_str(std::move(out));
         }
@@ -3969,35 +4028,40 @@ inline Value call_method(const Value& recv, const std::string& method, const std
             const std::string& old_s = as_str(args[0]).text;
             const std::string& new_s = as_str(args[1]).text;
             std::int64_t count = args.size() >= 3 ? as_i64(args[2]) : -1;
+            std::string out;
+            auto append_checked = [&](const char* data, std::size_t n) {
+                if (n > max_seq_len || out.size() > max_seq_len - n) {
+                    throw Error(ErrorKind::MemoryError, "resource_limit: string length exceeds limit");
+                }
+                out.append(data, n);
+            };
             if (old_s.empty()) {
-                std::string out;
                 std::size_t idx = 0;
                 while (idx < text.size()) {
                     if (count != 0) {
-                        out += new_s;
+                        append_checked(new_s.data(), new_s.size());
                         if (count > 0) --count;
                     }
                     const std::size_t w = utf8_char_width(text, idx);
-                    out.append(text, idx, w);
+                    append_checked(text.data() + idx, w);
                     idx += w;
                 }
-                if (count != 0) out += new_s;
+                if (count != 0) append_checked(new_s.data(), new_s.size());
                 return make_str(std::move(out));
             }
-            std::string out;
             std::size_t pos = 0;
             while (pos < text.size()) {
                 if (count == 0) {
-                    out.append(text, pos, text.size() - pos);
+                    append_checked(text.data() + pos, text.size() - pos);
                     break;
                 }
                 const std::size_t found = text.find(old_s, pos);
                 if (found == std::string::npos) {
-                    out.append(text, pos, text.size() - pos);
+                    append_checked(text.data() + pos, text.size() - pos);
                     break;
                 }
-                out.append(text, pos, found - pos);
-                out += new_s;
+                append_checked(text.data() + pos, found - pos);
+                append_checked(new_s.data(), new_s.size());
                 pos = found + old_s.size();
                 if (count > 0) --count;
             }
@@ -4054,7 +4118,7 @@ inline Value call_method(const Value& recv, const std::string& method, const std
             throw Error("KeyError");
         }
         if (method == "update") {
-            if (args.size() == 1) dict_update(recv, args[0], false);
+            if (args.size() == 1) dict_update(recv, args[0], false, max_seq_len);
             return Value::nil();
         }
         if (method == "clear") { d.items.clear(); return Value::nil(); }
@@ -4069,6 +4133,9 @@ inline Value call_method(const Value& recv, const std::string& method, const std
         auto& s = as_set(recv);
         if (method == "add") {
             if (args.size() != 1) throw Error("set.add() takes 1 argument");
+            if (!set_contains(s, args[0]) && s.items.size() >= max_seq_len) {
+                throw Error(ErrorKind::MemoryError, "resource_limit: set size exceeds limit");
+            }
             set_add(s, args[0]);
             return Value::nil();
         }

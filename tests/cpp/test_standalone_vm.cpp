@@ -638,4 +638,203 @@ TEST(StandaloneVMTest, AnnotatedLineOverflowFallsBackSafely) {
     EXPECT_EQ(prog.instrs[4].line, 9);
 }
 
+TEST(StandaloneVMTest, MaxSeqLenOnStoreIndexJoinReplaceSetOpsAndZfill) {
+    auto run_with_limit = [](const std::string& asm_src, std::size_t max_seq) -> sp::VmRunResult {
+        sp::RuntimeGuard guard;
+        sp::VmConfig cfg;
+        cfg.max_steps = 10000;
+        cfg.max_seq_len = max_seq;
+        sp::BigIntLimitsGuard bi_guard(cfg.max_int_bits, cfg.max_str_digits);
+        std::string out_buf;
+        sp::StdoutCaptureGuard io_guard(&out_buf, cfg.max_output_chars);
+        sp::IrProgram prog = sp::assemble_spasm(asm_src);
+        sp::StandaloneVM vm(prog, cfg);
+        sp::VmRunResult res;
+        try {
+            res.return_value = vm.run_fast(&out_buf);
+            res.steps = vm.steps;
+            res.ok = true;
+            res.output = std::move(out_buf);
+        } catch (const sp::Error& err) {
+            res.ok = false;
+            res.error = err.what();
+        }
+        return res;
+    };
+
+    // 1. STORE_INDEX dict insertion: updating existing keys works, inserting past max_seq_len aborts.
+    {
+        sp::RuntimeGuard guard;
+        sp::Value d = sp::make_dict();
+        for (int i = 0; i < 8; ++i) {
+            sp::index_set(d, sp::Value::from_int(i), sp::Value::from_int(i), 8);
+        }
+        // Updating existing key at capacity is allowed.
+        sp::index_set(d, sp::Value::from_int(0), sp::Value::from_int(99), 8);
+        EXPECT_EQ(sp::as_dict(d).items.size(), 8u);
+        // Inserting a 9th distinct key hits resource_limit.
+        bool caught = false;
+        try {
+            sp::index_set(d, sp::Value::from_int(8), sp::Value::from_int(8), 8);
+        } catch (const sp::Error& err) {
+            caught = std::string(err.what()).find("resource_limit") != std::string::npos;
+        }
+        EXPECT_TRUE(caught);
+    }
+
+    // 2. STORE_INDEX via VM on dict and list slice replacement (step=1 and step!=1).
+    {
+        const std::string dict_src =
+            "BUILD_DICT 0\n"
+            "STORE_GLOBAL d\n"
+            "PUSH_INT 0\n"
+            "STORE_GLOBAL i\n"
+            ".label loop\n"
+            "LOAD_GLOBAL i\n"
+            "PUSH_INT 12\n"
+            "OP 7\n"
+            "JZ done\n"
+            "LOAD_GLOBAL i\n"
+            "LOAD_GLOBAL d\n"
+            "LOAD_GLOBAL i\n"
+            "STORE_INDEX\n"
+            "LOAD_GLOBAL i\n"
+            "PUSH_INT 1\n"
+            "OP 1\n"
+            "STORE_GLOBAL i\n"
+            "JMP loop\n"
+            ".label done\n"
+            "HALT\n";
+        const auto res = run_with_limit(dict_src, 8);
+        EXPECT_FALSE(res.ok);
+        EXPECT_NE(res.error.find("resource_limit"), std::string::npos);
+    }
+    {
+        sp::RuntimeGuard guard;
+        // step=1 slice replacement exceeding max_seq_len (a[1:2] = range(20))
+        sp::Value lst = sp::make_list({sp::Value::from_int(1), sp::Value::from_int(2), sp::Value::from_int(3)});
+        sp::Value sl = sp::build_slice(sp::Value::from_int(1), sp::Value::from_int(2), sp::Value::nil());
+        sp::Value big_range = sp::call_builtin(8, {sp::Value::from_int(20)});
+        bool caught_step1 = false;
+        try {
+            sp::index_set(lst, sl, big_range, 8);
+        } catch (const sp::Error& err) {
+            caught_step1 = std::string(err.what()).find("resource_limit") != std::string::npos;
+        }
+        EXPECT_TRUE(caught_step1);
+
+        // step=2 extended slice with huge iterable must fail with resource_limit before OOM.
+        sp::Value sl2 = sp::build_slice(sp::Value::nil(), sp::Value::nil(), sp::Value::from_int(2));
+        bool caught_step2 = false;
+        try {
+            sp::index_set(lst, sl2, big_range, 8);
+        } catch (const sp::Error& err) {
+            caught_step2 = std::string(err.what()).find("resource_limit") != std::string::npos;
+        }
+        EXPECT_TRUE(caught_step2);
+
+        // In-bounds slice replacement still works cleanly.
+        sp::Value small_repl = sp::make_list({sp::Value::from_int(10), sp::Value::from_int(20)});
+        sp::index_set(lst, sl, small_repl, 8);
+        EXPECT_EQ(sp::as_list(lst).items.size(), 4u);
+    }
+
+    // 3. str.join and str.replace (both empty and non-empty old) enforce max_seq_len.
+    {
+        const std::string join_src =
+            "PUSH_STR \"----\"\n"
+            "PUSH_STR \"aa\"\n"
+            "PUSH_STR \"bb\"\n"
+            "PUSH_STR \"cc\"\n"
+            "BUILD_LIST 3\n"
+            "CALL_METHOD join 1\n"
+            "HALT\n";
+        const auto join_res = run_with_limit(join_src, 8);
+        EXPECT_FALSE(join_res.ok);
+        EXPECT_NE(join_res.error.find("resource_limit"), std::string::npos);
+
+        // Many empty strings in str.join also bounded by max_seq_len.
+        {
+            sp::RuntimeGuard guard;
+            sp::Value empty_sep = sp::make_str("");
+            std::vector<sp::Value> empties(12, sp::make_str(""));
+            bool caught_empty_join = false;
+            try {
+                (void)sp::call_method(empty_sep, "join", {sp::make_list(std::move(empties))}, 8);
+            } catch (const sp::Error& err) {
+                caught_empty_join = std::string(err.what()).find("resource_limit") != std::string::npos;
+            }
+            EXPECT_TRUE(caught_empty_join);
+        }
+
+        const std::string rep_nonempty =
+            "PUSH_STR \"aaaa\"\n"
+            "PUSH_STR \"a\"\n"
+            "PUSH_STR \"xxxx\"\n"
+            "CALL_METHOD replace 2\n"
+            "HALT\n";
+        const auto rep1 = run_with_limit(rep_nonempty, 8);
+        EXPECT_FALSE(rep1.ok);
+        EXPECT_NE(rep1.error.find("resource_limit"), std::string::npos);
+
+        const std::string rep_empty =
+            "PUSH_STR \"abc\"\n"
+            "PUSH_STR \"\"\n"
+            "PUSH_STR \"xyz\"\n"
+            "CALL_METHOD replace 2\n"
+            "HALT\n";
+        const auto rep2 = run_with_limit(rep_empty, 8);
+        EXPECT_FALSE(rep2.ok);
+        EXPECT_NE(rep2.error.find("resource_limit"), std::string::npos);
+    }
+
+    // 4. set.issubset / issuperset / isdisjoint enforce max_seq_len on iterables.
+    for (const char* method : {"issubset", "issuperset", "isdisjoint"}) {
+        const std::string set_src =
+            "PUSH_INT 1\n"
+            "BUILD_SET 1\n"
+            "PUSH_INT 100\n"
+            "CALL_BUILTIN 8 1\n"
+            "CALL_METHOD " + std::string(method) + " 1\n"
+            "HALT\n";
+        const auto set_res = run_with_limit(set_src, 8);
+        EXPECT_FALSE(set_res.ok);
+        EXPECT_NE(set_res.error.find("resource_limit"), std::string::npos);
+    }
+
+    // 5. str.zfill resists 64-to-32-bit narrowing and BigInt widths.
+    {
+        // (1LL << 32) + 5 would wrap to 5 if narrowed to 32-bit size_t before bounds check.
+        const std::string zfill_wrap =
+            "PUSH_STR \"7\"\n"
+            "PUSH_INT 4294967301\n"
+            "CALL_METHOD zfill 1\n"
+            "HALT\n";
+        const auto z1 = run_with_limit(zfill_wrap, 8);
+        EXPECT_FALSE(z1.ok);
+        EXPECT_NE(z1.error.find("resource_limit"), std::string::npos);
+
+        // Positive BigInt width -> resource_limit.
+        const std::string zfill_big =
+            "PUSH_STR \"7\"\n"
+            "PUSH_INT 1000000000000000000000000000000\n"
+            "CALL_METHOD zfill 1\n"
+            "HALT\n";
+        const auto z2 = run_with_limit(zfill_big, 8);
+        EXPECT_FALSE(z2.ok);
+        EXPECT_NE(z2.error.find("resource_limit"), std::string::npos);
+
+        // Negative BigInt width -> returns original string unchanged.
+        const std::string zfill_neg_big =
+            "PUSH_STR \"7\"\n"
+            "PUSH_INT -1000000000000000000000000000000\n"
+            "CALL_METHOD zfill 1\n"
+            "CALL_BUILTIN 0 1\n"
+            "HALT\n";
+        const auto z3 = run_with_limit(zfill_neg_big, 8);
+        EXPECT_TRUE(z3.ok);
+        EXPECT_EQ(z3.output, "7\n");
+    }
+}
+
 }  // namespace

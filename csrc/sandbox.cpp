@@ -1328,10 +1328,12 @@ void check_sandbox_binary_op(
             && right.tag == Value::Tag::PYOBJ) {
             Py_ssize_t left_len = 0;
             Py_ssize_t right_len = 0;
-            if (try_sized_len(left.data.obj, left_len, "sequence concatenation")
-                && try_sized_len(right.data.obj, right_len, "sequence concatenation")) {
-                if (static_cast<std::size_t>(left_len) > max_seq_len
-                    || static_cast<std::size_t>(right_len) > max_seq_len - static_cast<std::size_t>(left_len)) {
+            if (try_sized_len(left.data.obj, left_len, "sequence concatenation")) {
+                if (static_cast<std::size_t>(left_len) > max_seq_len) {
+                    throw SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit");
+                }
+                if (try_sized_len(right.data.obj, right_len, "sequence concatenation")
+                    && static_cast<std::size_t>(right_len) > max_seq_len - static_cast<std::size_t>(left_len)) {
                     throw SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit");
                 }
             }
@@ -1340,7 +1342,8 @@ void check_sandbox_binary_op(
         Py_ssize_t left_len = 0;
         Py_ssize_t right_len = 0;
         if (sequence_length(left, left_len) && sequence_length(right, right_len)) {
-            if (static_cast<std::size_t>(left_len) + static_cast<std::size_t>(right_len) > max_seq_len) {
+            if (static_cast<std::size_t>(left_len) > max_seq_len
+                || static_cast<std::size_t>(right_len) > max_seq_len - static_cast<std::size_t>(left_len)) {
                 throw SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit");
             }
         }
@@ -1459,6 +1462,34 @@ void check_sandbox_binary_op(
                 throw SandboxAbort("resource_limit", "integer left shift exceeds bit-length limit");
             }
         }
+    }
+}
+
+void check_sandbox_list_iadd(
+    const Value& left,
+    Value& right,
+    std::size_t max_seq_len
+) {
+    if (left.tag != Value::Tag::PYOBJ || !PyList_Check(left.data.obj)
+        || right.tag != Value::Tag::PYOBJ) {
+        return;
+    }
+    Py_ssize_t left_len = 0;
+    if (!try_sized_len(left.data.obj, left_len, "sequence concatenation")) {
+        return;
+    }
+    const auto uleft = static_cast<std::size_t>(left_len);
+    if (uleft > max_seq_len) {
+        throw SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit");
+    }
+    const std::size_t budget = max_seq_len - uleft;
+    auto checked = check_and_materialize_iterable(
+        right.to_python(),
+        budget,
+        "sequence concatenation"
+    );
+    if (checked.ptr() != right.data.obj) {
+        right = Value::from_python(checked);
     }
 }
 
