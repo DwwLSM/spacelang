@@ -316,6 +316,56 @@ lst.remove(x)
 print(lst)
 """,
     ),
+    (
+        "conditional_and_rebound_nested_defs",
+        """
+def cond_arity(flag):
+    if flag:
+        def f(x):
+            return x + 10
+        return f(5)
+    else:
+        def f(x, y):
+            return x * y
+        return f(3, 4)
+
+def seq_redef():
+    def f(x):
+        return x + 1
+    a = f(10)
+    def f(x, y, z=100):
+        return x + y + z
+    return a, f(2, 3), f(2, 3, z=50)
+
+def nonlocal_rebind():
+    def f(x):
+        return x + 1
+    def mid():
+        def swap():
+            nonlocal f
+            f = lambda a, b: a * 10 + b
+        swap()
+    r1 = f(4)
+    mid()
+    return r1, f(4, 5)
+
+def self_rebound():
+    def f(n):
+        if n > 0:
+            return f(n - 1, 10)
+        return 0
+    def g(n, k):
+        return n + k
+    first = f
+    f = g
+    return first(1)
+
+print(cond_arity(True), cond_arity(False))
+print(seq_redef())
+print(nonlocal_rebind())
+print(self_rebound())
+""",
+    ),
 ]
 
 
