@@ -837,4 +837,82 @@ TEST(StandaloneVMTest, MaxSeqLenOnStoreIndexJoinReplaceSetOpsAndZfill) {
     }
 }
 
+TEST(StandaloneVMTest, CodecWasm32BoundsLineSplitTrailingWsAndCompressGuard) {
+    // 1. decode_sp_tokens rejects 64-bit lengths > UINT32_MAX without 32-bit wraparound.
+    {
+        const std::int64_t wrap_len = (1LL << 32) + 1LL;
+        bool caught_str = false;
+        try {
+            (void)sp::decode_sp_tokens({55, 2, 15, wrap_len, 65, 48});
+        } catch (const sp::CodecError& err) {
+            caught_str = err.codec_kind == sp::CodecErrorKind::Parse
+                && err.err_msg.find("incomplete PUSH_STR") != std::string::npos;
+        }
+        EXPECT_TRUE(caught_str);
+
+        const std::int64_t wrap_nt = (1LL << 32) + 2LL;
+        bool caught_nt = false;
+        try {
+            (void)sp::decode_sp_tokens({55, 2, 48, 49, wrap_nt, '{', '}'});
+        } catch (const sp::CodecError& err) {
+            caught_nt = err.codec_kind == sp::CodecErrorKind::Parse
+                && err.err_msg.find("invalid embedded name table length") != std::string::npos;
+        }
+        EXPECT_TRUE(caught_nt);
+    }
+
+    // 2. extract_annotated_line preserves valid annotations with trailing whitespace
+    //    and rejects empty spaces= or trailing garbage.
+    {
+        const std::string asm_ws =
+            "PUSH_INT 42 ; line=17 spaces=1,84   \t \n"
+            "PUSH_INT 1 ; line=99 spaces=   \n"
+            "PUSH_INT 2 ; line=88 spaces=1,4 extra\n"
+            "HALT ; line=23 spaces=48  \n";
+        sp::IrProgram prog = sp::assemble_spasm(asm_ws);
+        ASSERT_EQ(prog.instrs.size(), 4u);
+        EXPECT_EQ(prog.instrs[0].line, 17);
+        EXPECT_EQ(prog.instrs[1].line, 2);   // empty spaces= falls back
+        EXPECT_EQ(prog.instrs[2].line, 3);   // trailing non-ws falls back
+        EXPECT_EQ(prog.instrs[3].line, 23);
+    }
+
+    // 3. assemble_spasm and strip_spasm_annotations agree on CR and Unicode line breaks.
+    {
+        const std::string cr_src = "PUSH_INT 1 ; line=5 spaces=1,2\rPUSH_INT 2\rOP 1\rHALT\r";
+        const std::string stripped = sp::strip_spasm_annotations(cr_src);
+        EXPECT_EQ(stripped, "PUSH_INT 1\nPUSH_INT 2\nOP 1\nHALT");
+        sp::IrProgram p_raw = sp::assemble_spasm(cr_src);
+        sp::IrProgram p_stripped = sp::assemble_spasm(stripped);
+        ASSERT_EQ(p_raw.instrs.size(), p_stripped.instrs.size());
+        EXPECT_EQ(p_raw.instrs.size(), 4u);
+        EXPECT_EQ(p_raw.instrs[0].line, 5);
+    }
+
+    // 4. compress_large_ints guards against malformed empty PUSH_INT / JMP operand vectors.
+    {
+        sp::IrProgram malformed;
+        sp::IrInstr bad_push;
+        bad_push.op = sp::IrOp::PUSH_INT;
+        // Intentionally empty args vector.
+        malformed.instrs.push_back(bad_push);
+        sp::IrInstr big_push;
+        big_push.op = sp::IrOp::PUSH_INT;
+        big_push.args = {100000};
+        malformed.instrs.push_back(big_push);
+        sp::IrInstr bad_jmp;
+        bad_jmp.op = sp::IrOp::JMP;
+        // Intentionally empty args vector.
+        malformed.instrs.push_back(bad_jmp);
+        sp::IrInstr halt;
+        halt.op = sp::IrOp::HALT;
+        malformed.instrs.push_back(halt);
+
+        sp::IrProgram compressed = sp::compress_large_ints(malformed);
+        EXPECT_GT(compressed.instrs.size(), malformed.instrs.size());
+        EXPECT_EQ(compressed.instrs[0].op, sp::IrOp::PUSH_INT);
+        EXPECT_TRUE(compressed.instrs[0].args.empty());
+    }
+}
+
 }  // namespace

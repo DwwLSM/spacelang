@@ -19,9 +19,13 @@ from .ir import (
 from .names import NameTable
 
 try:
-    from ._spacelang_cpp import encode_sp as _native_encode_sp
+    from ._spacelang_cpp import (
+        NativeFallbackError as _NativeFallbackError,
+        encode_sp as _native_encode_sp,
+    )
 except ImportError:
     _native_encode_sp = None
+    _NativeFallbackError = ()
 
 
 def _native_disabled() -> bool:
@@ -167,9 +171,8 @@ def encode(program: Program, *, include_names: bool = False) -> str:
     if _native_encode_sp is not None and not _native_disabled():
         try:
             return _native_encode_sp(program, include_names=include_names)
-        except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
-            if isinstance(exc, MemoryError):
-                raise
+        except _NativeFallbackError:
+            pass
     return _encode_python(program, include_names=include_names)
 
 

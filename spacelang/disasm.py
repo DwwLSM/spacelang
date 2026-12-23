@@ -6,9 +6,13 @@ from .encoder import encode_v1_instruction
 from .ir import ArgKind, OP, OPCODE_BY_ID, Program
 
 try:
-    from ._spacelang_cpp import disassemble_spasm as _native_disassemble_spasm
+    from ._spacelang_cpp import (
+        NativeFallbackError as _NativeFallbackError,
+        disassemble_spasm as _native_disassemble_spasm,
+    )
 except ImportError:
     _native_disassemble_spasm = None
+    _NativeFallbackError = ()
 
 
 def _native_disabled() -> bool:
@@ -114,9 +118,8 @@ def disassemble(program: Program, *, annotate: bool = False) -> str:
     if _native_disassemble_spasm is not None and not _native_disabled():
         try:
             return _native_disassemble_spasm(program, annotate=annotate)
-        except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
-            if isinstance(exc, MemoryError):
-                raise
+        except _NativeFallbackError:
+            pass
     return _disassemble_python(program, annotate=annotate)
 
 

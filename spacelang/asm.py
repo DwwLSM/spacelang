@@ -23,9 +23,13 @@ from .ir import (
 )
 
 try:
-    from ._spacelang_cpp import assemble_spasm as _native_assemble_spasm
+    from ._spacelang_cpp import (
+        NativeFallbackError as _NativeFallbackError,
+        assemble_spasm as _native_assemble_spasm,
+    )
 except ImportError:
     _native_assemble_spasm = None
+    _NativeFallbackError = ()
 
 
 def _native_disabled() -> bool:
@@ -177,7 +181,7 @@ def _assemble_python(src: str) -> Program:
     enddef_markers: list[tuple[int, int]] = []
     saw_v0 = False
     saw_v1 = False
-    lines = [line[:-1] if line.endswith("\r") else line for line in src.split("\n")]
+    lines = src.splitlines()
 
     for line_no, raw in enumerate(lines, start=1):
         tokens = _split_tokens(raw.strip(), line_no)
@@ -354,9 +358,8 @@ def assemble(src: str) -> Program:
     if _native_assemble_spasm is not None and not _native_disabled():
         try:
             return _native_assemble_spasm(src)
-        except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
-            if isinstance(exc, MemoryError):
-                raise
+        except (_NativeFallbackError, UnicodeEncodeError):
+            pass
     return _assemble_python(src)
 
 

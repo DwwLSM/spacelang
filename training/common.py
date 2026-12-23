@@ -866,9 +866,8 @@ def strip_spasm_annotations(spasm_src: str) -> str:
         if native_fn is not None:
             try:
                 return native_fn(spasm_src)
-            except Exception as exc:  # noqa: BLE001 - transparent fallback to reference impl
-                if isinstance(exc, MemoryError):
-                    raise
+            except UnicodeEncodeError:
+                pass
     return _strip_spasm_annotations_python(spasm_src)
 
 
