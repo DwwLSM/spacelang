@@ -118,3 +118,31 @@ test("conversion defaults to clean .spasm while annotations are explicit and cac
     kernel.annotate = originalAnnotate;
   }
 });
+
+test("Wave 4 [FE2-05]: derive() re-checks revisions on annotate() error path and respects concurrent edits", async () => {
+  const originalConvert = kernel.convert;
+  const originalAnnotate = kernel.annotate;
+  try {
+    let rejectAnnotate;
+    kernel.convert = async () => ({ ok: true, texts: { spasm: "PUSH_INT 1\nHALT" } });
+    kernel.annotate = () => new Promise((_resolve, reject) => { rejectAnnotate = reject; });
+
+    const { engine, panes } = makeEngine("INITIAL", true);
+    const derivePromise = engine.start("py");
+    // Wait a microtask so kernel.convert finishes and kernel.annotate is in-flight.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // User edits the spasm pane while kernel.annotate() is still pending.
+    panes.spasm.value = "USER_NEWER_EDIT";
+    engine.revision.spasm += 1;
+
+    // Now kernel.annotate() rejects — error fallback MUST NOT overwrite USER_NEWER_EDIT!
+    rejectAnnotate(new Error("worker busy"));
+    await derivePromise;
+    assert.equal(panes.spasm.value, "USER_NEWER_EDIT");
+  } finally {
+    kernel.convert = originalConvert;
+    kernel.annotate = originalAnnotate;
+  }
+});

@@ -198,7 +198,9 @@ def test_wave3b_build_pages_safe_output_guard_workflows_and_dist_wasm(tmp_path):
         build_pages.STATIC,
         build_pages.STATIC / "js",
         build_pages.ROOT / "csrc",
+        build_pages.ROOT / "CSRC",
         build_pages.ROOT / "tests",
+        build_pages.ROOT / "Tests",
         build_pages.ROOT / ".git",
     ):
         with pytest.raises(ValueError, match="Refusing to overwrite"):
@@ -207,6 +209,21 @@ def test_wave3b_build_pages_safe_output_guard_workflows_and_dist_wasm(tmp_path):
     assert (build_pages.STATIC / "js" / "app.js").is_file()
     assert (build_pages.ROOT / "csrc" / "vm.cpp").is_file()
     assert build_pages._validate_safe_output_dir(build_pages.DEFAULT_OUTPUT) == build_pages.DEFAULT_OUTPUT.resolve()
+
+    # [FE2-06] Fail closed when git ls-files errors or times out inside the repo checkout.
+    import subprocess
+    from unittest import mock
+
+    with mock.patch.object(build_pages.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 5.0)):
+        with pytest.raises(ValueError, match="Refusing to overwrite tracked repository subdirectory"):
+            build_pages._validate_safe_output_dir(build_pages.DEFAULT_OUTPUT)
+    with mock.patch.object(
+        build_pages.subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(["git"], 128, "", "fatal: not a git repo"),
+    ):
+        with pytest.raises(ValueError, match="Refusing to overwrite tracked repository subdirectory"):
+            build_pages._validate_safe_output_dir(build_pages.DEFAULT_OUTPUT)
 
     # 2. _pages.default_runtime_config rejects untrusted Wllama CDN origins.
     with pytest.raises(ValueError, match="Untrusted Wllama"):

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 from email.parser import Parser as EmailHeaderParser
+import json
 from pathlib import Path
 import re
 import sys
@@ -148,6 +149,13 @@ def check_archive(
     return errors
 
 
+def _load_static_manifest(path: Path) -> set[str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not data or not all(isinstance(item, str) and item for item in data):
+        raise ValueError(f"Invalid static manifest {path}: expected a non-empty JSON list of file paths")
+    return set(data)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archives", nargs="+", type=Path)
@@ -155,6 +163,18 @@ def main(argv: list[str] | None = None) -> int:
         "--require-wasm",
         action="store_true",
         help="fail unless the built Wasm VM bundle (wasm/spacelang_vm.{mjs,wasm}) is included",
+    )
+    parser.add_argument(
+        "--static-manifest",
+        type=Path,
+        default=None,
+        help="JSON manifest listing required OPT_SP static files (avoids reading local static tree)",
+    )
+    parser.add_argument(
+        "--write-static-manifest",
+        type=Path,
+        default=None,
+        help="write the verified OPT_SP static file list as JSON to PATH for downstream publish jobs",
     )
     args = parser.parse_args(argv)
 
@@ -171,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             archives.append(path)
 
-    required = _static_files()
+    required = _load_static_manifest(args.static_manifest) if args.static_manifest else _static_files()
     if args.require_wasm:
         required |= REQUIRED_WASM_STATIC
     expected_classifiers = _expected_classifiers()
@@ -191,6 +211,12 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"{path}: verified {len(required)} OPT_SP static files, "
             f"MIT LICENSE, and {len(expected_classifiers)} classifiers."
+        )
+    if args.write_static_manifest is not None:
+        args.write_static_manifest.parent.mkdir(parents=True, exist_ok=True)
+        args.write_static_manifest.write_text(
+            json.dumps(sorted(required), indent=2) + "\n",
+            encoding="utf-8",
         )
     return 0
 

@@ -212,7 +212,7 @@ inline Value vm_get_attr(const Value& recv, const std::string& attr, std::size_t
                 || attr == "popcount" || attr == "clz" || attr == "ctz" || attr == "rotl64"
                 || attr == "rotr64" || attr == "gcd" || attr == "isqrt" || attr == "powmod"
                 || attr == "is_prime") {
-                return make_variadic_builtin(&std_callable_trampoline, attr);
+                return make_variadic_builtin_bounded(&std_callable_trampoline, attr, max_seq_len);
             }
             throw Error(ErrorKind::AttributeError, "module 'spacelang.std' has no attribute '" + attr + "'");
         }
@@ -663,20 +663,6 @@ inline Value vm_call_method(const Value& recv, const std::string& method, const 
             }
             return make_str(std::move(out));
         }
-    }
-    if (recv.tag == Tag::Module && as_module(recv).name == "spacelang.std") {
-        if ((method == "IntArray" || method == "FloatArray" || method == "ByteBuffer")
-            && !args.empty() && args[0].tag == Tag::Int
-            && args[0].num.i > 0
-            && static_cast<std::uint64_t>(args[0].num.i) > static_cast<std::uint64_t>(max_seq_len)) {
-            throw Error(ErrorKind::MemoryError, "resource_limit: typed array length exceeds limit");
-        }
-    }
-    if ((recv.tag == Tag::IntArray || recv.tag == Tag::FloatArray || recv.tag == Tag::ByteBuffer)
-        && method == "resize" && !args.empty() && args[0].tag == Tag::Int
-        && args[0].num.i > 0
-        && static_cast<std::uint64_t>(args[0].num.i) > static_cast<std::uint64_t>(max_seq_len)) {
-        throw Error(ErrorKind::MemoryError, "resource_limit: typed array resize exceeds limit");
     }
     return call_method(recv, method, args, max_seq_len);
 }

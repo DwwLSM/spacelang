@@ -274,3 +274,76 @@ def test_wave3_aot_toolchain_fingerprint_delimiter_and_ci_hygiene() -> None:
         assert "OIDC Trusted Publishing" in jobs_part
         assert "secrets." not in "\n".join(line for line in wf.splitlines() if line.strip().startswith("if:"))
 
+
+def test_wave4_oidc_least_privilege_static_manifest_and_gtest_sha_pin(tmp_path: Path) -> None:
+    """[INFRA2-01, INFRA2-03] Verify least-privilege OIDC publish jobs, offline static manifest, and GTest SHA pin."""
+    import json
+    import re
+    import zipfile
+
+    # 1. [INFRA2-03] CMakeLists.txt pins GoogleTest FetchContent to an immutable 40-char commit SHA.
+    cmake = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    m = re.search(r"GIT_TAG\s+([0-9a-f]{40})\b", cmake)
+    assert m is not None, "CMakeLists.txt must pin GoogleTest GIT_TAG to a 40-char commit SHA"
+    assert m.group(1) == "b514bdc898e2951020cbdca1304b75f5950d1f59"
+    assert "GIT_SHALLOW TRUE" not in cmake
+
+    # 2. [INFRA2-01] Neither publish-pypi.yml nor publish-testpypi.yml runs build_static.py, pip install,
+    #    cibuildwheel, or pytest inside the privileged id-token: write publish job.
+    for wf_name in ("publish-pypi.yml", "publish-testpypi.yml"):
+        wf = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        before_publish, sep, publish_job = wf.partition("\n  publish:\n")
+        assert sep, f"{wf_name} missing publish job"
+        assert "id-token: write" not in before_publish, f"{wf_name} leaked id-token: write outside publish job"
+        assert "id-token: write" in publish_job
+        assert "--static-manifest" in publish_job
+        assert "tools/build_static.py" not in publish_job
+        assert "pip install" not in publish_job
+        assert "cibuildwheel" not in publish_job
+        assert "pytest" not in publish_job
+
+    testpypi_wf = (REPO_ROOT / ".github" / "workflows" / "publish-testpypi.yml").read_text(encoding="utf-8")
+    assert "\n  build:\n" in testpypi_wf
+    assert "needs: [build]" in testpypi_wf
+
+    # 3. tools/check_distribution.py supports --static-manifest and --write-static-manifest offline.
+    tools_dir = str(REPO_ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import check_distribution
+    from spacelang._version import __version__ as pkg_ver
+
+    classifiers = check_distribution._expected_classifiers()
+    meta_lines = ["Metadata-Version: 2.1", "Name: spacelanguage", *(f"Classifier: {c}" for c in classifiers)]
+    whl = tmp_path / f"spacelanguage-{pkg_ver}-py3-none-any.whl"
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/METADATA", "\n".join(meta_lines) + "\n")
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/LICENSE", "MIT License\n")
+        zf.writestr("spacelang/opt_sp/static/js/app.js", "// ok\n")
+        zf.writestr("spacelang/opt_sp/static/wasm/spacelang_vm.mjs", "export default {};\n")
+        zf.writestr("spacelang/opt_sp/static/wasm/spacelang_vm.wasm", b"\x00asm\x01\x00\x00\x00")
+
+    manifest_ok = tmp_path / "manifest_ok.json"
+    manifest_ok.write_text(json.dumps(["js/app.js"]), encoding="utf-8")
+    manifest_out = tmp_path / "manifest_out.json"
+    rc_ok = check_distribution.main(
+        [
+            "--require-wasm",
+            "--static-manifest",
+            str(manifest_ok),
+            "--write-static-manifest",
+            str(manifest_out),
+            str(whl),
+        ]
+    )
+    assert rc_ok == 0
+    written = json.loads(manifest_out.read_text(encoding="utf-8"))
+    assert "js/app.js" in written and "wasm/spacelang_vm.wasm" in written
+
+    manifest_missing = tmp_path / "manifest_missing.json"
+    manifest_missing.write_text(json.dumps(["js/app.js", "pyodide/pyodide.js"]), encoding="utf-8")
+    rc_fail = check_distribution.main(
+        ["--require-wasm", "--static-manifest", str(manifest_missing), str(whl)]
+    )
+    assert rc_fail == 1
+

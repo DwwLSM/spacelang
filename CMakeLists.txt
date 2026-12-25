@@ -70,8 +70,7 @@ if(SPACELANG_BUILD_CPP_TESTS)
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG v1.15.2
-        GIT_SHALLOW TRUE
+        GIT_TAG b514bdc898e2951020cbdca1304b75f5950d1f59 # v1.15.2
     )
     FetchContent_MakeAvailable(googletest)
 

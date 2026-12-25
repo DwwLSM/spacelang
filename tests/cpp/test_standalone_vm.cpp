@@ -915,4 +915,174 @@ TEST(StandaloneVMTest, CodecWasm32BoundsLineSplitTrailingWsAndCompressGuard) {
     }
 }
 
+TEST(StandaloneVMTest, Wave4StdBufferMaxSeqLenSymbolParityAndNameIdOverflow) {
+    auto run_with_limit = [](const std::string& asm_src, std::size_t max_seq) -> sp::VmRunResult {
+        sp::RuntimeGuard guard;
+        sp::VmConfig cfg;
+        cfg.max_steps = 10000;
+        cfg.max_seq_len = max_seq;
+        sp::BigIntLimitsGuard bi_guard(cfg.max_int_bits, cfg.max_str_digits);
+        std::string out_buf;
+        sp::StdoutCaptureGuard io_guard(&out_buf, cfg.max_output_chars);
+        sp::IrProgram prog = sp::assemble_spasm(asm_src);
+        sp::StandaloneVM vm(prog, cfg);
+        sp::VmRunResult res;
+        try {
+            res.return_value = vm.run_fast(&out_buf);
+            res.steps = vm.steps;
+            res.ok = true;
+            res.output = std::move(out_buf);
+        } catch (const sp::Error& err) {
+            res.ok = false;
+            res.error = err.what();
+        }
+        return res;
+    };
+
+    // 1. [CPP2-01] Indirect GET_ATTR + CALL_OBJ on std.IntArray/FloatArray/ByteBuffer
+    //    enforces max_seq_len for both sized and iterable construction.
+    for (const char* ctor : {"IntArray", "FloatArray", "ByteBuffer"}) {
+        const std::string indirect_sized =
+            "IMPORT 5\n"
+            "GET_ATTR " + std::string(ctor) + "\n"
+            "PUSH_INT 20\n"
+            "CALL_OBJ 1\n"
+            "HALT\n";
+        const auto r1 = run_with_limit(indirect_sized, 8);
+        EXPECT_FALSE(r1.ok);
+        EXPECT_NE(r1.error.find("resource_limit"), std::string::npos);
+
+        const std::string indirect_iter =
+            "IMPORT 5\n"
+            "GET_ATTR " + std::string(ctor) + "\n"
+            "PUSH_INT 20\n"
+            "CALL_BUILTIN 8 1\n"
+            "CALL_OBJ 1\n"
+            "HALT\n";
+        const auto r2 = run_with_limit(indirect_iter, 8);
+        EXPECT_FALSE(r2.ok);
+        EXPECT_NE(r2.error.find("resource_limit"), std::string::npos);
+
+        // Direct construction with iterable exceeding max_seq_len also fails cleanly.
+        const std::string direct_iter =
+            "IMPORT 5\n"
+            "PUSH_INT 20\n"
+            "CALL_BUILTIN 8 1\n"
+            "CALL_METHOD " + std::string(ctor) + " 1\n"
+            "HALT\n";
+        const auto r3 = run_with_limit(direct_iter, 8);
+        EXPECT_FALSE(r3.ok);
+        EXPECT_NE(r3.error.find("resource_limit"), std::string::npos);
+    }
+
+    // 2. [CPP2-01] append, extend, and resize enforce max_seq_len on all three std buffers.
+    for (const char* ctor : {"IntArray", "FloatArray", "ByteBuffer"}) {
+        const std::string append_src =
+            "IMPORT 5\n"
+            "PUSH_INT 8\n"
+            "CALL_METHOD " + std::string(ctor) + " 1\n"
+            "PUSH_INT 1\n"
+            "CALL_METHOD append 1\n"
+            "HALT\n";
+        const auto ra = run_with_limit(append_src, 8);
+        EXPECT_FALSE(ra.ok);
+        EXPECT_NE(ra.error.find("resource_limit"), std::string::npos);
+
+        const std::string extend_src =
+            "IMPORT 5\n"
+            "PUSH_INT 5\n"
+            "CALL_METHOD " + std::string(ctor) + " 1\n"
+            "PUSH_INT 5\n"
+            "CALL_BUILTIN 8 1\n"
+            "CALL_METHOD extend 1\n"
+            "HALT\n";
+        const auto re = run_with_limit(extend_src, 8);
+        EXPECT_FALSE(re.ok);
+        EXPECT_NE(re.error.find("resource_limit"), std::string::npos);
+
+        // Indirect bound resize method (`rs = arr.resize; rs(20)`) also enforces max_seq_len.
+        const std::string resize_src =
+            "IMPORT 5\n"
+            "PUSH_INT 2\n"
+            "CALL_METHOD " + std::string(ctor) + " 1\n"
+            "GET_ATTR resize\n"
+            "PUSH_INT 20\n"
+            "CALL_OBJ 1\n"
+            "HALT\n";
+        const auto rr = run_with_limit(resize_src, 8);
+        EXPECT_FALSE(rr.ok);
+        EXPECT_NE(rr.error.find("resource_limit"), std::string::npos);
+
+        // In-bounds operations still succeed cleanly.
+        const std::string ok_src =
+            "IMPORT 5\n"
+            "GET_ATTR " + std::string(ctor) + "\n"
+            "PUSH_INT 4\n"
+            "CALL_OBJ 1\n"
+            "STORE_GLOBAL a\n"
+            "LOAD_GLOBAL a\n"
+            "PUSH_INT 1\n"
+            "CALL_METHOD append 1\n"
+            "STACK 3\n"
+            "LOAD_GLOBAL a\n"
+            "PUSH_INT 3\n"
+            "CALL_BUILTIN 8 1\n"
+            "CALL_METHOD extend 1\n"
+            "STACK 3\n"
+            "LOAD_GLOBAL a\n"
+            "CALL_BUILTIN 2 1\n"
+            "CALL_BUILTIN 0 1\n"
+            "HALT\n";
+        const auto rok = run_with_limit(ok_src, 8);
+        EXPECT_TRUE(rok.ok);
+        EXPECT_EQ(rok.output, "8\n");
+    }
+
+    // 3. [CPP2-02] validate_spasm_symbol rejects single quote (') and permits backslash (\),
+    //    matching spacelang/disasm.py.
+    {
+        bool rejected_quote = false;
+        try {
+            sp::validate_spasm_symbol("bad'name", ".name");
+        } catch (const sp::CodecError& err) {
+            rejected_quote = err.codec_kind == sp::CodecErrorKind::Value;
+        }
+        EXPECT_TRUE(rejected_quote);
+        bool allowed_backslash = true;
+        try {
+            sp::validate_spasm_symbol("ok\\name", ".name");
+        } catch (...) {
+            allowed_backslash = false;
+        }
+        EXPECT_TRUE(allowed_backslash);
+    }
+
+    // 4. [CPP2-03] assemble_spasm avoids signed int64 overflow when auto-assigning .name IDs
+    //    after INT64_MAX or parsing explicit IDs > INT64_MAX.
+    {
+        const std::string max_auto =
+            ".name a=9223372036854775807\n"
+            "LOAD_GLOBAL b\n"
+            "HALT\n";
+        bool caught_auto = false;
+        try {
+            (void)sp::assemble_spasm(max_auto);
+        } catch (const sp::NameIdOverflowError& err) {
+            caught_auto = err.codec_kind == sp::CodecErrorKind::Parse;
+        }
+        EXPECT_TRUE(caught_auto);
+
+        const std::string over_max =
+            ".name a=9223372036854775808\n"
+            "HALT\n";
+        bool caught_explicit = false;
+        try {
+            (void)sp::assemble_spasm(over_max);
+        } catch (const sp::NameIdOverflowError& err) {
+            caught_explicit = err.codec_kind == sp::CodecErrorKind::Parse;
+        }
+        EXPECT_TRUE(caught_explicit);
+    }
+}
+
 }  // namespace
