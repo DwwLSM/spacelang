@@ -552,7 +552,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=0, help="Stratified subset size for fast smoke runs (0 = all)")
     parser.add_argument("--stage", choices=("baseline", "bf16", "gguf_q4_k_m"), default="bf16")
     parser.add_argument("--baseline", type=Path, default=None, help="Path to blessed_baseline.json for gating")
-    parser.add_argument("--capture-baseline", action="store_true", help="Record run as baseline (always exits 0)")
+    parser.add_argument("--capture-baseline", action="store_true", help="Record run as baseline (exits 0 if healthy, 2 if rejected)")
     parser.add_argument("--min-gain", type=float, default=0.02)
     parser.add_argument("--max-slice-regression", type=float, default=0.02)
     parser.add_argument("--max-canary-drop", type=float, default=0.03)
@@ -560,6 +560,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None, help="Output eval_report.json path")
     parser.add_argument("--update-baseline", action="store_true", help="Overwrite --baseline if BLESSED")
     args = parser.parse_args(argv)
+
+    if args.limit > 0 and (args.capture_baseline or args.update_baseline):
+        print(
+            json.dumps(
+                {
+                    "status": "blocked_partial_eval_baseline",
+                    "limit": int(args.limit),
+                    "reason": (
+                        "Refusing to combine --limit > 0 with --capture-baseline or --update-baseline; "
+                        "baselines must be recorded on the full golden benchmark."
+                    ),
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
 
     all_cases = load_jsonl(args.golden)
     cases = _select_stratified(all_cases, args.limit)

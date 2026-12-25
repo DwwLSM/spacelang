@@ -386,14 +386,17 @@ sp::IrProgram ir_from_py_program(
                     }
                     PyObject* dec_obj = PyObject_Str(arg_obj.ptr());
                     if (dec_obj == nullptr) {
-                        if (strict_encode && PyErr_ExceptionMatches(PyExc_ValueError)) {
-                            PyErr_Clear();
-                            throw sp::CodecError(
-                                sp::CodecErrorKind::Encoding,
-                                line_i,
-                                ip,
-                                "PUSH_INT value is outside int64 range"
-                            );
+                        if (PyErr_ExceptionMatches(PyExc_ValueError)) {
+                            if (strict_encode) {
+                                PyErr_Clear();
+                                throw sp::CodecError(
+                                    sp::CodecErrorKind::Encoding,
+                                    line_i,
+                                    ip,
+                                    "PUSH_INT value is outside int64 range"
+                                );
+                            }
+                            throw_fallback("PUSH_INT exceeds Python int_max_str_digits");
                         }
                         throw py::error_already_set();
                     }

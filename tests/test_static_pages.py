@@ -225,6 +225,25 @@ def test_wave3b_build_pages_safe_output_guard_workflows_and_dist_wasm(tmp_path):
         with pytest.raises(ValueError, match="Refusing to overwrite tracked repository subdirectory"):
             build_pages._validate_safe_output_dir(build_pages.DEFAULT_OUTPUT)
 
+    # [W4-WEB-03] Unsafe --output fails fast BEFORE sync_static writes any files into static/.
+    with (
+        mock.patch.object(build_pages.build_static, "_copy_pyodide_distribution") as m_pyodide,
+        mock.patch.object(build_pages.build_static, "_copy_spacelang_modules") as m_mods,
+        mock.patch.object(build_pages.build_static, "_copy_documentation") as m_docs,
+        mock.patch.object(build_pages.build_static, "_write_ai_prompts_json") as m_prompts,
+    ):
+        with pytest.raises(ValueError, match="Refusing to overwrite"):
+            build_pages.build_pages(
+                build_pages.ROOT / "csrc",
+                require_wasm=False,
+                sync_static=True,
+                skip_pyodide_download=False,
+            )
+        m_pyodide.assert_not_called()
+        m_mods.assert_not_called()
+        m_docs.assert_not_called()
+        m_prompts.assert_not_called()
+
     # 2. _pages.default_runtime_config rejects untrusted Wllama CDN origins.
     with pytest.raises(ValueError, match="Untrusted Wllama"):
         _pages.default_runtime_config(

@@ -364,6 +364,67 @@ def _build_canary_env(
     return env
 
 
+_BROAD_BWRAP_MOUNT_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/bin",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/media",
+        "/mnt",
+        "/opt",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/srv",
+        "/sys",
+        "/tmp",
+        "/usr",
+        "/Users",
+        "/var",
+    }
+)
+
+
+def _is_broad_bwrap_mount_root(path: Path) -> bool:
+    """Return True if mounting `path` read-only would expose `/`, `$HOME`, or another broad host root."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return True
+    if resolved == resolved.parent:
+        return True
+    if str(resolved) in _BROAD_BWRAP_MOUNT_ROOTS or resolved.as_posix() in _BROAD_BWRAP_MOUNT_ROOTS:
+        return True
+    home_candidates: list[Path] = []
+    env_home = os.environ.get("HOME", "").strip()
+    if env_home:
+        try:
+            home_candidates.append(Path(env_home).resolve())
+        except OSError:
+            pass
+    try:
+        home_candidates.append(Path.home().resolve())
+    except RuntimeError:
+        pass
+    for home in home_candidates:
+        if resolved == home or resolved in home.parents:
+            return True
+    return False
+
+
+def _is_covered_by_mounted_dirs(path: Path, mounted_dirs: Sequence[Path]) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return any(resolved == d or d in resolved.parents for d in mounted_dirs)
+
+
 def _build_linux_bwrap_cmd(
     bwrap_bin: str,
     py_exe: str,
@@ -371,7 +432,7 @@ def _build_linux_bwrap_cmd(
     *,
     python_args: Sequence[str] = ("-I", "-S", "-"),
 ) -> list[str]:
-    """Build a Linux `bwrap --unshare-all` command with read-only runtime mounts and zero network."""
+    """Build a Linux `bwrap --unshare-all` command with minimal read-only runtime mounts and zero network."""
     cmd: list[str] = [
         bwrap_bin,
         "--unshare-all",
@@ -384,7 +445,7 @@ def _build_linux_bwrap_cmd(
         "--tmpfs",
         "/tmp",
     ]
-    ro_candidates: list[Path] = [
+    system_ro_candidates: list[Path] = [
         Path("/usr"),
         Path("/lib"),
         Path("/lib64"),
@@ -395,17 +456,44 @@ def _build_linux_bwrap_cmd(
         Path("/etc/ld.so.conf"),
         Path("/etc/ld.so.conf.d"),
     ]
-    py_resolved = Path(py_exe).resolve()
-    for extra in (py_resolved.parent.parent, Path(sys.base_prefix).resolve()):
-        if extra.is_dir() and str(extra) not in ("/", "/usr", "/tmp"):
-            ro_candidates.append(extra)
     seen_ro: set[str] = set()
-    for p in ro_candidates:
+    mounted_dirs: list[Path] = []
+    for p in system_ro_candidates:
         ps = str(p)
         if ps in seen_ro or not p.exists():
             continue
         seen_ro.add(ps)
         cmd.extend(["--ro-bind", ps, ps])
+        if p.is_dir():
+            try:
+                mounted_dirs.append(p.resolve())
+            except OSError:
+                pass
+
+    py_resolved = Path(py_exe).resolve()
+    extra_ro_candidates: list[Path] = [py_resolved]
+    for prefix in (py_resolved.parent.parent, Path(sys.base_prefix).resolve()):
+        if not prefix.is_dir() or _is_broad_bwrap_mount_root(prefix):
+            continue
+        for sub in ("lib", "lib64", "DLLs"):
+            sub_path = prefix / sub
+            if sub_path.is_dir():
+                extra_ro_candidates.append(sub_path)
+
+    for p in extra_ro_candidates:
+        ps = str(p)
+        if ps in seen_ro or not p.exists():
+            continue
+        if _is_covered_by_mounted_dirs(p, mounted_dirs):
+            continue
+        seen_ro.add(ps)
+        cmd.extend(["--ro-bind", ps, ps])
+        if p.is_dir():
+            try:
+                mounted_dirs.append(p.resolve())
+            except OSError:
+                pass
+
     cmd.extend(["--bind", str(tmp_dir), "/work", "--chdir", "/work", "--", str(py_resolved), *python_args])
     return cmd
 

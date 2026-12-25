@@ -900,23 +900,24 @@ export function createAIProvider({
 
   async function stopOrCancelServerAI() {
     if (staticMode) return { ok: false, error: "local_ai_unavailable" };
-    const opGen = ++browserLoadGen;
-    activeBrowserGen = 0;
-    activeEngineGen = null;
-    abortServerPoll();
     const token = getControlTokenFn();
     if (!token) return { ok: false, error: "unauthorized" };
+    const startGen = browserLoadGen;
+    abortServerPoll();
     const localState = state.readiness.server.localAi?.state;
     const res = isProvisioningState(localState)
       ? await serverControl.cancelProvision(token)
       : await serverControl.stop(token);
-    if (opGen !== browserLoadGen) {
+    if (startGen !== browserLoadGen) {
       return res;
     }
-    state.status = "idle";
-    state.progress = null;
-    state.error = null;
-    if (state.activeMode === "server") state.activeMode = "none";
+    if (state.activeMode === "server") {
+      state.status = "idle";
+      state.progress = null;
+      state.error = null;
+      state.activeMode = "none";
+      emit();
+    }
     await probeReadiness();
     return res;
   }

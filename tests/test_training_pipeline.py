@@ -3926,6 +3926,7 @@ def test_wave4_canary_nonce_isolation_promotion_gate_baseline_health_and_sft_cle
     import os
     import signal
     import threading
+    import time
 
     # 1. [SEC2-02] Candidate calling os._exit(0) or sys.exit(0) MUST NOT pass canary verification.
     os_exit_res = verifier.verify_cpython_canary(
@@ -4016,9 +4017,16 @@ def test_wave4_canary_nonce_isolation_promotion_gate_baseline_health_and_sft_cle
     assert ok_degen is False and any("degenerate baseline" in r for r in reasons_degen)
 
     # CLI --capture-baseline with think_leak mock must return 2 and NOT write baseline file!
+    # Use a small 5-case golden file (1 per slice, --limit 0) so we test baseline health validation directly.
+    mini_golden = tmp_path / "mini_golden.jsonl"
+    full_golden = common.load_jsonl(common.GOLDEN_EVAL_PATH)
+    mini_cases = eval_gate._select_stratified(full_golden, 5)  # noqa: SLF001
+    common.write_jsonl_atomic(mini_golden, mini_cases)
     bad_base_path = tmp_path / "unhealthy_baseline.json"
     rc_bad_base = eval_gate.main(
         [
+            "--golden",
+            str(mini_golden),
             "--backend",
             "mock",
             "--mock-mode",
@@ -4026,8 +4034,6 @@ def test_wave4_canary_nonce_isolation_promotion_gate_baseline_health_and_sft_cle
             "--capture-baseline",
             "--baseline",
             str(bad_base_path),
-            "--limit",
-            "5",
             "--workers",
             "1",
         ]
@@ -4056,22 +4062,31 @@ def test_wave4_canary_nonce_isolation_promotion_gate_baseline_health_and_sft_cle
     sync_dir.mkdir()
     dead_pid = 999_999_123
     cur_pid = os.getpid()
+    old_ts = time.time() - 600.0
+
+    def _backdate_tree(root: Path, ts: float) -> None:
+        for p in sorted(root.rglob("*"), reverse=True):
+            os.utime(p, (ts, ts))
+        os.utime(root, (ts, ts))
 
     # Orphaned .tmp dir from dead PID -> removed.
     stale_tmp = sync_dir / f".checkpoint-100.tmp.{dead_pid}.42"
     stale_tmp.mkdir()
     (stale_tmp / "partial.bin").write_bytes(b"123")
+    _backdate_tree(stale_tmp, old_ts)
 
     # Active-PID .tmp dir -> MUST be preserved.
     active_tmp = sync_dir / f".checkpoint-200.tmp.{cur_pid}.99"
     active_tmp.mkdir()
     (active_tmp / "live.bin").write_bytes(b"456")
+    _backdate_tree(active_tmp, old_ts)
 
     # Orphaned valid .bak checkpoint with missing dst -> RESTORED to checkpoint-300!
     orphan_bak = sync_dir / f".checkpoint-300.bak.{dead_pid}.77"
     orphan_bak.mkdir()
     (orphan_bak / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
     (orphan_bak / "trainer_state.json").write_text('{"global_step": 300}', encoding="utf-8")
+    _backdate_tree(orphan_bak, old_ts)
 
     # Redundant .bak when dst already exists -> removed.
     live_dst = sync_dir / "checkpoint-400"
@@ -4080,6 +4095,7 @@ def test_wave4_canary_nonce_isolation_promotion_gate_baseline_health_and_sft_cle
     redundant_bak = sync_dir / f".checkpoint-400.bak.{dead_pid}.88"
     redundant_bak.mkdir()
     (redundant_bak / "old.txt").write_text("old", encoding="utf-8")
+    _backdate_tree(redundant_bak, old_ts)
 
     # Normal dotfile -> untouched.
     other_dot = sync_dir / ".keep"
@@ -4092,5 +4108,160 @@ def test_wave4_canary_nonce_isolation_promotion_gate_baseline_health_and_sft_cle
     assert not orphan_bak.exists() and (sync_dir / "checkpoint-300" / "adapter_config.json").is_file()
     assert not redundant_bak.exists() and live_dst.is_dir()
     assert other_dot.is_file()
+
+
+def test_wave4_1_bwrap_mount_scoping_eval_gate_limit_and_sft_cleanup_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """[W4-ML-03, W4-ML-02, W4-ML-04] bwrap HOME isolation, eval_gate --limit baseline block, and SFT live-PID/grace guard."""
+    import os
+    import subprocess
+    import time
+
+    # 1. [W4-ML-03] Simulated ~/bin/python must NOT bind $HOME or ~/bin into bwrap.
+    fake_home = tmp_path / "alice_home"
+    fake_bin = fake_home / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_ssh = fake_home / ".ssh"
+    fake_ssh.mkdir()
+    (fake_ssh / "id_rsa").write_text("secret", encoding="utf-8")
+    fake_py = fake_bin / "python"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    bwrap_home_cmd = verifier._build_linux_bwrap_cmd("/usr/bin/bwrap", str(fake_py), work_dir)  # noqa: SLF001
+    ro_binds = [
+        bwrap_home_cmd[i + 1]
+        for i in range(len(bwrap_home_cmd) - 1)
+        if bwrap_home_cmd[i] == "--ro-bind"
+    ]
+    assert str(fake_home.resolve()) not in ro_binds
+    assert str(fake_bin.resolve()) not in ro_binds
+    assert str(fake_ssh.resolve()) not in ro_binds
+    assert str(fake_py.resolve()) in ro_binds
+
+    # Dedicated prefix under $HOME (e.g. ~/.pyenv/versions/3.12/bin/python) binds minimal lib/ + python only.
+    pyenv_prefix = fake_home / ".pyenv" / "versions" / "3.12"
+    (pyenv_prefix / "bin").mkdir(parents=True)
+    (pyenv_prefix / "lib").mkdir(parents=True)
+    (pyenv_prefix / "share").mkdir(parents=True)
+    pyenv_py = pyenv_prefix / "bin" / "python"
+    pyenv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    bwrap_pyenv_cmd = verifier._build_linux_bwrap_cmd("/usr/bin/bwrap", str(pyenv_py), work_dir)  # noqa: SLF001
+    ro_pyenv = [
+        bwrap_pyenv_cmd[i + 1]
+        for i in range(len(bwrap_pyenv_cmd) - 1)
+        if bwrap_pyenv_cmd[i] == "--ro-bind"
+    ]
+    assert str(fake_home.resolve()) not in ro_pyenv
+    assert str(pyenv_prefix.resolve()) not in ro_pyenv
+    assert str((pyenv_prefix / "share").resolve()) not in ro_pyenv
+    assert str((pyenv_prefix / "lib").resolve()) in ro_pyenv
+    assert str(pyenv_py.resolve()) in ro_pyenv
+
+    # 2. [W4-ML-02] eval_gate rejects --limit > 0 with --capture-baseline or --update-baseline.
+    cap_base = tmp_path / "partial_capture_baseline.json"
+    rc_cap = eval_gate.main(
+        [
+            "--backend",
+            "mock",
+            "--mock-mode",
+            "perfect",
+            "--capture-baseline",
+            "--baseline",
+            str(cap_base),
+            "--limit",
+            "5",
+            "--workers",
+            "1",
+        ]
+    )
+    assert rc_cap == 2
+    assert "blocked_partial_eval_baseline" in capsys.readouterr().err
+    assert not cap_base.exists()
+
+    upd_base = tmp_path / "existing_baseline.json"
+    upd_base.write_text('{"sentinel": "keep"}', encoding="utf-8")
+    rc_upd = eval_gate.main(
+        [
+            "--backend",
+            "mock",
+            "--mock-mode",
+            "perfect",
+            "--update-baseline",
+            "--baseline",
+            str(upd_base),
+            "--limit",
+            "5",
+            "--workers",
+            "1",
+        ]
+    )
+    assert rc_upd == 2
+    assert "blocked_partial_eval_baseline" in capsys.readouterr().err
+    assert json.loads(upd_base.read_text(encoding="utf-8")) == {"sentinel": "keep"}
+
+    # 3. [W4-ML-04] cleanup_stale_sync_artifacts preserves fresh artifacts and live-PID artifacts.
+    guard_dir = tmp_path / "sync_guard"
+    guard_dir.mkdir()
+    dead_pid = 999_999_123
+    now_ts = time.time()
+    old_ts = now_ts - 600.0
+
+    # Fresh dead-PID artifact (within default 300 s grace window) -> preserved.
+    fresh_dead = guard_dir / f".checkpoint-10.tmp.{dead_pid}.1"
+    fresh_dead.mkdir()
+    (fresh_dead / "weights.bin").write_bytes(b"writing")
+
+    # Old directory containing a freshly written child file -> preserved.
+    active_copy = guard_dir / f".checkpoint-15.tmp.{dead_pid}.2"
+    active_copy.mkdir()
+    (active_copy / "adapter.safetensors").write_bytes(b"streaming")
+    os.utime(active_copy, (old_ts, old_ts))
+
+    # Old dead-PID artifact (past grace window) -> removed.
+    old_dead = guard_dir / f".checkpoint-20.tmp.{dead_pid}.3"
+    old_dead.mkdir()
+    (old_dead / "stale.bin").write_bytes(b"old")
+    os.utime(old_dead / "stale.bin", (old_ts, old_ts))
+    os.utime(old_dead, (old_ts, old_ts))
+
+    # Old artifact tagged with a genuinely LIVE child process PID -> preserved!
+    live_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        old_live = guard_dir / f".checkpoint-30.tmp.{live_proc.pid}.4"
+        old_live.mkdir()
+        (old_live / "live_other.bin").write_bytes(b"in_use")
+        os.utime(old_live / "live_other.bin", (old_ts, old_ts))
+        os.utime(old_live, (old_ts, old_ts))
+
+        assert train_sft._pid_is_alive(live_proc.pid) is True  # noqa: SLF001
+        assert train_sft._pid_is_alive(dead_pid) is False  # noqa: SLF001
+
+        stats = train_sft.cleanup_stale_sync_artifacts(guard_dir, now=now_ts)
+        assert stats == {"removed": 1, "restored": 0}
+        assert fresh_dead.is_dir()
+        assert active_copy.is_dir()
+        assert old_live.is_dir()
+        assert not old_dead.exists()
+    finally:
+        live_proc.terminate()
+        try:
+            live_proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            live_proc.kill()
+            live_proc.wait(timeout=5.0)
 
 

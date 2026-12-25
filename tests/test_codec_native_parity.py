@@ -613,3 +613,27 @@ def test_wave4_symbol_validation_int64_name_fallback_and_huge_push_int_encoding(
         encoder.encode(huge_prog)
     with pytest.raises(EncodingError, match="outside int64 range"):
         native.encode_sp(huge_prog)
+
+    # 4. [W4-CPP-01] Non-strict disassembly on >4300-digit PUSH_INT falls back cleanly via NativeFallbackError
+    #    (never leaking raw CPython ValueError from the C++ fast path) and preserves exact Python parity.
+    import sys
+
+    orig_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(4300)
+        with pytest.raises(native.NativeFallbackError, match="int_max_str_digits"):
+            native.disassemble_spasm(huge_prog)
+        with pytest.raises(native.NativeFallbackError, match="int_max_str_digits"):
+            native.disassemble_spasm(huge_prog, annotate=True)
+        assert _outcome(disasm.disassemble, huge_prog) == _outcome(disasm._disassemble_python, huge_prog)
+        assert _outcome(disasm.disassemble, huge_prog, annotate=True) == _outcome(
+            disasm._disassemble_python, huge_prog, annotate=True
+        )
+
+        # When Python allows formatting 5001 digits, both native and public disasm produce identical output.
+        sys.set_int_max_str_digits(10000)
+        expected_huge = disasm._disassemble_python(huge_prog)
+        assert disasm.disassemble(huge_prog) == expected_huge
+        assert native.disassemble_spasm(huge_prog) == expected_huge
+    finally:
+        sys.set_int_max_str_digits(orig_limit)
