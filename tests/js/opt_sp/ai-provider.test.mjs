@@ -1380,3 +1380,108 @@ test("Wave 4 [FE2-01..04]: fatal crash after prior Custom/Server activation, sto
     assert.equal(chatDispatched, 0);
   }
 });
+
+test("Wave 4.1 [W4-WEB-01]: stopOrCancelServerAI preserves active Browser AI generation state and fatal error handling", async () => {
+  class DelayedCrashWllama {
+    constructor(_paths, cfg) {
+      this.cfg = cfg;
+      this.exited = false;
+    }
+    isSupportWebGPU() { return true; }
+    isMultithread() { return false; }
+    getNumThreads() { return 1; }
+    isModelLoaded() { return !this.exited; }
+    async loadModelFromUrl() {
+      this.cfg.logger.debug("load_tensors: offloaded 33/33 layers to GPU");
+    }
+    async createChatCompletion() {
+      this.cfg.logger.error("ggml_webgpu: Device lost after server stop");
+      const err = new Error("(ABORT) Aborted()");
+      err.name = "RuntimeError";
+      throw err;
+    }
+    async exit() {
+      this.exited = true;
+    }
+  }
+
+  let controlToken = "";
+  let stopCalls = 0;
+  let capturedFatal = null;
+
+  const engine = createBrowserAIEngine({
+    nav: {
+      userAgent: "Mozilla/5.0 Chrome/137.0.0.0",
+      gpu: {
+        requestAdapter: async () => ({
+          info: { description: "Test RTX" },
+          features: new Set(["shader-f16"]),
+          limits: {
+            maxBufferSize: 2 * 1024 * 1024 * 1024,
+            maxStorageBufferBindingSize: 1024 * 1024 * 1024,
+          },
+        }),
+      },
+    },
+    env: { WebAssembly: { Suspending: () => {} } },
+    importWllama: async () => ({ Wllama: DelayedCrashWllama }),
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+    onFatalError: (err) => { capturedFatal = err; },
+  });
+
+  const provider = createAIProvider({
+    staticMode: false,
+    browserEngine: engine,
+    getControlTokenFn: () => controlToken,
+    fetchServerStatus: async () => ({
+      key_present: false,
+      local_ai: { state: "stopped", configured: true },
+    }),
+    serverControl: {
+      start: async () => ({ ok: true }),
+      stop: async () => {
+        stopCalls += 1;
+        return { ok: true };
+      },
+      provision: async () => ({ ok: true }),
+      cancelProvision: async () => ({ ok: true }),
+      waitForReady: async () => ({ ok: true }),
+      refinePy: async () => ({ ok: true }),
+    },
+    fetchImpl: async () => ({ ok: false, status: 404, text: async () => "", json: async () => ({}) }),
+    localStorageImpl: makeMemoryStorage(),
+    sessionStorageImpl: makeMemoryStorage(),
+  });
+
+  const loadRes = await provider.loadBrowserAI();
+  assert.equal(loadRes.ok, true);
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "ready");
+
+  // 1. Missing control token fails closed without touching Browser AI state.
+  const unauthRes = await provider.stopOrCancelServerAI();
+  assert.equal(unauthRes.ok, false);
+  assert.equal(unauthRes.error, "unauthorized");
+  assert.equal(stopCalls, 0);
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "ready");
+
+  // 2. Valid control token stops the background server sidecar while preserving Browser AI state.
+  controlToken = "tok-live";
+  const stopRes = await provider.stopOrCancelServerAI();
+  assert.equal(stopRes.ok, true);
+  assert.equal(stopCalls, 1);
+  assert.equal(provider.getState().activeMode, "browser");
+  assert.equal(provider.getState().status, "ready");
+
+  // 3. Subsequent real WebGPU fatal crash still fires and transitions provider to error (not silently dropped).
+  await assert.rejects(
+    () => provider.streamChat({ page: "studio", messages: [{ role: "user", content: "hi" }] }),
+    (err) => err?.fatal === true,
+  );
+  assert.ok(capturedFatal !== null);
+  assert.equal(provider.getState().activeMode, "none");
+  assert.equal(provider.getState().status, "error");
+  assert.match(provider.getState().error, /Device lost|crashed|Aborted/i);
+  provider.dispose();
+});

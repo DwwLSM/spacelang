@@ -1191,20 +1191,101 @@ def _atomic_swap_entry(tmp: Path, dst: Path) -> None:
 
 
 _STALE_SYNC_ARTIFACT_RE = re.compile(r"^\.(.+)\.(tmp|bak)\.(\d+)\.(\d+)$")
+DEFAULT_STALE_SYNC_MIN_AGE_SECONDS = 300.0
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if process `pid` appears to be alive on the local host."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        if pid > 0xFFFFFFFF:
+            return False
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            k32.OpenProcess.restype = wt.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+            k32.GetExitCodeProcess.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
+
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000; ERROR_ACCESS_DENIED = 5; STILL_ACTIVE = 259
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == 5
+            try:
+                exit_code = wt.DWORD(0)
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return True
+                return int(exit_code.value) == 259
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+
+
+def _entry_latest_mtime(entry: Path) -> float | None:
+    """Return latest mtime across `entry` (and nested files if a non-symlink directory), or None on error."""
+    try:
+        st = entry.lstat()
+    except OSError:
+        return None
+    latest = float(st.st_mtime)
+    if entry.is_dir() and not entry.is_symlink():
+        stack = [entry]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for child in it:
+                        try:
+                            cst = child.stat(follow_symlinks=False)
+                            if cst.st_mtime > latest:
+                                latest = float(cst.st_mtime)
+                            if child.is_dir(follow_symlinks=False):
+                                stack.append(Path(child.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return latest
 
 
 def cleanup_stale_sync_artifacts(
     directory: Path,
     *,
     active_pids: set[int] | None = None,
+    min_age_seconds: float = DEFAULT_STALE_SYNC_MIN_AGE_SECONDS,
+    now: float | None = None,
 ) -> dict[str, int]:
-    """Safely remove stale `.tmp.*`/`.bak.*` sync artifacts and recover orphaned valid backups."""
+    """Safely remove stale `.tmp.*`/`.bak.*` sync artifacts and recover orphaned valid backups.
+
+    Preserves artifacts tagged with a live local PID or modified within `min_age_seconds`
+    (default 5 minutes) so concurrent local or shared-filesystem sync writers are never disrupted.
+    """
     removed = 0
     restored = 0
     target_dir = Path(directory)
     if not target_dir.is_dir():
         return {"removed": 0, "restored": 0}
     skip_pids = {os.getpid()} if active_pids is None else set(active_pids)
+    cur_now = time.time() if now is None else float(now)
+    grace = max(0.0, float(min_age_seconds))
     try:
         entries = list(target_dir.iterdir())
     except OSError:
@@ -1218,8 +1299,12 @@ def cleanup_stale_sync_artifacts(
             pid = int(pid_s)
         except ValueError:
             continue
-        if pid in skip_pids:
+        if pid in skip_pids or _pid_is_alive(pid):
             continue
+        if grace > 0.0:
+            latest_mtime = _entry_latest_mtime(entry)
+            if latest_mtime is None or (cur_now - latest_mtime) < grace:
+                continue
         if entry.is_symlink():
             try:
                 entry.unlink(missing_ok=True)

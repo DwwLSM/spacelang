@@ -151,6 +151,8 @@ def build_pages(
     skip_pyodide_download: bool = True,
 ) -> Path:
     """Emit a deployable static GitHub Pages bundle under ``output_dir``."""
+    out = _validate_safe_output_dir(output_dir)
+
     if sync_static:
         if not skip_pyodide_download:
             build_static._copy_pyodide_distribution()
@@ -166,7 +168,6 @@ def build_pages(
                     f"Missing Wasm VM artifact {wpath}. Run `python tools/build_wasm.py` first."
                 )
 
-    out = _validate_safe_output_dir(output_dir)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
