@@ -38,3 +38,6 @@ runs/
 
 # pytest scratch directories it could not clean up in this sandbox
 pytest-cache-files-*/
+
+# Remotion render tooling (node_modules + downloaded Chrome are not source)
+remotion/
