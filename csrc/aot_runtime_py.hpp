@@ -1487,18 +1487,22 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
         std::int64_t r = 0;
         switch (op) {
             case 1:
+            case 23:
                 if (fast_i64) return Value::from_int(add_fast(a, b));
                 if (try_add_i64(a, b, r)) return Value::from_int(r);
                 break;
             case 2:
+            case 24:
                 if (fast_i64) return Value::from_int(sub_fast(a, b));
                 if (try_sub_i64(a, b, r)) return Value::from_int(r);
                 break;
             case 3:
+            case 25:
                 if (fast_i64) return Value::from_int(mul_fast(a, b));
                 if (try_mul_i64(a, b, r)) return Value::from_int(r);
                 break;
             case 5:
+            case 28:
                 if (b != 0 && !(a == std::numeric_limits<std::int64_t>::min() && b == -1)) {
                     return Value::from_int(mod_i64(a, b));
                 }
@@ -1510,16 +1514,21 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
             case 10: return Value::from_bool(a <= b);
             case 11: return Value::from_bool(a >= b);
             case 16:
+            case 27:
                 if (b != 0 && !(a == std::numeric_limits<std::int64_t>::min() && b == -1)) {
                     return Value::from_int(floordiv_i64(a, b));
                 }
                 break;
             case 19:
+            case 31:
                 if (b >= 0) return Value::from_int(rshift_i64(a, b));
                 break;
-            case 20: return Value::from_int(a & b);
-            case 21: return Value::from_int(a | b);
-            case 22: return Value::from_int(a ^ b);
+            case 20:
+            case 32: return Value::from_int(a & b);
+            case 21:
+            case 33: return Value::from_int(a | b);
+            case 22:
+            case 34: return Value::from_int(a ^ b);
             default: break;
         }
     }
@@ -1552,6 +1561,18 @@ inline Value binop(int op, const Value& left, const Value& right, bool fast_i64 
         case 20: res = PyNumber_And(lo.ptr, ro.ptr); break;
         case 21: res = PyNumber_Or(lo.ptr, ro.ptr); break;
         case 22: res = PyNumber_Xor(lo.ptr, ro.ptr); break;
+        case 23: res = PyNumber_InPlaceAdd(lo.ptr, ro.ptr); break;
+        case 24: res = PyNumber_InPlaceSubtract(lo.ptr, ro.ptr); break;
+        case 25: res = PyNumber_InPlaceMultiply(lo.ptr, ro.ptr); break;
+        case 26: res = PyNumber_InPlaceTrueDivide(lo.ptr, ro.ptr); break;
+        case 27: res = PyNumber_InPlaceFloorDivide(lo.ptr, ro.ptr); break;
+        case 28: res = PyNumber_InPlaceRemainder(lo.ptr, ro.ptr); break;
+        case 29: res = PyNumber_InPlacePower(lo.ptr, ro.ptr, Py_None); break;
+        case 30: res = PyNumber_InPlaceLshift(lo.ptr, ro.ptr); break;
+        case 31: res = PyNumber_InPlaceRshift(lo.ptr, ro.ptr); break;
+        case 32: res = PyNumber_InPlaceAnd(lo.ptr, ro.ptr); break;
+        case 33: res = PyNumber_InPlaceOr(lo.ptr, ro.ptr); break;
+        case 34: res = PyNumber_InPlaceXor(lo.ptr, ro.ptr); break;
         default: throw_error("unsupported binary op id");
     }
     if (!res) throw_current_py_error();

@@ -11,6 +11,7 @@ spacelang/opt_sp/static/pyodide/
 spacelang/opt_sp/static/spacelang_pkg/
 spacelang/opt_sp/static/wasm/
 spacelang/opt_sp/static/documentation.md
+spacelang/opt_sp/static/ai-prompts.json
 /media/
 
 # native runner artifacts (build them with native/build.ps1)
@@ -32,5 +33,11 @@ native/examples/*.sp
 # local scratch output from manual checks
 .artifacts/
 
+# Run 03 CLI/training outputs (datasets, checkpoints, weights, logs)
+runs/
+
 # pytest scratch directories it could not clean up in this sandbox
 pytest-cache-files-*/
+
+# Remotion render tooling (node_modules + downloaded Chrome are not source)
+remotion/

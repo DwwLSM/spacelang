@@ -1,5 +1,29 @@
 #pragma once
 
+// =============================================================================
+// Core Module: csrc/sandbox.hpp  (Native Sandbox Resource & Capability Guards)
+//
+// Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+//   State Invariants:
+//     - Declares pre-allocation and post-operation guards for container length
+//       (`max_seq_len`), integer bit-width (`max_int_bits`), dunder attribute
+//       blocking, and safe `.format()` template inspection.
+//     - Every guard fails closed by throwing `SandboxAbort` with a stable code
+//       before unbounded memory or CPU allocation can occur in CPython.
+//   Ownership & Boundaries:
+//     - Caller must hold the CPython GIL; accepts borrowed `PyObject*` inputs
+//       and never steals ownership on error or normal return.
+//     - Shares pure C++ helper logic (`is_dunder_name`) with `sandbox_utils.hpp`
+//       so unit tests can verify security predicates without CPython.
+//   Concurrency & Complexity:
+//     - Stateless functions under the GIL; O(1) for scalar/pow/shift checks and
+//       O(min(len, budget)) for bounded iterable materialization.
+//   Why Not:
+//     - Why enforce sandbox limits before CPython calls instead of catching
+//       `MemoryError` afterward? Pre-checks prevent multi-gigabyte transient
+//       allocations (e.g., `1 << 10**9`, `[0] * 10**9`) from OOM-killing the host.
+// =============================================================================
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -124,6 +148,12 @@ void check_sandbox_binary_op(
     std::uint64_t max_power_exp,
     std::size_t max_seq_len,
     std::uint64_t max_int_bits
+);
+
+void check_sandbox_list_iadd(
+    const Value& left,
+    Value& right,
+    std::size_t max_seq_len
 );
 
 pybind11::object check_sandbox_method_call(

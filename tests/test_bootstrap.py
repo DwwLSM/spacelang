@@ -25,6 +25,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "native"
+CSRC = ROOT / "csrc"
 SPC = NATIVE / "spc.py"
 COMPILER = NATIVE / ("compiler.exe" if os.name == "nt" else "compiler")
 SPVM = NATIVE / ("spvm.exe" if os.name == "nt" else "spvm")
@@ -219,7 +220,7 @@ def test_native_spvm_bitwise_and_runtime_fixes(tmp_path: Path) -> None:
     from spacelang.pyfront import compile_py
 
     spvm_exe = tmp_path / ("spvm_test.exe" if os.name == "nt" else "spvm_test")
-    build = _run([CXX, "-O2", "-std=c++17", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
+    build = _run([CXX, "-O2", "-std=c++20", f"-I{CSRC}", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
     assert build.returncode == 0, build.stdout + build.stderr
 
     src = (
@@ -315,7 +316,7 @@ def test_compiler_propagates_stage1_failure_with_stale_output(tmp_path: Path) ->
 
     compiler_exe = tmp_path / ("compiler_test.exe" if os.name == "nt" else "compiler_test")
     build = _run(
-        [CXX, "-O2", "-std=c++17", "-Wall", "-Wextra", str(src_dir / "compiler_main.cpp"), "-o", str(compiler_exe)]
+        [CXX, "-O2", "-std=c++20", f"-I{CSRC}", "-Wall", "-Wextra", str(src_dir / "compiler_main.cpp"), "-o", str(compiler_exe)]
     )
     assert build.returncode == 0, build.stdout + build.stderr
     assert build.stderr.strip() == "", f"unexpected compiler warnings:\n{build.stderr}"
@@ -348,11 +349,12 @@ def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
     from spacelang.pyfront import compile_py
 
     spvm_exe = tmp_path / ("spvm_c4.exe" if os.name == "nt" else "spvm_c4")
-    build = _run([CXX, "-O2", "-std=c++17", "-Wall", "-Wextra", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
+    build = _run([CXX, "-O2", "-std=c++20", f"-I{CSRC}", "-Wall", "-Wextra", str(NATIVE / "spvm.cpp"), "-o", str(spvm_exe)])
     assert build.returncode == 0, build.stdout + build.stderr
     assert build.stderr.strip() == "", f"unexpected spvm warnings:\n{build.stderr}"
 
     ok_src = (
+        'import sys\n'
         's = "中"\n'
         't = "你好a"\n'
         'e = "Hello 🚀😀 你好"\n'
@@ -371,19 +373,24 @@ def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
         'def fn():\n'
         '    return 1\n'
         'print(callable(range(3)), callable(fn), (1 << 32) ** 1 == (1 << 32))\n'
+        'm = -(1 << 62) * 2\n'
+        'print(m // -1, abs(m), 2 ** 63)\n'
+        'print(sys.argv[1:], __argv__[1:])\n'
     )
     ok_sp = tmp_path / "ok.sp"
     ok_sp.write_text(encode(compile_py(ok_src), include_names=True), encoding="utf-8")
-    ok_res = _run([str(spvm_exe), str(ok_sp)])
+    ok_res = _run([str(spvm_exe), str(ok_sp), "alpha", "beta"])
     assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
     assert ok_res.stdout.splitlines() == [
         "1 3 中 中 好 a a好你",
         "11 🚀 😀 好",
         "1 2 -1",
-        "2 4",
+        "1 1",
         "[10] [30] [10, 20, 30]",
         "4 0 2 False",
         "False True True",
+        "9223372036854775808 9223372036854775808 9223372036854775808",
+        "['alpha', 'beta'] ['alpha', 'beta']",
     ]
 
     # Backward compatibility: v1 [55, 1] raw codepoint PUSH_STR still executes on spvm.cpp,
@@ -425,12 +432,9 @@ def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
         ("utf8_oob", 'print("中"[1])\n', "index out of range"),
         ("range_oob_hi", "print(range(5)[5])\n", "range object index out of range"),
         ("range_oob_lo", "print(range(5)[-6])\n", "range object index out of range"),
-        ("llong_min_div", "m = -(1 << 62) * 2\nprint(m // -1)\n", "integer overflow"),
-        ("llong_min_abs", "m = -(1 << 62) * 2\nprint(abs(m))\n", "integer overflow"),
         ("int_nan", 'print(int(float("nan")))\n', "non-finite float"),
         ("int_inf", 'print(int(float("inf")))\n', "non-finite float"),
-        ("pow_overflow", "print(2 ** 63)\n", "integer overflow"),
-        ("open_non_str", "open(123)\n", "expected str"),
+        ("open_non_str", "open(123)\n", "open() expects a path string"),
         ("empty_split", 'print("abc".split(""))\n', "empty separator"),
         ("bad_format", 'print("{!".format(1))\n', "bad format()"),
     ]
@@ -445,13 +449,13 @@ def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
     crafted_programs = [
         (
             "bad_for_iter",
-            Program(instrs=[Instr(OP.PUSH_INT, [1]), Instr(OP.FOR_ITER, [3]), Instr(OP.HALT)]),
-            "expected iterator",
+            Program(instrs=[Instr(OP.PUSH_INT, [1]), Instr(OP.FOR_ITER, [2]), Instr(OP.HALT)]),
+            "not an iterator",
         ),
         (
             "bad_make_closure",
             Program(instrs=[Instr(OP.MAKE_CLOSURE, [0, 0, 0, 1, 0, 5, 0, 0]), Instr(OP.HALT)]),
-            "positional_defaults exceeds positional_count",
+            "invalid closure signature",
         ),
         (
             "bad_call_obj_ex",
@@ -464,7 +468,7 @@ def test_native_spvm_c4_memory_and_utf8_safety(tmp_path: Path) -> None:
                     Instr(OP.HALT),
                 ]
             ),
-            "expected dict",
+            "invalid expanded call arguments",
         ),
     ]
     for label, prog, expected_msg in crafted_programs:

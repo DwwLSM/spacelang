@@ -739,18 +739,46 @@ def test_batch4_markdown_no_double_escape_and_no_em_in_href():
 
 
 def test_batch4_ci_and_pyproject_packaging_config():
+    import importlib.metadata
+    import re
+    import spacelang
+    import spacelang._version
+    import spacelang.opt_sp
+    from spacelang.opt_sp import local_llm_provisioner
+
     wf = Path(".github/workflows/publish-testpypi.yml").read_text(encoding="utf-8")
     assert "cibuildwheel" in wf
     assert "--sdist" in wf
     assert "manylinux" in wf
     assert "TEST_PYPI_API_TOKEN" in wf
+    assert "tools/build_wasm.py" in wf
+    assert "--require-wasm" in wf
 
     pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
-    version = re.search(r'^version = "([^"]+)"$', pyproject, re.MULTILINE).group(1)
-    assert version in Path("spacelang/opt_sp/__init__.py").read_text(encoding="utf-8")
+    assert 'dynamic = ["version"]' in pyproject
+    assert not re.search(r'(?m)^version\s*=', pyproject)
+    assert "[tool.scikit-build.metadata.version]" in pyproject
+    assert 'provider = "scikit_build_core.metadata.regex"' in pyproject
+    assert 'input = "spacelang/_version.py"' in pyproject
     assert "sdist.exclude = [" in pyproject
-    for pattern in ('"remotion/**"', '"build/**"', '"spacelang/*.pyd"', '"native/*.exe"', '"scene.py"'):
+    for pattern in ('"build/**"', '"spacelang/*.pyd"', '"native/*.exe"'):
         assert pattern in pyproject
+    assert '"remotion/**"' not in pyproject
+    assert '"scene.py"' not in pyproject
+
+    tools = Path(__file__).resolve().parents[1] / "tools"
+    spec = importlib.util.spec_from_file_location("_opt_sp_build_static_ver", tools / "build_static.py")
+    assert spec is not None and spec.loader is not None
+    build_static = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_static)
+
+    canonical = spacelang._version.__version__
+    assert isinstance(canonical, str) and canonical
+    assert importlib.metadata.version("spacelanguage") == canonical
+    assert spacelang.__version__ == canonical
+    assert spacelang.opt_sp.__version__ == canonical
+    assert local_llm_provisioner._USER_AGENT == f"SpaceLang-OPT-SP/{canonical}"
+    assert build_static._project_version() == canonical
 
 
 def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkeypatch):
@@ -767,7 +795,7 @@ def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkey
     shutil.copytree(
         STATIC_ROOT,
         fake_static,
-        ignore=shutil.ignore_patterns("pyodide", "spacelang_pkg", "documentation.md"),
+        ignore=shutil.ignore_patterns("pyodide", "spacelang_pkg", "documentation.md", "ai-prompts.json"),
     )
     pyodide_dir = fake_static / "pyodide"
     pyodide_dir.mkdir(parents=True)
@@ -788,6 +816,7 @@ def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkey
 
     mod._copy_spacelang_modules()
     mod._copy_documentation()
+    mod._write_ai_prompts_json()
     assert mod._check() == 0
 
     for excluded in mod.PYODIDE_EXCLUDED_MODULES:
@@ -809,6 +838,14 @@ def test_batch4_build_static_sha256_pruning_and_stale_detection(tmp_path, monkey
     ir_copy.write_bytes(original + b"\n# tampered\n")
     assert mod._check() == 1
     ir_copy.write_bytes(original)
+    assert mod._check() == 0
+
+    # Tampering with ai-prompts.json causes _check() staleness check to fail.
+    prompts_copy = fake_static / "ai-prompts.json"
+    orig_prompts = prompts_copy.read_bytes()
+    prompts_copy.write_bytes(b"{}\n")
+    assert mod._check() == 1
+    prompts_copy.write_bytes(orig_prompts)
     assert mod._check() == 0
 
     # Tampering with a Pyodide asset causes _check() SHA-256 check to fail.
@@ -1213,6 +1250,7 @@ def test_compile_py_endpoint_health_wasm_flag_and_mime_types():
             data = json.loads(resp.read().decode("utf-8"))
         assert data["ok"] is True
         assert "PUSH_INT" in data["texts"]["spasm"]
+        assert "; line=" not in data["texts"]["spasm"] and "spaces=" not in data["texts"]["spasm"]
         assert data["texts"]["sp"].startswith(" " * 55 + "\n")
 
         # 3. Compile syntax error returns ok=False cleanly
@@ -1625,6 +1663,99 @@ def test_asgi_lazy_import_allows_core_without_starlette_uvicorn():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_pyodide_worker_runtime_enforces_sandbox_limits(capsys):
+    """Execute the Python runtime embedded in pyodide-worker.js directly under CPython."""
+    worker_src = (
+        Path(__file__).resolve().parents[1]
+        / "spacelang"
+        / "opt_sp"
+        / "static"
+        / "js"
+        / "pyodide-worker.js"
+    ).read_text(encoding="utf-8")
+    assert "class _WindowTracedVM(SafeTracedVM):" in worker_src
+    assert "SafeVM" in worker_src
+    assert "(TracedVM)" not in worker_src
+    assert "import TracedVM" not in worker_src
+    assert "VM(prog)" not in worker_src
+
+    match = re.search(r"py\.runPython\(`(.*?)`\);", worker_src, re.S)
+    assert match is not None
+    py_code = match.group(1)
+
+    ns: dict[str, object] = {}
+    orig_sys_path = list(sys.path)
+    try:
+        exec(compile(py_code, "pyodide-worker.js", "exec"), ns)
+
+        worker_run = ns["_sp_worker_run"]
+        worker_trace_open = ns["_sp_worker_trace_open"]
+        worker_trace_step = ns["_sp_worker_trace_step"]
+        worker_trace_close = ns["_sp_worker_trace_close"]
+        worker_trace = ns["_sp_worker_trace"]
+
+        try:
+            # 1. _sp_worker_run blocks unsafe imports, memory bombs, big ints, and enforces step caps.
+            r_os = json.loads(worker_run("import os\nprint(os.name)\n", "python", 1000))
+            assert r_os["ok"] is False
+            assert "unsafe_operation" in (r_os["error"] or "")
+            assert r_os["output"] == ""
+            assert capsys.readouterr().out == ""
+
+            r_seq = json.loads(worker_run("xs = [0] * 500000\n", "python", 1000))
+            assert r_seq["ok"] is False
+            assert "resource_limit" in (r_seq["error"] or "")
+
+            r_bits = json.loads(worker_run("n = 1 << 50000\n", "python", 1000))
+            assert r_bits["ok"] is False
+            assert "resource_limit" in (r_bits["error"] or "")
+
+            r_steps = json.loads(worker_run("while True:\n    x = 1\n", "python", 40))
+            assert r_steps["ok"] is False
+            assert "step_limit" in (r_steps["error"] or "")
+            assert r_steps["steps"] == 40
+
+            r_ok = json.loads(worker_run("import math\nprint(int(math.sqrt(36)))\n", "python", 1000))
+            assert r_ok["ok"] is True, r_ok
+            assert r_ok["output"] == "6\n"
+            assert r_ok["steps"] > 0
+
+            # 2. _sp_worker_trace_open & windowed replay enforce the same SandboxConfig limits.
+            t_os = json.loads(worker_trace_open("import os\nprint(os.name)\n", "python", 1000, 1234))
+            assert t_os["ok"] is False
+            assert "unsafe_operation" in (t_os["error"] or "")
+            assert t_os["output"] == ""
+
+            t_seq = json.loads(worker_trace_open("x = 1\nxs = [0] * 500000\n", "python", 1000, 1234))
+            assert t_seq["terminal_error"] is not None
+            assert "resource_limit" in t_seq["terminal_error"]
+
+            t_loop = json.loads(worker_trace_open("while True:\n    x = 1\n", "python", 25, 1234))
+            assert t_loop["ok"] is True
+            assert t_loop["truncated"] is True
+            assert t_loop["total_steps"] == 25
+
+            t_ok = json.loads(worker_trace_open("xs = [1, 2]\nxs.append(3)\nprint(xs)\n", "python", 1000, 1234))
+            assert t_ok["ok"] is True
+            assert t_ok["truncated"] is False
+            assert t_ok["output"] == "[1, 2, 3]\n"
+            assert t_ok["total_steps"] > 0
+            last_step = json.loads(worker_trace_step(t_ok["session_id"], t_ok["total_steps"] - 1))
+            assert last_step["ok"] is True
+            assert last_step["step"]["output"] == "[1, 2, 3]\n"
+            assert last_step["step"]["globals"]["xs"]["ref"] in last_step["step"]["heap"]
+
+            # 3. _sp_worker_trace delegates to sandboxed web_bridge.trace_program.
+            t_legacy = json.loads(worker_trace("import os\nprint(os.name)\n", "python", 1000))
+            assert t_legacy["ok"] is False
+            assert "unsafe_operation" in (t_legacy["error"] or "")
+        finally:
+            worker_trace_close()
+    finally:
+        sys.path[:] = orig_sys_path
+
 
 
 

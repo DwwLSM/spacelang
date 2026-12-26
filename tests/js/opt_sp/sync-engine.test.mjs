@@ -19,13 +19,13 @@ function fakePane(value = "") {
   };
 }
 
-function makeEngine(spasmValue) {
+function makeEngine(spasmValue, annotations = false) {
   const panes = {
     py: fakePane("print(1)"),
     spasm: fakePane(spasmValue),
     sp: fakePane(""),
   };
-  const engine = new SyncEngine({ panes, annotations: false });
+  const engine = new SyncEngine({ panes, annotations });
   return { engine, panes };
 }
 
@@ -60,5 +60,89 @@ test("setAnnotations guards against stale results and concurrent toggles", async
     }
   } finally {
     kernel.annotate = original;
+  }
+});
+
+test("conversion defaults to clean .spasm while annotations are explicit and cached", async () => {
+  const originalConvert = kernel.convert;
+  const originalAnnotate = kernel.annotate;
+  const CLEAN = "PUSH_INT 1\nHALT";
+  const ANNOTATED = "PUSH_INT 1 ; line=1 spaces=1,2\nHALT ; line=2 spaces=48";
+  try {
+    let annotationCalls = 0;
+    kernel.convert = async () => ({ ok: true, texts: { spasm: CLEAN } });
+    kernel.annotate = async (spasm) => {
+      annotationCalls += 1;
+      assert.equal(spasm, CLEAN);
+      return { ok: true, text: ANNOTATED };
+    };
+
+    // Default toggle off: clean output with zero annotation requests.
+    {
+      const { engine, panes } = makeEngine("", false);
+      await engine.start("py");
+      assert.equal(panes.spasm.value, CLEAN);
+      assert.equal(annotationCalls, 0);
+
+      // Turning annotations on re-renders; toggling off/on restores the cache.
+      await engine.setAnnotations(true);
+      assert.equal(annotationCalls, 1);
+      assert.equal(panes.spasm.value, ANNOTATED);
+      await engine.setAnnotations(false);
+      assert.equal(panes.spasm.value, CLEAN);
+      await engine.setAnnotations(true);
+      assert.equal(annotationCalls, 1);
+      assert.equal(panes.spasm.value, ANNOTATED);
+    }
+
+    // Toggle already on: a new derivation requests annotations explicitly.
+    {
+      const { engine, panes } = makeEngine("", true);
+      annotationCalls = 0;
+      await engine.start("py");
+      assert.equal(annotationCalls, 1);
+      assert.equal(panes.spasm.value, ANNOTATED);
+    }
+
+    // Older/annotated conversion output is still stripped clean by default.
+    {
+      kernel.convert = async () => ({ ok: true, texts: { spasm: ANNOTATED } });
+      const { engine, panes } = makeEngine("", false);
+      await engine.start("py");
+      assert.equal(panes.spasm.value, CLEAN);
+      await engine.setAnnotations(true);
+      assert.equal(panes.spasm.value, ANNOTATED);
+    }
+  } finally {
+    kernel.convert = originalConvert;
+    kernel.annotate = originalAnnotate;
+  }
+});
+
+test("Wave 4 [FE2-05]: derive() re-checks revisions on annotate() error path and respects concurrent edits", async () => {
+  const originalConvert = kernel.convert;
+  const originalAnnotate = kernel.annotate;
+  try {
+    let rejectAnnotate;
+    kernel.convert = async () => ({ ok: true, texts: { spasm: "PUSH_INT 1\nHALT" } });
+    kernel.annotate = () => new Promise((_resolve, reject) => { rejectAnnotate = reject; });
+
+    const { engine, panes } = makeEngine("INITIAL", true);
+    const derivePromise = engine.start("py");
+    // Wait a microtask so kernel.convert finishes and kernel.annotate is in-flight.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // User edits the spasm pane while kernel.annotate() is still pending.
+    panes.spasm.value = "USER_NEWER_EDIT";
+    engine.revision.spasm += 1;
+
+    // Now kernel.annotate() rejects — error fallback MUST NOT overwrite USER_NEWER_EDIT!
+    rejectAnnotate(new Error("worker busy"));
+    await derivePromise;
+    assert.equal(panes.spasm.value, "USER_NEWER_EDIT");
+  } finally {
+    kernel.convert = originalConvert;
+    kernel.annotate = originalAnnotate;
   }
 });

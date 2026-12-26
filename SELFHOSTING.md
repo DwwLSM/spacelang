@@ -184,7 +184,7 @@ path and forwards the remainder.
 | Part | Needs |
 | --- | --- |
 | Part 1 (self-hosted VM) | Python 3.10+ only |
-| Part 2/3 (native runner, compiler) | A C++17 compiler (`g++` recommended), plus Python once for stage 0 |
+| Part 2/3 (native runner, compiler) | A C++20 compiler (`g++` recommended), plus Python once for stage 0 |
 
 On this machine: `py` (Python 3.13) and `g++` 8.1.0 (MinGW-w64) are available;
 `python` on `PATH` is the Microsoft Store stub and does **not** work — use `py`.
@@ -348,15 +348,16 @@ cannot express (classes, exceptions, generators):
 
 ## 7. Part 2 — `.sp` without Python (`native/`)
 
-`native/spvm.cpp` is a **single-file C++17 VM** with no dependency except the
-C/C++ runtime. It reads a `.sp` file and executes it.
+`native/spvm.cpp` is a **thin C++20 CLI and embeddable facade** over SpaceLang's
+single authoritative standalone VM (`csrc/sp_standalone_vm.hpp`), with no
+dependency except the C/C++ runtime. It reads a `.sp` file and executes it.
 
 ### 7.1 Build
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File native\build.ps1
 # or, on a POSIX shell:  sh native/build.sh
-# or by hand:            g++ -O2 -std=c++17 -static -o native/spvm.exe native/spvm.cpp
+# or by hand:            g++ -O2 -std=c++20 -Icsrc -static -o native/spvm.exe native/spvm.cpp
 ```
 
 Result: `native\spvm.exe`, 2.7 MB, static. Its only imports are `KERNEL32.dll`
@@ -384,16 +385,14 @@ it. This is the ahead-of-time path.
 
 ### 7.4 What it supports
 
-Everything `pyfront.py` can emit (ints, strings, containers, closures, slices,
-expanded calls), plus `open()` file objects with `read`/`readline`/`write`/
-`close`. Builtins: `print` (with `sep`/`end`), `input`, `len`, `int`, `float`,
-`str`, `bool`, `abs`, `range`, `type`, `callable`, `repr`, `set`, `open`.
-Methods: the common `str`/`list`/`dict`/`set`/file ones.
+All 49 Core IR opcodes from `csrc/sp_standalone_vm.hpp` (including `BigInt`,
+containers, closures, slices, expanded calls, in-place `BinOp` `23..34`,
+`TRY`/`END_TRY`/`RAISE`, `math`/`random`/`sys`/`spacelang.std`), plus CLI
+opt-in host `open()` file objects and `sys.argv`/`__argv__`/`__file__`.
 
-**Not** supported: `IMPORT`, `GET_ATTR`/`STORE_ATTR` (no modules or attribute
-access), the exception opcodes. That is why `spvm.exe` cannot run `sp_vm.sp`
-itself — `sp_vm.sp` imports `os` and uses `getattr` (see
-[§12](#12-limitations-and-roadmap)).
+**Not** supported: host-Python-only modules `os` and `re` (`os.system`,
+`re.compile`). That is why `spvm.exe` cannot run `sp_vm.sp` itself — `sp_vm.sp`
+imports `os` (see [§12](#12-limitations-and-roadmap)).
 
 ---
 
@@ -410,7 +409,7 @@ That script performs the stage-0 bootstrap and then links:
 ```text
 1. py -S -m spacelang.main compile-py native/spc.py native/spc.sp   (stage 0)
 2. py -S native/make_blob.py native/spc.sp native/spc_blob.h         (bytes → header)
-3. g++ -O2 -std=c++17 -static -o native/compiler.exe native/compiler.cpp
+3. g++ -O2 -std=c++20 -Icsrc -static -o native/compiler.exe native/compiler.cpp
 ```
 
 `compiler.exe` is about 8.0 MB (5.3 MB of that is the embedded compiler `.sp`
@@ -533,7 +532,7 @@ Caveats:
 
 ### 8.6 Native C++20 AOT self-hosting (`spc_aot`)
 
-In addition to embedding `spc2.sp` inside the interpreted C++17 `native/spvm.cpp`
+In addition to embedding `spc2.sp` inside the interpreted C++20 `native/spvm.cpp`
 runner (`compiler2.exe`), SpaceLang's C++20 standalone AOT compiler
 (`spacelang/aot/` + `native/aot_runtime_standalone.hpp`) can compile
 `native/spc.py` directly into a standalone native executable (`spc_aot` /
@@ -553,11 +552,11 @@ binary on `native/spc.py`, and verifies the three-way byte-identical fixed point
 bytes(spc2.sp) == bytes(spc3.sp) == bytes(spc_aot.sp)   (512,939 bytes)
 ```
 
-Note that `native/spvm.cpp` and `native/compiler.cpp` remain on **C++17**, while
-the standalone AOT runtime (`native/aot_runtime_standalone.hpp`) requires
-**C++20** and delivers a **~2.04×** warm compile speedup over interpreted
-`compiler2.exe` (`170.1 ms` vs. `347.1 ms` warm median; see
-[docs/PERF.md](docs/PERF.md) and [docs/JIT_AND_STD.md](docs/JIT_AND_STD.md)).
+Both `native/spvm.cpp` / `native/compiler.cpp` and the standalone AOT runtime
+(`native/aot_runtime_standalone.hpp`) target **C++20**, with standalone AOT
+delivering a **~2.04×** warm compile speedup over interpreted `compiler2.exe`
+(`170.1 ms` vs. `347.1 ms` warm median; see [docs/PERF.md](docs/PERF.md) and
+[docs/JIT_AND_STD.md](docs/JIT_AND_STD.md)).
 
 ---
 

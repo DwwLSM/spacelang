@@ -466,3 +466,113 @@ def test_batch2_callable_builtin_on_closures_and_lambdas():
         assert buf.getvalue() == "True True True False\n"
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        # 1. Conditional if/else nested def with differing signatures
+        (
+            "def outer(flag):\n"
+            "    if flag:\n"
+            "        def f(x):\n"
+            "            return x + 10\n"
+            "        return f(5)\n"
+            "    else:\n"
+            "        def f(x, y):\n"
+            "            return x * y\n"
+            "        return f(3, 4)\n"
+            "print(outer(True), outer(False))\n"
+        ),
+        # 2. Sequential nested redefinition with differing arities and kwargs
+        (
+            "def outer():\n"
+            "    def f(x):\n"
+            "        return x + 1\n"
+            "    a = f(10)\n"
+            "    def f(x, y, z=100):\n"
+            "        return x + y + z\n"
+            "    b = f(2, 3)\n"
+            "    c = f(2, 3, z=50)\n"
+            "    return a, b, c\n"
+            "print(outer())\n"
+        ),
+        # 3. Local assignment rebinding a nested def to a lambda with different arity
+        (
+            "def outer(flag):\n"
+            "    def f(x):\n"
+            "        return x + 1\n"
+            "    if flag:\n"
+            "        f = lambda a, b: a * b\n"
+            "        return f(6, 7)\n"
+            "    return f(6)\n"
+            "print(outer(False), outer(True))\n"
+        ),
+        # 4. Parameter shadowed by conditional nested def
+        (
+            "def outer(f=None):\n"
+            "    if f is None:\n"
+            "        def f(x):\n"
+            "            return x * 2\n"
+            "        return f(9)\n"
+            "    return f(4, 5)\n"
+            "print(outer(), outer(lambda a, b: a + b))\n"
+        ),
+        # 5. Rebinding via nonlocal from child and grandchild scopes
+        (
+            "def outer():\n"
+            "    def f(x):\n"
+            "        return x + 1\n"
+            "    def mid():\n"
+            "        def swap():\n"
+            "            nonlocal f\n"
+            "            f = lambda a, b: a * 10 + b\n"
+            "        swap()\n"
+            "    r1 = f(4)\n"
+            "    mid()\n"
+            "    r2 = f(4, 5)\n"
+            "    return r1, r2\n"
+            "print(outer())\n"
+        ),
+        # 6. Self-referential nested def rebound before recursive call
+        (
+            "def outer():\n"
+            "    def f(n):\n"
+            "        if n > 0:\n"
+            "            return f(n - 1, 10)\n"
+            "        return 0\n"
+            "    def g(n, k):\n"
+            "        return n + k\n"
+            "    first = f\n"
+            "    f = g\n"
+            "    return first(1)\n"
+            "print(outer())\n"
+        ),
+        # 7. Conditional nested def inside loop and try/except
+        (
+            "def outer(mode):\n"
+            "    for i in range(2):\n"
+            "        if i == 0:\n"
+            "            def h(x):\n"
+            "                return x + mode\n"
+            "        else:\n"
+            "            def h(x, y):\n"
+            "                return x + y + mode\n"
+            "    return h(2, 3)\n"
+            "print(outer(10))\n"
+        ),
+    ],
+)
+def test_wave3_conditional_and_rebound_nested_functions_match_cpython(source: str):
+    py_buf = StringIO()
+    with redirect_stdout(py_buf):
+        exec(compile(source, "<test>", "exec"), {})
+    expected = py_buf.getvalue()
+
+    program = compile_py(source)
+    for vm_type in (PythonVM, CppVM):
+        vm_buf = StringIO()
+        with redirect_stdout(vm_buf):
+            vm_type(program).run()
+        assert vm_buf.getvalue() == expected
+
+
+

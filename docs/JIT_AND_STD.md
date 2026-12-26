@@ -191,6 +191,21 @@ All slice kernels operate directly on `IntArray`/`FloatArray`/`ByteBuffer` and t
 
 `spacelang.lexer.tokenize(src)` automatically delegates to `_spacelang_std.tokenize_sp(src)` (`sp::std_k::lex_sp_ascii()` in `csrc/std_kernels.hpp`) when the native extension is loaded, accelerating `.sp` whitespace scanning by **~16×** (~600 MB/s on `spc.sp`) with identical `(value, line_no)` output and identical `LexError` diagnostics (line numbers, non-whitespace rejection, `MAX_LINE = 65535` check). Setting `SPACELANG_DISABLE_NATIVE=1` transparently switches back to the pure-Python lexer.
 
+### Native C++20 `.sp` codec and `.spasm` assembler (`_spacelang_cpp`)
+
+`csrc/binding.cpp` exposes the existing single-source C++20 header `csrc/sp_codec_asm.hpp` directly in `_spacelang_cpp`:
+
+| Native export | Python fast-path caller |
+| --- | --- |
+| `assemble_spasm` | `spacelang.asm.assemble()` |
+| `disassemble_spasm` | `spacelang.disasm.disassemble()` / `disasm()` |
+| `encode_sp` | `spacelang.encoder.encode()` |
+| `decode_sp` | `spacelang.decoder.decode()` |
+| `strip_spasm_annotations` | `training.common.strip_spasm_annotations()` |
+| `annotate_spasm` | native annotation consumers / tooling |
+
+All Python callers try the native fast path automatically and fall back transparently to the pure-Python reference implementation when `_spacelang_cpp` is missing (pure-Python installs, Pyodide), `SPACELANG_DISABLE_NATIVE=1` is set, legacy v0 input raises `sp::LegacyV0Signal`, or the native path rejects an edge-case input so the reference path produces exact `ParseError` / `LexError` / `EncodingError` diagnostics. Output equivalence is pinned by `tests/test_codec_native_parity.py` across the repository `.sp` corpus, Wave 2 `BinOp 1..34`, BigInt literals, Unicode/UTF-8 edge cases, malformed inputs, and legacy v0 fixtures. A reproducible CPU micro-benchmark lives at `benchmarks/bench_codec_asm.py`.
+
 ---
 
 ## `spacelang.std.hints` reference
@@ -305,7 +320,7 @@ This verifies the three-way byte-identical fixed point **`spc2.sp == spc3.sp == 
 
 | Environment variable | Effect |
 | --- | --- |
-| `SPACELANG_DISABLE_NATIVE=1` | Disables `_spacelang_std`, native `.sp` lexer acceleration, and native `@spacelang.jit` compilation, forcing Stage 0 pure-Python fallback everywhere with 1:1 semantic parity. |
+| `SPACELANG_DISABLE_NATIVE=1` | Disables `_spacelang_std`, `_spacelang_cpp` codec fast paths (`asm`/`disasm`/`encoder`/`decoder`/annotation stripping), native `.sp` lexer acceleration, and native `@spacelang.jit` compilation, forcing Stage 0 pure-Python fallback everywhere with 1:1 semantic parity. |
 | `SPACELANG_JIT_STRICT=1` | Forces `@spacelang.jit` to raise `AOTError` (instead of falling back) whenever a C++20 toolchain or native path is unavailable (useful in CI and benchmarks). |
 | `SPACELANG_AOT_CACHE_DIR` | Overrides the default user-private disk cache directory for `@spacelang.jit` and `spacelang run --engine aot`. |
 | `CXX` | Overrides automatic C++ compiler discovery (`g++`, `clang++`, `c++`, `cl`). |

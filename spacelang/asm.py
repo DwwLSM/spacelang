@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 
 from .compat_v0 import (
@@ -20,6 +21,24 @@ from .ir import (
     Program,
     build_program_tables,
 )
+
+try:
+    from ._spacelang_cpp import (
+        NativeFallbackError as _NativeFallbackError,
+        assemble_spasm as _native_assemble_spasm,
+    )
+except ImportError:
+    _native_assemble_spasm = None
+    _NativeFallbackError = ()
+
+
+def _native_disabled() -> bool:
+    return os.environ.get("SPACELANG_DISABLE_NATIVE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
 
 MNEMONICS = {name: spec.op for name, spec in OPCODE_BY_NAME.items()}
 
@@ -78,7 +97,10 @@ def _parse_string_literal(token: str, line: int) -> list[int]:
             hex_part = value[i + 2 : i + 6]
             if len(hex_part) != 4 or not all(c in _HEX_DIGITS for c in hex_part):
                 raise ParseError(line=line, ip=0, msg=f"invalid \\u escape in string literal: {token}")
-            out.append(int(hex_part, 16))
+            cp = int(hex_part, 16)
+            if 0xD800 <= cp <= 0xDFFF:
+                raise ParseError(line=line, ip=0, msg=f"invalid Unicode scalar value in \\u escape: {token}")
+            out.append(cp)
             i += 6
         elif esc == "U":
             hex_part = value[i + 2 : i + 10]
@@ -143,17 +165,23 @@ def _split_tokens(text: str, line: int = 0) -> list[str]:
 
 def _annotated_line(raw: str, fallback: int) -> int:
     match = re.search(r";\s*line=(\d+)\s+spaces=[0-9,]+\s*$", raw)
-    return int(match.group(1)) if match else fallback
+    if not match:
+        return fallback
+    digits = match.group(1).lstrip("0") or "0"
+    if len(digits) > 10:
+        return fallback
+    value = int(digits)
+    return value if value <= 0x7FFFFFFF else fallback
 
 
-def assemble(src: str) -> Program:
+def _assemble_python(src: str) -> Program:
     names: dict[str, int] = {}
     labels: dict[str, int] = {}
     parsed_lines: list[tuple[str, list[int | str], int, int]] = []
     enddef_markers: list[tuple[int, int]] = []
     saw_v0 = False
     saw_v1 = False
-    lines = [line[:-1] if line.endswith("\r") else line for line in src.split("\n")]
+    lines = src.splitlines()
 
     for line_no, raw in enumerate(lines, start=1):
         tokens = _split_tokens(raw.strip(), line_no)
@@ -324,6 +352,15 @@ def assemble(src: str) -> Program:
         funcs=funcs,
         try_table=try_table,
     )
+
+
+def assemble(src: str) -> Program:
+    if _native_assemble_spasm is not None and not _native_disabled():
+        try:
+            return _native_assemble_spasm(src)
+        except (_NativeFallbackError, UnicodeEncodeError):
+            pass
+    return _assemble_python(src)
 
 
 __all__ = ["assemble", "MNEMONICS"]

@@ -24,6 +24,7 @@ def test_py_to_spasm_and_sp_roundtrip():
     assert result["ok"] is True
     texts = result["texts"]
     assert texts["spasm"].strip()
+    assert "; line=" not in texts["spasm"] and "spaces=" not in texts["spasm"]
     # .sp is whitespace by definition: runs of spaces, one token per line.
     assert texts["sp"]
     assert set(texts["sp"]) <= {" ", "\n"}
@@ -137,15 +138,19 @@ def test_canon_ignores_line_numbers():
 
 
 def test_annotate_restores_encoder_comments():
-    asm = _asm()
-    assert "; line=" in asm
-    plain = "\n".join(line.split(" ; line=")[0] for line in asm.split("\n"))
-    assert "; line=" not in plain
+    clean = _asm()
+    assert clean.strip()
+    assert "; line=" not in clean and "spaces=" not in clean
 
-    result = annotate(plain)
+    result = annotate(clean)
     assert result["ok"] is True
-    assert "; line=" in result["text"]
-    assert canon(assemble(result["text"])) == canon(assemble(asm))
+    assert "; line=" in result["text"] and "spaces=" in result["text"]
+    assert canon(assemble(result["text"])) == canon(assemble(clean))
+
+    explicit = convert(PY_SOURCE, "py", annotate=True)
+    assert explicit["ok"] is True
+    assert "; line=" in explicit["texts"]["spasm"]
+    assert canon(assemble(explicit["texts"]["spasm"])) == canon(assemble(clean))
 
 
 def test_annotate_reports_bad_assembly():
@@ -157,6 +162,38 @@ def test_annotate_reports_bad_assembly():
 def test_trace_program_still_works():
     result = trace_program("PUSH_INT 2\nHALT", is_asm=True)
     assert result["ok"] is True
+
+
+def test_trace_program_enforces_sandbox_and_rejects_unsafe_imports(capsys):
+    import inspect
+
+    sig = inspect.signature(trace_program)
+    assert "allow_unsafe" not in sig.parameters
+    assert "unsafe" not in sig.parameters
+
+    res = trace_program("import os\nprint(os.name)\n", is_asm=False, max_steps=1000)
+    captured = capsys.readouterr()
+    assert res["ok"] is False
+    assert res["trace"] == []
+    assert res["truncated"] is False
+    assert "SandboxAbort" in (res["error"] or "")
+    assert "unsafe_operation" in (res["error"] or "")
+    assert captured.out == ""
+
+    # Runaway sequence allocation and integer bit-width bombs also abort cleanly.
+    res_seq = trace_program("xs = [0] * 500000\n", is_asm=False, max_steps=1000)
+    assert res_seq["ok"] is False
+    assert "resource_limit" in (res_seq["error"] or "")
+
+    res_int = trace_program("x = 1 << 50000\n", is_asm=False, max_steps=1000)
+    assert res_int["ok"] is False
+    assert "resource_limit" in (res_int["error"] or "")
+
+    # Valid safe programs still trace identically.
+    ok_res = trace_program("xs = [1, 2]\nxs.append(3)\nprint(xs)\n", is_asm=False, max_steps=1000)
+    assert ok_res["ok"] is True
+    assert ok_res["truncated"] is False
+    assert ok_res["trace"][-1]["output"] == "[1, 2, 3]\n"
 
 
 @pytest.mark.parametrize("kind", ["py", "spasm", "sp"])

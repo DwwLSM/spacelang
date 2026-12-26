@@ -7,14 +7,16 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
+import sys
 import tarfile
 import tempfile
 from urllib.request import urlretrieve
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 PACKAGE = ROOT / "spacelang"
 STATIC = PACKAGE / "opt_sp" / "static"
 PYODIDE_VERSION = "0.26.2"
@@ -41,21 +43,9 @@ PYODIDE_EXCLUDED_DIRS = frozenset({"_include", "aot", "opt_sp"})
 
 
 def _project_version() -> str:
-    pyproject = ROOT / "pyproject.toml"
-    text = pyproject.read_text(encoding="utf-8")
-    try:
-        import tomllib  # Python 3.11+
+    from spacelang._version import __version__
 
-        data = tomllib.loads(text)
-        ver = data.get("project", {}).get("version")
-        if isinstance(ver, str) and ver:
-            return ver
-    except ModuleNotFoundError:
-        pass
-    match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
-    if match:
-        return match.group(1)
-    return "0.2.5"
+    return __version__
 
 
 def _pyodide_init_bytes() -> bytes:
@@ -98,8 +88,12 @@ def _check() -> int:
         STATIC / "css" / "studio.css",
         STATIC / "css" / "home.css",
         STATIC / "css" / "doc.css",
+        STATIC / "js" / "ai-loader-ui.js",
+        STATIC / "js" / "ai-prompts.js",
+        STATIC / "js" / "ai-provider.js",
         STATIC / "js" / "app.js",
         STATIC / "js" / "ascii-scene.js",
+        STATIC / "js" / "browser-ai-engine.js",
         STATIC / "js" / "chat-panel.js",
         STATIC / "js" / "docs.js",
         STATIC / "js" / "download.js",
@@ -112,6 +106,7 @@ def _check() -> int:
         STATIC / "js" / "llm-settings.js",
         STATIC / "js" / "pyodide-loader.js",
         STATIC / "js" / "pyodide-worker.js",
+        STATIC / "js" / "runtime-env.js",
         STATIC / "js" / "scene-christmas-tree.js",
         STATIC / "js" / "scene-token-rain.js",
         STATIC / "js" / "visualizer.js",
@@ -121,12 +116,14 @@ def _check() -> int:
         STATIC / "js" / "trace-panel.js",
         STATIC / "js" / "wasm-worker.js",
         STATIC / "js" / "workspace.js",
+        STATIC / "partials" / "ai-loader.html",
         STATIC / "partials" / "app-header.html",
         STATIC / "partials" / "chat-panel.html",
         STATIC / "partials" / "llm-settings.html",
         STATIC / "partials" / "settings-menu.html",
         STATIC / "partials" / "state-panels.html",
         STATIC / "partials" / "step-controls.html",
+        STATIC / "ai-prompts.json",
         STATIC / "documentation.md",
         STATIC / "spacelang_pkg" / "manifest.json",
         *(STATIC / "pyodide" / name for name in PYODIDE_FILES),
@@ -142,6 +139,16 @@ def _check() -> int:
         print(
             "Stale: spacelang/opt_sp/static/documentation.md no longer matches "
             "documentation.md; rerun tools/build_static.py."
+        )
+        return 1
+    from spacelang.opt_sp._pages import export_ai_prompts_json_bytes
+
+    expected_prompts = export_ai_prompts_json_bytes()
+    copied_prompts = STATIC / "ai-prompts.json"
+    if copied_prompts.read_bytes() != expected_prompts:
+        print(
+            "Stale: spacelang/opt_sp/static/ai-prompts.json no longer matches "
+            "spacelang/opt_sp/llm_proxy.py; rerun tools/build_static.py."
         )
         return 1
     for name, expected_hash in PYODIDE_SHA256.items():
@@ -292,8 +299,9 @@ def _copy_pyodide_distribution() -> None:
             shutil.copyfile(staged_dir / filename, destination / filename)
 
 
-def _copy_spacelang_modules() -> None:
-    destination = STATIC / "spacelang_pkg" / "spacelang"
+def _copy_spacelang_modules(dest_root: Path | None = None) -> None:
+    root = STATIC if dest_root is None else dest_root
+    destination = root / "spacelang_pkg" / "spacelang"
     if destination.is_dir():
         shutil.rmtree(destination)
     destination.mkdir(parents=True, exist_ok=True)
@@ -327,11 +335,11 @@ def _copy_spacelang_modules() -> None:
                 "url": f"spacelang_pkg/{relative}",
                 "sha256": _sha256_bytes(raw),
             })
-    manifest_path = STATIC / "spacelang_pkg" / "manifest.json"
+    manifest_path = root / "spacelang_pkg" / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def _copy_documentation() -> None:
+def _copy_documentation(dest_root: Path | None = None) -> None:
     """Ship the Markdown that /docs renders inside the package tree.
 
     A wheel contains only ``spacelang/``, so the document kept at the
@@ -340,8 +348,18 @@ def _copy_documentation() -> None:
     source = ROOT / "documentation.md"
     if not source.is_file():
         raise FileNotFoundError(f"Missing documentation source: {source}")
-    STATIC.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, STATIC / "documentation.md")
+    root = STATIC if dest_root is None else dest_root
+    root.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, root / "documentation.md")
+
+
+def _write_ai_prompts_json(dest_root: Path | None = None) -> None:
+    """Export authoritative LLM prompt & Core IR metadata for Browser AI."""
+    from spacelang.opt_sp._pages import export_ai_prompts_json_bytes
+
+    root = STATIC if dest_root is None else dest_root
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "ai-prompts.json").write_bytes(export_ai_prompts_json_bytes())
 
 
 def main() -> int:
@@ -360,6 +378,7 @@ def main() -> int:
         _copy_pyodide_distribution()
     _copy_spacelang_modules()
     _copy_documentation()
+    _write_ai_prompts_json()
     total_size = sum(path.stat().st_size for path in STATIC.rglob("*") if path.is_file())
     file_count = sum(1 for path in STATIC.rglob("*") if path.is_file())
     print(f"Prepared {file_count} files ({total_size / (1024 * 1024):.1f} MiB).")

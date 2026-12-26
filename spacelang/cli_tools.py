@@ -34,7 +34,7 @@ from .lexer import tokenize
 from .parser import parse
 from .peephole import optimize
 from .pyfront import compile_py
-from .vm_trace import SafeTracedVM, TracedVM
+from .vm_trace import SafeTracedVM, _UnsafeTracedVM
 from .web_bridge import annotate, convert, verify_programs
 
 SCHEMA_VERSION = 1
@@ -376,7 +376,7 @@ def run_trace(args: argparse.Namespace) -> int:
 
     allow_unsafe = bool(getattr(args, "allow_unsafe", False))
     if allow_unsafe:
-        vm: TracedVM | SafeTracedVM = TracedVM(
+        vm: _UnsafeTracedVM | SafeTracedVM = _UnsafeTracedVM(
             program,
             max_steps=args.max_steps,
             include_heap=not args.compact,
@@ -591,8 +591,9 @@ def run_opt_report(args: argparse.Namespace) -> int:
 
     diff_text: str | None = None
     if args.diff:
-        before_lines = disassemble(initial).splitlines()
-        after_lines = disassemble(current).splitlines()
+        annotate_diff = bool(getattr(args, "annotate", False))
+        before_lines = disassemble(initial, annotate=annotate_diff).splitlines()
+        after_lines = disassemble(current, annotate=annotate_diff).splitlines()
         diff_text = "\n".join(
             difflib.unified_diff(
                 before_lines,
@@ -689,7 +690,7 @@ def run_convert(args: argparse.Namespace) -> int:
             return EXIT_PARSE
         texts = {"spasm": ann["text"]}
     else:
-        res = convert(text, src_kind)
+        res = convert(text, src_kind, annotate=args.annotate)
         if not res["ok"]:
             if args.json:
                 _emit_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": "convert_error", "detail": res["error"]})
@@ -698,8 +699,11 @@ def run_convert(args: argparse.Namespace) -> int:
             return EXIT_PARSE
         all_texts = dict(res["texts"])
         if src_kind == "spasm" and args.to in ("spasm", "all"):
-            ann = annotate(text)
-            all_texts["spasm"] = ann["text"] if (args.annotate and ann["ok"]) else text
+            if args.annotate:
+                ann = annotate(text)
+                all_texts["spasm"] = ann["text"] if ann["ok"] else text
+            else:
+                all_texts["spasm"] = text
         elif src_kind == "sp" and args.to in ("sp", "all"):
             all_texts["sp"] = text
         if args.to == "all":
@@ -799,6 +803,7 @@ def register_subcommands(commands: argparse._SubParsersAction) -> None:
     opt_cmd.add_argument("--no-const-pool", action="store_true")
     opt_cmd.add_argument("--compress-source", action="store_true")
     opt_cmd.add_argument("--diff", action="store_true", help="include unified .spasm diff")
+    opt_cmd.add_argument("--annotate", action="store_true", help="include ; line=... spaces=... annotations in --diff")
     opt_cmd.add_argument("--verify", action="store_true", help="verify before/after semantic equivalence")
     opt_cmd.add_argument("--bench-steps", action="store_true", help="measure dynamic executed steps before/after")
     opt_cmd.add_argument("--engine", choices=("auto", "py", "cpp"), default="auto")
@@ -813,7 +818,7 @@ def register_subcommands(commands: argparse._SubParsersAction) -> None:
     conv_cmd.add_argument("source", help="program path (or '-' for stdin)")
     conv_cmd.add_argument("--from", dest="src_format", choices=("auto", "py", "asm", "sp", "spz"), default="auto")
     conv_cmd.add_argument("--to", choices=("sp", "spasm", "all"), default="all")
-    conv_cmd.add_argument("--annotate", action="store_true", help="keep/re-render ; line=... spaces=... annotations")
+    conv_cmd.add_argument("--annotate", action="store_true", help="emit ; line=... spaces=... annotations in .spasm output")
     conv_cmd.add_argument("-o", "--output", type=Path, default=None)
     conv_cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
 

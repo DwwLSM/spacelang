@@ -7,7 +7,10 @@
  * banner without ever blocking the page.
  */
 
+import { isStaticMode } from "./runtime-env.js";
+
 export async function checkAssets() {
+  if (isStaticMode()) return;
   try {
     const response = await fetch("__opt_sp/health", { cache: "no-store" });
     if (!response.ok) return;

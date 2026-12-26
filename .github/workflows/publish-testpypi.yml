@@ -7,19 +7,33 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    name: Build and publish package
+  build:
+    name: Build and validate distributions
     runs-on: ubuntu-latest
     env:
       CIBW_ARCHS: x86_64
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Set up Emscripten SDK
+        uses: mymindstorm/setup-emsdk@6ab9eb1bda2574c4ddb79809fc9247783eaf9021 # v14
+
+      - name: Build and smoke-test SpaceLang Wasm VM
+        run: |
+          python tools/build_wasm.py
+          python tools/build_wasm.py --check --strict-sources
+          node tests/wasm_smoke.mjs
 
       - name: Install build and test dependencies
         run: python -m pip install --upgrade pip build "cibuildwheel>=4.2" pytest twine
@@ -43,20 +57,79 @@ jobs:
       - name: Validate distributions
         run: |
           python -c "from pathlib import Path; dist = Path('dist'); assert list(dist.glob('*.tar.gz')), 'missing sdist'; wheels = list(dist.glob('*.whl')); assert wheels and all('manylinux' in w.name for w in wheels), f'expected manylinux wheels, got {[w.name for w in wheels]}'"
-          python tools/check_distribution.py dist
+          python tools/check_distribution.py --require-wasm --write-static-manifest static-manifest/static-manifest.json dist
           python -m twine check dist/*
 
-      - name: Check TestPyPI publishing secret
+      - name: Upload distributions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: testpypi-distributions
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+
+      - name: Upload static asset manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: testpypi-static-manifest
+          path: static-manifest/static-manifest.json
+
+  publish:
+    name: Publish to TestPyPI
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Download distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: testpypi-distributions
+          path: dist
+
+      - name: Download static asset manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: testpypi-static-manifest
+          path: static-manifest
+
+      - name: Verify distributions offline
+        run: |
+          python -c "from pathlib import Path; dist = Path('dist'); assert list(dist.glob('*.tar.gz')), 'missing sdist'; assert list(dist.glob('*.whl')), 'missing wheels'"
+          python tools/check_distribution.py --require-wasm --static-manifest static-manifest/static-manifest.json dist
+
+      - name: Determine TestPyPI authentication mode
+        id: auth
         env:
           TEST_PYPI_API_TOKEN: ${{ secrets.TEST_PYPI_API_TOKEN }}
         run: |
-          if [ -z "$TEST_PYPI_API_TOKEN" ]; then
-            echo "::error::Configure the TEST_PYPI_API_TOKEN repository secret before publishing."
-            exit 1
+          if [ -n "$TEST_PYPI_API_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+            echo "::warning::Publishing with legacy TEST_PYPI_API_TOKEN secret. Configure TestPyPI OIDC Trusted Publishing for environment 'testpypi' and remove TEST_PYPI_API_TOKEN before v0.5.0."
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+            echo "Using TestPyPI OIDC Trusted Publishing (no TEST_PYPI_API_TOKEN secret configured)."
           fi
 
-      - name: Publish distributions to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Publish distributions to TestPyPI (OIDC Trusted Publishing)
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+      - name: Publish distributions to TestPyPI (API token fallback)
+        if: steps.auth.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
           password: ${{ secrets.TEST_PYPI_API_TOKEN }}

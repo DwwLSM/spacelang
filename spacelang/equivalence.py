@@ -1332,7 +1332,7 @@ def _check_python_binary_op(
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     max_int_bits: int = DEFAULT_MAX_INT_BITS,
 ) -> None:
-    if op_id == BinOp.POW:
+    if op_id in (BinOp.POW, BinOp.IPOW):
         is_unit = isinstance(left, (int, bool)) and -1 <= int(left) <= 1
         if is_unit:
             return
@@ -1348,7 +1348,7 @@ def _check_python_binary_op(
             if abs(right) > max_power_exp:
                 raise SandboxAbort("resource_limit", "exponent exceeds sandbox limit")
         return
-    if op_id == BinOp.MUL:
+    if op_id in (BinOp.MUL, BinOp.IMUL):
         if isinstance(left, (str, list, tuple, bytes, bytearray)) and isinstance(right, (int, bool)):
             if len(left) > 0 and int(right) > 0 and len(left) * int(right) > max_seq_len:
                 raise SandboxAbort("resource_limit", "sequence repetition exceeds sandbox limit")
@@ -1363,16 +1363,52 @@ def _check_python_binary_op(
             if left_bits > 0 and right_bits > 0 and left_bits + right_bits > max_int_bits:
                 raise SandboxAbort("resource_limit", "integer multiplication exceeds bit-length limit")
         return
-    if op_id == BinOp.ADD:
+    if op_id in (BinOp.ADD, BinOp.IADD):
+        if op_id == BinOp.IADD and isinstance(left, list):
+            try:
+                right_len = len(right)
+            except OverflowError:
+                raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit") from None
+            except TypeError:
+                right_len = None
+            if right_len is not None and len(left) + right_len > max_seq_len:
+                raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit")
+            return
         if isinstance(left, (str, list, tuple, bytes, bytearray)) and isinstance(
             right, (str, list, tuple, bytes, bytearray)
         ):
             if len(left) + len(right) > max_seq_len:
                 raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit")
         return
-    if op_id == BinOp.MOD:
+    if op_id in (BinOp.MOD, BinOp.IMOD):
         if isinstance(left, (str, bytes, bytearray)):
             _check_percent_format(left, right, max_seq_len, max_int_bits)
+        return
+    if op_id in (BinOp.BITOR, BinOp.IOR):
+        if isinstance(left, dict) and isinstance(right, dict):
+            if len(left) + len(right) > max_seq_len:
+                if len(right) > max_seq_len:
+                    raise SandboxAbort("resource_limit", "dict size exceeds sandbox limit")
+                new_keys = sum(1 for k in right if k not in left)
+                if len(left) + new_keys > max_seq_len:
+                    raise SandboxAbort("resource_limit", "dict size exceeds sandbox limit")
+        elif isinstance(left, (set, frozenset)) and isinstance(right, (set, frozenset)):
+            if len(left) + len(right) > max_seq_len:
+                if len(right) > max_seq_len:
+                    raise SandboxAbort("resource_limit", "set size exceeds sandbox limit")
+                new_items = sum(1 for item in right if item not in left)
+                if len(left) + new_items > max_seq_len:
+                    raise SandboxAbort("resource_limit", "set size exceeds sandbox limit")
+        return
+    if op_id in (BinOp.BITXOR, BinOp.IXOR):
+        if isinstance(left, (set, frozenset)) and isinstance(right, (set, frozenset)):
+            if len(left) + len(right) > max_seq_len:
+                if len(right) > max_seq_len:
+                    raise SandboxAbort("resource_limit", "set size exceeds sandbox limit")
+                added = sum(1 for item in right if item not in left)
+                removed = len(right) - added
+                if len(left) - removed + added > max_seq_len:
+                    raise SandboxAbort("resource_limit", "set size exceeds sandbox limit")
         return
     if op_id in (
         BinOp.EQ,
@@ -1400,7 +1436,7 @@ def _check_python_binary_op(
                 for_repr=False,
             )
         return
-    if op_id == BinOp.LSHIFT:
+    if op_id in (BinOp.LSHIFT, BinOp.ILSHIFT):
         if isinstance(left, (int, bool)) and isinstance(right, (int, bool)):
             lval = int(left)
             rval = int(right)
@@ -2136,8 +2172,19 @@ class SafeVM(PythonVM):
 
     def _guard_binary_op(self, instr: Instr) -> None:
         if instr.args and len(self.stack) >= 2:
+            op_id = int(instr.args[0])
+            if op_id == BinOp.IADD and isinstance(self.stack[-2], list):
+                left_len = len(self.stack[-2])
+                if left_len > self._max_seq_len:
+                    raise SandboxAbort("resource_limit", "sequence concatenation exceeds sandbox limit")
+                budget = self._max_seq_len - left_len
+                self.stack[-1] = _check_and_materialize_iterable(
+                    self.stack[-1],
+                    budget,
+                    "sequence concatenation",
+                )
             _check_python_binary_op(
-                int(instr.args[0]),
+                op_id,
                 self.stack[-2],
                 self.stack[-1],
                 max_power_exp=self._max_power_exp,
@@ -2677,42 +2724,103 @@ def _public_globals(globals_dict: dict[str, Any]) -> dict[str, Any]:
 
 
 def _snapshot_globals(globals_dict: dict[str, Any]) -> dict[str, Any]:
-    """Deep-copy mutable globals while preserving modules and closures safely."""
+    """Deep-copy mutable globals while preserving modules, cycles, and shared closure cells."""
+    memo: dict[int, Any] = {}
     snapshot: dict[str, Any] = {}
     for key, value in globals_dict.items():
         if isinstance(value, types.ModuleType):
             snapshot[key] = value
         elif isinstance(value, Closure):
-            snapshot[key] = _clone_closure(value)
+            snapshot[key] = _clone_closure(value, memo)
         else:
-            snapshot[key] = _safe_deepcopy(value)
+            snapshot[key] = _safe_deepcopy(value, memo)
     return snapshot
 
 
-def _clone_closure(value: Closure) -> Closure:
-    cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in value.cells]
-    defaults = {k: _safe_deepcopy(v) for k, v in value.defaults.items()}
-    return Closure(
-        value.func_id,
-        cells,
-        value.arg_count if value.parameter_names is None else tuple(value.parameter_names),
-        defaults,
-        value.positional_count,
-        value.vararg_name,
-        value.kwarg_name,
-        value.positional_only_count,
+def _clone_cell(cell: Cell, memo: dict[int, Any]) -> Cell:
+    oid = id(cell)
+    if oid in memo:
+        return memo[oid]
+    cloned = Cell(None, cell.initialized)
+    memo[oid] = cloned
+    cloned.value = _safe_deepcopy(cell.value, memo)
+    return cloned
+
+
+def _clone_closure(value: Closure, memo: dict[int, Any] | None = None) -> Closure:
+    if memo is None:
+        memo = {}
+    oid = id(value)
+    if oid in memo:
+        return memo[oid]
+    cloned = Closure.__new__(Closure)
+    memo[oid] = cloned
+    object.__setattr__(cloned, "func_id", value.func_id)
+    object.__setattr__(cloned, "arg_count", value.arg_count)
+    object.__setattr__(cloned, "parameter_names", value.parameter_names)
+    object.__setattr__(cloned, "positional_count", value.positional_count)
+    object.__setattr__(cloned, "vararg_name", value.vararg_name)
+    object.__setattr__(cloned, "kwarg_name", value.kwarg_name)
+    object.__setattr__(cloned, "positional_only_count", value.positional_only_count)
+    cloned_cells = tuple(_clone_cell(c, memo) for c in value.cells)
+    cloned_defaults = types.MappingProxyType(
+        {k: _safe_deepcopy(v, memo) for k, v in value.defaults.items()}
     )
+    object.__setattr__(cloned, "cells", cloned_cells)
+    object.__setattr__(cloned, "defaults", cloned_defaults)
+    return cloned
 
 
-def _safe_deepcopy(value: Any) -> Any:
-    if isinstance(value, Closure):
-        return _clone_closure(value)
-    if isinstance(value, types.MappingProxyType):
-        return types.MappingProxyType({k: _safe_deepcopy(v) for k, v in value.items()})
+def _safe_deepcopy(value: Any, memo: dict[int, Any] | None = None) -> Any:
+    if memo is None:
+        memo = {}
+    if isinstance(value, (int, float, bool, str, bytes, type(None), range)):
+        return value
     if isinstance(value, types.ModuleType):
         return value
+    oid = id(value)
+    if oid in memo:
+        return memo[oid]
+    if isinstance(value, Closure):
+        return _clone_closure(value, memo)
+    if isinstance(value, Cell):
+        return _clone_cell(value, memo)
+    if isinstance(value, types.MappingProxyType):
+        inner: dict[Any, Any] = {}
+        proxy = types.MappingProxyType(inner)
+        memo[oid] = proxy
+        for k, v in value.items():
+            inner[_safe_deepcopy(k, memo)] = _safe_deepcopy(v, memo)
+        return proxy
+    if type(value) is list:
+        out_list: list[Any] = []
+        memo[oid] = out_list
+        out_list.extend(_safe_deepcopy(item, memo) for item in value)
+        return out_list
+    if type(value) is dict:
+        out_dict: dict[Any, Any] = {}
+        memo[oid] = out_dict
+        for k, v in value.items():
+            out_dict[_safe_deepcopy(k, memo)] = _safe_deepcopy(v, memo)
+        return out_dict
+    if type(value) is tuple:
+        out_tuple = tuple(_safe_deepcopy(item, memo) for item in value)
+        memo[oid] = out_tuple
+        return out_tuple
+    if type(value) is set:
+        out_set: set[Any] = set()
+        memo[oid] = out_set
+        for item in value:
+            out_set.add(_safe_deepcopy(item, memo))
+        return out_set
+    if type(value) is frozenset:
+        out_fset = frozenset(_safe_deepcopy(item, memo) for item in value)
+        memo[oid] = out_fset
+        return out_fset
     try:
-        return copy.deepcopy(value)
+        cloned = copy.deepcopy(value, memo)
+        memo[oid] = cloned
+        return cloned
     except Exception:
         return value
 
@@ -2841,6 +2949,34 @@ def _values_equal(
                     if not matched:
                         result = False
                         break
+        elif isinstance(left, Cell):
+            result = (
+                left.initialized == right.initialized
+                and _values_equal(left.value, right.value, _active, _known_equal, _cycle_hit, _budget)
+            )
+        elif isinstance(left, Closure):
+            result = (
+                left.func_id == right.func_id
+                and left.arg_count == right.arg_count
+                and left.parameter_names == right.parameter_names
+                and left.positional_count == right.positional_count
+                and left.vararg_name == right.vararg_name
+                and left.kwarg_name == right.kwarg_name
+                and left.positional_only_count == right.positional_only_count
+                and len(left.cells) == len(right.cells)
+                and all(
+                    _values_equal(lc, rc, _active, _known_equal, _cycle_hit, _budget)
+                    for lc, rc in zip(left.cells, right.cells)
+                )
+                and _values_equal(
+                    dict(left.defaults),
+                    dict(right.defaults),
+                    _active,
+                    _known_equal,
+                    _cycle_hit,
+                    _budget,
+                )
+            )
         else:
             try:
                 result = bool(left == right)
@@ -2974,13 +3110,23 @@ def _compare_returned_closures(
         if w_bound is None or g_bound is None:
             return "mismatch", f"<closure accepts {probe_args!r}>", f"<closure rejects {probe_args!r}>"
         probes_run += 1
-        w_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in want_closure.cells]
-        g_cells = [Cell(_safe_deepcopy(c.value), c.initialized) for c in got_closure.cells]
+        w_memo: dict[int, Any] = {}
+        g_memo: dict[int, Any] = {}
+        w_cells = [_clone_cell(c, w_memo) for c in want_closure.cells]
+        g_cells = [_clone_cell(c, g_memo) for c in got_closure.cells]
+        w_snap = {
+            k: (v if isinstance(v, types.ModuleType) else _safe_deepcopy(v, w_memo))
+            for k, v in want_globals.items()
+        }
+        g_snap = {
+            k: (v if isinstance(v, types.ModuleType) else _safe_deepcopy(v, g_memo))
+            for k, v in got_globals.items()
+        }
         w_out = backend.call_function(
             want_program,
             want_closure.func_id,
             tuple(w_bound),
-            initial_globals=_snapshot_globals(want_globals),
+            initial_globals=w_snap,
             closure_cells=w_cells,
             max_steps=max_steps,
             max_seconds=_per_run_seconds(deadline),
@@ -2989,7 +3135,7 @@ def _compare_returned_closures(
             got_program,
             got_closure.func_id,
             tuple(g_bound),
-            initial_globals=_snapshot_globals(got_globals),
+            initial_globals=g_snap,
             closure_cells=g_cells,
             max_steps=max_steps,
             max_seconds=_per_run_seconds(deadline),

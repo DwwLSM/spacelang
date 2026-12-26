@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import secrets
@@ -193,6 +194,42 @@ def _windows_mingw_static_flags(compiler: str) -> list[str]:
 def _packaged_include_dir() -> Path:
     """Return the wheel-installed `spacelang/_include` runtime header directory."""
     return Path(__file__).resolve().parents[1] / "_include"
+
+
+_CPP_HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp"})
+
+
+def _discover_runtime_header_files() -> list[tuple[str, Path]]:
+    """Return deterministic (display_path, path) pairs for local AOT runtime headers.
+
+    Repository checkouts hash every discovered header under ``csrc/`` and
+    ``native/`` so extracted or reorganized headers invalidate caches. Installed
+    wheels fall back to every header packaged in ``spacelang/_include/``.
+    """
+    repo_root = _repo_root()
+    csrc_dir = repo_root / "csrc"
+    native_dir = repo_root / "native"
+    pkg_inc = _packaged_include_dir()
+    if (csrc_dir / "aot_runtime_py.hpp").is_file() or (native_dir / "aot_runtime_standalone.hpp").is_file():
+        roots = [d for d in (csrc_dir, native_dir) if d.is_dir()]
+    elif pkg_inc.is_dir():
+        roots = [pkg_inc]
+    else:
+        roots = [d for d in (csrc_dir, native_dir) if d.is_dir()]
+    found: dict[str, Path] = {}
+    for root in roots:
+        for path in root.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in _CPP_HEADER_SUFFIXES:
+                continue
+            try:
+                key = path.relative_to(repo_root).as_posix()
+            except ValueError:
+                try:
+                    key = path.relative_to(pkg_inc).as_posix()
+                except ValueError:
+                    key = path.name
+            found[key] = path
+    return [(key, found[key]) for key in sorted(found)]
 
 
 def _resolve_runtime_include_dirs(target: str) -> list[Path]:
@@ -503,16 +540,12 @@ def _aot_toolchain_fingerprint(compiler_argv: list[str]) -> bytes:
             h.update(fname.encode("utf-8"))
             h.update(b"\x00")
             h.update(fpath.read_bytes())
-    csrc_dir = _repo_root() / "csrc"
-    pkg_inc = _packaged_include_dir()
-    for hname in ("aot_runtime_py.hpp", "sp_bigint.hpp", "std_kernels.hpp", "std_capi.hpp"):
-        hpath = csrc_dir / hname
-        if not hpath.is_file():
-            hpath = pkg_inc / hname
-        if hpath.is_file():
-            h.update(hname.encode("utf-8"))
             h.update(b"\x00")
-            h.update(hpath.read_bytes())
+    for hname, hpath in _discover_runtime_header_files():
+        h.update(hname.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(hpath.read_bytes())
+        h.update(b"\x00")
     abi = getattr(sys, "abiflags", "")
     ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
     comp_ver = _compiler_version_string(compiler_argv)
@@ -628,6 +661,16 @@ def load_pyext_module(ext_path: Path, module_name: str):
     return mod
 
 
+def _canonical_ir_signature(program: Program) -> bytes:
+    """Serialize IR structure canonically for AOT cache keying without raw disasm formatting."""
+    payload = {
+        "names": [[str(k), int(v)] for k, v in sorted(program.names.items(), key=lambda item: (item[1], item[0]))],
+        "labels": [[str(k), int(v)] for k, v in sorted(program.labels.items(), key=lambda item: (item[1], item[0]))],
+        "instrs": [[int(ins.op), [int(a) for a in ins.args]] for ins in program.instrs],
+    }
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
 def run_aot_cached(
     program: Program,
     *,
@@ -640,11 +683,9 @@ def run_aot_cached(
     cxx: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Compile `program` to a cached CPython extension (`--target=pyext`) and run it."""
-    from ..disasm import disassemble
-
     compiler_argv = _resolve_cxx_argv(cxx)
     ir_prog = optimize_program(program, constant_pool=False) if optimize_ir else program
-    ir_sig = disassemble(ir_prog).encode("utf-8")
+    ir_sig = _canonical_ir_signature(ir_prog)
     toolchain_fp = _aot_toolchain_fingerprint(compiler_argv)
     key = aot_cache_key(
         ir_sig + b"|" + toolchain_fp,

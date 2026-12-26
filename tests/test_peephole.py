@@ -287,3 +287,33 @@ def test_batch2_c11_c12_try_finally_def_fallthrough_and_repeated_large_ints():
     vm = VM(decode(sp))
     vm.run()
     assert vm.globals_["result"] == 200000
+
+
+def test_peephole_does_not_fold_inplace_binops():
+    from spacelang.ir import BinOp
+
+    for inplace_op in (BinOp.IADD, BinOp.ISUB, BinOp.IMUL, BinOp.ILSHIFT, BinOp.IOR, BinOp.IXOR):
+        prog = Program(
+            instrs=[
+                Instr(OP.PUSH_INT, [2]),
+                Instr(OP.PUSH_INT, [3]),
+                Instr(OP.OP, [int(inplace_op)]),
+                Instr(OP.HALT),
+            ]
+        )
+        opt = optimize(prog, fold=True, constant_pool=False, dead_code=True)
+        assert any(ins.op == OP.OP and ins.args == [int(inplace_op)] for ins in opt.instrs)
+        assert VM(opt).run() == VM(prog).run()
+
+    str_iadd = Program(
+        instrs=[
+            Instr(OP.PUSH_STR, [1, ord("a")]),
+            Instr(OP.PUSH_STR, [1, ord("b")]),
+            Instr(OP.OP, [int(BinOp.IADD)]),
+            Instr(OP.HALT),
+        ]
+    )
+    opt_str = optimize(str_iadd, fold=True, constant_pool=False, dead_code=True)
+    assert any(ins.op == OP.OP and ins.args == [int(BinOp.IADD)] for ins in opt_str.instrs)
+    assert VM(opt_str).run() == "ab"
+

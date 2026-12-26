@@ -210,6 +210,162 @@ for i in hints.unroll(4):
 print(acc)
 """,
     ),
+    (
+        "inplace_augassign_aliasing",
+        """
+a = [1, 2]
+b = a
+a += [3]
+a += (4,)
+a += range(5, 7)
+print(a, b, a is b)
+
+c = [1, 2]
+d = c
+c *= 3
+print(c, d, c is d)
+
+e = [7, 8]
+f = e
+e *= 0
+print(e, f, e is f)
+
+sa = [1, 2]
+sb = sa
+sa += sa
+print(sa, sa is sb)
+
+dm = {"x": 1}
+dm_alias = dm
+dm |= {"y": 2}
+print(dm["x"], dm["y"], dm is dm_alias)
+du = {"a": 1} | {"b": 2, "a": 9}
+print(du["a"], du["b"])
+
+s = {1, 2}
+t = s
+s |= {3}
+s &= {2, 3}
+s -= {2}
+s ^= {4}
+print(3 in s, 4 in s, 2 in s, len(s), s is t)
+
+s2 = {1, 2}
+s2_a = s2
+s2 -= s2
+s3 = {1, 2}
+s3_a = s3
+s3 ^= s3
+print(len(s2), s2 is s2_a, len(s3), s3 is s3_a)
+
+n = 10
+n += 5
+n -= 3
+n *= 4
+n //= 3
+n %= 7
+n **= 3
+n <<= 2
+n >>= 1
+n &= 15
+n |= 16
+n ^= 3
+fv = 9.0
+fv /= 2.0
+print(n, fv)
+""",
+    ),
+    (
+        "comprehension_lambda_capture",
+        """
+def f_late():
+    fs = [lambda: x for x in range(3)]
+    return [g() for g in fs]
+
+def f_early():
+    fs = [lambda x=x: x for x in range(3)]
+    return [g() for g in fs]
+
+def f_nested_and_loop(base):
+    groups = []
+    for k in range(2):
+        groups.append([lambda: base + x for x in range(k + 2)])
+    grid = [[lambda: (i, j) for j in range(i + 1)] for i in range(3)]
+    return (
+        [[g() for g in grp] for grp in groups],
+        [[g() for g in row] for row in grid],
+    )
+
+top_fs = [lambda: x for x in range(3)]
+d = {k: (lambda: k + 1) for k in range(3)}
+print(f_late(), f_early(), [g() for g in top_fs], [d[0](), d[1](), d[2]()])
+print(f_nested_and_loop(10))
+""",
+    ),
+    (
+        "nan_container_parity",
+        """
+x = float("nan")
+print(x == x, x != x)
+print([x] == [x], [x] != [x], (x,) == (x,), {"a": x} == {"a": x})
+print({x} == {x}, {x: 1} == {x: 1}, [[x], (x,)] == [[x], (x,)])
+print(x in [x], x in (x,), x in {x}, x not in {x}, x in {x: 1}, (x,) in {(x,)})
+print([x].count(x), [x].index(x), (x,).count(x), (x,).index(x))
+lst = [x, 42]
+lst.remove(x)
+print(lst)
+""",
+    ),
+    (
+        "conditional_and_rebound_nested_defs",
+        """
+def cond_arity(flag):
+    if flag:
+        def f(x):
+            return x + 10
+        return f(5)
+    else:
+        def f(x, y):
+            return x * y
+        return f(3, 4)
+
+def seq_redef():
+    def f(x):
+        return x + 1
+    a = f(10)
+    def f(x, y, z=100):
+        return x + y + z
+    return a, f(2, 3), f(2, 3, z=50)
+
+def nonlocal_rebind():
+    def f(x):
+        return x + 1
+    def mid():
+        def swap():
+            nonlocal f
+            f = lambda a, b: a * 10 + b
+        swap()
+    r1 = f(4)
+    mid()
+    return r1, f(4, 5)
+
+def self_rebound():
+    def f(n):
+        if n > 0:
+            return f(n - 1, 10)
+        return 0
+    def g(n, k):
+        return n + k
+    first = f
+    f = g
+    return first(1)
+
+print(cond_arity(True), cond_arity(False))
+print(seq_redef())
+print(nonlocal_rebind())
+print(self_rebound())
+""",
+    ),
 ]
 
 
@@ -244,6 +400,7 @@ print(msg, big)
     assert conv_py["ok"]
     sp_src = conv_py["texts"]["sp"]
     spasm_src = conv_py["texts"]["spasm"]
+    assert "; line=" not in spasm_src and "spaces=" not in spasm_src
 
     # sp -> spasm matches Python web_bridge.convert(..., "sp")
     cpp_sp_to_spasm = _probe(spvm_probe, "convert", "sp", sp_src)
@@ -258,8 +415,9 @@ print(msg, big)
     assert run_roundtrip["ok"]
     assert run_roundtrip["output"] == "hello 世界 🚀 123456789012345678901234567890\n"
 
-    # annotate matches web_bridge.annotate
-    stripped = "\n".join(line.split(";")[0].rstrip() for line in spasm_src.splitlines()) + "\n"
+    # annotate matches web_bridge.annotate (clean .spasm input, annotations opt-in)
+    stripped = spasm_src
+    assert "; line=" not in stripped
     cpp_ann = _probe(spvm_probe, "annotate", "asm", stripped)
     py_ann = annotate(stripped)
     assert cpp_ann["ok"] and py_ann["ok"]

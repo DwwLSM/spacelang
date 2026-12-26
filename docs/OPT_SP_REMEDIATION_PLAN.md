@@ -225,16 +225,16 @@ node --test tests/js/opt_sp
 
 ## 7. Delivery checklist
 
-- [ ] 1. Amend `docs/ENGINEERING_PRINCIPLES.md` to π× Time-Box.
-- [ ] 2.1 `compile-py` direct-local gate + `compilePyFast` 403/Pyodide fallback.
-- [ ] 2.2 Non-blocking overload rejection.
-- [ ] 2.3 Render `.html` aliases through `_PAGES`.
-- [ ] 2.4 CSP additions.
-- [ ] 2.5 `key_source` header reporting.
-- [ ] 2.6 SSE error frame + client incomplete-stream handling.
-- [ ] 3. `LLMConfig` / Mapping config split + tests.
-- [ ] 4.1 `syncPy` snapshot + `syncSeq` + `invalidateSync` + full `finally` guard.
-- [ ] 4.2 Annotation op token.
-- [ ] 4.3 TracePanel fetch generation.
-- [ ] 5. Python + Node regression tests and CI wiring.
-- [ ] 6. Run full verification commands and report results.
+- [x] 1. Amend `docs/ENGINEERING_PRINCIPLES.md` to π× Time-Box.
+- [x] 2.1 `compile-py` direct-local gate + `compilePyFast` 403/Pyodide fallback.
+- [x] 2.2 Non-blocking overload rejection.
+- [x] 2.3 Render `.html` aliases through `_PAGES`.
+- [x] 2.4 CSP additions.
+- [x] 2.5 `key_source` header reporting.
+- [x] 2.6 SSE error frame + client incomplete-stream handling.
+- [x] 3. `LLMConfig` / Mapping config split + tests.
+- [x] 4.1 `syncPy` snapshot + `syncSeq` + `invalidateSync` + full `finally` guard.
+- [x] 4.2 Annotation op token.
+- [x] 4.3 TracePanel fetch generation.
+- [x] 5. Python + Node regression tests and CI wiring.
+- [x] 6. Run full verification commands and report results.

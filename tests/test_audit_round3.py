@@ -183,15 +183,24 @@ def test_r3_pyfront_import_spacelang_std_hints_alias() -> None:
         compile_py("import spacelang.std.hints\n")
 
 
-def test_r3_native_scripts_use_cpp17_and_bootstrap_aot_uses_spc2() -> None:
-    """Native spvm/compiler scripts stay aligned on C++17 and bootstrap_check AOT compiles spc2.sp."""
-    for rel in ("native/build.sh", "native/build.ps1", "native/build_compiler.ps1", "native/embed.py"):
+def test_r3_native_scripts_use_cpp20_and_bootstrap_aot_uses_spc2() -> None:
+    """Native spvm/compiler scripts stay aligned on C++20 (-Icsrc) and bootstrap_check AOT compiles spc2.sp."""
+    for rel in (
+        "native/build.sh",
+        "native/build.ps1",
+        "native/build_compiler.sh",
+        "native/build_compiler.ps1",
+        "native/embed.py",
+        "tools/bootstrap_check.py",
+    ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "c++17" in text, f"{rel} should target C++17"
-        assert "c++20" not in text, f"{rel} should not mention c++20 for spvm/compiler"
+        assert "c++20" in text, f"{rel} should target C++20"
+        assert "c++17" not in text, f"{rel} should not reference legacy C++17"
+        assert "csrc" in text, f"{rel} should pass the csrc include path"
 
     build_sh = (REPO_ROOT / "native/build.sh").read_text(encoding="utf-8")
     assert "Darwin" in build_sh
+    assert '"$cxx"' in build_sh
     embed_py = (REPO_ROOT / "native/embed.py").read_text(encoding="utf-8")
     assert 'os.name == "nt"' in embed_py
 
@@ -203,3 +212,138 @@ def test_r3_native_scripts_use_cpp17_and_bootstrap_aot_uses_spc2() -> None:
     src_aot = inspect.getsource(bootstrap_check.build_spc_aot)
     assert "parse(tokenize(" in src_aot
     assert "compile_py(" not in src_aot
+
+
+def test_wave3b_disasm_injection_surrogates_and_canonical_aot_signature() -> None:
+    """Wave 3B: disassemble rejects unsafe symbols, asm rejects \\u surrogates, AOT hashes canonical IR."""
+    from spacelang.aot.driver import _canonical_ir_signature
+    from spacelang.asm import assemble
+    from spacelang.disasm import disassemble
+    from spacelang.errors import ParseError
+    from spacelang.ir import Instr, OP, Program
+
+    # 1. Crafted .name or .label entries cannot inject .spasm instructions or directives.
+    for bad_name in ("x=0\nPUSH_INT 1\nHALT", "a b", "foo;comment", "bad=name", "q\"uote", ""):
+        prog = Program(instrs=[Instr(OP.HALT)], names={bad_name: 0})
+        with pytest.raises(ValueError, match="unsafe|empty"):
+            disassemble(prog)
+
+    bad_label_prog = Program(instrs=[Instr(OP.HALT)], labels={"ok\nHALT": 0})
+    with pytest.raises(ValueError, match="unsafe"):
+        disassemble(bad_label_prog)
+
+    # 2. asm.py rejects lone UTF-16 surrogates in \uXXXX escapes (matching \UXXXXXXXX & encoder.py).
+    for esc in (r'PUSH_STR "\ud800"', r'PUSH_STR "\udfff"'):
+        with pytest.raises(ParseError, match="Unicode scalar"):
+            assemble(esc + "\nHALT\n")
+
+    # 3. Canonical AOT cache signature is deterministic JSON independent of disassemble().
+    p1 = Program(instrs=[Instr(OP.PUSH_INT, [7]), Instr(OP.HALT)], names={"x": 0})
+    p2 = Program(instrs=[Instr(OP.PUSH_INT, [8]), Instr(OP.HALT)], names={"x": 0})
+    assert _canonical_ir_signature(p1) == _canonical_ir_signature(p1)
+    assert _canonical_ir_signature(p1) != _canonical_ir_signature(p2)
+    assert b'"instrs"' in _canonical_ir_signature(p1)
+
+
+def test_wave3_aot_toolchain_fingerprint_delimiter_and_ci_hygiene() -> None:
+    """Wave 3: _aot_toolchain_fingerprint frames every file with NUL; CI runs bootstrap and OIDC PyPI."""
+    from spacelang.aot import driver
+
+    src_fp = inspect.getsource(driver._aot_toolchain_fingerprint)
+    # Both Python source loop and header loop emit a trailing NUL delimiter after read_bytes().
+    assert src_fp.count('h.update(b"\\x00")') >= 4 or src_fp.count("h.update(b'\\x00')") >= 4
+    assert "h.update(fpath.read_bytes())\n            h.update(b\"\\x00\")" in src_fp
+
+    tests_yml = (REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    assert "native-bootstrap:" in tests_yml
+    assert "sh native/build.sh" in tests_yml
+    assert "sh native/build_compiler.sh" in tests_yml
+    assert "tests/test_bootstrap.py" in tests_yml
+    assert "assert skipped == 0" in tests_yml
+
+    for wf_name, env_name in (
+        ("publish-pypi.yml", "pypi"),
+        ("publish-testpypi.yml", "testpypi"),
+    ):
+        wf = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        # id-token: write must be scoped to the publish job (never top-level workflow permissions).
+        top_part, jobs_part = wf.split("jobs:", 1)
+        assert "id-token: write" not in top_part
+        assert "id-token: write" in jobs_part
+        assert f"environment: {env_name}" in jobs_part
+        assert "OIDC Trusted Publishing" in jobs_part
+        assert "secrets." not in "\n".join(line for line in wf.splitlines() if line.strip().startswith("if:"))
+
+
+def test_wave4_oidc_least_privilege_static_manifest_and_gtest_sha_pin(tmp_path: Path) -> None:
+    """[INFRA2-01, INFRA2-03] Verify least-privilege OIDC publish jobs, offline static manifest, and GTest SHA pin."""
+    import json
+    import re
+    import zipfile
+
+    # 1. [INFRA2-03] CMakeLists.txt pins GoogleTest FetchContent to an immutable 40-char commit SHA.
+    cmake = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    m = re.search(r"GIT_TAG\s+([0-9a-f]{40})\b", cmake)
+    assert m is not None, "CMakeLists.txt must pin GoogleTest GIT_TAG to a 40-char commit SHA"
+    assert m.group(1) == "b514bdc898e2951020cbdca1304b75f5950d1f59"
+    assert "GIT_SHALLOW TRUE" not in cmake
+
+    # 2. [INFRA2-01] Neither publish-pypi.yml nor publish-testpypi.yml runs build_static.py, pip install,
+    #    cibuildwheel, or pytest inside the privileged id-token: write publish job.
+    for wf_name in ("publish-pypi.yml", "publish-testpypi.yml"):
+        wf = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        before_publish, sep, publish_job = wf.partition("\n  publish:\n")
+        assert sep, f"{wf_name} missing publish job"
+        assert "id-token: write" not in before_publish, f"{wf_name} leaked id-token: write outside publish job"
+        assert "id-token: write" in publish_job
+        assert "--static-manifest" in publish_job
+        assert "tools/build_static.py" not in publish_job
+        assert "pip install" not in publish_job
+        assert "cibuildwheel" not in publish_job
+        assert "pytest" not in publish_job
+
+    testpypi_wf = (REPO_ROOT / ".github" / "workflows" / "publish-testpypi.yml").read_text(encoding="utf-8")
+    assert "\n  build:\n" in testpypi_wf
+    assert "needs: [build]" in testpypi_wf
+
+    # 3. tools/check_distribution.py supports --static-manifest and --write-static-manifest offline.
+    tools_dir = str(REPO_ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import check_distribution
+    from spacelang._version import __version__ as pkg_ver
+
+    classifiers = check_distribution._expected_classifiers()
+    meta_lines = ["Metadata-Version: 2.1", "Name: spacelanguage", *(f"Classifier: {c}" for c in classifiers)]
+    whl = tmp_path / f"spacelanguage-{pkg_ver}-py3-none-any.whl"
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/METADATA", "\n".join(meta_lines) + "\n")
+        zf.writestr(f"spacelanguage-{pkg_ver}.dist-info/LICENSE", "MIT License\n")
+        zf.writestr("spacelang/opt_sp/static/js/app.js", "// ok\n")
+        zf.writestr("spacelang/opt_sp/static/wasm/spacelang_vm.mjs", "export default {};\n")
+        zf.writestr("spacelang/opt_sp/static/wasm/spacelang_vm.wasm", b"\x00asm\x01\x00\x00\x00")
+
+    manifest_ok = tmp_path / "manifest_ok.json"
+    manifest_ok.write_text(json.dumps(["js/app.js"]), encoding="utf-8")
+    manifest_out = tmp_path / "manifest_out.json"
+    rc_ok = check_distribution.main(
+        [
+            "--require-wasm",
+            "--static-manifest",
+            str(manifest_ok),
+            "--write-static-manifest",
+            str(manifest_out),
+            str(whl),
+        ]
+    )
+    assert rc_ok == 0
+    written = json.loads(manifest_out.read_text(encoding="utf-8"))
+    assert "js/app.js" in written and "wasm/spacelang_vm.wasm" in written
+
+    manifest_missing = tmp_path / "manifest_missing.json"
+    manifest_missing.write_text(json.dumps(["js/app.js", "pyodide/pyodide.js"]), encoding="utf-8")
+    rc_fail = check_distribution.main(
+        ["--require-wasm", "--static-manifest", str(manifest_missing), str(whl)]
+    )
+    assert rc_fail == 1
+

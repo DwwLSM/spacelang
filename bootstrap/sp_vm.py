@@ -782,6 +782,42 @@ def binary(op_id, left, right):
         return left | right
     if op_id == 22:
         return left ^ right
+    if op_id == 23:
+        left += right
+        return left
+    if op_id == 24:
+        left -= right
+        return left
+    if op_id == 25:
+        left *= right
+        return left
+    if op_id == 26:
+        left /= right
+        return left
+    if op_id == 27:
+        left //= right
+        return left
+    if op_id == 28:
+        left %= right
+        return left
+    if op_id == 29:
+        left **= right
+        return left
+    if op_id == 30:
+        left <<= right
+        return left
+    if op_id == 31:
+        left >>= right
+        return left
+    if op_id == 32:
+        left &= right
+        return left
+    if op_id == 33:
+        left |= right
+        return left
+    if op_id == 34:
+        left ^= right
+        return left
     vm_fail("unsupported binary operation " + str(op_id))
     return None
 

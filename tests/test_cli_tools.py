@@ -14,7 +14,7 @@ import pytest
 from spacelang.cli_tools import EXIT_FAIL, EXIT_LIMIT, EXIT_OK, EXIT_PARSE, EXIT_USAGE
 from spacelang.main import main
 from spacelang.pyfront import compile_py
-from spacelang.vm_trace import TracedVM
+from spacelang.vm_trace import SafeTracedVM
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,8 +34,13 @@ def _run_cli_json(argv: list[str], *, stdin_text: str | None = None) -> tuple[in
 
 
 def test_traced_vm_max_steps_truncates_infinite_loop() -> None:
+    import spacelang.vm_trace as vm_trace_mod
+
+    assert vm_trace_mod.__all__ == ["SafeTracedVM"]
+    assert not hasattr(vm_trace_mod, "TracedVM")
+
     prog = compile_py("x = 0\nwhile True:\n    x += 1\n")
-    vm = TracedVM(prog, max_steps=15, include_heap=False)
+    vm = SafeTracedVM(prog, max_steps=15, include_heap=False)
     vm.run()
     assert vm.truncated is True
     assert len(vm.get_trace()) == 15
@@ -208,12 +213,19 @@ def test_cli_convert_py_to_sp_and_spasm_json(tmp_path: Path) -> None:
     assert data["ok"] is True
     assert "sp" in data["texts"] and "spasm" in data["texts"]
     assert "CALL_BUILTIN 0 1" in data["texts"]["spasm"]
+    assert "; line=" not in data["texts"]["spasm"] and "spaces=" not in data["texts"]["spasm"]
+
+    rc_ann, data_ann = _run_cli_json(["convert", str(prog), "--to", "spasm", "--annotate", "--json"])
+    assert rc_ann == EXIT_OK
+    assert "; line=" in data_ann["texts"]["spasm"] and "spaces=" in data_ann["texts"]["spasm"]
 
     out_spasm = tmp_path / "demo.spasm"
     rc, data2 = _run_cli_json(["convert", str(prog), "--to", "spasm", "-o", str(out_spasm), "--json"])
     assert rc == EXIT_OK
     assert out_spasm.is_file()
-    assert "CALL_BUILTIN 0 1" in out_spasm.read_text(encoding="utf-8")
+    out_text = out_spasm.read_text(encoding="utf-8")
+    assert "CALL_BUILTIN 0 1" in out_text
+    assert "; line=" not in out_text
 
 
 def test_cli_subprocess_entrypoint_exit_code(tmp_path: Path) -> None:

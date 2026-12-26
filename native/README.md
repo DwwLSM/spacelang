@@ -9,10 +9,10 @@ Supporting `.py` input does not make SpaceLang Python.
 > whole pipeline, including the SpaceLang compiler (`compiler.exe`). This file
 > documents the native tools themselves.
 
-`native/spvm.cpp` is a self-contained SpaceLang virtual machine — one C++17
-file, standard library only. It reads a compiled `.sp` file and executes it
-with **no Python at runtime**: no CPython, no pybind11, no DLLs beyond
-`KERNEL32`/`msvcrt`.
+`native/spvm.cpp` is a thin C++20 CLI and embeddable facade over SpaceLang's
+single authoritative standalone VM (`csrc/sp_standalone_vm.hpp`). It reads a
+compiled `.sp` file and executes it with **no Python at runtime**: no CPython,
+no pybind11, no DLLs beyond `KERNEL32`/`msvcrt`.
 
 ```bash
 powershell -ExecutionPolicy Bypass -File native/build.ps1   # or: sh native/build.sh
@@ -121,32 +121,30 @@ Python and calls back into it for globals, cells, closures and builtins.
 - Canonical **`.sp` v2** (`[55, 2]` header, UTF-8 byte-encoded `PUSH_STR`, zig-zag relative jumps, marker `49`; v1 `[55, 1]` also accepted by `spvm.cpp`)
   name table). Legacy v0 files are lifted by `spacelang/compat_v0.py` in the
   Python toolchain; see [../LEGACY_V0.md](../LEGACY_V0.md).
-- The whole v1 Core IR instruction set `pyfront.py` can emit: `PUSH_INT`/`PUSH_STR`,
-  globals, locals, cells, unified `MAKE_CLOSURE` (full argument binding), `OP`
-  ids `1–22` plus `UNARY_INVERT`, `STACK`, jumps, `GET_ITER`/`FOR_ITER`,
-  `UNPACK_SEQUENCE`, `BUILD_*`, `CONCAT`, `LIST_EXTEND`, `DICT_MERGE`/`UPDATE`,
-  `BUILD_SLICE`, `CALL_USER`/`CALL_BUILTIN*`/`CALL_OBJ*` (positional, keyword,
-  expanded), `DEF`/`RET`/`HALT`.
+- The full 49-opcode Core IR (0..48) shared with `csrc/sp_standalone_vm.hpp`:
+  `PUSH_INT`/`PUSH_STR` (with arbitrary-precision `BigInt`), globals, locals,
+  cells, unified `MAKE_CLOSURE` (full argument binding), `OP` ids `1–34`
+  (including in-place augmented ops `23–34`) plus `UNARY_INVERT`, `STACK`,
+  jumps, `GET_ITER`/`FOR_ITER`, `UNPACK_SEQUENCE`, `BUILD_*`, `CONCAT`,
+  `LIST_EXTEND`, `DICT_MERGE`/`UPDATE`, `BUILD_SLICE`, `CALL_USER`/
+  `CALL_BUILTIN*`/`CALL_OBJ*`, `IMPORT` (`math`, `random`, `sys`,
+  `spacelang.std`), `GET_ATTR`, `TRY`/`END_TRY`/`RAISE`, `DEF`/`RET`/`HALT`.
 - Builtins: `print` (with `sep`/`end`), `input`, `len`, `int`, `float`, `str`,
-  `bool`, `abs`, `range`, `type`, `callable`, `repr`, `set`.
-- Methods: `str` (`upper`, `lower`, `strip`, `split`, `join`, `replace`,
-  `startswith`, `endswith`, `format`), `list` (`append`, `extend`, `pop`,
-  `reverse`, `index`, `insert`), `dict` (`keys`, `values`, `items`, `get`,
-  `update`), `set` (`add`).
+  `bool`, `abs`, `range`, `type`, `open`, `getattr`, `callable`, `repr`,
+  `isinstance`, `set`.
+- Methods: full standalone `str`/`list`/`tuple`/`dict`/`set`/`int`/`File` and
+  `spacelang.std` typed-array methods (including `str.format`).
 - Python-compatible printing of containers (`{'a': 1}`, `[(1, 2)]`, `(1,)`,
-  `set()`), floor division/modulo sign rules, negative indexing, `in`,
-  identity vs equality.
+  `set()`), floor division/modulo sign rules, UTF-8 codepoint indexing/length,
+  container `NaN` equality, and `RuntimeGuard` cycle cleanup.
 
 ## Not supported (fails with a clear message)
 
-- `TRY`/`END_TRY`/`RAISE` — the Python frontend cannot emit them.
-- `IMPORT`, `GET_ATTR`, `STORE_ATTR` — no module system or attribute access, so
-  `math.sqrt`, `os.path`, `re` and friends are unavailable. Use the Python or
-  pybind11 engines for those.
-- `type(x)` returns a type *name* string (there are no type objects), and
-  `open()`/`getattr`/`setattr`/`isinstance` are absent.
-- Strings are UTF-8 and indexing/slicing yields code points, but `len()` counts
-  bytes; `%`-style formatting is absent.
+- Host-Python-only modules (`os`, `re`, `os.system`, `re.compile`) and
+  `STORE_ATTR` / `setattr()` on built-in objects. Use the Python or pybind11
+  engines for those.
+- `type(x)` returns a type *name* string (there are no first-class type
+  objects); `%`-style formatting is absent.
 - Dictionaries use insertion-ordered linear lookup (fine for program-sized
   dicts, not for large tables).
 
@@ -160,7 +158,7 @@ translation is a separate implementation choice.
 
 | File | Purpose |
 | --- | --- |
-| `spvm.cpp` | The VM: decoder, value model, executor, builtins, methods, file I/O |
+| `spvm.cpp` | Thin C++20 CLI & embeddable facade over `csrc/sp_standalone_vm.hpp` |
 | `spvm.exe` | Built artifact (2.7 MB, static) |
 | `spc.py` | The compiler, written in the SpaceLang subset |
 | `spc.sp` | Compiled `.sp` artifact for the compiler (build output, gitignored) |

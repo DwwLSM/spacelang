@@ -1,4 +1,28 @@
-"""Intermediate representation and single-source-of-truth opcode metadata for SpaceLang."""
+"""Intermediate representation and single-source-of-truth opcode metadata for SpaceLang.
+
+Invariant Contract (see docs/ENGINEERING_PRINCIPLES.md):
+  State Invariants:
+    - Core IR contains exactly 49 contiguous opcodes (`OP` 0..48), with `49`
+      reserved exclusively as the `.sp` embedded name-table trailer and
+      `[55, 2]` (`[55, 1]` legacy v1) as the wire-format header.
+    - `OPCODE_SPECS`, `OPCODE_BY_ID`, and `BINOP_SPECS` (1..34, including
+      in-place augmented operators 23..34) are the single authoritative schema
+      mirrored 1:1 by `csrc/ir.hpp`, `csrc/sp_codec_asm.hpp`, `bootstrap/sp_vm.py`,
+      and `spacelang/opt_sp/llm_proxy.py`.
+  Ownership & Boundaries:
+    - Pure Python standard-library module with zero C-extension, I/O, or
+      third-party dependencies; safe to bundle verbatim into Pyodide.
+    - Legacy v0 opcodes live strictly inside `spacelang/compat_v0.py` and never
+      re-enter `OP` or `OPCODE_SPECS`.
+  Concurrency & Complexity:
+    - Module-level lookup tables are immutable after import; all metadata
+      queries are O(1).
+  Why Not:
+    - Why keep Core IR fixed at 49 RISC opcodes instead of adding specialized
+      high-level opcodes per feature? Frontend desugaring, `spacelang.std`
+      intrinsics, and load-time `Exec-IR` fusion preserve `.sp` v2 compactness
+      and self-hosting fixed-point parity (`spc2.sp == spc3.sp`).
+"""
 
 from __future__ import annotations
 
@@ -96,6 +120,18 @@ class BinOp(IntEnum):
     BITAND = 20
     BITOR = 21
     BITXOR = 22
+    IADD = 23
+    ISUB = 24
+    IMUL = 25
+    ITRUEDIV = 26
+    IFLOORDIV = 27
+    IMOD = 28
+    IPOW = 29
+    ILSHIFT = 30
+    IRSHIFT = 31
+    IAND = 32
+    IOR = 33
+    IXOR = 34
 
 
 class BuiltinID(IntEnum):
@@ -257,6 +293,7 @@ class BinOpSpec:
     ast_type: type[ast.operator | ast.cmpop]
     py_fn: Callable[[Any, Any], Any]
     foldable: bool = False
+    in_place: bool = False
 
 
 BINOP_SPECS: tuple[BinOpSpec, ...] = (
@@ -282,20 +319,32 @@ BINOP_SPECS: tuple[BinOpSpec, ...] = (
     BinOpSpec(BinOp.BITAND, "&", ast.BitAnd, operator.and_, foldable=True),
     BinOpSpec(BinOp.BITOR, "|", ast.BitOr, operator.or_, foldable=True),
     BinOpSpec(BinOp.BITXOR, "^", ast.BitXor, operator.xor, foldable=True),
+    BinOpSpec(BinOp.IADD, "+=", ast.Add, operator.iadd, foldable=False, in_place=True),
+    BinOpSpec(BinOp.ISUB, "-=", ast.Sub, operator.isub, foldable=False, in_place=True),
+    BinOpSpec(BinOp.IMUL, "*=", ast.Mult, operator.imul, foldable=False, in_place=True),
+    BinOpSpec(BinOp.ITRUEDIV, "/=", ast.Div, operator.itruediv, foldable=False, in_place=True),
+    BinOpSpec(BinOp.IFLOORDIV, "//=", ast.FloorDiv, operator.ifloordiv, foldable=False, in_place=True),
+    BinOpSpec(BinOp.IMOD, "%=", ast.Mod, operator.imod, foldable=False, in_place=True),
+    BinOpSpec(BinOp.IPOW, "**=", ast.Pow, operator.ipow, foldable=False, in_place=True),
+    BinOpSpec(BinOp.ILSHIFT, "<<=", ast.LShift, operator.ilshift, foldable=False, in_place=True),
+    BinOpSpec(BinOp.IRSHIFT, ">>=", ast.RShift, operator.irshift, foldable=False, in_place=True),
+    BinOpSpec(BinOp.IAND, "&=", ast.BitAnd, operator.iand, foldable=False, in_place=True),
+    BinOpSpec(BinOp.IOR, "|=", ast.BitOr, operator.ior, foldable=False, in_place=True),
+    BinOpSpec(BinOp.IXOR, "^=", ast.BitXor, operator.ixor, foldable=False, in_place=True),
 )
 
 AST_TO_BINOP: dict[type[ast.operator | ast.cmpop], BinOp] = {
-    spec.ast_type: spec.op for spec in BINOP_SPECS
+    spec.ast_type: spec.op for spec in BINOP_SPECS if not spec.in_place
 }
 AUGASSIGN_AST_TO_BINOP: dict[type[ast.operator], BinOp] = {
     spec.ast_type: spec.op
     for spec in BINOP_SPECS
-    if issubclass(spec.ast_type, ast.operator)
+    if spec.in_place and issubclass(spec.ast_type, ast.operator)
 }
 COMPARE_AST_TO_BINOP: dict[type[ast.cmpop], BinOp] = {
     spec.ast_type: spec.op
     for spec in BINOP_SPECS
-    if issubclass(spec.ast_type, ast.cmpop)
+    if not spec.in_place and issubclass(spec.ast_type, ast.cmpop)
 }
 BINOP_PY_FN: dict[int, Callable[[Any, Any], Any]] = {
     int(spec.op): spec.py_fn for spec in BINOP_SPECS
@@ -303,6 +352,10 @@ BINOP_PY_FN: dict[int, Callable[[Any, Any], Any]] = {
 FOLDABLE_BINOPS: dict[int, Callable[[Any, Any], Any]] = {
     int(spec.op): spec.py_fn for spec in BINOP_SPECS if spec.foldable
 }
+INPLACE_TO_BINOP: dict[int, BinOp] = {
+    int(spec.op): AST_TO_BINOP[spec.ast_type] for spec in BINOP_SPECS if spec.in_place
+}
+INPLACE_BINOPS: frozenset[BinOp] = frozenset(BinOp(op_id) for op_id in INPLACE_TO_BINOP)
 
 
 def encode_zigzag(value: int) -> int:
@@ -419,6 +472,8 @@ __all__ = [
     "COMPARE_AST_TO_BINOP",
     "BINOP_PY_FN",
     "FOLDABLE_BINOPS",
+    "INPLACE_TO_BINOP",
+    "INPLACE_BINOPS",
     "BuiltinID",
     "ModuleID",
     "encode_zigzag",

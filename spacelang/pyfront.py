@@ -6,6 +6,7 @@ import textwrap
 
 from .errors import ParseError
 from .ir import (
+    AST_TO_BINOP,
     AUGASSIGN_AST_TO_BINOP,
     BinOp,
     BuiltinID,
@@ -52,6 +53,83 @@ def _emit(instrs: list[Instr], op: OP, *args: int | str, line: int = 0) -> None:
     instrs.append(Instr(op, list(args), line=line))
 
 
+def _comp_kind(node: ast.ListComp | ast.DictComp | ast.SetComp) -> str:
+    if isinstance(node, ast.DictComp):
+        return "dict"
+    if isinstance(node, ast.SetComp):
+        return "set"
+    return "list"
+
+
+def _comp_body_exprs(node: ast.ListComp | ast.DictComp | ast.SetComp) -> list[ast.expr]:
+    if isinstance(node, ast.DictComp):
+        return [node.key, node.value]
+    return [node.elt]
+
+
+def _expr_contains_lambda(expr: ast.AST) -> bool:
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Lambda):
+            return True
+    return False
+
+
+def _comprehension_has_lambda(
+    generators: list[ast.comprehension],
+    body_exprs: list[ast.expr],
+) -> bool:
+    for idx, gen in enumerate(generators):
+        if idx > 0 and _expr_contains_lambda(gen.iter):
+            return True
+        for cond in gen.ifs:
+            if _expr_contains_lambda(cond):
+                return True
+    return any(_expr_contains_lambda(expr) for expr in body_exprs)
+
+
+def _collect_comp_walrus_targets(
+    generators: list[ast.comprehension],
+    body_exprs: list[ast.expr],
+) -> list[str]:
+    """Collect PEP 572 walrus target names owned by enclosing scope for this comprehension."""
+    targets: list[str] = []
+    seen: set[str] = set()
+
+    def walk_expr(node: ast.AST) -> None:
+        if isinstance(node, ast.NamedExpr):
+            if isinstance(node.target, ast.Name) and node.target.id not in seen:
+                seen.add(node.target.id)
+                targets.append(node.target.id)
+            walk_expr(node.value)
+            return
+        if isinstance(node, ast.Lambda):
+            # Defaults run in the enclosing comprehension scope; lambda body has its own scope.
+            for default in node.args.defaults:
+                walk_expr(default)
+            for default in node.args.kw_defaults:
+                if default is not None:
+                    walk_expr(default)
+            return
+        if isinstance(node, ast.FunctionDef):
+            for default in node.args.defaults:
+                walk_expr(default)
+            for default in node.args.kw_defaults:
+                if default is not None:
+                    walk_expr(default)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_expr(child)
+
+    for idx, gen in enumerate(generators):
+        if idx > 0:
+            walk_expr(gen.iter)
+        for cond in gen.ifs:
+            walk_expr(cond)
+    for expr in body_exprs:
+        walk_expr(expr)
+    return targets
+
+
 class _LocalNameCollector(ast.NodeVisitor):
     def __init__(self) -> None:
         self.names: list[str] = []
@@ -59,15 +137,31 @@ class _LocalNameCollector(ast.NodeVisitor):
         self.nonlocal_names: set[str] = set()
         self.loaded_names: set[str] = set()
         self.nested_functions: list[ast.FunctionDef | ast.Lambda] = []
+        self.nested_def_counts: dict[str, int] = {}
+        self.conditional_nested_defs: set[str] = set()
+        self.non_def_assigned_names: set[str] = set()
+        self.capturing_comps: list[ast.ListComp | ast.DictComp | ast.SetComp] = []
         self._excluded_loads: set[str] = set()
+        self._conditional_depth = 0
 
     def _bind(self, name: str) -> None:
         if name not in self.names:
             self.names.append(name)
 
+    def _visit_conditional_stmts(self, stmts: list[ast.stmt]) -> None:
+        self._conditional_depth += 1
+        try:
+            for stmt in stmts:
+                self.visit(stmt)
+        finally:
+            self._conditional_depth -= 1
+
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Store):
             self._bind(node.id)
+            self.non_def_assigned_names.add(node.id)
+        elif isinstance(node.ctx, ast.Del):
+            self.non_def_assigned_names.add(node.id)
         elif isinstance(node.ctx, ast.Load) and node.id not in self._excluded_loads:
             self.loaded_names.add(node.id)
 
@@ -79,15 +173,80 @@ class _LocalNameCollector(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            self._bind(alias.asname or alias.name.split(".", 1)[0])
+            bound = alias.asname or alias.name.split(".", 1)[0]
+            self._bind(bound)
+            self.non_def_assigned_names.add(bound)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         for alias in node.names:
             if alias.name != "*":
-                self._bind(alias.asname or alias.name)
+                bound = alias.asname or alias.name
+                self._bind(bound)
+                self.non_def_assigned_names.add(bound)
+
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        self._visit_conditional_stmts(node.body)
+        self._visit_conditional_stmts(node.orelse)
+
+    def visit_While(self, node: ast.While) -> None:
+        self.visit(node.test)
+        self._visit_conditional_stmts(node.body)
+        self._visit_conditional_stmts(node.orelse)
+
+    def visit_For(self, node: ast.For) -> None:
+        self.visit(node.iter)
+        self._conditional_depth += 1
+        try:
+            self.visit(node.target)
+            for stmt in node.body:
+                self.visit(stmt)
+            for stmt in node.orelse:
+                self.visit(stmt)
+        finally:
+            self._conditional_depth -= 1
+
+    def visit_Try(self, node: ast.Try) -> None:
+        self._conditional_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+            for handler in node.handlers:
+                self.visit(handler)
+            for stmt in node.orelse:
+                self.visit(stmt)
+            for stmt in node.finalbody:
+                self.visit(stmt)
+        finally:
+            self._conditional_depth -= 1
+
+    def visit_TryStar(self, node: ast.AST) -> None:
+        self._conditional_depth += 1
+        try:
+            self.generic_visit(node)
+        finally:
+            self._conditional_depth -= 1
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.name:
+            self._bind(node.name)
+            self.non_def_assigned_names.add(node.name)
+        if node.type is not None:
+            self.visit(node.type)
+        self._visit_conditional_stmts(node.body)
+
+    def visit_With(self, node: ast.With) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self.visit(item.optional_vars)
+        self._visit_conditional_stmts(node.body)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._bind(node.name)
+        self.nested_def_counts[node.name] = self.nested_def_counts.get(node.name, 0) + 1
+        if self._conditional_depth > 0:
+            self.conditional_nested_defs.add(node.name)
         for default in node.args.defaults:
             self.visit(default)
         for default in node.args.kw_defaults:
@@ -118,7 +277,15 @@ class _LocalNameCollector(ast.NodeVisitor):
         self,
         generators: list[ast.comprehension],
         body_exprs: list[ast.expr],
+        node: ast.ListComp | ast.DictComp | ast.SetComp | None = None,
     ) -> None:
+        if node is not None and generators and _comprehension_has_lambda(generators, body_exprs):
+            self.visit(generators[0].iter)
+            for wname in _collect_comp_walrus_targets(generators, body_exprs):
+                self._bind(wname)
+                self.non_def_assigned_names.add(wname)
+            self.capturing_comps.append(node)
+            return
         saved_excluded = self._excluded_loads
         bound = set(saved_excluded)
         try:
@@ -139,13 +306,13 @@ class _LocalNameCollector(ast.NodeVisitor):
             self._excluded_loads = saved_excluded
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
-        self._visit_comprehension(node.generators, [node.elt])
+        self._visit_comprehension(node.generators, [node.elt], node)
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
-        self._visit_comprehension(node.generators, [node.key, node.value])
+        self._visit_comprehension(node.generators, [node.key, node.value], node)
 
     def visit_SetComp(self, node: ast.SetComp) -> None:
-        self._visit_comprehension(node.generators, [node.elt])
+        self._visit_comprehension(node.generators, [node.elt], node)
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
         self._visit_comprehension(node.generators, [node.elt])
@@ -157,6 +324,7 @@ class _ModuleAnalyzer(ast.NodeVisitor):
     def __init__(self) -> None:
         self.toplevel_defs: list[tuple[ast.FunctionDef, bool]] = []
         self.toplevel_lambdas: list[ast.Lambda] = []
+        self.toplevel_capturing_comps: list[ast.ListComp | ast.DictComp | ast.SetComp] = []
         self.module_assigned_names: set[str] = set()
         self.value_loaded_names: set[str] = set()
         self._in_function_depth = 0
@@ -260,10 +428,33 @@ class _ModuleAnalyzer(ast.NodeVisitor):
         self,
         generators: list[ast.comprehension],
         body_exprs: list[ast.expr],
+        node: ast.ListComp | ast.DictComp | ast.SetComp | None = None,
     ) -> None:
         # Comprehension `for` targets bind only comprehension-local temp slots,
         # not module globals, whereas `:=` inside comprehensions DOES bind in
         # the enclosing scope (handled normally by visit_Name).
+        if (
+            self._in_function_depth == 0
+            and node is not None
+            and generators
+            and _comprehension_has_lambda(generators, body_exprs)
+        ):
+            self.visit(generators[0].iter)
+            for wname in _collect_comp_walrus_targets(generators, body_exprs):
+                self.module_assigned_names.add(wname)
+            self.toplevel_capturing_comps.append(node)
+            self._in_function_depth += 1
+            try:
+                for idx, gen in enumerate(generators):
+                    if idx > 0:
+                        self.visit(gen.iter)
+                    for cond in gen.ifs:
+                        self.visit(cond)
+                for expr in body_exprs:
+                    self.visit(expr)
+            finally:
+                self._in_function_depth -= 1
+            return
         for gen in generators:
             self.visit(gen.iter)
             for cond in gen.ifs:
@@ -272,13 +463,13 @@ class _ModuleAnalyzer(ast.NodeVisitor):
             self.visit(expr)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
-        self._visit_comp(node.generators, [node.elt])
+        self._visit_comp(node.generators, [node.elt], node)
 
     def visit_SetComp(self, node: ast.SetComp) -> None:
-        self._visit_comp(node.generators, [node.elt])
+        self._visit_comp(node.generators, [node.elt], node)
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
-        self._visit_comp(node.generators, [node.key, node.value])
+        self._visit_comp(node.generators, [node.key, node.value], node)
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
         self._visit_comp(node.generators, [node.elt])
@@ -295,6 +486,9 @@ class _FunctionScope:
     free_names: list[str] = field(default_factory=list)
     captured_names: set[str] = field(default_factory=set)
     children: list[_FunctionScope] = field(default_factory=list)
+    unique_nested_defs: dict[str, ast.FunctionDef] = field(default_factory=dict)
+    dynamic_nested_names: set[str] = field(default_factory=set)
+    nonlocal_rebound_names: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -374,11 +568,13 @@ class PyFront:
         self.function_nodes: dict[str, ast.FunctionDef] = {}
         self.function_id_by_node: dict[int, int] = {}
         self.function_scopes: dict[int, _FunctionScope] = {}
+        self.comp_helper_by_node: dict[int, ast.FunctionDef] = {}
         self.function_value_temps: dict[str, str] = {}
         self.rebound_function_names: set[str] = set()
         self.next_func_id = 0
         self.pending_nested_functions: list[ast.FunctionDef | ast.Lambda] = []
         self.next_temp_id = 0
+        self._comp_helper_counter = 0
         self._label_counter = 0
         self.source_names: set[str] = set()
         self.name_overrides: list[dict[str, str]] = []
@@ -493,19 +689,12 @@ class PyFront:
 
     def _nested_function_for_call(self, name: str) -> ast.FunctionDef | None:
         for scope in reversed(self.function_scope_stack):
-            if isinstance(scope.node, ast.FunctionDef) and scope.node.name == name and name in scope.free_names:
-                return scope.node
             if name in scope.global_names:
                 return None
             if name in scope.local_names:
-                return next(
-                    (
-                        child.node
-                        for child in scope.children
-                        if isinstance(child.node, ast.FunctionDef) and child.node.name == name
-                    ),
-                    None,
-                )
+                if name in scope.dynamic_nested_names:
+                    return None
+                return scope.unique_nested_defs.get(name)
         return None
 
     def _build_function_scope(
@@ -528,6 +717,22 @@ class PyFront:
         local_names = (
             parameter_names | set(collector.names)
         ) - collector.global_names - collector.nonlocal_names
+        dynamic_nested_names = {
+            name
+            for name, count in collector.nested_def_counts.items()
+            if count > 1
+            or name in collector.conditional_nested_defs
+            or name in collector.non_def_assigned_names
+            or name in parameter_names
+        }
+        unique_nested_defs = {
+            child_node.name: child_node
+            for child_node in collector.nested_functions
+            if isinstance(child_node, ast.FunctionDef)
+            and child_node.name in local_names
+            and child_node.name not in dynamic_nested_names
+        }
+        own_nonlocal_rebinds = set(collector.names) & collector.nonlocal_names
         scope = _FunctionScope(
             node=node,
             local_names=local_names,
@@ -535,6 +740,9 @@ class PyFront:
             global_names=collector.global_names,
             nonlocal_names=collector.nonlocal_names,
             loaded_names=collector.loaded_names,
+            unique_nested_defs=unique_nested_defs,
+            dynamic_nested_names=dynamic_nested_names,
+            nonlocal_rebound_names=set(own_nonlocal_rebinds),
         )
         self.function_scopes[id(node)] = scope
 
@@ -562,8 +770,208 @@ class PyFront:
                 elif name not in scope.global_names and self._resolve_enclosing_name(name, ancestors):
                     if name not in scope.free_names:
                         scope.free_names.append(name)
+            for name in child.nonlocal_rebound_names:
+                if name in scope.local_names:
+                    scope.dynamic_nested_names.add(name)
+                    scope.unique_nested_defs.pop(name, None)
+                elif name not in scope.global_names:
+                    scope.nonlocal_rebound_names.add(name)
+
+        for comp_node in collector.capturing_comps:
+            walrus_targets = _collect_comp_walrus_targets(comp_node.generators, _comp_body_exprs(comp_node))
+            walrus_globals = [w for w in walrus_targets if w in scope.global_names]
+            walrus_nonlocals = [w for w in walrus_targets if w not in scope.global_names]
+            helper_fn = self._build_comp_helper_ast(
+                comp_node,
+                walrus_globals=walrus_globals,
+                walrus_nonlocals=walrus_nonlocals,
+            )
+            self.comp_helper_by_node[id(comp_node)] = helper_fn
+            child = self._build_function_scope(helper_fn, [scope, *ancestors])
+            scope.children.append(child)
+            for name in child.free_names:
+                if name in scope.local_names:
+                    scope.captured_names.add(name)
+                elif name not in scope.global_names and self._resolve_enclosing_name(name, ancestors):
+                    if name not in scope.free_names:
+                        scope.free_names.append(name)
+            for name in child.nonlocal_rebound_names:
+                if name in scope.local_names:
+                    scope.dynamic_nested_names.add(name)
+                    scope.unique_nested_defs.pop(name, None)
+                elif name not in scope.global_names:
+                    scope.nonlocal_rebound_names.add(name)
 
         return scope
+
+    def _new_comp_symbol(self, prefix: str) -> str:
+        while True:
+            name = f"__spacelang_{prefix}_{self._comp_helper_counter}"
+            self._comp_helper_counter += 1
+            if name not in self.source_names:
+                self.source_names.add(name)
+                return name
+
+    def _build_comp_helper_ast(
+        self,
+        node: ast.ListComp | ast.DictComp | ast.SetComp,
+        *,
+        walrus_globals: list[str],
+        walrus_nonlocals: list[str],
+    ) -> ast.FunctionDef:
+        """Synthesize a hidden Python-3-style comprehension scope for lambda capture."""
+        line = getattr(node, "lineno", 0)
+        kind = _comp_kind(node)
+        kind_name = {"list": "list", "dict": "dictionary", "set": "set"}[kind]
+
+        def validate_target(target: ast.expr) -> None:
+            if isinstance(target, ast.Name):
+                return
+            if isinstance(target, (ast.Tuple, ast.List)):
+                for element in target.elts:
+                    if isinstance(element, ast.Starred):
+                        raise ParseError(line=line, ip=0, msg="starred comprehension targets are unsupported")
+                    validate_target(element)
+                return
+            raise ParseError(
+                line=line,
+                ip=0,
+                msg=f"{kind_name} comprehension targets must be names or unpacking targets",
+            )
+
+        for gen in node.generators:
+            validate_target(gen.target)
+
+        fn_name = self._new_comp_symbol("comp_fn")
+        iter_name = self._new_comp_symbol("comp_iter")
+        res_name = self._new_comp_symbol("comp_res")
+
+        # Innermost accumulation statement preserves exact evaluation order.
+        if isinstance(node, ast.DictComp):
+            # Evaluate key before value via `{key: value}`, then merge in place via `|=`.
+            update_stmt: ast.stmt = ast.AugAssign(
+                target=ast.Name(id=res_name, ctx=ast.Store()),
+                op=ast.BitOr(),
+                value=ast.Dict(keys=[node.key], values=[node.value]),
+            )
+            ast.copy_location(update_stmt, node)
+            inner_body: list[ast.stmt] = [update_stmt]
+            init_expr: ast.expr = ast.Dict(keys=[], values=[])
+        elif isinstance(node, ast.SetComp):
+            call_add = ast.Call(
+                func=ast.Attribute(
+                    value=ast.Name(id=res_name, ctx=ast.Load()),
+                    attr="add",
+                    ctx=ast.Load(),
+                ),
+                args=[node.elt],
+                keywords=[],
+            )
+            inner_body = [ast.Expr(value=call_add)]
+            init_expr = ast.Set(elts=[])
+        else:
+            call_append = ast.Call(
+                func=ast.Attribute(
+                    value=ast.Name(id=res_name, ctx=ast.Load()),
+                    attr="append",
+                    ctx=ast.Load(),
+                ),
+                args=[node.elt],
+                keywords=[],
+            )
+            inner_body = [ast.Expr(value=call_append)]
+            init_expr = ast.List(elts=[], ctx=ast.Load())
+
+        body_stmts = inner_body
+        for idx in range(len(node.generators) - 1, -1, -1):
+            gen = node.generators[idx]
+            for cond in reversed(gen.ifs):
+                body_stmts = [ast.If(test=cond, body=body_stmts, orelse=[])]
+            iter_expr: ast.expr = (
+                ast.Name(id=iter_name, ctx=ast.Load()) if idx == 0 else gen.iter
+            )
+            body_stmts = [
+                ast.For(
+                    target=gen.target,
+                    iter=iter_expr,
+                    body=body_stmts,
+                    orelse=[],
+                )
+            ]
+
+        fn_body: list[ast.stmt] = []
+        if walrus_globals:
+            fn_body.append(ast.Global(names=list(walrus_globals)))
+        if walrus_nonlocals:
+            fn_body.append(ast.Nonlocal(names=list(walrus_nonlocals)))
+        fn_body.append(
+            ast.Assign(
+                targets=[ast.Name(id=res_name, ctx=ast.Store())],
+                value=init_expr,
+            )
+        )
+        fn_body.extend(body_stmts)
+        fn_body.append(ast.Return(value=ast.Name(id=res_name, ctx=ast.Load())))
+
+        helper_fn = ast.FunctionDef(
+            name=fn_name,
+            args=ast.arguments(
+                posonlyargs=[],
+                args=[ast.arg(arg=iter_name)],
+                vararg=None,
+                kwonlyargs=[],
+                kw_defaults=[],
+                kwarg=None,
+                defaults=[],
+            ),
+            body=fn_body,
+            decorator_list=[],
+            returns=None,
+            type_comment=None,
+        )
+        ast.copy_location(helper_fn, node)
+        ast.fix_missing_locations(helper_fn)
+        return helper_fn
+
+    def _compile_comp_helper_call(
+        self,
+        node: ast.ListComp | ast.DictComp | ast.SetComp,
+        helper_fn: ast.FunctionDef,
+    ) -> None:
+        line = getattr(node, "lineno", 0)
+        scope = self.function_scopes[id(helper_fn)]
+        func_id = self.function_id_by_node[id(helper_fn)]
+        if not scope.free_names:
+            self._compile_expr(node.generators[0].iter)
+            _emit(self.instrs, OP.CALL_USER, func_id, 1, line=line)
+        else:
+            for name in scope.free_names:
+                if (
+                    name not in self.global_names_stack[-1]
+                    and name in self.locals_stack[-1]
+                ):
+                    _emit(
+                        self.instrs,
+                        OP.LOAD_CELL_REF,
+                        self.locals_stack[-1][name],
+                        line=line,
+                    )
+                else:
+                    raise ParseError(
+                        line=line,
+                        ip=0,
+                        msg=f"cannot capture enclosing name {name!r}",
+                    )
+            self._emit_closure(
+                func_id,
+                _extract_signature(helper_fn),
+                cell_count=len(scope.free_names),
+                default_temps=None,
+                line=line,
+            )
+            self._compile_expr(node.generators[0].iter)
+            _emit(self.instrs, OP.CALL_OBJ, 1, line=line)
+        self.pending_nested_functions.append(helper_fn)
 
     def _compile_expr(self, node: ast.AST) -> None:
         if isinstance(node, ast.Constant):
@@ -711,7 +1119,7 @@ class PyFront:
         if isinstance(node, ast.BinOp):
             self._compile_expr(node.left)
             self._compile_expr(node.right)
-            op = AUGASSIGN_AST_TO_BINOP.get(type(node.op))
+            op = AST_TO_BINOP.get(type(node.op))
             if op is None:
                 raise ParseError(line=getattr(node, "lineno", 0), ip=0, msg=f"unsupported binary op: {type(node.op).__name__}")
             _emit(self.instrs, OP.OP, int(op), line=getattr(node, "lineno", 0))
@@ -1103,6 +1511,10 @@ class PyFront:
         _emit(self.instrs, OP.BUILD_SLICE, line=line)
 
     def _compile_listcomp(self, node: ast.ListComp) -> None:
+        helper_fn = self.comp_helper_by_node.get(id(node))
+        if helper_fn is not None:
+            self._compile_comp_helper_call(node, helper_fn)
+            return
         line = getattr(node, "lineno", 0)
         result_name = self._new_temp_name()
         _emit(self.instrs, OP.BUILD_LIST, 0, line=line)
@@ -1111,6 +1523,10 @@ class PyFront:
         self._compile_comprehension(node.generators, line, result_name, node.elt)
 
     def _compile_dictcomp(self, node: ast.DictComp) -> None:
+        helper_fn = self.comp_helper_by_node.get(id(node))
+        if helper_fn is not None:
+            self._compile_comp_helper_call(node, helper_fn)
+            return
         line = getattr(node, "lineno", 0)
         result_name = self._new_temp_name()
         _emit(self.instrs, OP.BUILD_DICT, 0, line=line)
@@ -1119,6 +1535,10 @@ class PyFront:
         self._compile_comprehension(node.generators, line, result_name, (node.key, node.value))
 
     def _compile_setcomp(self, node: ast.SetComp) -> None:
+        helper_fn = self.comp_helper_by_node.get(id(node))
+        if helper_fn is not None:
+            self._compile_comp_helper_call(node, helper_fn)
+            return
         line = getattr(node, "lineno", 0)
         result_name = self._new_temp_name()
         _emit(self.instrs, OP.BUILD_SET, 0, line=line)
@@ -1670,9 +2090,14 @@ class PyFront:
         _emit(self.instrs, OP.CALL_USER, self.function_ids[name], argument_count, line=line)
 
     def compile(self) -> Program:
-        self.source_names = {
-            node.id for node in ast.walk(self._module) if isinstance(node, ast.Name)
-        }
+        self.source_names = set()
+        for node in ast.walk(self._module):
+            if isinstance(node, ast.Name):
+                self.source_names.add(node.id)
+            elif isinstance(node, ast.arg):
+                self.source_names.add(node.arg)
+            elif isinstance(node, ast.FunctionDef):
+                self.source_names.add(node.name)
         analyzer = _ModuleAnalyzer()
         analyzer.visit(self._module)
 
@@ -1693,6 +2118,17 @@ class PyFront:
 
         for lam_node in analyzer.toplevel_lambdas:
             scope = self._build_function_scope(lam_node, [])
+            assign_function_ids(scope)
+
+        for comp_node in analyzer.toplevel_capturing_comps:
+            walrus_targets = _collect_comp_walrus_targets(comp_node.generators, _comp_body_exprs(comp_node))
+            helper_fn = self._build_comp_helper_ast(
+                comp_node,
+                walrus_globals=walrus_targets,
+                walrus_nonlocals=[],
+            )
+            self.comp_helper_by_node[id(comp_node)] = helper_fn
+            scope = self._build_function_scope(helper_fn, [])
             assign_function_ids(scope)
 
         rebound_via_global: set[str] = set()

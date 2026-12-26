@@ -227,3 +227,44 @@ test("waitForLocalAIReady enforces timeout cap and respects AbortSignal", async 
   assert.equal(cancelled.ok, false);
   assert.equal(cancelled.error, "cancelled");
 });
+
+test("Wave 4 [FE2-08]: thrown exceptions from startSidecar or waitForReady reset starting so retries succeed", async () => {
+  let startAttempts = 0;
+  let waitAttempts = 0;
+  let syncCalls = 0;
+
+  const controller = createLocalAIPromptController({
+    getMode: () => "manual",
+    hasControlToken: () => true,
+    pollIntervalMs: 1,
+    startSidecar: async () => {
+      startAttempts += 1;
+      if (startAttempts === 1) {
+        throw new Error("transient startSidecar boom");
+      }
+      return { ok: true, local_ai: { configured: true, state: "starting", model_name: "local-4b" } };
+    },
+    waitForReady: async () => {
+      waitAttempts += 1;
+      if (waitAttempts === 1) {
+        throw new Error("transient waitForReady boom");
+      }
+      return { ok: true, local_ai: { configured: true, state: "ready", model_name: "local-4b" } };
+    },
+    onStartSync: async () => { syncCalls += 1; },
+  });
+
+  // 1. Exception in startSidecar must NOT leave starting wedged.
+  await assert.rejects(() => controller.startAndSync(), /transient startSidecar boom/);
+  assert.equal(controller.getState().starting, false);
+
+  // 2. Exception in waitForReady must NOT leave starting wedged.
+  await assert.rejects(() => controller.startAndSync(), /transient waitForReady boom/);
+  assert.equal(controller.getState().starting, false);
+
+  // 3. Subsequent retry succeeds cleanly without returning { error: "busy" }.
+  const okRes = await controller.startAndSync();
+  assert.equal(okRes.ok, true);
+  assert.equal(controller.getState().starting, false);
+  assert.equal(syncCalls, 1);
+});

@@ -40,14 +40,24 @@ if(SPACELANG_BUILD_PYTHON_EXT)
     endif()
     install(TARGETS _spacelang_std LIBRARY DESTINATION spacelang)
 
-    # Install C++20 AOT/JIT runtime headers into wheels so `spacelang aot` and `@spacelang.jit`
-    # work from an installed wheel without needing the source repository tree.
+    # Install all local C++ headers into wheels so `spacelang aot` and `@spacelang.jit`
+    # work from an installed wheel without needing the source repository tree, and
+    # `spacelang/_include` stays aligned with directory-based header fingerprints.
     install(
         FILES
             csrc/aot_runtime_py.hpp
+            csrc/exec_ir.hpp
+            csrc/ir.hpp
+            csrc/sandbox.hpp
+            csrc/sandbox_utils.hpp
             csrc/sp_bigint.hpp
+            csrc/sp_codec_asm.hpp
+            csrc/sp_json.hpp
+            csrc/sp_standalone_vm.hpp
             csrc/std_capi.hpp
             csrc/std_kernels.hpp
+            csrc/value.hpp
+            csrc/vm.hpp
             native/aot_runtime_standalone.hpp
         DESTINATION spacelang/_include
     )
@@ -60,8 +70,7 @@ if(SPACELANG_BUILD_CPP_TESTS)
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG v1.15.2
-        GIT_SHALLOW TRUE
+        GIT_TAG b514bdc898e2951020cbdca1304b75f5950d1f59 # v1.15.2
     )
     FetchContent_MakeAvailable(googletest)
 

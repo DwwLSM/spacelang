@@ -1043,17 +1043,23 @@ def test_batch1_sandbox_escape_type_mro_and_single_step_dos_blocked(engine: str)
         ctor_out = backend.run_toplevel(compile_py(src))
         assert ctor_out.ok is False and ctor_out.abort_code == "resource_limit", (engine, src, ctor_out)
 
-    # Surrogate printf width bypass blocked on both engines.
-    surrogate_prog = Program(
-        instrs=[
-            Instr(OP.PUSH_STR, [12, 0xD800, *map(ord, "%100000000s")]),
-            Instr(OP.PUSH_STR, [1, ord("a")]),
-            Instr(OP.OP, [5]),
-            Instr(OP.HALT),
-        ]
+    # Surrogate printf width bypass blocked on both engines (runtime-created & host-supplied).
+    surrogate_runtime_src = (
+        "s = (0xD800).to_bytes(2, 'little').decode('utf-16-le', 'surrogatepass')\n"
+        "x = (s + '%100000000s') % 'a'\n"
     )
-    surrogate_out = backend.run_toplevel(surrogate_prog)
+    surrogate_out = backend.run_toplevel(compile_py(surrogate_runtime_src))
     assert surrogate_out.ok is False and surrogate_out.abort_code == "resource_limit", (engine, surrogate_out)
+
+    surrogate_fn_out = backend.call_function(
+        compile_py("def f(fmt):\n    return fmt % 'a'\n"),
+        0,
+        ["\ud800%100000000s"],
+    )
+    assert surrogate_fn_out.ok is False and surrogate_fn_out.abort_code == "resource_limit", (
+        engine,
+        surrogate_fn_out,
+    )
 
     # str.translate pre-check and variadic set.update pre-check.
     translate_out = backend.run_toplevel(
@@ -1086,6 +1092,59 @@ def test_batch1_sandbox_escape_type_mro_and_single_step_dos_blocked(engine: str)
     )
     slot_out = backend.run_toplevel(big_slot)
     assert slot_out.ok is False and slot_out.abort_code == "resource_limit", (engine, slot_out)
+
+
+@pytest.mark.skipif(
+    not _cpp_sandbox_available(),
+    reason="native _spacelang_cpp sandbox kernel is not built",
+)
+def test_cpp_vm_rejects_lone_surrogates_in_push_str() -> None:
+    """csrc/lowering.cpp must reject lone UTF-16 surrogates in PUSH_STR IR with ValueError."""
+    from spacelang.ir import Instr, OP, Program
+    from spacelang.vm_cpp import VM as CppVM
+
+    for cp in (0xD800, 0xDBFF, 0xDC00, 0xDFFF):
+        prog = Program(
+            instrs=[
+                Instr(OP.PUSH_STR, [1, cp]),
+                Instr(OP.HALT),
+            ]
+        )
+        with pytest.raises(ValueError, match="Unicode scalar"):
+            CppVM(prog)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_list_iadd_bounds_unsized_and_infinite_iterables(engine: str) -> None:
+    """`list +=` on unsized/infinite iterables must enforce max_seq_len before unbounded growth."""
+    from spacelang.equivalence import SandboxConfig, select_backend
+
+    backend = select_backend(engine)
+    prog = compile_py("def f(it):\n    a = [1, 2]\n    a += it\n    return a\n")
+    cfg = SandboxConfig(max_seq_len=16, max_steps=10_000, max_seconds=1.0)
+
+    def infinite_gen():
+        while True:
+            yield 1
+
+    # Infinite generator must abort with resource_limit immediately without OOM/hang.
+    inf_out = backend.call_function(prog, 0, [infinite_gen()], config=cfg)
+    assert inf_out.ok is False and inf_out.abort_code == "resource_limit", (engine, inf_out)
+
+    # Unsized range_iterator exceeding remaining budget (14) must abort with resource_limit.
+    iter_out = backend.call_function(prog, 0, [iter(range(10**9))], config=cfg)
+    assert iter_out.ok is False and iter_out.abort_code == "resource_limit", (engine, iter_out)
+
+    # Generator fitting within remaining budget succeeds with exact elements.
+    ok_out = backend.call_function(prog, 0, [(i for i in range(5))], config=cfg)
+    assert ok_out.ok is True and ok_out.return_value == [1, 2, 0, 1, 2, 3, 4], (engine, ok_out)
+
+    # Non-iterable RHS still raises CPython TypeError cleanly (wrapped by VM with error_cause='TypeError').
+    bad_out = backend.call_function(prog, 0, [42], config=cfg)
+    assert bad_out.ok is False and bad_out.abort_code is None and bad_out.error_cause == "TypeError", (
+        engine,
+        bad_out,
+    )
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -1899,6 +1958,196 @@ def test_pr1_round2_sandbox_parity_polish(engine: str) -> None:
                     format_validator=env_c.format_validator,
                 )
             assert exc_c.value.code == "unsafe_operation", (engine, cell_src)
+
+
+def test_clone_closure_readonly_cells_cycles_and_shared_cells() -> None:
+    import copy
+    from spacelang.equivalence import _clone_closure, _safe_deepcopy, _snapshot_globals
+    from spacelang.vm_py import Cell, Closure
+
+    # 1. Standard closure with read-only cells & defaults clones cleanly (direct and via copy.deepcopy).
+    base_cell = Cell([1, 2], True)
+    base_closure = Closure(7, [base_cell], ("x", "y"), defaults={"y": [10]})
+    with pytest.raises(AttributeError):
+        base_closure.cells = ()  # type: ignore[misc]
+
+    c1 = _clone_closure(base_closure)
+    assert c1 is not base_closure
+    assert isinstance(c1.cells, tuple) and c1.cells[0] is not base_cell
+    assert c1.cells[0].value == [1, 2] and c1.cells[0].value is not base_cell.value
+    assert c1.defaults["y"] == [10] and c1.defaults["y"] is not base_closure.defaults["y"]
+
+    # Nested inside list/dict/tuple and via copy.deepcopy must not raise AttributeError.
+    nested = {"items": [base_closure, (base_closure,)]}
+    nested_clone = _safe_deepcopy(nested)
+    assert nested_clone["items"][0] is nested_clone["items"][1][0]
+    assert nested_clone["items"][0] is not base_closure
+    deep_clone = copy.deepcopy(nested)
+    assert deep_clone["items"][0] is deep_clone["items"][1][0]
+    assert deep_clone["items"][0] is not base_closure
+
+    # 2. Self-referential closure (direct cycle through Cell) clones without RecursionError.
+    self_cell = Cell(None, True)
+    self_closure = Closure(11, [self_cell], ("n",))
+    self_cell.value = self_closure
+
+    cloned_self = _clone_closure(self_closure)
+    assert cloned_self is not self_closure
+    assert cloned_self.cells[0] is not self_cell
+    assert cloned_self.cells[0].value is cloned_self
+
+    deep_self = copy.deepcopy(self_closure)
+    assert deep_self is not self_closure
+    assert deep_self.cells[0].value is deep_self
+
+    # 3. Mutually recursive closures + shared nonlocal Cell identity across sibling globals.
+    shared_count = Cell(0, True)
+    cell_a = Cell(None, True)
+    cell_b = Cell(None, True)
+    fn_a = Closure(20, [cell_b, shared_count], ("n",))
+    fn_b = Closure(21, [cell_a, shared_count], ("n",))
+    cell_a.value = fn_a
+    cell_b.value = fn_b
+
+    snap = _snapshot_globals({"a": fn_a, "b": fn_b, "pair": [fn_a, fn_b]})
+    assert snap["a"] is not fn_a and snap["b"] is not fn_b
+    assert snap["a"].cells[0].value is snap["b"]
+    assert snap["b"].cells[0].value is snap["a"]
+    assert snap["a"].cells[1] is snap["b"].cells[1]
+    assert snap["a"].cells[1] is not shared_count
+    assert snap["pair"][0] is snap["a"] and snap["pair"][1] is snap["b"]
+    snap["a"].cells[1].value = 99
+    assert shared_count.value == 0 and snap["b"].cells[1].value == 99
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_behavioral_equivalence_with_self_referential_and_shared_closures(engine: str) -> None:
+    # Self-referential nested closure exposed in module globals exercises _snapshot_globals + _clone_closure.
+    src_a = (
+        "def make_rec():\n"
+        "    def fact(n):\n"
+        "        if n <= 1:\n"
+        "            return 1\n"
+        "        return n * fact(n - 1)\n"
+        "    return fact\n"
+        "f = make_rec()\n"
+        "ans = f(6)\n"
+    )
+    src_b = (
+        "def make_rec():\n"
+        "    def fact(k):\n"
+        "        return 1 if k <= 1 else k * fact(k - 1)\n"
+        "    return fact\n"
+        "f = make_rec()\n"
+        "ans = f(6)\n"
+    )
+    rep = verify_behavioral(compile_py(src_a), compile_py(src_b), engine=engine)
+    assert rep["ok"] is True, (engine, rep)
+
+    # Mutually recursive nested closures + stateful nonlocal closure tested across probed inputs.
+    mut_a = (
+        "def check_parity(x):\n"
+        "    if x < 0:\n"
+        "        x = -x\n"
+        "    if x > 20:\n"
+        "        x = x % 20\n"
+        "    def is_even(n):\n"
+        "        return True if n == 0 else is_odd(n - 1)\n"
+        "    def is_odd(n):\n"
+        "        return False if n == 0 else is_even(n - 1)\n"
+        "    return (is_even(x), is_odd(x))\n"
+        "res = check_parity(6)\n"
+    )
+    mut_b = (
+        "def check_parity(x):\n"
+        "    if x < 0:\n"
+        "        x = -x\n"
+        "    if x > 20:\n"
+        "        x = x % 20\n"
+        "    def ev(k):\n"
+        "        if k == 0:\n"
+        "            return True\n"
+        "        return od(k - 1)\n"
+        "    def od(k):\n"
+        "        if k == 0:\n"
+        "            return False\n"
+        "        return ev(k - 1)\n"
+        "    return (ev(x), od(x))\n"
+        "res = check_parity(6)\n"
+    )
+    rep_mut = verify_behavioral(compile_py(mut_a), compile_py(mut_b), engine=engine)
+    assert rep_mut["ok"] is True, (engine, rep_mut)
+
+    # Stateful nonlocal counter closure returned and probed across multiple calls.
+    cnt_a = (
+        "def make_counter(start):\n"
+        "    val = start\n"
+        "    def bump(step=1):\n"
+        "        nonlocal val\n"
+        "        val += step\n"
+        "        return val\n"
+        "    return bump\n"
+        "c = make_counter(10)\n"
+        "out = (c(), c(4))\n"
+    )
+    cnt_b = (
+        "def make_counter(start):\n"
+        "    acc = start\n"
+        "    def bump(step=1):\n"
+        "        nonlocal acc\n"
+        "        acc = acc + step\n"
+        "        return acc\n"
+        "    return bump\n"
+        "c = make_counter(10)\n"
+        "out = (c(), c(4))\n"
+    )
+    rep_cnt = verify_behavioral(compile_py(cnt_a), compile_py(cnt_b), engine=engine)
+    assert rep_cnt["ok"] is True, (engine, rep_cnt)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_sandbox_inplace_binop_preallocation_limits(engine):
+    from spacelang.equivalence import select_backend
+
+    backend = select_backend(engine)
+    cfg = SandboxConfig(
+        max_steps=50_000,
+        max_seq_len=64,
+        max_int_bits=128,
+        max_power_exp=64,
+        max_seconds=2.0,
+    )
+    cases = [
+        ("imul_list", "lst = [1]\nlst *= 10**9\n"),
+        ("imul_str", "s = 'a'\ns *= 10**9\n"),
+        ("iadd_list_self", "lst = [1] * 40\nlst += lst\n"),
+        ("iadd_list_range", "lst = [1]\nlst += range(10**9)\n"),
+        ("iadd_str", "s = 'a' * 40\ns += 'b' * 40\n"),
+        ("ipow_exp", "x = 2\nx **= 10**9\n"),
+        ("ipow_bits", "x = 1 << 50\nx **= 5\n"),
+        ("ilshift_bits", "x = 1\nx <<= 10**9\n"),
+        ("ior_dict", "d1 = {i: i for i in range(40)}\nd2 = {i + 40: i for i in range(40)}\nd1 |= d2\n"),
+        ("ior_set", "s1 = {i for i in range(40)}\ns2 = {i + 40 for i in range(40)}\ns1 |= s2\n"),
+        ("ixor_set", "s1 = {i for i in range(40)}\ns2 = {i + 40 for i in range(40)}\ns1 ^= s2\n"),
+    ]
+    for label, src in cases:
+        out = backend.run_toplevel(compile_py(src), config=cfg)
+        assert out.ok is False and out.abort_code == "resource_limit", (engine, label, out)
+
+    # Safe in-place mutations within ceiling succeed and preserve aliasing.
+    ok_src = (
+        "a = [1, 2]\nb = a\na += [3]\na *= 2\n"
+        "d = {'x': 1}\ne = d\nd |= {'y': 2}\n"
+        "s = {1, 2}\nt = s\ns |= {3}\ns &= {2, 3}\ns -= {2}\ns ^= {4}\n"
+        "ok = (a is b) and (d is e) and (s is t)\n"
+    )
+    ok_out = backend.run_toplevel(compile_py(ok_src), config=cfg)
+    assert ok_out.ok is True, (engine, ok_out)
+    assert ok_out.globals_["ok"] is True
+    assert ok_out.globals_["a"] == [1, 2, 3, 1, 2, 3]
+    assert ok_out.globals_["d"] == {"x": 1, "y": 2}
+    assert ok_out.globals_["s"] == {3, 4}
+
 
 
 
