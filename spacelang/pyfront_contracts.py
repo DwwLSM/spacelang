@@ -380,9 +380,15 @@ class _ScopeState:
 
 
 class _ContractAnalyzer:
-    def __init__(self, module: ast.Module, external_hints: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        module: ast.Module,
+        external_hints: dict[str, str] | None = None,
+        external_param_qualifiers: dict[str, str] | None = None,
+    ) -> None:
         self.module = module
         self.external_hints: dict[str, str] = dict(external_hints or {})
+        self.external_param_qualifiers: dict[str, str] = dict(external_param_qualifiers or {})
         self.func_param_contracts: dict[int, FunctionParamContract] = {}
         self.toplevel_func_contracts: dict[str, FunctionParamContract | None] = {}
         self.func_contracts: dict[int, FunctionContract] = {}
@@ -427,7 +433,9 @@ class _ContractAnalyzer:
                 def_counts[stmt.name] = def_counts.get(stmt.name, 0) + 1
         for stmt in self.module.body:
             if isinstance(stmt, ast.FunctionDef):
-                pc = self._extract_param_contract(stmt, mod_env)
+                pc = self._extract_param_contract(
+                    stmt, mod_env, external_quals=self.external_param_qualifiers
+                )
                 self.func_param_contracts[id(stmt)] = pc
                 if def_counts.get(stmt.name, 0) == 1:
                     self.toplevel_func_contracts[stmt.name] = pc
@@ -435,12 +443,21 @@ class _ContractAnalyzer:
                     self.toplevel_func_contracts[stmt.name] = None
         return mod_env
 
-    def _extract_param_contract(self, fn_node: ast.FunctionDef, hint_env: dict[str, str]) -> FunctionParamContract:
+    def _extract_param_contract(
+        self,
+        fn_node: ast.FunctionDef,
+        hint_env: dict[str, str],
+        *,
+        external_quals: dict[str, str] | None = None,
+    ) -> FunctionParamContract:
         params = _all_param_args(fn_node.args)
         unmut_p: set[str] = set()
         mut_p: set[str] = set()
+        ext = external_quals or {}
         for arg in params:
             qual = _parse_annotation_qualifier(arg.annotation, hint_env, getattr(arg, "lineno", fn_node.lineno))
+            if qual is None:
+                qual = ext.get(arg.arg)
             if qual == "unmut":
                 unmut_p.add(arg.arg)
             elif qual == "mut":
@@ -1156,9 +1173,14 @@ def analyze_module_contracts(
     module: ast.Module,
     *,
     external_hints: dict[str, str] | None = None,
+    external_param_qualifiers: dict[str, str] | None = None,
 ) -> ModuleContractAnalysis:
     """Validate `unmut`/`mut`/`freeze` contracts on `module` and return side-channel metadata."""
-    return _ContractAnalyzer(module, external_hints=external_hints).run()
+    return _ContractAnalyzer(
+        module,
+        external_hints=external_hints,
+        external_param_qualifiers=external_param_qualifiers,
+    ).run()
 
 
 __all__ = [

@@ -83,9 +83,15 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define SP_LIKELY(x) (__builtin_expect(!!(x), 1) != 0)
 #define SP_UNLIKELY(x) (__builtin_expect(!!(x), 0) != 0)
+#define SP_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define SP_LIKELY(x) (!!(x))
+#define SP_UNLIKELY(x) (!!(x))
+#define SP_RESTRICT __restrict
 #else
 #define SP_LIKELY(x) (!!(x))
 #define SP_UNLIKELY(x) (!!(x))
+#define SP_RESTRICT
 #endif
 
 namespace sp {
@@ -2606,6 +2612,30 @@ inline auto buf_get_unchecked(const BufSpan<T>& s, std::int64_t idx) noexcept {
     } else {
         return s.ptr[static_cast<std::size_t>(idx)];
     }
+}
+
+template <typename T>
+inline auto buf_get_ptr_unchecked(const T* ptr, std::int64_t idx) noexcept {
+    if constexpr (std::is_same_v<T, std::uint8_t>) {
+        return static_cast<std::int64_t>(ptr[static_cast<std::size_t>(idx)]);
+    } else {
+        return ptr[static_cast<std::size_t>(idx)];
+    }
+}
+
+// O(1) empty-buffer-safe and cross-type-view-safe byte-range alias check.
+// Uses uintptr_t arithmetic so comparing pointers to unrelated allocations is UB-free.
+template <typename T1, typename T2>
+inline bool bufs_may_alias(const BufSpan<T1>& a, const BufSpan<T2>& b) noexcept {
+    if (a.py_obj != nullptr && a.py_obj == b.py_obj) return true;
+    if (a.len == 0 || b.len == 0 || a.ptr == nullptr || b.ptr == nullptr) return false;
+    const auto a_lo = reinterpret_cast<std::uintptr_t>(a.ptr);
+    const auto b_lo = reinterpret_cast<std::uintptr_t>(b.ptr);
+    const std::size_t a_bytes = a.len * sizeof(T1);
+    const std::size_t b_bytes = b.len * sizeof(T2);
+    const auto a_hi = a_lo + a_bytes;
+    const auto b_hi = b_lo + b_bytes;
+    return a_lo < b_hi && b_lo < a_hi;
 }
 
 inline void buf_set_checked(const BufSpan<std::int64_t>& s, std::int64_t idx, std::int64_t val) {

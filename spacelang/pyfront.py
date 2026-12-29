@@ -573,7 +573,13 @@ def _extract_signature(
 
 
 class PyFront:
-    def __init__(self, filename: str = "<stdin>", *, external_hints: dict[str, str] | None = None):
+    def __init__(
+        self,
+        filename: str = "<stdin>",
+        *,
+        external_hints: dict[str, str] | None = None,
+        external_param_qualifiers: dict[str, str] | None = None,
+    ):
         del filename
         self.instrs: list[Instr] = []
         self.names: dict[str, int] = {}
@@ -582,6 +588,7 @@ class PyFront:
         self.funcs: dict[int, tuple[int, int]] = {}
         self.mutability_meta: dict[int, FuncMutabilityMeta] = {}
         self.external_hints: dict[str, str] = dict(external_hints or {})
+        self.external_param_qualifiers: dict[str, str] = dict(external_param_qualifiers or {})
         self._contract_analysis: ModuleContractAnalysis = ModuleContractAnalysis()
         self.function_ids: dict[str, int] = {}
         self.function_signatures: dict[str, _FunctionSignature] = {}
@@ -2151,7 +2158,9 @@ class PyFront:
 
     def compile(self) -> Program:
         self._contract_analysis = analyze_module_contracts(
-            self._module, external_hints=self.external_hints
+            self._module,
+            external_hints=self.external_hints,
+            external_param_qualifiers=self.external_param_qualifiers,
         )
         self.source_names = set()
         for node in ast.walk(self._module):

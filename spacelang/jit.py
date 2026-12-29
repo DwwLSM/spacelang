@@ -741,9 +741,12 @@ class JITFunction:
         self._int_bufs, self._float_bufs, self._byte_bufs = _std_buffer_type_sets()
         raw_anns = getattr(fn, "__annotations__", {}) or {}
         resolved_anns: dict[str, Any] = {}
+        external_param_qualifiers: dict[str, str] = {}
         for pname, param in self._py_sig.parameters.items():
             ann = raw_anns.get(pname, param.annotation)
-            base_ann, _qual = _unwrap_mutability_annotation(ann, closure_env, fn_globals)
+            base_ann, qual = _unwrap_mutability_annotation(ann, closure_env, fn_globals)
+            if qual is not None:
+                external_param_qualifiers[pname] = qual
             resolved_anns[pname] = _annotation_to_val_type(base_ann, int_mode=int_mode)
 
         # Compile the unstripped AST with identity-resolved `external_hints` so pyfront validates
@@ -751,7 +754,11 @@ class JITFunction:
         unstripped_ast = ast.Module(body=[func_node], type_ignores=[])
         ast.fix_missing_locations(unstripped_ast)
         try:
-            front = PyFront(getattr(fn.__code__, "co_filename", "<jit>"), external_hints=external_hints)
+            front = PyFront(
+                getattr(fn.__code__, "co_filename", "<jit>"),
+                external_hints=external_hints,
+                external_param_qualifiers=external_param_qualifiers,
+            )
             self._program = front.compile_module(unstripped_ast)
         except SpaceError as exc:
             raise AOTError(f"@jit failed to compile {fn.__name__!r}: {exc}") from exc
