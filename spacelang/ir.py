@@ -373,6 +373,16 @@ class Instr:
     line: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class FuncMutabilityMeta:
+    """In-memory immutability contract metadata for a compiled function (never serialized to .sp)."""
+
+    unmut_params: frozenset[int] = frozenset()
+    mut_params: frozenset[int] = frozenset()
+    unmut_locals: frozenset[int] = frozenset()
+    deep_unmut_locals: frozenset[int] = frozenset()
+
+
 @dataclass(slots=True)
 class Program:
     instrs: list[Instr] = field(default_factory=list)
@@ -380,6 +390,7 @@ class Program:
     labels: dict[str, int] = field(default_factory=dict)
     funcs: dict[int, tuple[int, int]] = field(default_factory=dict)
     try_table: list[tuple[int, int, int, int]] = field(default_factory=list)
+    mutability_meta: dict[int, FuncMutabilityMeta] = field(default_factory=dict)
 
 
 def build_program_tables(
@@ -479,6 +490,7 @@ __all__ = [
     "encode_zigzag",
     "decode_zigzag",
     "Instr",
+    "FuncMutabilityMeta",
     "Program",
     "build_program_tables",
 ]

@@ -498,6 +498,9 @@ def _build_safe_std_module(
     safe_hints.likely = real_std.hints.likely  # type: ignore[attr-defined]
     safe_hints.unlikely = real_std.hints.unlikely  # type: ignore[attr-defined]
     safe_hints.unroll = safe_unroll  # type: ignore[attr-defined]
+    safe_hints.unmut = real_std.hints.unmut  # type: ignore[attr-defined]
+    safe_hints.mut = real_std.hints.mut  # type: ignore[attr-defined]
+    safe_hints.freeze = real_std.hints.freeze  # type: ignore[attr-defined]
 
     mod.IntArray = _make_bounded_ctor(real_std.IntArray, "IntArray")  # type: ignore[attr-defined]
     mod.FloatArray = _make_bounded_ctor(real_std.FloatArray, "FloatArray")  # type: ignore[attr-defined]

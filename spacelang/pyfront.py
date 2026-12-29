@@ -13,11 +13,13 @@ from .ir import (
     CLOSURE_FLAG_KWARGS,
     CLOSURE_FLAG_VARARGS,
     COMPARE_AST_TO_BINOP,
+    FuncMutabilityMeta,
     Instr,
     ModuleID,
     OP,
     Program,
 )
+from .pyfront_contracts import ModuleContractAnalysis, analyze_module_contracts
 from .pyfront_desugar import desugar_module
 
 BUILTIN_IDS = {
@@ -178,11 +180,19 @@ class _LocalNameCollector(ast.NodeVisitor):
             self.non_def_assigned_names.add(bound)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module == "__future__":
+            return
         for alias in node.names:
             if alias.name != "*":
                 bound = alias.asname or alias.name
                 self._bind(bound)
                 self.non_def_assigned_names.add(bound)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        # Never visit `node.annotation` so type annotations never become runtime loads/closures.
+        if node.value is not None:
+            self.visit(node.target)
+            self.visit(node.value)
 
     def visit_If(self, node: ast.If) -> None:
         self.visit(node.test)
@@ -412,10 +422,17 @@ class _ModuleAnalyzer(ast.NodeVisitor):
                 self.module_assigned_names.add(alias.asname or alias.name.split(".", 1)[0])
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module == "__future__":
+            return
         if self._in_function_depth == 0:
             for alias in node.names:
                 if alias.name != "*":
                     self.module_assigned_names.add(alias.asname or alias.name)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self.visit(node.target)
+            self.visit(node.value)
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Store):
@@ -556,13 +573,16 @@ def _extract_signature(
 
 
 class PyFront:
-    def __init__(self, filename: str = "<stdin>"):
+    def __init__(self, filename: str = "<stdin>", *, external_hints: dict[str, str] | None = None):
         del filename
         self.instrs: list[Instr] = []
         self.names: dict[str, int] = {}
         self.labels: dict[str, int] = {}
         self.locals_stack: list[dict[str, int]] = [dict()]
         self.funcs: dict[int, tuple[int, int]] = {}
+        self.mutability_meta: dict[int, FuncMutabilityMeta] = {}
+        self.external_hints: dict[str, str] = dict(external_hints or {})
+        self._contract_analysis: ModuleContractAnalysis = ModuleContractAnalysis()
         self.function_ids: dict[str, int] = {}
         self.function_signatures: dict[str, _FunctionSignature] = {}
         self.function_nodes: dict[str, ast.FunctionDef] = {}
@@ -1072,6 +1092,13 @@ class PyFront:
                 self._compile_store_target(target, getattr(node, "lineno", 0))
             return
 
+        if isinstance(node, ast.AnnAssign):
+            if node.value is None:
+                return
+            self._compile_expr(node.value)
+            self._compile_store_target(node.target, getattr(node, "lineno", 0))
+            return
+
         if isinstance(node, ast.AugAssign):
             op = AUGASSIGN_AST_TO_BINOP.get(type(node.op))
             if op is None:
@@ -1201,6 +1228,9 @@ class PyFront:
 
         if isinstance(node, ast.Call):
             line = getattr(node, "lineno", 0)
+            if id(node) in self._contract_analysis.freeze_call_ids:
+                self._compile_expr(node.args[0])
+                return
             if isinstance(node.func, ast.Name):
                 name = node.func.id
                 local_callable = self._is_local_name(name)
@@ -1385,6 +1415,11 @@ class PyFront:
             mod_name = node.module or ""
             if node.level != 0:
                 raise ParseError(line=line, ip=0, msg="relative imports are unsupported")
+            if mod_name == "__future__":
+                for alias in node.names:
+                    if alias.name != "annotations":
+                        raise ParseError(line=line, ip=0, msg=f"unsupported __future__ import: {alias.name}")
+                return
             if mod_name == "spacelang":
                 for alias in node.names:
                     if alias.name != "std":
@@ -1396,10 +1431,13 @@ class PyFront:
                 for alias in node.names:
                     if alias.name == "*":
                         raise ParseError(line=line, ip=0, msg="star imports are unsupported")
+                    bound = alias.asname or alias.name
+                    if (id(node), bound) in self._contract_analysis.elide_hint_imports:
+                        continue
                     _emit(self.instrs, OP.IMPORT, int(ModuleID.STD), line=line)
                     _emit(self.instrs, OP.GET_ATTR, self._name_id("hints"), line=line)
                     _emit(self.instrs, OP.GET_ATTR, self._name_id(alias.name), line=line)
-                    self._store_name(alias.asname or alias.name, line)
+                    self._store_name(bound, line)
                 return
             mid = MODULE_IDS.get(mod_name)
             if mid is None:
@@ -1623,6 +1661,7 @@ class PyFront:
             node,
             (
                 ast.Assign,
+                ast.AnnAssign,
                 ast.AugAssign,
                 ast.Expr,
                 ast.Return,
@@ -1776,6 +1815,27 @@ class PyFront:
         for name in scope.free_names:
             if name not in local_scope:
                 local_scope[name] = len(local_scope)
+        contract = self._contract_analysis.func_contracts.get(id(node))
+        if contract is not None and (
+            contract.unmut_param_names
+            or contract.mut_param_names
+            or contract.unmut_local_names
+            or contract.deep_unmut_local_names
+        ):
+            self.mutability_meta[func_id] = FuncMutabilityMeta(
+                unmut_params=frozenset(
+                    idx for idx, pname in enumerate(local_parameter_names) if pname in contract.unmut_param_names
+                ),
+                mut_params=frozenset(
+                    idx for idx, pname in enumerate(local_parameter_names) if pname in contract.mut_param_names
+                ),
+                unmut_locals=frozenset(
+                    local_scope[name] for name in contract.unmut_local_names if name in local_scope
+                ),
+                deep_unmut_locals=frozenset(
+                    local_scope[name] for name in contract.deep_unmut_local_names if name in local_scope
+                ),
+            )
         enclosing_loops, self.loop_stack = self.loop_stack, []
         self.locals_stack.append(local_scope)
         self.global_names_stack.append(scope.global_names)
@@ -2090,6 +2150,9 @@ class PyFront:
         _emit(self.instrs, OP.CALL_USER, self.function_ids[name], argument_count, line=line)
 
     def compile(self) -> Program:
+        self._contract_analysis = analyze_module_contracts(
+            self._module, external_hints=self.external_hints
+        )
         self.source_names = set()
         for node in ast.walk(self._module):
             if isinstance(node, ast.Name):
@@ -2172,17 +2235,29 @@ class PyFront:
             pending_index += 1
             self._compile_function(node, nested=True)
         self._resolve_labels()
-        return Program(instrs=self.instrs, names=self.names, labels=self.labels, funcs=self.funcs, try_table=[])
+        return Program(
+            instrs=self.instrs,
+            names=self.names,
+            labels=self.labels,
+            funcs=self.funcs,
+            try_table=[],
+            mutability_meta=self.mutability_meta,
+        )
 
     def compile_module(self, node: ast.Module) -> Program:
         self._module = desugar_module(node)
         return self.compile()
 
 
-def compile_py(src: str, filename: str = "<stdin>") -> Program:
+def compile_py(
+    src: str,
+    filename: str = "<stdin>",
+    *,
+    external_hints: dict[str, str] | None = None,
+) -> Program:
     cleaned = textwrap.dedent(src)
     tree = ast.parse(cleaned, filename=filename)
-    front = PyFront(filename)
+    front = PyFront(filename, external_hints=external_hints)
     return front.compile_module(tree)
 
 

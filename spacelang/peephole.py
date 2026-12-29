@@ -78,6 +78,11 @@ def _remap_program(
             for try_ip, end_ip, catch_ip, finally_ip in program.try_table
             if live_ips is None or try_ip in live_ips
         ],
+        mutability_meta={
+            func_id: meta
+            for func_id, meta in program.mutability_meta.items()
+            if live_funcs is None or func_id in live_funcs
+        },
     )
 
 
