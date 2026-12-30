@@ -131,6 +131,10 @@ class MidFunction:
     try_regions: list[TryRegion] = field(default_factory=list)
     try_validation_error: str | None = None
     const_ints: dict[int, int] = field(default_factory=dict)  # reg.index -> int value
+    unmut_params: frozenset[int] = frozenset()
+    mut_params: frozenset[int] = frozenset()
+    unmut_locals: frozenset[int] = frozenset()
+    deep_unmut_locals: frozenset[int] = frozenset()
 
 
 @dataclass(slots=True)
@@ -1766,7 +1770,7 @@ def lower_program_to_mid_ir(program: Program) -> MidModule:
 
     for fid, (f_entry, f_end) in sorted(program.funcs.items()):
         pcount = func_param_counts.get(fid, 0)
-        module.functions[fid] = _lower_function(
+        mid_fn = _lower_function(
             program=program,
             id_to_name=id_to_name,
             func_id=fid,
@@ -1779,5 +1783,12 @@ def lower_program_to_mid_ir(program: Program) -> MidModule:
             module_meta=module,
             const_globals=const_globals,
         )
+        mmeta = program.mutability_meta.get(fid)
+        if mmeta is not None:
+            mid_fn.unmut_params = mmeta.unmut_params
+            mid_fn.mut_params = mmeta.mut_params
+            mid_fn.unmut_locals = mmeta.unmut_locals
+            mid_fn.deep_unmut_locals = mmeta.deep_unmut_locals
+        module.functions[fid] = mid_fn
 
     return module

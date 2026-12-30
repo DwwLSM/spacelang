@@ -70,9 +70,15 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define SP_LIKELY(x) (__builtin_expect(!!(x), 1) != 0)
 #define SP_UNLIKELY(x) (__builtin_expect(!!(x), 0) != 0)
+#define SP_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define SP_LIKELY(x) (!!(x))
+#define SP_UNLIKELY(x) (!!(x))
+#define SP_RESTRICT __restrict
 #else
 #define SP_LIKELY(x) (!!(x))
 #define SP_UNLIKELY(x) (!!(x))
+#define SP_RESTRICT
 #endif
 
 namespace sp {
@@ -4550,6 +4556,26 @@ inline std::int64_t buf_get_checked(const Rc<ByteBufferObj>& arr, std::int64_t i
 }
 inline std::int64_t buf_get_unchecked(const Rc<ByteBufferObj>& arr, std::int64_t idx) noexcept {
     return static_cast<std::int64_t>(arr->data[static_cast<std::size_t>(idx)]);
+}
+
+template <typename T>
+inline auto buf_get_ptr_unchecked(const T* ptr, std::int64_t idx) noexcept {
+    if constexpr (std::is_same_v<T, std::uint8_t>) {
+        return static_cast<std::int64_t>(ptr[static_cast<std::size_t>(idx)]);
+    } else {
+        return ptr[static_cast<std::size_t>(idx)];
+    }
+}
+
+template <typename A, typename B>
+inline bool bufs_may_alias(const Rc<A>& a, const Rc<B>& b) noexcept {
+    if constexpr (std::is_same_v<A, B>) {
+        return a.get() == b.get();
+    } else {
+        (void)a;
+        (void)b;
+        return false;
+    }
 }
 
 inline void buf_set_checked(const Rc<IntArrayObj>& arr, std::int64_t idx, std::int64_t val) {

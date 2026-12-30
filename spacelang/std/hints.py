@@ -11,7 +11,22 @@ Usage rules:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, TypeAlias, TypeVar
+
+_T = TypeVar("_T")
+
+unmut: TypeAlias = Annotated[_T, "unmut"]
+mut: TypeAlias = Annotated[_T, "mut"]
+
+
+def freeze(value: _T) -> _T:
+    """Seal a locally constructed value into an immutable binding.
+
+    At runtime in pure Python / Pyodide this is a zero-copy identity function.
+    In SpaceLang's frontend and `@spacelang.jit` / AOT compiler, it transitions
+    a binding to `unmut` and lowers away with zero IR or runtime overhead.
+    """
+    return value
 
 
 def likely(cond: Any) -> bool:
@@ -29,4 +44,4 @@ def unroll(n: int) -> range:
     return range(n)
 
 
-__all__ = ["likely", "unlikely", "unroll"]
+__all__ = ["likely", "unlikely", "unroll", "unmut", "mut", "freeze"]

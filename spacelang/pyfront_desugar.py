@@ -77,6 +77,11 @@ def _validate_comprehension_walrus(
                 _validate_comprehension_walrus(default, active_comp_targets)
         _validate_comprehension_walrus(node.body, frozenset())
         return
+    if isinstance(node, ast.AnnAssign):
+        # Skip `node.annotation` (type expressions are compile-time metadata only).
+        if node.value is not None:
+            _validate_comprehension_walrus(node.value, active_comp_targets)
+        return
     if isinstance(node, ast.FunctionDef):
         for dec in node.decorator_list:
             _validate_comprehension_walrus(dec, active_comp_targets)

@@ -37,6 +37,7 @@ from spacelang.encoder import encode
 from spacelang.lexer import tokenize
 from spacelang.pyfront import compile_py
 from spacelang.std import FloatArray, IntArray
+from spacelang.std.hints import freeze, mut, unmut
 
 
 def _bench_median_ms(fn: Callable[[], Any], *, warmup: int = 1, rounds: int = 5) -> float:
@@ -164,6 +165,120 @@ def bench_jit_kernels(rounds: int = 5) -> dict[str, Any]:
         return results
 
 
+def bench_unmut_kernels(rounds: int = 5) -> dict[str, Any]:
+    """Measure multi-buffer `@jit` kernels before/after `unmut[T]`, `mut[T]`, and `freeze()`."""
+    with tempfile.TemporaryDirectory(prefix="spacelang_bench_unmut_", ignore_cleanup_errors=True) as tmp:
+        cache = Path(tmp)
+
+        @jit(lazy=False, strict=True, cache_dir=cache)
+        def filter_pos_plain(src: IntArray, out: IntArray) -> int:
+            for i in range(len(src)):
+                v = src[i]
+                if v > 0:
+                    out.append(v)
+            return len(out)
+
+        @jit(lazy=False, strict=True, cache_dir=cache)
+        def filter_pos_unmut(src: unmut[IntArray], out: mut[IntArray]) -> int:
+            for i in range(len(src)):
+                v = src[i]
+                if v > 0:
+                    out.append(v)
+            return len(out)
+
+        @jit(lazy=False, strict=True, cache_dir=cache)
+        def filter_iter_plain(src: IntArray, out: IntArray) -> int:
+            for x in src:
+                if x > 0:
+                    out.append(x)
+            return len(out)
+
+        @jit(lazy=False, strict=True, cache_dir=cache)
+        def filter_iter_unmut(src: unmut[IntArray], out: mut[IntArray]) -> int:
+            for x in src:
+                if x > 0:
+                    out.append(x)
+            return len(out)
+
+        @jit(lazy=False, strict=True, cache_dir=cache)
+        def prefix_sum_plain(src: FloatArray, out: FloatArray) -> float:
+            acc = 0.0
+            for i in range(len(src)):
+                acc = acc + src[i]
+                out.append(acc)
+            return acc
+
+        @jit(lazy=False, strict=True, cache_dir=cache)
+        def prefix_sum_unmut(src: unmut[FloatArray], out: mut[FloatArray]) -> float:
+            acc = 0.0
+            for i in range(len(src)):
+                acc = acc + src[i]
+                out.append(acc)
+            return acc
+
+        @jit(lazy=False, strict=True, cache_dir=cache)
+        def lut_plain(src: IntArray, out: IntArray) -> int:
+            tbl = IntArray(64, 0)
+            for k in range(64):
+                tbl[k] = (k * 37 + 13) & 1023
+            s = 0
+            for i in range(len(src)):
+                v = tbl[src[i] & 63]
+                if (v & 31) == 0:
+                    out.append(v)
+                s = s + v
+            return s
+
+        @jit(lazy=False, strict=True, cache_dir=cache)
+        def lut_unmut(src: unmut[IntArray], out: mut[IntArray]) -> int:
+            tbl = IntArray(64, 0)
+            for k in range(64):
+                tbl[k] = (k * 37 + 13) & 1023
+            tbl = freeze(tbl)
+            s = 0
+            for i in range(len(src)):
+                v = tbl[src[i] & 63]
+                if (v & 31) == 0:
+                    out.append(v)
+                s = s + v
+            return s
+
+        n = 300_000
+        xs = IntArray([(i % 9) - 4 for i in range(n)])
+        fs = FloatArray([float(i % 17) * 0.25 for i in range(n)])
+
+        results: dict[str, Any] = {}
+        pairs = [
+            ("filter_pos_range_300k", filter_pos_plain, filter_pos_unmut, xs, IntArray, "int"),
+            ("filter_pos_iter_300k", filter_iter_plain, filter_iter_unmut, xs, IntArray, "int"),
+            ("prefix_sum_into_300k", prefix_sum_plain, prefix_sum_unmut, fs, FloatArray, "float"),
+            ("lut_freeze_300k", lut_plain, lut_unmut, xs, IntArray, "int"),
+        ]
+        for label, plain_fn, unmut_fn, arr, out_cls, kind in pairs:
+            o_plain = out_cls()
+            o_unmut = out_cls()
+            v_plain = plain_fn(arr, o_plain)
+            v_unmut = unmut_fn(arr, o_unmut)
+            if kind == "float":
+                if abs(v_plain - v_unmut) > 1e-6 * max(1.0, abs(v_plain)):
+                    raise RuntimeError(f"{label} mismatch: {v_unmut} vs {v_plain}")
+            elif v_plain != v_unmut or len(o_plain) != len(o_unmut):
+                raise RuntimeError(f"{label} mismatch: {v_unmut} vs {v_plain}")
+
+            plain_ms = _bench_median_ms(lambda f=plain_fn, a=arr, oc=out_cls: f(a, oc()), warmup=1, rounds=rounds)
+            unmut_ms = _bench_median_ms(lambda f=unmut_fn, a=arr, oc=out_cls: f(a, oc()), warmup=1, rounds=rounds)
+            rp, ru = plain_fn.report(), unmut_fn.report()
+            results[label] = {
+                "plain_ms": round(plain_ms, 3),
+                "unmut_ms": round(unmut_ms, 3),
+                "speedup": round(plain_ms / unmut_ms, 2) if unmut_ms > 0 else 0.0,
+                "plain_bce": rp["bce_active"],
+                "unmut_bce": ru["bce_active"],
+                "alias_guard_active": ru["alias_guard_active"],
+            }
+        return results
+
+
 def bench_spc_aot(rounds: int = 5) -> dict[str, Any]:
     from spacelang.aot.driver import AOTOptions, build_aot
     from spacelang.vm_cpp import VM
@@ -223,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "lexer": bench_lexer(rounds=max(3, args.rounds)),
         "jit_kernels": bench_jit_kernels(rounds=max(3, args.rounds)),
+        "unmut_kernels": bench_unmut_kernels(rounds=max(3, args.rounds)),
     }
     if args.aot_spc:
         report["spc_aot"] = bench_spc_aot(rounds=max(3, args.rounds))
@@ -239,6 +355,13 @@ def main(argv: list[str] | None = None) -> int:
             f"  {name:24s} jit={row['jit_ms']:7.3f}ms  py={row['python_ms']:8.3f}ms  "
             f"speedup={row['speedup']:6.1f}x  bce={row['bce_active']}  "
             f"unboxed_lists={row['unboxed_lists']}  unboxed_bufs={row['unboxed_buffers']}"
+        )
+    print("\n[@spacelang.jit unmut / freeze multi-buffer kernels]")
+    for name, row in report["unmut_kernels"].items():
+        print(
+            f"  {name:24s} unmut={row['unmut_ms']:7.3f}ms  plain={row['plain_ms']:7.3f}ms  "
+            f"speedup={row['speedup']:5.2f}x  bce={row['plain_bce']}->{row['unmut_bce']}  "
+            f"alias_guard={row['alias_guard_active']}"
         )
     if "spc_aot" in report:
         sa = report["spc_aot"]

@@ -527,6 +527,7 @@ def _aot_toolchain_fingerprint(compiler_argv: list[str]) -> bytes:
     for base_dir, fname in (
         (pkg_dir, "ir.py"),
         (pkg_dir, "pyfront.py"),
+        (pkg_dir, "pyfront_contracts.py"),
         (pkg_dir, "pyfront_desugar.py"),
         (pkg_dir, "peephole.py"),
         (pkg_dir, "jit.py"),
@@ -663,11 +664,22 @@ def load_pyext_module(ext_path: Path, module_name: str):
 
 def _canonical_ir_signature(program: Program) -> bytes:
     """Serialize IR structure canonically for AOT cache keying without raw disasm formatting."""
-    payload = {
+    payload: dict[str, Any] = {
         "names": [[str(k), int(v)] for k, v in sorted(program.names.items(), key=lambda item: (item[1], item[0]))],
         "labels": [[str(k), int(v)] for k, v in sorted(program.labels.items(), key=lambda item: (item[1], item[0]))],
         "instrs": [[int(ins.op), [int(a) for a in ins.args]] for ins in program.instrs],
     }
+    if program.mutability_meta:
+        payload["mutability"] = [
+            [
+                int(fid),
+                sorted(meta.unmut_params),
+                sorted(meta.mut_params),
+                sorted(meta.unmut_locals),
+                sorted(meta.deep_unmut_locals),
+            ]
+            for fid, meta in sorted(program.mutability_meta.items())
+        ]
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
 

@@ -48,11 +48,11 @@ import sys
 import textwrap
 import threading
 import types
-from typing import Any, Callable
+from typing import Annotated, Any, Callable, get_args, get_origin
 import warnings
 
 from .errors import SpaceError
-from .pyfront import compile_py
+from .pyfront import PyFront, compile_py
 
 # Export AOTError lazily-safe so Pyodide / Stage 0 imports never fail.
 try:
@@ -164,7 +164,7 @@ def _intrinsic_identity_pairs() -> list[tuple[Any, str]]:
         if fb_obj is not None and fb_obj is not obj:
             pairs.append((fb_obj, f"std.{name}"))
 
-    for name in ("likely", "unlikely", "unroll"):
+    for name in ("likely", "unlikely", "unroll", "unmut", "mut", "freeze"):
         obj = getattr(sp_hints, name, None)
         if obj is not None:
             pairs.append((obj, f"hints.{name}"))
@@ -175,6 +175,90 @@ def _intrinsic_identity_pairs() -> list[tuple[Any, str]]:
             pairs.append((obj, f"math.{name}"))
 
     return pairs
+
+
+def _frontend_hint_identity_pairs() -> list[tuple[Any, str]]:
+    """Return `(python_object, role)` pairs for frontend `unmut`/`mut`/`freeze` analysis."""
+    from . import std as sp_std
+    from .std import _pyfallback as sp_fb
+    from .std import hints as sp_hints
+
+    pairs: list[tuple[Any, str]] = [
+        (sp_std, "mod.std"),
+        (sp_hints, "mod.hints"),
+    ]
+    for name in ("unmut", "mut", "freeze", "likely", "unlikely", "unroll"):
+        obj = getattr(sp_hints, name, None)
+        if obj is not None:
+            pairs.append((obj, f"hints.{name}"))
+    for name in ("view", "sort", "fill"):
+        obj = getattr(sp_std, name, None)
+        if obj is not None:
+            pairs.append((obj, f"std.{name}"))
+        fb_obj = getattr(sp_fb, name, None)
+        if fb_obj is not None and fb_obj is not obj:
+            pairs.append((fb_obj, f"std.{name}"))
+    for name in (
+        "sum",
+        "dot",
+        "min",
+        "max",
+        "argmin",
+        "argmax",
+        "lower_bound",
+        "prefix_sum",
+        "popcount",
+        "clz",
+        "ctz",
+        "rotl64",
+        "rotr64",
+        "gcd",
+        "isqrt",
+        "powmod",
+        "is_prime",
+    ):
+        obj = getattr(sp_std, name, None)
+        if obj is not None:
+            pairs.append((obj, "std.readonly"))
+        fb_obj = getattr(sp_fb, name, None)
+        if fb_obj is not None and fb_obj is not obj:
+            pairs.append((fb_obj, "std.readonly"))
+    return pairs
+
+
+def _collect_annotation_root_names(func_node: ast.FunctionDef) -> set[str]:
+    """Collect root identifiers referenced inside parameter, return, and local annotations."""
+    names: set[str] = set()
+
+    def walk_ann(node: ast.AST | None) -> None:
+        if node is None:
+            return
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value.strip()
+            if text:
+                try:
+                    sub = ast.parse(text, mode="eval").body
+                except SyntaxError:
+                    return
+                walk_ann(sub)
+            return
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_ann(child)
+
+    for arg in (*func_node.args.posonlyargs, *func_node.args.args, *func_node.args.kwonlyargs):
+        walk_ann(arg.annotation)
+    if func_node.args.vararg is not None:
+        walk_ann(func_node.args.vararg.annotation)
+    if func_node.args.kwarg is not None:
+        walk_ann(func_node.args.kwarg.annotation)
+    walk_ann(func_node.returns)
+    for sub in ast.walk(func_node):
+        if isinstance(sub, ast.AnnAssign):
+            walk_ann(sub.annotation)
+    return names
 
 
 def _collect_readonly_global_names(func_node: ast.FunctionDef) -> set[str]:
@@ -219,6 +303,11 @@ def _collect_readonly_global_names(func_node: ast.FunctionDef) -> set[str]:
             if isinstance(node, ast.Global):
                 global_decls.update(node.names)
                 return
+            if isinstance(node, ast.AnnAssign):
+                if node.value is not None:
+                    visit_expr_or_stmt(node.target)
+                    visit_expr_or_stmt(node.value)
+                return
             if isinstance(node, ast.Name):
                 if isinstance(node.ctx, (ast.Store, ast.Del)):
                     stored.add(node.id)
@@ -247,32 +336,133 @@ def _collect_readonly_global_names(func_node: ast.FunctionDef) -> set[str]:
     return result
 
 
+_BUILTIN_ANN_TYPES: dict[str, Any] = {
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "bytes": bytes,
+    "bytearray": bytearray,
+}
+
+
+def _resolve_expr_obj(node: ast.AST, closure_env: dict[str, Any], fn_globals: dict[str, Any]) -> Any:
+    if isinstance(node, ast.Name):
+        if node.id in closure_env:
+            return closure_env[node.id]
+        if node.id in fn_globals:
+            return fn_globals[node.id]
+        if node.id in _BUILTIN_ANN_TYPES:
+            return _BUILTIN_ANN_TYPES[node.id]
+        return _MISSING
+    if isinstance(node, ast.Attribute):
+        parent = _resolve_expr_obj(node.value, closure_env, fn_globals)
+        if parent is _MISSING:
+            return _MISSING
+        return getattr(parent, node.attr, _MISSING)
+    return _MISSING
+
+
+def _unwrap_annotation_ast(
+    node: ast.AST,
+    closure_env: dict[str, Any],
+    fn_globals: dict[str, Any],
+    qualifiers: set[str],
+) -> Any:
+    from .std import hints as sp_hints
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        text = node.value.strip()
+        if not text:
+            return text
+        try:
+            sub = ast.parse(text, mode="eval").body
+        except SyntaxError:
+            return text
+        return _unwrap_annotation_ast(sub, closure_env, fn_globals, qualifiers)
+
+    if isinstance(node, ast.Subscript):
+        base_obj = _resolve_expr_obj(node.value, closure_env, fn_globals)
+        if base_obj is sp_hints.unmut:
+            qualifiers.add("unmut")
+            return _unwrap_annotation_ast(node.slice, closure_env, fn_globals, qualifiers)
+        if base_obj is sp_hints.mut:
+            qualifiers.add("mut")
+            return _unwrap_annotation_ast(node.slice, closure_env, fn_globals, qualifiers)
+        if base_obj is Annotated or (
+            base_obj is _MISSING
+            and (
+                (isinstance(node.value, ast.Name) and node.value.id == "Annotated")
+                or (isinstance(node.value, ast.Attribute) and node.value.attr == "Annotated")
+            )
+        ):
+            if isinstance(node.slice, ast.Tuple) and len(node.slice.elts) >= 2:
+                for meta in node.slice.elts[1:]:
+                    if isinstance(meta, ast.Constant) and meta.value in ("unmut", "mut"):
+                        qualifiers.add(str(meta.value))
+                return _unwrap_annotation_ast(node.slice.elts[0], closure_env, fn_globals, qualifiers)
+        if base_obj is _MISSING:
+            if isinstance(node.value, ast.Name) and node.value.id in ("unmut", "mut"):
+                qualifiers.add(node.value.id)
+                return _unwrap_annotation_ast(node.slice, closure_env, fn_globals, qualifiers)
+            if isinstance(node.value, ast.Attribute) and node.value.attr in ("unmut", "mut"):
+                qualifiers.add(node.value.attr)
+                return _unwrap_annotation_ast(node.slice, closure_env, fn_globals, qualifiers)
+        return ast.unparse(node)
+
+    resolved = _resolve_expr_obj(node, closure_env, fn_globals)
+    if resolved is not _MISSING:
+        return resolved
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return ast.unparse(node)
+    return ast.unparse(node)
+
+
+def _unwrap_mutability_annotation(
+    ann: Any,
+    closure_env: dict[str, Any],
+    fn_globals: dict[str, Any],
+) -> tuple[Any, str | None]:
+    """Unwrap runtime `Annotated[T, 'unmut'|'mut']` and PEP 563 stringified forms."""
+    if ann is inspect.Parameter.empty or ann is None:
+        return ann, None
+    qualifiers: set[str] = set()
+    cur = ann
+    while True:
+        if isinstance(cur, str):
+            text = cur.strip()
+            if not text:
+                break
+            try:
+                parsed = ast.parse(text, mode="eval").body
+            except SyntaxError:
+                break
+            nxt = _unwrap_annotation_ast(parsed, closure_env, fn_globals, qualifiers)
+            if nxt == cur:
+                break
+            cur = nxt
+            continue
+        if get_origin(cur) is Annotated:
+            args = get_args(cur)
+            if not args:
+                break
+            for meta in args[1:]:
+                if meta in ("unmut", "mut"):
+                    qualifiers.add(str(meta))
+            cur = args[0]
+            continue
+        break
+    if "unmut" in qualifiers and "mut" in qualifiers:
+        raise AOTError("conflicting 'unmut' and 'mut' qualifiers in parameter annotation")
+    qual = "unmut" if "unmut" in qualifiers else ("mut" if "mut" in qualifiers else None)
+    return cur, qual
+
+
 def _resolve_string_annotation(ann: str, closure_env: dict[str, Any], fn_globals: dict[str, Any]) -> Any:
-    """Resolve simple or dotted stringified annotations (`IntArray`, `sp_std.IntArray`)."""
-    name = ann.strip()
-    if not name:
-        return ann
-    if "." not in name:
-        if name in closure_env:
-            return closure_env[name]
-        if name in fn_globals:
-            return fn_globals[name]
-        return name
-    parts = [p.strip() for p in name.split(".")]
-    if not all(p.isidentifier() for p in parts):
-        return name
-    root = parts[0]
-    if root in closure_env:
-        cur = closure_env[root]
-    elif root in fn_globals:
-        cur = fn_globals[root]
-    else:
-        return name
-    for attr in parts[1:]:
-        cur = getattr(cur, attr, _MISSING)
-        if cur is _MISSING:
-            return name
-    return cur
+    """Resolve simple, dotted, or `unmut[...]`/`mut[...]` stringified annotations."""
+    base, _qual = _unwrap_mutability_annotation(ann, closure_env, fn_globals)
+    return base
 
 
 def _annotation_to_val_type(ann: Any, *, int_mode: str) -> Any:
@@ -281,9 +471,16 @@ def _annotation_to_val_type(ann: Any, *, int_mode: str) -> Any:
 
     if ann is inspect.Parameter.empty or ann is None:
         return None
+    if get_origin(ann) is Annotated:
+        ann, _qual = _unwrap_mutability_annotation(ann, {}, {})
     if isinstance(ann, str):
         # Stringified annotation (e.g. `from __future__ import annotations`).
         name = ann.strip()
+        if "[" in name:
+            ann, _qual = _unwrap_mutability_annotation(name, {}, {})
+            if not isinstance(ann, str):
+                return _annotation_to_val_type(ann, int_mode=int_mode)
+            name = ann.strip()
         if name == "int":
             return ValType.INT64 if int_mode != "checked" else ValType.ANY
         if name == "float":
@@ -469,30 +666,6 @@ class JITFunction:
                     f"@jit does not support `global` statements in {fn.__name__!r}"
                 )
 
-        # Strip parameter/return annotations from the cleaned AST before compiling IR.
-        for arg_node in (
-            *func_node.args.posonlyargs,
-            *func_node.args.args,
-            *func_node.args.kwonlyargs,
-        ):
-            arg_node.annotation = None
-        func_node.returns = None
-
-        cleaned_ast = ast.Module(body=[func_node], type_ignores=[])
-        ast.fix_missing_locations(cleaned_ast)
-        self._ast_dump = ast.dump(cleaned_ast, include_attributes=False)
-        self._cleaned_source = ast.unparse(cleaned_ast)
-
-        try:
-            self._program = compile_py(self._cleaned_source)
-        except SpaceError as exc:
-            raise AOTError(f"@jit failed to compile {fn.__name__!r}: {exc}") from exc
-
-        # Determine entry func_id (top-level `def` is always func_id 0 in a single-def module).
-        if not self._program.funcs:
-            raise AOTError(f"@jit compiled module for {fn.__name__!r} contains no function definitions")
-        self._entry_func_id = min(self._program.funcs.keys())
-
         # Resolve bound intrinsics by Python object identity (`is`) and capture read-only scalar constants
         # from `fn.__globals__` and (for read-only local-scope aliases/constants) `fn.__closure__`.
         fn_globals = fn.__globals__
@@ -512,20 +685,30 @@ class JITFunction:
                     ) from exc
 
         ref_globals = _collect_readonly_global_names(func_node)
+        ann_root_names = _collect_annotation_root_names(func_node)
         identity_pairs = _intrinsic_identity_pairs()
+        frontend_hint_pairs = _frontend_hint_identity_pairs()
         self._intrinsic_globals: dict[str, str] = {}
         self._const_globals: dict[str, int | float | bool] = {}
+        external_hints: dict[str, str] = {}
 
-        # Validate every captured closure free variable: allow only identity-matched intrinsics
-        # or immutable scalar constants; reject arbitrary captured closures cleanly.
+        def _match_identity(val: Any, pairs: list[tuple[Any, str]]) -> str | None:
+            for target_obj, cname in pairs:
+                if val is target_obj:
+                    return cname
+            return None
+
+        # Validate every captured closure free variable: allow only identity-matched intrinsics,
+        # frontend hint qualifiers/helpers, or immutable scalar constants; reject arbitrary closures.
         for fv_name, fv_val in sorted(closure_env.items()):
-            matched_intr: str | None = None
-            for target_obj, cname in identity_pairs:
-                if fv_val is target_obj:
-                    matched_intr = cname
-                    break
+            matched_intr = _match_identity(fv_val, identity_pairs)
+            matched_hint = _match_identity(fv_val, frontend_hint_pairs)
+            if matched_hint is not None:
+                external_hints[fv_name] = matched_hint
             if matched_intr is not None:
                 self._intrinsic_globals[fv_name] = matched_intr
+            elif matched_hint is not None:
+                continue
             elif type(fv_val) in (int, float, bool):
                 self._const_globals[fv_name] = fv_val
             else:
@@ -533,33 +716,71 @@ class JITFunction:
                     f"@jit does not support closures capturing non-constant variable {fv_name!r} in {fn.__name__!r}"
                 )
 
-        for gname in sorted(ref_globals):
+        for gname in sorted(ref_globals | ann_root_names):
             if gname == fn.__name__ or gname in _PY_BUILTINS_IN_SPACELANG:
                 continue
-            if gname in self._intrinsic_globals or gname in self._const_globals:
-                continue
-            val = fn_globals.get(gname, _MISSING)
+            val = closure_env.get(gname, _MISSING)
+            if val is _MISSING:
+                val = fn_globals.get(gname, _MISSING)
             if val is _MISSING:
                 continue
-            matched_intr = None
-            for target_obj, cname in identity_pairs:
-                if val is target_obj:
-                    matched_intr = cname
-                    break
-            if matched_intr is not None:
-                self._intrinsic_globals[gname] = matched_intr
-            elif type(val) in (int, float, bool):
-                self._const_globals[gname] = val
+            matched_hint = _match_identity(val, frontend_hint_pairs)
+            if matched_hint is not None:
+                external_hints.setdefault(gname, matched_hint)
+            if gname in self._intrinsic_globals or gname in self._const_globals:
+                continue
+            if gname in ref_globals:
+                matched_intr = _match_identity(val, identity_pairs)
+                if matched_intr is not None:
+                    self._intrinsic_globals[gname] = matched_intr
+                elif type(val) in (int, float, bool):
+                    self._const_globals[gname] = val
 
-        # Resolve parameter type annotations (checking closure_env too for locally imported/qualified types).
+        # Resolve parameter type annotations (unwrapping `unmut[T]` / `mut[T]` / `Annotated[T, ...]`
+        # and PEP 563 stringified forms while validating conflicting qualifiers).
         self._int_bufs, self._float_bufs, self._byte_bufs = _std_buffer_type_sets()
         raw_anns = getattr(fn, "__annotations__", {}) or {}
         resolved_anns: dict[str, Any] = {}
+        external_param_qualifiers: dict[str, str] = {}
         for pname, param in self._py_sig.parameters.items():
             ann = raw_anns.get(pname, param.annotation)
-            if isinstance(ann, str):
-                ann = _resolve_string_annotation(ann, closure_env, fn_globals)
-            resolved_anns[pname] = _annotation_to_val_type(ann, int_mode=int_mode)
+            base_ann, qual = _unwrap_mutability_annotation(ann, closure_env, fn_globals)
+            if qual is not None:
+                external_param_qualifiers[pname] = qual
+            resolved_anns[pname] = _annotation_to_val_type(base_ann, int_mode=int_mode)
+
+        # Compile the unstripped AST with identity-resolved `external_hints` so pyfront validates
+        # all `unmut`/`mut`/`freeze` contracts with original line numbers and records side-channel metadata.
+        unstripped_ast = ast.Module(body=[func_node], type_ignores=[])
+        ast.fix_missing_locations(unstripped_ast)
+        try:
+            front = PyFront(
+                getattr(fn.__code__, "co_filename", "<jit>"),
+                external_hints=external_hints,
+                external_param_qualifiers=external_param_qualifiers,
+            )
+            self._program = front.compile_module(unstripped_ast)
+        except SpaceError as exc:
+            raise AOTError(f"@jit failed to compile {fn.__name__!r}: {exc}") from exc
+
+        # Keep an annotation-stripped AST dump for deterministic content-addressed cache keys
+        # (mutability contract metadata is included explicitly in `_build_cache_payload`).
+        for arg_node in (
+            *func_node.args.posonlyargs,
+            *func_node.args.args,
+            *func_node.args.kwonlyargs,
+        ):
+            arg_node.annotation = None
+        func_node.returns = None
+        cleaned_ast = ast.Module(body=[func_node], type_ignores=[])
+        ast.fix_missing_locations(cleaned_ast)
+        self._ast_dump = ast.dump(cleaned_ast, include_attributes=False)
+        self._cleaned_source = ast.unparse(cleaned_ast)
+
+        # Determine entry func_id (top-level `def` is always func_id 0 in a single-def module).
+        if not self._program.funcs:
+            raise AOTError(f"@jit compiled module for {fn.__name__!r} contains no function definitions")
+        self._entry_func_id = min(self._program.funcs.keys())
 
         self._annotated_types: list[Any] = [
             resolved_anns[pname] for pname in self._py_sig.parameters
@@ -602,6 +823,16 @@ class JITFunction:
         return None
 
     def _build_cache_payload(self, sig: tuple[Any, ...]) -> bytes:
+        mutability = [
+            [
+                int(fid),
+                sorted(meta.unmut_params),
+                sorted(meta.mut_params),
+                sorted(meta.unmut_locals),
+                sorted(meta.deep_unmut_locals),
+            ]
+            for fid, meta in sorted(self._program.mutability_meta.items())
+        ]
         payload = {
             "ast": self._ast_dump,
             "params": [t.value for t in sig],
@@ -611,6 +842,7 @@ class JITFunction:
             "consts": [
                 [k, type(v).__name__, repr(v)] for k, v in sorted(self._const_globals.items())
             ],
+            "mutability": mutability,
         }
         return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -803,6 +1035,7 @@ class JITFunction:
             {"slot": slot, "type": lt.value}
             for slot, lt in sorted(ft.unboxed_list_slots.items())
         ]
+        entry_meta = self._program.mutability_meta.get(self._entry_func_id)
         return {
             "name": self._orig_fn.__name__,
             "compiled": True,
@@ -821,14 +1054,23 @@ class JITFunction:
             "compiler": spec.compiler,
             "warnings": list(spec.warnings),
             "unboxed_range_loops": len(ft.unboxed_range_loops),
-            "unboxed_buf_loops": len(ft.unboxed_buf_loops),
+            "unboxed_buf_loops": len(ft.unboxed_buf_loops) + len(getattr(ft, "unmut_buf_loops", {})),
             "unboxed_buffers": unboxed_buffers,
             "unboxed_lists": len(unboxed_lists),
             "unboxed_list_slots": unboxed_lists,
             "list_demotions": list(ft.list_demotions),
-            "bce_elided_count": len(ft.bce_elided_ops),
-            "bce_active": len(ft.bce_elided_ops) > 0 or len(ft.unboxed_buf_loops) > 0,
+            "bce_elided_count": len(ft.bce_elided_ops) + len(getattr(ft, "unmut_bce_ops", set())),
+            "bce_active": (
+                len(ft.bce_elided_ops) > 0
+                or len(getattr(ft, "unmut_bce_ops", set())) > 0
+                or len(ft.unboxed_buf_loops) > 0
+                or len(getattr(ft, "unmut_buf_loops", {})) > 0
+            ),
             "bce_notes": list(ft.bce_notes),
+            "unmut_params": sorted(entry_meta.unmut_params) if entry_meta is not None else [],
+            "unmut_locals": sorted(entry_meta.unmut_locals) if entry_meta is not None else [],
+            "alias_guard_active": bool(getattr(ft, "needs_alias_guard", False)),
+            "readonly_pure": bool(getattr(ft, "readonly_pure", False)),
             "intrinsics": sorted(set(ft.intrinsic_calls.values())),
             "const_globals": dict(self._const_globals),
             "boxed_locals": boxed_locals,

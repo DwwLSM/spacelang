@@ -4,7 +4,7 @@ This guide documents SpaceLang's native acceleration stack:
 
 - **`@spacelang.jit`** — a drop-in, LLVM-free C++20 AOT function accelerator for Python with automatic `int64` overflow fallback and content-addressed disk caching.
 - **`spacelang.std`** — contiguous typed containers (`IntArray`, `FloatArray`, `ByteBuffer`), zero-copy views, `FastRng`, bit/math/slice kernels, and the native `.sp` lexer (`_spacelang_std.tokenize_sp`), with 1:1 pure-Python fallback parity.
-- **`spacelang.std.hints`** — opt-in, zero-side-effect compiler hints (`likely`, `unlikely`, `unroll`).
+- **`spacelang.std.hints`** — opt-in, zero-side-effect compiler hints (`likely`, `unlikely`, `unroll`) and pure-Python transparent immutability contracts (`unmut[T]`, `mut[T]`, `freeze(expr)`).
 - **C++20 AOT (`spacelang aot`)** — compiling SpaceLang Core IR (`.sp`, `.spasm`, `.py`) to standalone zero-Python native executables or CPython extension modules (`--target=pyext`), including native self-hosting (`tools/bootstrap_check.py --aot`).
 
 All features below preserve SpaceLang's compact 49-opcode Core IR (`.sp` v2) and follow the Core vs. Shell architecture, portable C++20 baseline, and Invariant Contracts defined in [ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md).
@@ -115,7 +115,7 @@ Every `@jit`-decorated function (`JITFunction`) exposes two transparency helpers
 
 - **`fn.report(signature=None) -> dict`** — returns structured diagnostics without reading generated C++:
   - Status & build: `name`, `compiled`, `fallback`, `fallback_reason`, `int_mode`, `bounds_check`, `signature`, `return_type`, `unboxed`, `cache_hit`, `compile_seconds`, `compiler`, `warnings`, `specializations`.
-  - Optimization & unboxing: `unboxed_range_loops`, `unboxed_buf_loops`, `unboxed_buffers`, `unboxed_lists`, `unboxed_list_slots`, `list_demotions`, `bce_elided_count`, `bce_active`, `bce_notes`, `intrinsics`, `const_globals`, `boxed_locals`.
+  - Optimization & unboxing: `unboxed_range_loops`, `unboxed_buf_loops`, `unboxed_buffers`, `unboxed_lists`, `unboxed_list_slots`, `list_demotions`, `bce_elided_count`, `bce_active`, `bce_notes`, `unmut_params`, `unmut_locals`, `alias_guard_active`, `readonly_pure`, `intrinsics`, `const_globals`, `boxed_locals`.
 - **`fn.inspect_cpp(signature=None) -> str`** — returns the exact generated C++20 source for the compiled specialization (or raises `AOTError` if running in fallback or not yet compiled). Pass `signature=("int64", "float_buf")` (or a `ValType` tuple) when inspecting a specific dynamic specialization.
 
 ---
@@ -210,19 +210,60 @@ All Python callers try the native fast path automatically and fall back transpar
 
 ## `spacelang.std.hints` reference
 
-`spacelang.std.hints` provides three opt-in compiler hints:
+`spacelang.std.hints` provides opt-in branch/loop hints and transparent immutability contracts:
 
-| Hint | Pure-Python behavior | C++20 AOT lowering |
+| Hint | Pure-Python behavior | SpaceLang frontend / C++20 AOT lowering |
 | --- | --- | --- |
 | `likely(cond)` | Returns `bool(cond)` | Emits `[[likely]]` branch attribute on the `if` path |
 | `unlikely(cond)` | Returns `bool(cond)` | Emits `[[unlikely]]` branch attribute on the `if` path |
 | `unroll(n)` | Returns `range(n)` | Emits an unroll pragma hint for small constant loop counts |
+| `unmut[T]` | Generic `TypeAlias` to `typing.Annotated[T, "unmut"]` | Enforces binding & container immutability statically; feeds read-only guarantees into AOT/JIT |
+| `mut[T]` | Generic `TypeAlias` to `typing.Annotated[T, "mut"]` | Optional symmetric write-intent qualifier; rejects passing `unmut` values to `mut` parameters |
+| `freeze(expr)` | Zero-copy identity (`return expr`) | Transitions a locally constructed mutable value into an `unmut` binding with zero IR overhead |
+
+### Immutability contracts (`unmut[T]`, `mut[T]`, `freeze()`)
+
+Python bindings and containers remain mutable (`mut`) by default. When a multi-buffer `@jit` loop reads `src` while resizing `out` (`out.append(...)`), the compiler must normally disable bounds-check elimination (BCE) and refresh `src`'s `BufSpan` on every resize to remain safe against dynamic aliasing (`f(a, a)`). Declaring read-only intent with `unmut[T]` / `freeze()` unlocks static safety checks and alias-guarded C++20 optimizations without changing `.sp` v2 or any VM backend:
+
+```python
+from spacelang import jit
+from spacelang.std import IntArray
+from spacelang.std.hints import freeze, mut, unmut
+
+@jit
+def filter_pos(src: unmut[IntArray], out: mut[IntArray]) -> int:
+    for x in src:
+        if x > 0:
+            out.append(x)
+    return len(out)
+
+@jit
+def lut_filter(src: unmut[IntArray], out: mut[IntArray]) -> int:
+    tbl = IntArray(64, 0)
+    for k in range(64):
+        tbl[k] = (k * 37 + 13) & 1023
+    tbl = freeze(tbl)  # seals local buffer; zero runtime cost
+    total = 0
+    for i in range(len(src)):
+        v = tbl[src[i] & 63]
+        if (v & 31) == 0:
+            out.append(v)
+        total = total + v
+    return total
+```
+
+- **Pure-Python & static type-checker transparency:** Under plain CPython, Pyodide, `SPACELANG_DISABLE_NATIVE=1`, and `from __future__ import annotations`, `unmut[T]` and `mut[T]` evaluate to `typing.Annotated[T, "unmut" | "mut"]`, preserve `typing.get_type_hints(..., include_extras=True)`, and resolve transparently to `T` in `mypy` and `pyright`.
+- **Static frontend enforcement:** Rebinding an `unmut` variable (`=`, `+=`, `:=`, `for`, unpacking, `del`), mutating an `unmut` container (including via `alias = src` or `std.view(src, ...)`), calling mutating methods (`.append`, `.sort`, etc.) or `std.sort`/`std.fill`, or passing an `unmut` buffer to a `mut` parameter raises a line-attributed compile-time `ParseError` (`AOTError` in `@jit`). Uninitialized `x: unmut[int]` is rejected.
+- **Sound AOT/JIT uplift & dynamic aliasing safety:**
+  - Unlocks BCE, unboxed `for x in src:` iteration, hoisted `const T* SP_RESTRICT` loads, and skipped post-call `sp::refresh_buf_span(...)` on `unmut` buffers across mutating loops (`fn.report()["bce_active"] == True`, `fn.report()["alias_guard_active"] == True`).
+  - Pure read-only buffer functions (`fn.report()["readonly_pure"] == True`) streamline `JitMutationGuard` while preserving full `checked-i64` overflow fallback.
+  - At runtime, mixed `unmut` + `mut` functions run an $O(1)$ entry-point identity and byte-range overlap check (`sp::bufs_may_alias`) dispatching a `template <bool SpNoAlias>` fast path (`true`) vs. a checked, export-lock-free fallback (`false`) so `filter_pos(a, a)` and overlapping views (`view(a, 0, 4)`, `view(a, 1, 5)`) match CPython exactly with zero UB and no spurious `BufferError`.
 
 **Usage rules (aligned with [ENGINEERING_PRINCIPLES.md](ENGINEERING_PRINCIPLES.md)):**
 
-1. **Zero semantic side effects:** Hints are completely transparent in pure Python, the Python VM, and the C++ VM.
-2. **Rely on the compiler by default:** SpaceLang's AOT lowering and downstream C++20 `-O2`/`-O3` compilers handle vectorization, BCE, and inlining automatically — do not sprinkle hints speculatively.
-3. **Measure first:** Add `likely`/`unlikely`/`unroll` only when `fn.report()` or benchmarks confirm a real branch-misprediction or tiny fixed-trip-count hotspot (e.g. 3×3 or 4×4 inner kernels).
+1. **Zero semantic side effects:** Hints and immutability qualifiers are completely transparent in pure Python, Pyodide, and all SpaceLang VM backends.
+2. **Rely on the compiler by default:** SpaceLang's AOT lowering and downstream C++20 `-O2`/`-O3` compilers handle single-buffer BCE, vectorization, and inlining automatically — do not sprinkle hints speculatively.
+3. **Measure first:** Apply `unmut[T]` / `freeze()` where read-only contracts clarify intent or unlock multi-buffer BCE/hoisting (verified via `fn.report()` and `benchmarks/profile_std_jit.py`), and apply `likely`/`unlikely`/`unroll` only on proven branch/loop hotspots.
 
 ---
 
