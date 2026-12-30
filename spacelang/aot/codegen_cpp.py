@@ -1672,22 +1672,37 @@ class _CppEmitter:
                 self._coerce(_op_name(a), _op_type(ft, a), callee_ft.param_types[idx])
                 for idx, a in enumerate(cargs)
             ]
-            if callee_fn.uses_closure_cells:
-                args_cpp.append("std::vector<sp::Value>{}")
             if callee_ft.needs_alias_guard:
+                # Bind each evaluated/coerced argument once before checking bufs_may_alias()
+                # so coercions (e.g. sp::unbox_buf_owned / sp::as_int_array_rc) never run twice.
+                self.emit(f"{indent}{{")
+                inner = f"{indent}    "
+                forwarded_args: list[str] = []
+                for idx, arg_expr in enumerate(args_cpp):
+                    pty = callee_ft.param_types[idx]
+                    self.emit(f"{inner}{self._ty(pty)} sp_ca_{idx} = {arg_expr};")
+                    if pty in (ValType.INT64, ValType.DOUBLE, ValType.BOOL):
+                        forwarded_args.append(f"sp_ca_{idx}")
+                    else:
+                        forwarded_args.append(f"std::move(sp_ca_{idx})")
+                if callee_fn.uses_closure_cells:
+                    forwarded_args.append("std::vector<sp::Value>{}")
                 alias_checks = [
-                    f"sp::bufs_may_alias({args_cpp[u_idx]}, {args_cpp[m_idx]})"
+                    f"sp::bufs_may_alias(sp_ca_{u_idx}, sp_ca_{m_idx})"
                     for u_idx, m_idx in callee_ft.alias_guard_pairs
                 ]
                 cond = " || ".join(alias_checks)
-                call_fast = f"sp_fn_{callee_fid}<true>({', '.join(args_cpp)})"
-                call_slow = f"sp_fn_{callee_fid}<false>({', '.join(args_cpp)})"
-                self.emit(f"{indent}if (!({cond})) [[likely]] {{")
-                self.emit(f"{indent}    {dst_name} = {self._coerce(call_fast, callee_ft.return_type, dst_ty)};")
-                self.emit(f"{indent}}} else {{")
-                self.emit(f"{indent}    {dst_name} = {self._coerce(call_slow, callee_ft.return_type, dst_ty)};")
+                call_fast = f"sp_fn_{callee_fid}<true>({', '.join(forwarded_args)})"
+                call_slow = f"sp_fn_{callee_fid}<false>({', '.join(forwarded_args)})"
+                self.emit(f"{inner}if (!({cond})) [[likely]] {{")
+                self.emit(f"{inner}    {dst_name} = {self._coerce(call_fast, callee_ft.return_type, dst_ty)};")
+                self.emit(f"{inner}}} else {{")
+                self.emit(f"{inner}    {dst_name} = {self._coerce(call_slow, callee_ft.return_type, dst_ty)};")
+                self.emit(f"{inner}}}")
                 self.emit(f"{indent}}}")
             else:
+                if callee_fn.uses_closure_cells:
+                    args_cpp.append("std::vector<sp::Value>{}")
                 call_expr = f"sp_fn_{callee_fid}({', '.join(args_cpp)})"
                 self.emit(f"{indent}{dst_name} = {self._coerce(call_expr, callee_ft.return_type, dst_ty)};")
             # Refresh live pyext BufSpan locals/slots/regs in case the helper resized an aliased typed container.

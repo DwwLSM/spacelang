@@ -11,7 +11,9 @@ import typing
 import pytest
 
 from spacelang import jit
+from spacelang import std as sp_std
 from spacelang.aot import AOTError, AOTOptions, build_aot, emit_cpp
+from spacelang.aot.driver import find_cxx_compiler
 from spacelang.equivalence import verify_behavioral
 from spacelang.errors import ParseError
 from spacelang.ir import OP
@@ -21,6 +23,32 @@ from spacelang.std import ByteBuffer, FloatArray, IntArray, view
 from spacelang.std import hints as sp_hints
 from spacelang.std.hints import freeze, mut, unmut
 from spacelang.vm_py import VM
+
+
+def _cpp_sandbox_available() -> bool:
+    try:
+        from spacelang.vm_cpp import SUPPORTS_SANDBOX
+    except ImportError:
+        return False
+    return bool(SUPPORTS_SANDBOX)
+
+
+def _has_cxx() -> bool:
+    try:
+        find_cxx_compiler()
+        return True
+    except AOTError:
+        return False
+
+
+def _native_disabled() -> bool:
+    return os.environ.get("SPACELANG_DISABLE_NATIVE", "").strip().lower() in ("1", "true", "yes")
+
+
+_NEED_NATIVE_JIT = pytest.mark.skipif(
+    not _has_cxx() or _native_disabled(),
+    reason="C++20 compiler unavailable or SPACELANG_DISABLE_NATIVE=1",
+)
 
 # Module-level aliases and type aliases (tested under PEP 563 `from __future__ import annotations`)
 RO_ALIAS = sp_hints.unmut
@@ -384,7 +412,8 @@ ans = compute(a, b)
 print(ans, len(b), b[0], b[1], b[2])
 """
     plain_prog = compile_py(plain_src)
-    for eng in ("py", "cpp"):
+    engines = ("py", "cpp") if _cpp_sandbox_available() else ("py",)
+    for eng in engines:
         ver = verify_behavioral(plain_prog, prog, engine=eng)
         assert ver["ok"] is True, f"engine={eng}: {ver}"
 
@@ -454,6 +483,31 @@ def test_jit_rejects_static_contract_violations_with_aliases(tmp_path: Path) -> 
             return len(src)
 
 
+def test_jit_mutability_cache_key_invalidation(tmp_path: Path) -> None:
+    # Pure-Python / Stage 0 portable: toggling `unmut` on identical bodies must produce distinct cache payloads.
+    @jit(lazy=True, cache_dir=tmp_path)
+    def same_mut(src: IntArray, out: IntArray) -> int:
+        for i in range(len(src)):
+            v = src[i]
+            if v > 0:
+                out.append(v)
+        return len(out)
+
+    @jit(lazy=True, cache_dir=tmp_path)
+    def same_unmut(src: unmut[IntArray], out: mut[IntArray]) -> int:
+        for i in range(len(src)):
+            v = src[i]
+            if v > 0:
+                out.append(v)
+        return len(out)
+
+    sig = tuple(same_mut._annotated_types)
+    assert sig == tuple(same_unmut._annotated_types)
+    assert same_mut._build_cache_payload(sig) != same_unmut._build_cache_payload(sig)
+
+
+@pytest.mark.slow
+@_NEED_NATIVE_JIT
 def test_jit_pep563_specialization_and_cache_invalidation(jit_cache_dir: Path) -> None:
     # Because this test module has `from __future__ import annotations`, annotations are strings!
     @jit(lazy=False, strict=True, cache_dir=jit_cache_dir)
@@ -476,34 +530,16 @@ def test_jit_pep563_specialization_and_cache_invalidation(jit_cache_dir: Path) -
     assert "const std::int64_t* SP_RESTRICT" in cpp
     assert "sp::JitMutationGuard" not in cpp
 
-    xs = IntArray([1, 2, 3, 4, 5])
-    assert sum_ro(xs, 3) == 45
-    # Verify checked-i64 overflow fallback still works cleanly on readonly_pure functions!
-    big_xs = IntArray([1 << 62, 1 << 62])
-    assert sum_ro(big_xs, 4) == (1 << 62) * 8
-
-    # Cache-key invalidation: toggling `unmut` on identical bodies must produce distinct cache payloads.
-    @jit(lazy=True, cache_dir=jit_cache_dir)
-    def same_mut(src: IntArray, out: IntArray) -> int:
-        for i in range(len(src)):
-            v = src[i]
-            if v > 0:
-                out.append(v)
-        return len(out)
-
-    @jit(lazy=True, cache_dir=jit_cache_dir)
-    def same_unmut(src: unmut[IntArray], out: mut[IntArray]) -> int:
-        for i in range(len(src)):
-            v = src[i]
-            if v > 0:
-                out.append(v)
-        return len(out)
-
-    sig = tuple(same_mut._annotated_types)
-    assert sig == tuple(same_unmut._annotated_types)
-    assert same_mut._build_cache_payload(sig) != same_unmut._build_cache_payload(sig)
+    if sp_std.USING_NATIVE:
+        xs = IntArray([1, 2, 3, 4, 5])
+        assert sum_ro(xs, 3) == 45
+        # Verify checked-i64 overflow fallback still works cleanly on readonly_pure functions!
+        big_xs = IntArray([1 << 62, 1 << 62])
+        assert sum_ro(big_xs, 4) == (1 << 62) * 8
 
 
+@pytest.mark.slow
+@_NEED_NATIVE_JIT
 def test_jit_multibuffer_bce_hoisting_refresh_elision_and_dynamic_aliasing(jit_cache_dir: Path) -> None:
     @jit(lazy=False, strict=True, cache_dir=jit_cache_dir)
     def filter_pos_plain(src: IntArray, out: IntArray) -> int:
@@ -535,43 +571,45 @@ def test_jit_multibuffer_bce_hoisting_refresh_elision_and_dynamic_aliasing(jit_c
     assert "const std::int64_t* SP_RESTRICT" in cpp_unmut
     assert "if constexpr (!SpNoAlias) sp::refresh_buf_span(g_std_capi, l_0);" in cpp_unmut
 
-    # 1. Disjoint fast path
-    src = IntArray([-3, 1, 0, 4, -2, 9])
-    out = IntArray()
-    assert filter_pos_unmut(src, out) == 3
-    assert out.to_list() == [1, 4, 9]
+    if sp_std.USING_NATIVE:
+        # 1. Disjoint fast path
+        src = IntArray([-3, 1, 0, 4, -2, 9])
+        out = IntArray()
+        assert filter_pos_unmut(src, out) == 3
+        assert out.to_list() == [1, 4, 9]
 
-    # 2. Identical-buffer dynamic aliasing `f(a, a)` with resizing `out.append(...)`:
-    #    must match CPython with ZERO spurious BufferError!
-    alias_py = IntArray([-3, 1, 0, 4, -2, 9])
-    alias_jit = IntArray([-3, 1, 0, 4, -2, 9])
-    assert filter_pos_unmut(alias_jit, alias_jit) == filter_pos_unmut.__wrapped__(alias_py, alias_py)
-    assert alias_jit.to_list() == alias_py.to_list()
+        # 2. Identical-buffer dynamic aliasing `f(a, a)` with resizing `out.append(...)`:
+        #    must match CPython with ZERO spurious BufferError!
+        alias_py = IntArray([-3, 1, 0, 4, -2, 9])
+        alias_jit = IntArray([-3, 1, 0, 4, -2, 9])
+        assert filter_pos_unmut(alias_jit, alias_jit) == filter_pos_unmut.__wrapped__(alias_py, alias_py)
+        assert alias_jit.to_list() == alias_py.to_list()
 
-    # 3. Empty identical buffer `f(empty, empty)` (tests py_obj identity check when len == 0)
-    empty_a = IntArray()
-    assert filter_pos_unmut(empty_a, empty_a) == 0
-    assert empty_a.to_list() == []
+        # 3. Empty identical buffer `f(empty, empty)` (tests py_obj identity check when len == 0)
+        empty_a = IntArray()
+        assert filter_pos_unmut(empty_a, empty_a) == 0
+        assert empty_a.to_list() == []
 
-    # 4. Overlapping sliced views (`IntView`) at -O3 where `out` writes in place over overlapping range!
-    @jit(lazy=False, strict=True, opt_level=3, cache_dir=jit_cache_dir)
-    def shift_add(src: unmut[IntArray], dst: mut[IntArray]) -> int:
-        n: unmut[int] = len(src)
-        for i in range(n):
-            dst[i] = src[i] + 1
-        return n
+        # 4. Overlapping sliced views (`IntView`) at -O3 where `out` writes in place over overlapping range!
+        @jit(lazy=False, strict=True, opt_level=3, cache_dir=jit_cache_dir)
+        def shift_add(src: unmut[IntArray], dst: mut[IntArray]) -> int:
+            n: unmut[int] = len(src)
+            for i in range(n):
+                dst[i] = src[i] + 1
+            return n
 
-    assert shift_add.report()["alias_guard_active"] is True
-    base_py = IntArray([10, 20, 30, 40, 50])
-    base_jit = IntArray([10, 20, 30, 40, 50])
-    v_src_py = view(base_py, 0, 4)
-    v_dst_py = view(base_py, 1, 5)
-    v_src_jit = view(base_jit, 0, 4)
-    v_dst_jit = view(base_jit, 1, 5)
-    assert shift_add(v_src_jit, v_dst_jit) == shift_add.__wrapped__(v_src_py, v_dst_py)
-    assert base_jit.to_list() == base_py.to_list()
+        assert shift_add.report()["alias_guard_active"] is True
+        base_py = IntArray([10, 20, 30, 40, 50])
+        base_jit = IntArray([10, 20, 30, 40, 50])
+        v_src_py = view(base_py, 0, 4)
+        v_dst_py = view(base_py, 1, 5)
+        v_src_jit = view(base_jit, 0, 4)
+        v_dst_jit = view(base_jit, 1, 5)
+        assert shift_add(v_src_jit, v_dst_jit) == shift_add.__wrapped__(v_src_py, v_dst_py)
+        assert base_jit.to_list() == base_py.to_list()
 
     # 5. Overlapping PEP 3118 `memoryview` slices on a bytearray (`ByteBuffer` / `BYTE_BUF`)
+    #    (uses stdlib bytearray + memoryview, so it runs even when USING_NATIVE is False)
     @jit(lazy=False, strict=True, cache_dir=jit_cache_dir)
     def shift_bytes(src: unmut[ByteBuffer], dst: mut[ByteBuffer]) -> int:
         n: unmut[int] = len(src)
@@ -593,6 +631,8 @@ def test_jit_multibuffer_bce_hoisting_refresh_elision_and_dynamic_aliasing(jit_c
         mv_dst_jit.release()
 
 
+@pytest.mark.slow
+@_NEED_NATIVE_JIT
 def test_jit_for_x_in_unmut_buf_with_out_append_and_freeze_lut(jit_cache_dir: Path) -> None:
     @jit(lazy=False, strict=True, cache_dir=jit_cache_dir)
     def filter_iter_unmut(src: unmut[IntArray], out: mut[IntArray]) -> int:
@@ -606,27 +646,12 @@ def test_jit_for_x_in_unmut_buf_with_out_append_and_freeze_lut(jit_cache_dir: Pa
     assert rep["bce_active"] is True
     assert rep["alias_guard_active"] is True
 
-    # Disjoint call
-    out = IntArray()
-    assert filter_iter_unmut(IntArray([-1, 3, 0, 5]), out) == 2
-    assert out.to_list() == [6, 10]
-
-    # Aliasing call `f(a, a)`: CPython `IntArray` iterator stops at initial/dynamic length safely without BufferError!
-    a_py = IntArray([-1, 3, -2])
-    a_jit = IntArray([-1, 3, -2])
-    # Use a non-positive element after positive to avoid infinite loop in Python itself when appending positives.
-    # For `-1, -2`, nothing appended, exercises SpNoAlias=false safely; test with a bounded write:
     @jit(lazy=False, strict=True, cache_dir=jit_cache_dir)
     def copy_neg_as_pos(src: unmut[IntArray], out: mut[IntArray]) -> int:
         for x in src:
             if x < 0:
                 out.append(-x)
         return len(out)
-
-    b_py = IntArray([-5, 1, -2])
-    b_jit = IntArray([-5, 1, -2])
-    assert copy_neg_as_pos(b_jit, b_jit) == copy_neg_as_pos.__wrapped__(b_py, b_py)
-    assert b_jit.to_list() == b_py.to_list()
 
     # Locally frozen lookup table: unconditionally disjoint from `out` (zero runtime alias guard needed!)
     @jit(lazy=False, strict=True, cache_dir=jit_cache_dir)
@@ -645,9 +670,21 @@ def test_jit_for_x_in_unmut_buf_with_out_append_and_freeze_lut(jit_cache_dir: Pa
     lut_cpp = lut_transform.inspect_cpp()
     assert "sp::refresh_buf_span(g_std_capi, l_2);" not in lut_cpp
 
-    lut_out = IntArray()
-    assert lut_transform(10, lut_out) == 10
-    assert lut_out.to_list() == [(i & 7) ** 2 + 1 for i in range(10)]
+    if sp_std.USING_NATIVE:
+        # Disjoint call
+        out = IntArray()
+        assert filter_iter_unmut(IntArray([-1, 3, 0, 5]), out) == 2
+        assert out.to_list() == [6, 10]
+
+        # Aliasing call `f(a, a)`: exercises SpNoAlias=false safely without spurious BufferError
+        b_py = IntArray([-5, 1, -2])
+        b_jit = IntArray([-5, 1, -2])
+        assert copy_neg_as_pos(b_jit, b_jit) == copy_neg_as_pos.__wrapped__(b_py, b_py)
+        assert b_jit.to_list() == b_py.to_list()
+
+        lut_out = IntArray()
+        assert lut_transform(10, lut_out) == 10
+        assert lut_out.to_list() == [(i & 7) ** 2 + 1 for i in range(10)]
 
 
 def test_standalone_aot_emits_const_restrict_for_unmut() -> None:
@@ -671,3 +708,101 @@ def test_standalone_aot_emits_const_restrict_for_unmut() -> None:
     cg = emit_cpp(prog, AOTOptions(target="standalone", int_mode="checked"))
     assert "const std::int64_t* SP_RESTRICT" in cg.cpp_source
     assert "sp::bufs_may_alias(" in cg.cpp_source
+
+
+def test_call_user_alias_guard_single_evaluation_codegen() -> None:
+    # Two CALL_USER sites in the same function with coerced arguments (float/int -> ValType.ANY)
+    # and alias-guarded IntArray params: each argument expression must be bound once into a
+    # scoped `sp_ca_<i>` temporary before `sp::bufs_may_alias(...)` and `sp_fn_<id><true/false>(...)`.
+    prog = compile_py(
+        """
+        from spacelang.std import IntArray
+        from spacelang.std.hints import unmut, mut
+
+        def filter_pos(src: unmut[IntArray], out: mut[IntArray], bias: unmut[float]) -> int:
+            for i in range(len(src)):
+                v = src[i]
+                if v > 0:
+                    out.append(v + int(bias))
+            return len(out)
+
+        def driver():
+            a = IntArray([-2, 3, 5, -1])
+            b = IntArray()
+            r1 = filter_pos(a, b, 1.5)
+            r2 = filter_pos(a, b, 2)
+            return r1 + r2
+
+        print(driver())
+        """
+    )
+
+    cg_standalone = emit_cpp(prog, AOTOptions(target="standalone", int_mode="checked"))
+    cpp_standalone = cg_standalone.cpp_source
+    assert "sp::Rc<sp::IntArrayObj> sp_ca_0 = " in cpp_standalone
+    assert "sp::Rc<sp::IntArrayObj> sp_ca_1 = " in cpp_standalone
+    assert "sp::Value sp_ca_2 = sp::Value::from_float(" in cpp_standalone
+    assert "sp::Value sp_ca_2 = sp::Value::from_int(" in cpp_standalone
+    assert cpp_standalone.count("sp::Value::from_float(") == 1
+    assert "sp::bufs_may_alias(sp_ca_0, sp_ca_1)" in cpp_standalone
+    assert "sp_fn_0<true>(std::move(sp_ca_0), std::move(sp_ca_1), std::move(sp_ca_2))" in cpp_standalone
+    assert "sp_fn_0<false>(std::move(sp_ca_0), std::move(sp_ca_1), std::move(sp_ca_2))" in cpp_standalone
+
+    if sp_std.USING_NATIVE:
+        cg_pyext = emit_cpp(prog, AOTOptions(target="pyext", int_mode="checked"))
+        cpp_pyext = cg_pyext.cpp_source
+        assert "sp::BufSpan<std::int64_t> sp_ca_0 = " in cpp_pyext
+        assert "sp::BufSpan<std::int64_t> sp_ca_1 = " in cpp_pyext
+        assert "sp::Value sp_ca_2 = sp::Value::from_float(" in cpp_pyext
+        assert "sp::Value sp_ca_2 = sp::Value::from_int(" in cpp_pyext
+        assert cpp_pyext.count("sp::Value::from_float(") == 1
+        assert "sp::bufs_may_alias(sp_ca_0, sp_ca_1)" in cpp_pyext
+        assert "sp_fn_0<true>(std::move(sp_ca_0), std::move(sp_ca_1), std::move(sp_ca_2))" in cpp_pyext
+        assert "sp_fn_0<false>(std::move(sp_ca_0), std::move(sp_ca_1), std::move(sp_ca_2))" in cpp_pyext
+
+
+@pytest.mark.slow
+@_NEED_NATIVE_JIT
+def test_call_user_alias_guard_builds_and_runs_cleanly(tmp_path: Path) -> None:
+    if not sp_std.USING_NATIVE:
+        pytest.skip("requires native spacelang._spacelang_std")
+    from spacelang.aot import default_output_path, load_pyext_module
+
+    prog = compile_py(
+        """
+        from spacelang.std import IntArray
+        from spacelang.std.hints import unmut, mut
+
+        def filter_pos(src: unmut[IntArray], out: mut[IntArray], bias: unmut[float]) -> int:
+            for i in range(len(src)):
+                v = src[i]
+                if v > 0:
+                    out.append(v + int(bias))
+            return len(out)
+
+        def driver():
+            a = IntArray([-2, 3, 5, -1])
+            b = IntArray()
+            disjoint_count = filter_pos(a, b, 1.5)
+            same = IntArray([-4, 1, 2])
+            aliased_count = filter_pos(same, same, 2)
+            return (disjoint_count, b.to_list(), aliased_count, same.to_list())
+
+        result = driver()
+        """
+    )
+    out_path = default_output_path("sp_unmut_call_user_guard", "pyext", tmp_path)
+    res = build_aot(
+        prog,
+        AOTOptions(
+            target="pyext",
+            int_mode="checked",
+            output_path=out_path,
+            module_name="sp_unmut_call_user_guard",
+        ),
+    )
+    assert res.warnings == [], f"unexpected warnings: {res.warnings}"
+    assert "sp::bufs_may_alias(sp_ca_0, sp_ca_1)" in res.cpp_source
+    mod = load_pyext_module(out_path, "sp_unmut_call_user_guard")
+    _, globs = mod.run()
+    assert globs["result"] == (2, [4, 6], 5, [-4, 1, 2, 3, 4])
